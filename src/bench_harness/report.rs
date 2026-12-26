@@ -53,8 +53,41 @@ pub struct HarnessReport {
     pub total_duration_secs: f64,
     /// Error rate (0.0–1.0).
     pub error_rate: f64,
+    /// True once the harness runner finished executing the batch (never implies task success).
+    #[serde(default)]
+    pub runner_process_finished: bool,
+    /// Explicit runner lifecycle tag (`"runner_process_finished"`), disambiguated from task pass/fail (`P1.4`).
+    #[serde(default)]
+    pub harness_status: String,
+    /// Tasks that hit a request/step/task timeout (`task_timed_out`).
+    #[serde(default)]
+    pub tasks_timed_out: usize,
+    /// Tasks that produced partial progress/score without passing (`task_partial`).
+    #[serde(default)]
+    pub tasks_partial: usize,
+    /// Per-task reconciled [`crate::errors::TaskExecutionStatus`] keyed by `task_id`.
+    #[serde(default)]
+    pub task_statuses: std::collections::BTreeMap<String, crate::errors::TaskExecutionStatus>,
     /// Per-task results.
     pub results: Vec<StreamResult>,
+}
+
+/// Reconcile a single [`StreamResult`] into an unambiguous [`crate::errors::TaskExecutionStatus`].
+pub fn classify_stream_task_status(result: &StreamResult) -> crate::errors::TaskExecutionStatus {
+    use crate::errors::TaskExecutionStatus;
+    if result
+        .error
+        .as_deref()
+        .is_some_and(crate::errors::is_timeout_error_text)
+    {
+        TaskExecutionStatus::TaskTimedOut
+    } else if result.success {
+        TaskExecutionStatus::TaskSucceeded
+    } else if result.eval.as_ref().is_some_and(|e| e.score > 0.0) {
+        TaskExecutionStatus::TaskPartial
+    } else {
+        TaskExecutionStatus::TaskFailed
+    }
 }
 
 impl HarnessReport {
@@ -155,6 +188,19 @@ impl HarnessReport {
         // Sort results by task_id for deterministic output
         results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
+        let mut task_statuses = std::collections::BTreeMap::new();
+        let mut tasks_timed_out = 0usize;
+        let mut tasks_partial = 0usize;
+        for r in &results {
+            let st = classify_stream_task_status(r);
+            match st {
+                crate::errors::TaskExecutionStatus::TaskTimedOut => tasks_timed_out += 1,
+                crate::errors::TaskExecutionStatus::TaskPartial => tasks_partial += 1,
+                _ => {}
+            }
+            task_statuses.insert(r.task_id.clone(), st);
+        }
+
         let timestamp = chrono::Utc::now().to_rfc3339();
 
         Self {
@@ -180,6 +226,11 @@ impl HarnessReport {
             avg_score,
             total_duration_secs,
             error_rate,
+            runner_process_finished: true,
+            harness_status: "runner_process_finished".to_string(),
+            tasks_timed_out,
+            tasks_partial,
+            task_statuses,
             results,
         }
     }
@@ -391,5 +442,100 @@ mod symlink_safety_tests {
         report.write_to_dir(&real_out).unwrap();
         assert!(real_out.join("bench_report.json").is_file());
         assert!(real_out.join("bench_report.md").is_file());
+    }
+
+    #[test]
+    fn p1_4_harness_report_disambiguates_runner_finished_from_task_timeout_partial_and_failed() {
+        use crate::bench_harness::task::{EvalResult, StreamResult};
+        use crate::errors::TaskExecutionStatus;
+
+        let results = vec![
+            StreamResult {
+                task_id: "t_pass".into(),
+                stream_id: 0,
+                transport_succeeded: true,
+                success: true,
+                response: "ok".into(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                latency_ms: 50,
+                queue_wait_ms: 0,
+                eval: Some(EvalResult {
+                    passed: true,
+                    score: 1.0,
+                    details: Vec::new(),
+                }),
+                error: None,
+            },
+            StreamResult {
+                task_id: "t_timeout".into(),
+                stream_id: 1,
+                transport_succeeded: false,
+                success: false,
+                response: String::new(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                latency_ms: 60_000,
+                queue_wait_ms: 0,
+                eval: None,
+                error: Some("API Request timed out after 60s".into()),
+            },
+            StreamResult {
+                task_id: "t_partial".into(),
+                stream_id: 2,
+                transport_succeeded: true,
+                success: false,
+                response: "half".into(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                latency_ms: 80,
+                queue_wait_ms: 0,
+                eval: Some(EvalResult {
+                    passed: false,
+                    score: 0.5,
+                    details: Vec::new(),
+                }),
+                error: None,
+            },
+            StreamResult {
+                task_id: "t_fail".into(),
+                stream_id: 3,
+                transport_succeeded: true,
+                success: false,
+                response: "wrong".into(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                latency_ms: 40,
+                queue_wait_ms: 0,
+                eval: Some(EvalResult {
+                    passed: false,
+                    score: 0.0,
+                    details: Vec::new(),
+                }),
+                error: None,
+            },
+        ];
+
+        let report = HarnessReport::from_results(&HarnessConfig::default(), results, 1.5);
+        assert!(report.runner_process_finished);
+        assert_eq!(report.harness_status, "runner_process_finished");
+        assert_eq!(report.tasks_timed_out, 1);
+        assert_eq!(report.tasks_partial, 1);
+        assert_eq!(
+            report.task_statuses.get("t_pass"),
+            Some(&TaskExecutionStatus::TaskSucceeded)
+        );
+        assert_eq!(
+            report.task_statuses.get("t_timeout"),
+            Some(&TaskExecutionStatus::TaskTimedOut)
+        );
+        assert_eq!(
+            report.task_statuses.get("t_partial"),
+            Some(&TaskExecutionStatus::TaskPartial)
+        );
+        assert_eq!(
+            report.task_statuses.get("t_fail"),
+            Some(&TaskExecutionStatus::TaskFailed)
+        );
     }
 }

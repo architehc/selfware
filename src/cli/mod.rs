@@ -2259,6 +2259,74 @@ pub(crate) fn session_result_json_with_verification(
     Some(line)
 }
 
+fn non_git_measured_changed_files(
+    agent: &Agent,
+    effects: &crate::errors::TaskEffectsTelemetry,
+) -> (usize, Vec<String>) {
+    let has_hash_baseline =
+        agent.last_task_outcome().is_some() || agent.has_workspace_hash_baseline();
+    let mut changed: Vec<String> = effects.files_changed_by_hash.clone();
+    for entry in &effects.files_changed {
+        if entry.ends_with(crate::agent::RESTORED_FILE_NOTE) {
+            continue;
+        }
+        let clean = entry
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim()
+            .to_string();
+        if clean.is_empty() || changed.iter().any(|c| c == &clean) {
+            continue;
+        }
+        // When a pre-task SHA-256 baseline exists and proves `clean` is back to its
+        // exact pre-task bytes on disk, do not count a net-zero edit as changed;
+        // otherwise (no baseline captured, or file exceeded hash-baseline caps)
+        // include the file-tracker evidence.
+        if has_hash_baseline && agent.is_unchanged_in_hash_baseline(&clean) {
+            continue;
+        }
+        changed.push(clean);
+    }
+    changed.sort();
+    changed.dedup();
+    let count = if !changed.is_empty() {
+        changed.len()
+    } else if !has_hash_baseline && effects.filesystem_mutations_observed > 0 {
+        effects.filesystem_mutations_observed
+    } else {
+        0
+    };
+    (count, changed)
+}
+
+fn session_result_json_with_non_git_effects(
+    base_line: String,
+    effects: &crate::errors::TaskEffectsTelemetry,
+    measured_files: &[String],
+) -> Option<String> {
+    if effects.git_diff_available {
+        return Some(base_line);
+    }
+    let extra = serde_json::json!({
+        "git_diff_available": false,
+        "git_baseline_status": effects.git_baseline_status,
+        "git_patch_bytes": serde_json::Value::Null,
+        "git_patch_lines": serde_json::Value::Null,
+        "files_changed_by_hash": measured_files,
+        "filesystem_mutations_observed": effects.filesystem_mutations_observed,
+    });
+    let extra_str = serde_json::to_string(&extra).ok()?;
+    let extra_inner = extra_str.strip_prefix('{')?.strip_suffix('}')?;
+    let head = base_line.strip_suffix('}')?;
+    let sep = if head.ends_with('{') { "" } else { "," };
+    let line = format!("{head}{sep}{extra_inner}}}");
+    if line.contains('\n') || line.contains('\r') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&line).ok()?;
+    Some(line)
+}
+
 pub(crate) fn emit_structured_result_to<W: std::io::Write>(
     writer: W,
     agent: &Agent,
@@ -2268,6 +2336,11 @@ pub(crate) fn emit_structured_result_to<W: std::io::Write>(
     baseline: &headless::PatchBaseline,
 ) -> Result<Option<String>> {
     let _ = headless::emit_result;
+    let effects = agent
+        .last_task_outcome()
+        .cloned()
+        .unwrap_or_else(|| agent.task_effects_telemetry(Some(run_result)));
+    let (_, measured_files) = non_git_measured_changed_files(agent, &effects);
     let result = build_session_result(agent, run_result, duration_ms, answer, baseline);
     let ver_summary = agent.verification_summary();
     let line = session_result_json_with_verification(
@@ -2275,6 +2348,7 @@ pub(crate) fn emit_structured_result_to<W: std::io::Write>(
         agent.grounding_status().as_ref(),
         ver_summary.as_ref(),
     )
+    .and_then(|l| session_result_json_with_non_git_effects(l, &effects, &measured_files))
     .ok_or_else(|| anyhow::anyhow!("failed to serialize headless structured session result"))?;
     write_headless_line_to(writer, &line)?;
     if run_result.is_err() {
@@ -6857,30 +6931,55 @@ fn build_session_result(
     let outcome = crate::errors::RunEnd::classify(run_result, crate::shutdown_reason())
         .session_outcome_str(is_clean_success)
         .to_string();
-    // A capture failure must NOT masquerade as a clean empty patch (0 bytes),
-    // which would fool automated success metrics. Surface it instead.
-    // Measured from the task-start tree so pre-existing workspace edits are
-    // not reported as this run's patch.
-    let (patch, patch_capture_error) = match headless::capture_patch_since(baseline.tree()) {
-        Ok(p) => (p, None),
-        Err(e) => {
-            let scrubbed = crate::observability::telemetry::redact_secrets(&e.to_string());
-            eprintln!("warning: patch capture failed: {scrubbed}");
+    let effects = agent
+        .last_task_outcome()
+        .cloned()
+        .unwrap_or_else(|| agent.task_effects_telemetry(Some(run_result)));
+    // P2.3 / AGENTS.md Rule 3: When no Git work-tree baseline exists (`!git_diff_available`),
+    // derive `files_changed` from the agent's measured SHA-256 hash baseline and file-tracker
+    // evidence instead of an empty fallback Git patch (`0`), while keeping Git patch/line
+    // unavailability explicit (`patch_baseline: "unavailable: no Git baseline"`, 0 patch bytes/lines,
+    // no spurious `patch_capture_failed` warning).
+    let (patch_bytes, patch_lines, files_changed, patch_baseline, patch_capture_error) =
+        if !effects.git_diff_available {
+            let (measured_count, _) = non_git_measured_changed_files(agent, &effects);
             (
-                String::new(),
-                Some(format!("patch_capture_failed: {scrubbed}")),
+                0,
+                0,
+                measured_count,
+                effects.git_baseline_status.clone(),
+                None,
             )
-        }
-    };
-    let patch_bytes = patch.len();
-    let patch_lines = patch.lines().count();
-    let files_changed = headless::patch_file_count(&patch);
-    let patch_baseline = if baseline.tree().is_some() {
-        headless::PATCH_BASELINE_TASK_START
-    } else {
-        headless::PATCH_BASELINE_HEAD
-    }
-    .to_string();
+        } else {
+            // A capture failure must NOT masquerade as a clean empty patch (0 bytes),
+            // which would fool automated success metrics. Surface it instead.
+            // Measured from the task-start tree so pre-existing workspace edits are
+            // not reported as this run's patch.
+            let (patch, err) = match headless::capture_patch_since(baseline.tree()) {
+                Ok(p) => (p, None),
+                Err(e) => {
+                    let scrubbed = crate::observability::telemetry::redact_secrets(&e.to_string());
+                    eprintln!("warning: patch capture failed: {scrubbed}");
+                    (
+                        String::new(),
+                        Some(format!("patch_capture_failed: {scrubbed}")),
+                    )
+                }
+            };
+            let pb = if baseline.tree().is_some() {
+                headless::PATCH_BASELINE_TASK_START
+            } else {
+                headless::PATCH_BASELINE_HEAD
+            }
+            .to_string();
+            (
+                patch.len(),
+                patch.lines().count(),
+                headless::patch_file_count(&patch),
+                pb,
+                err,
+            )
+        };
     let usage = agent.cumulative_token_usage().clone();
     let token_accounting_complete = agent.current_task_usage().token_accounting_complete;
     let model = agent.model().to_string();
@@ -15345,5 +15444,129 @@ mod rollback_and_probe_tests {
             tmp.path(),
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn p2_3_non_git_session_result_reports_exact_files_changed_and_honest_no_git_baseline() {
+        use crate::errors::GIT_BASELINE_UNAVAILABLE;
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        // Create an isolated non-Git workspace directory (no `.git`).
+        let dir = tempfile::tempdir().expect("non-git tempdir");
+        let file_a = dir.path().join("a.txt");
+        let file_b = dir.path().join("b.txt");
+        std::fs::write(&file_a, "header = true\ncount = 1\n").unwrap();
+        std::fs::write(&file_b, "untouched = true\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let server = MockLlmServer::builder()
+            .with_response(
+                r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"a.txt"}</arguments>
+</tool>"#,
+            )
+            .with_response(
+                r#"FILES: a.txt, c.txt
+<tool>
+<name>file_edit</name>
+<arguments>{"path":"a.txt","old_str":"count = 1","new_str":"count = 2"}</arguments>
+</tool>
+<tool>
+<name>file_write</name>
+<arguments>{"path":"c.txt","content":"created = 1\n"}</arguments>
+</tool>"#,
+            )
+            .with_response(
+                r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"a.txt"}</arguments>
+</tool>
+<tool>
+<name>file_read</name>
+<arguments>{"path":"c.txt"}</arguments>
+</tool>"#,
+            )
+            .with_default_response(MockResponse::Text(
+                "Updated a.txt and created c.txt.".to_string(),
+            ))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+        cfg.agent.max_iterations = 8;
+
+        let mut agent =
+            crate::tools::workspace_root::scope(root.clone(), crate::agent::Agent::new(cfg))
+                .await
+                .unwrap();
+        assert!(
+            !agent.git_diff_available(),
+            "tempdir outside git must report git_diff_available == false"
+        );
+
+        let run_res = crate::tools::workspace_root::scope(
+            root,
+            agent.run_task("Update count = 1 to count = 2 in a.txt and create c.txt."),
+        )
+        .await;
+        assert!(
+            run_res.is_ok(),
+            "non-Git edit task must succeed: {run_res:?}"
+        );
+
+        let sr = super::build_session_result(
+            &agent,
+            &run_res,
+            25,
+            Some("Updated a.txt and created c.txt.".to_string()),
+            &super::headless::PatchBaseline::none(),
+        );
+        assert_eq!(
+            sr.files_changed, 2,
+            "non-Git SessionResult.files_changed must report exact changed file count (a.txt + c.txt), not 0"
+        );
+        assert_eq!(sr.patch_baseline, GIT_BASELINE_UNAVAILABLE);
+        assert_eq!(sr.patch_bytes, 0);
+        assert_eq!(sr.patch_lines, 0);
+        assert!(
+            sr.failure_mode
+                .as_deref()
+                .is_none_or(|fm| !fm.contains("patch_capture_failed")),
+            "non-Git workspace must not report spurious patch_capture_failed: {:?}",
+            sr.failure_mode
+        );
+
+        let mut buf = Vec::new();
+        let emitted = super::emit_structured_result_to(
+            &mut buf,
+            &agent,
+            &run_res,
+            25,
+            Some("Updated a.txt and created c.txt.".to_string()),
+            &super::headless::PatchBaseline::none(),
+        )
+        .expect("emit_structured_result_to ok")
+        .expect("JSON line emitted");
+        let parsed: serde_json::Value = serde_json::from_str(&emitted).expect("valid JSON line");
+        assert_eq!(parsed["files_changed"], 2);
+        assert_eq!(parsed["patch_baseline"], GIT_BASELINE_UNAVAILABLE);
+        assert_eq!(parsed["git_diff_available"], false);
+        assert_eq!(parsed["git_baseline_status"], GIT_BASELINE_UNAVAILABLE);
+        assert!(parsed["git_patch_bytes"].is_null());
+        assert!(parsed["git_patch_lines"].is_null());
+        assert_eq!(
+            parsed["files_changed_by_hash"],
+            serde_json::json!(["a.txt", "c.txt"])
+        );
+        assert_eq!(parsed["filesystem_mutations_observed"], 2);
+
+        server.stop().await;
     }
 }

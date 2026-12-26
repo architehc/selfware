@@ -1266,8 +1266,12 @@ impl Tool for ShellExec {
 
         let start = std::time::Instant::now();
         let mut child = cmd.spawn()?;
-        let child_pid = child.id();
-        let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child_pid);
+        let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+        if let Err(err) = pg_guard.ensure_containment_or_kill() {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            return Err(err.into());
+        }
 
         // Drain stdout/stderr concurrently (bounded) so a chatty process can't
         // deadlock on a full pipe or OOM the agent with unbounded output.
@@ -1277,18 +1281,35 @@ impl Tool for ShellExec {
         let stderr_partial = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0_u64, false)));
         let stdout_partial_task = std::sync::Arc::clone(&stdout_partial);
         let stderr_partial_task = std::sync::Arc::clone(&stderr_partial);
-        let mut stdout_task = tokio::spawn(async move {
-            match stdout_pipe {
-                Some(s) => drain_capped(s, stdout_partial_task).await,
-                None => (Vec::new(), 0_u64, false),
+
+        struct ShellDrainAbortGuard {
+            stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, u64, bool)>>,
+            stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, u64, bool)>>,
+        }
+        impl Drop for ShellDrainAbortGuard {
+            fn drop(&mut self) {
+                if let Some(ref h) = self.stdout_task {
+                    h.abort();
+                }
+                if let Some(ref h) = self.stderr_task {
+                    h.abort();
+                }
             }
-        });
-        let mut stderr_task = tokio::spawn(async move {
-            match stderr_pipe {
-                Some(s) => drain_capped(s, stderr_partial_task).await,
-                None => (Vec::new(), 0_u64, false),
-            }
-        });
+        }
+        let mut drain_guard = ShellDrainAbortGuard {
+            stdout_task: Some(tokio::spawn(async move {
+                match stdout_pipe {
+                    Some(s) => drain_capped(s, stdout_partial_task).await,
+                    None => (Vec::new(), 0_u64, false),
+                }
+            })),
+            stderr_task: Some(tokio::spawn(async move {
+                match stderr_pipe {
+                    Some(s) => drain_capped(s, stderr_partial_task).await,
+                    None => (Vec::new(), 0_u64, false),
+                }
+            })),
+        };
 
         // One absolute deadline covering BOTH the process and the output
         // drain (review finding: a descendant holding the pipes open kept the
@@ -1330,40 +1351,67 @@ impl Tool for ShellExec {
             use crate::tools::process_guard::{collect_drains_until, DrainStats, DRAIN_AFTER_KILL};
             let mut stdout_slot: Option<DrainStats> = None;
             let mut stderr_slot: Option<DrainStats> = None;
-            collect_drains_until(
-                tokio::time::Instant::from_std(deadline),
-                (&mut stdout_task, &mut stdout_slot),
-                (&mut stderr_task, &mut stderr_slot),
-            )
-            .await;
+            {
+                let stdout_task = drain_guard.stdout_task.as_mut().expect("stdout_task");
+                let stderr_task = drain_guard.stderr_task.as_mut().expect("stderr_task");
+                collect_drains_until(
+                    tokio::time::Instant::from_std(deadline),
+                    (stdout_task, &mut stdout_slot),
+                    (stderr_task, &mut stderr_slot),
+                )
+                .await;
+            }
             if stdout_slot.is_none() || stderr_slot.is_none() {
                 // A descendant still holds a pipe past the budget: reap the
                 // group so the pipe closes, give the drain(s) a short bounded
                 // chance to reach EOF, then abort only the unfinished ones.
-                pg_guard.kill();
+                let _ = pg_guard.kill_and_wait_bounded(DRAIN_AFTER_KILL);
                 timed_out = true;
+                let stdout_task = drain_guard.stdout_task.as_mut().expect("stdout_task");
+                let stderr_task = drain_guard.stderr_task.as_mut().expect("stderr_task");
                 collect_drains_until(
                     tokio::time::Instant::now() + DRAIN_AFTER_KILL,
-                    (&mut stdout_task, &mut stdout_slot),
-                    (&mut stderr_task, &mut stderr_slot),
+                    (stdout_task, &mut stdout_slot),
+                    (stderr_task, &mut stderr_slot),
                 )
                 .await;
                 if stdout_slot.is_none() {
-                    stdout_task.abort();
+                    if let Some(h) = drain_guard.stdout_task.take() {
+                        h.abort();
+                    }
                     let (buf, total, cap_trunc) = take_partial_drain(&stdout_partial);
                     stdout_slot = Some((buf, total, cap_trunc));
                 }
                 if stderr_slot.is_none() {
-                    stderr_task.abort();
+                    if let Some(h) = drain_guard.stderr_task.take() {
+                        h.abort();
+                    }
                     let (buf, total, cap_trunc) = take_partial_drain(&stderr_partial);
                     stderr_slot = Some((buf, total, cap_trunc));
                 }
             }
+            let _ = drain_guard.stdout_task.take();
+            let _ = drain_guard.stderr_task.take();
             (
                 stdout_slot.unwrap_or_default(),
                 stderr_slot.unwrap_or_default(),
             )
         };
+        let duration_ms = start.elapsed().as_millis() as u64;
+
+        let status = match status_before_drain {
+            Some(status) => status,
+            None => child.wait().await?,
+        };
+
+        // Even if stdout/stderr pipes closed on child exit, verify zero detached
+        // descendants remain active in the Windows Job Object (`P1.3`) BEFORE disarming!
+        let lingering_job_descendants =
+            !timed_out && pg_guard.has_active_job_processes_after_grace(Duration::from_millis(100));
+        if lingering_job_descendants {
+            let _ = pg_guard.kill_and_wait_bounded(Duration::from_secs(2));
+        }
+
         let stdout_omitted_bytes = stdout_total_bytes.saturating_sub(stdout_bytes.len() as u64);
         let stderr_omitted_bytes = stderr_total_bytes.saturating_sub(stderr_bytes.len() as u64);
         let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
@@ -1383,17 +1431,19 @@ impl Tool for ShellExec {
             } else {
                 format!("{}\n{}", captured.trim_end(), notice)
             }
+        } else if lingering_job_descendants {
+            let captured = String::from_utf8_lossy(&stderr_bytes);
+            let notice = "[shell_exec] Command left lingering descendant processes after shell exit; descendant process tree was terminated.".to_string();
+            if captured.trim().is_empty() {
+                notice
+            } else {
+                format!("{}\n{}", captured.trim_end(), notice)
+            }
         } else {
             String::from_utf8_lossy(&stderr_bytes).into_owned()
         };
 
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        let status = match status_before_drain {
-            Some(status) => status,
-            None => child.wait().await?,
-        };
-        let exit_code = if timed_out {
+        let exit_code = if timed_out || lingering_job_descendants {
             -1
         } else {
             status.code().unwrap_or(-1)
@@ -1419,7 +1469,9 @@ impl Tool for ShellExec {
         let truncated =
             stdout_pagination.has_more || stderr_pagination.has_more || capture_truncated;
 
-        pg_guard.disarm();
+        if !timed_out && !lingering_job_descendants {
+            pg_guard.disarm();
+        }
 
         Ok(serde_json::json!({
             "exit_code": exit_code,

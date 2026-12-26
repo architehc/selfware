@@ -2229,7 +2229,7 @@ async fn stop_during_restart_backoff_prevents_resurrection() {
     assert_eq!(launches.lines().count(), 1, "process restarted after stop");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg(unix)]
 async fn reconcile_does_not_steal_an_exit_from_auto_restart_monitor() {
     let manager = std::sync::Arc::new(ProcessManager::new());
@@ -2255,22 +2255,57 @@ async fn reconcile_does_not_steal_an_exit_from_auto_restart_monitor() {
 
     let starter = manager.clone();
     let start = tokio::spawn(async move { starter.start(config).await });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let spawn_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut exit_claim_deadline: Option<std::time::Instant> = None;
+    let mut restart_running_deadline: Option<std::time::Instant> = None;
+    let mut saw_entry = false;
     loop {
         manager.reconcile(true).await;
-        if manager
-            .get("reconcile-restart-owner")
-            .await
-            .is_ok_and(|summary| {
-                summary.restart_count == 1 && matches!(summary.status, ProcessStatus::Running)
-            })
-        {
-            break;
+        if exit_claim_deadline.is_none() && marker.exists() {
+            let now = std::time::Instant::now();
+            exit_claim_deadline = Some(now + std::time::Duration::from_secs(6));
+            restart_running_deadline = Some(now + std::time::Duration::from_secs(12));
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "reconcile stole the child exit before the monitor could restart it"
-        );
+        match manager.get("reconcile-restart-owner").await {
+            Ok(summary) => {
+                saw_entry = true;
+                assert!(
+                    !matches!(summary.status, ProcessStatus::Crashed { .. }),
+                    "reconcile marked auto-restarting process as crashed instead of leaving exit to monitor: {summary:?}"
+                );
+                if summary.restart_count == 1 && matches!(summary.status, ProcessStatus::Running) {
+                    break;
+                }
+                if summary.restart_count == 0 {
+                    if let Some(deadline) = exit_claim_deadline {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "reconcile stole the child exit before the monitor could restart it"
+                        );
+                    } else {
+                        assert!(
+                            std::time::Instant::now() < spawn_deadline,
+                            "initial managed child did not launch within startup budget"
+                        );
+                    }
+                } else if let Some(deadline) = restart_running_deadline {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "monitor claimed exit (restart_count=1) but replacement did not reach Running in time: {summary:?}"
+                    );
+                }
+            }
+            Err(_) => {
+                assert!(
+                    !saw_entry,
+                    "reconcile stole the child exit and pruned the auto-restarting process entry"
+                );
+                assert!(
+                    std::time::Instant::now() < spawn_deadline,
+                    "managed process entry was never registered within startup budget"
+                );
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let _ = start.await;

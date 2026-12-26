@@ -11,6 +11,9 @@ use tracing::{debug, info};
 
 use super::temporal::TemporalRecord;
 use crate::analysis::vector_store::{EmbeddingProvider, TfIdfEmbeddingProvider, VectorIndex};
+use crate::memory::{
+    normalize_agent_role, normalize_model_id, MemoryPartitionMetadata, TrustScope,
+};
 
 const STORE_MANIFEST_FILENAME: &str = ".store_manifest.v1";
 
@@ -204,6 +207,10 @@ pub struct LongTermStore {
     /// every persisted record in `storage_dir` without partial/failed embeds
     /// or uncommitted/broken manifest state.
     index_complete: AtomicBool,
+    /// Optional `(workspace_digest, role, model_id, trust_scope)` partition (`P1.5`).
+    partition: Option<MemoryPartitionMetadata>,
+    /// Explicit cross-model memory sharing opt-in (`false` by default, `P1.5`).
+    explicit_cross_model_share: bool,
     #[cfg(test)]
     after_pre_mutation_hook: StdMutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -304,8 +311,131 @@ impl LongTermStore {
             embeddings: RwLock::new(HashMap::new()),
             records: RwLock::new(HashMap::new()),
             index_complete: AtomicBool::new(false),
+            partition: None,
+            explicit_cross_model_share: false,
             #[cfg(test)]
             after_pre_mutation_hook: StdMutex::new(None),
+        }
+    }
+
+    /// Create a partitioned long-term store under `base_dir/partitions/<ws>/<role>/<model>/<trust>`
+    /// with cross-model sharing disabled by default (`P1.5`).
+    pub fn for_partition(base_dir: std::path::PathBuf, partition: MemoryPartitionMetadata) -> Self {
+        let dir = base_dir.join(partition.partition_rel_dir());
+        Self::new(dir).with_partition(partition)
+    }
+
+    /// Bind this store instance to a [`MemoryPartitionMetadata`] (`P1.5`).
+    pub fn with_partition(mut self, partition: MemoryPartitionMetadata) -> Self {
+        self.explicit_cross_model_share = partition.cross_model_shared;
+        self.partition = Some(partition);
+        self
+    }
+
+    /// Opt in or out of cross-model consolidated memory retrieval (default `false`, `P1.5`).
+    pub fn with_explicit_cross_model_share(mut self, allow: bool) -> Self {
+        self.explicit_cross_model_share = allow;
+        if let Some(ref mut part) = self.partition {
+            part.cross_model_shared = allow;
+        }
+        self
+    }
+
+    /// Inspect the store's active [`MemoryPartitionMetadata`] (`P1.5`).
+    pub fn partition(&self) -> Option<&MemoryPartitionMetadata> {
+        self.partition.as_ref()
+    }
+
+    /// Whether cross-model memory sharing is enabled (`false` by default, `P1.5`).
+    pub fn explicit_cross_model_share(&self) -> bool {
+        self.explicit_cross_model_share
+    }
+
+    fn prepare_record_for_store(&self, record: &TemporalRecord) -> TemporalRecord {
+        let Some(ref part) = self.partition else {
+            return record.clone();
+        };
+        let mut stamped = record.clone();
+        stamped
+            .metadata
+            .entry("partition_workspace_digest".to_string())
+            .or_insert_with(|| part.workspace_digest.clone());
+        stamped
+            .metadata
+            .entry("partition_role".to_string())
+            .or_insert_with(|| part.role.clone());
+        stamped
+            .metadata
+            .entry("partition_model_id".to_string())
+            .or_insert_with(|| part.model_id.clone());
+        stamped
+            .metadata
+            .entry("partition_trust_scope".to_string())
+            .or_insert_with(|| part.trust_scope.as_slug().to_string());
+        stamped
+            .metadata
+            .entry("partition_cross_model_shared".to_string())
+            .or_insert_with(|| part.cross_model_shared.to_string());
+        // Cross-session consolidated records carry stale file references until
+        // re-verified by a fresh `file_read` in the active session (`P1.5`).
+        stamped
+            .metadata
+            .entry("unverified_stale_memory".to_string())
+            .or_insert_with(|| "true".to_string());
+        stamped
+    }
+
+    fn record_visible_to_viewer(
+        record: &TemporalRecord,
+        viewer: &MemoryPartitionMetadata,
+        explicit_cross_model_share: bool,
+    ) -> bool {
+        let is_negative_evidence = record
+            .metadata
+            .get("negative_evidence")
+            .is_some_and(|v| v == "true");
+        let ws = record
+            .metadata
+            .get("partition_workspace_digest")
+            .or_else(|| record.metadata.get("workspace_root_sha256"));
+        let role = record.metadata.get("partition_role");
+        let model = record.metadata.get("partition_model_id");
+        let trust = record
+            .metadata
+            .get("partition_trust_scope")
+            .map(|s| TrustScope::from_slug(s))
+            .unwrap_or_default();
+        let shared = record
+            .metadata
+            .get("partition_cross_model_shared")
+            .is_some_and(|v| v == "true");
+
+        if is_negative_evidence {
+            // Rejected tool attempts (`NegativeEvidence`) are NEVER shared across models.
+            let Some(m) = model else {
+                return false;
+            };
+            if normalize_model_id(m) != viewer.model_id {
+                return false;
+            }
+        }
+
+        match (ws, role, model) {
+            (Some(w), Some(r), Some(m)) => {
+                let src = MemoryPartitionMetadata {
+                    workspace_digest: w.clone(),
+                    role: normalize_agent_role(r),
+                    model_id: normalize_model_id(m),
+                    trust_scope: trust,
+                    cross_model_shared: shared && !is_negative_evidence,
+                };
+                src.allows_access_from(viewer, explicit_cross_model_share)
+            }
+            _ => {
+                ws.is_some_and(|w| w == &viewer.workspace_digest)
+                    && !is_negative_evidence
+                    && explicit_cross_model_share
+            }
         }
     }
 
@@ -870,7 +1000,9 @@ impl LongTermStore {
                 self.fire_after_pre_mutation_hook();
             }
 
-            for record in records {
+            for raw_record in records {
+                let record_owned = self.prepare_record_for_store(raw_record);
+                let record = &record_owned;
                 let path = match self.resolve_record_path(&record.id) {
                     Ok(p) => p,
                     Err(e) => {
@@ -1073,7 +1205,9 @@ impl LongTermStore {
             HashMap::with_capacity(replacement_records.len());
         let mut staged_records: HashMap<String, TemporalRecord> =
             HashMap::with_capacity(replacement_records.len());
-        for rec in replacement_records {
+        for raw_rec in replacement_records {
+            let rec_owned = self.prepare_record_for_store(raw_rec);
+            let rec = &rec_owned;
             if sanitize_record_id(&rec.id).is_empty() {
                 return Err(anyhow!("Compaction replacement record ID cannot be empty"));
             }
@@ -1159,11 +1293,12 @@ impl LongTermStore {
 
         let mut write_targets: Vec<(std::path::PathBuf, Vec<u8>, String)> =
             Vec::with_capacity(replacement_records.len());
-        for rec in replacement_records {
+        for raw_rec in replacement_records {
+            let rec = self.prepare_record_for_store(raw_rec);
             let path = self
                 .resolve_record_path(&rec.id)
                 .map_err(|e| anyhow!("Compaction target validation failed: {e}"))?;
-            let json = serde_json::to_vec_pretty(rec)
+            let json = serde_json::to_vec_pretty(&rec)
                 .map_err(|e| anyhow!("Failed to serialize '{}': {e}", rec.id))?;
             write_targets.push((path, json, rec.id.clone()));
         }
@@ -1910,6 +2045,38 @@ impl LongTermStore {
     /// called after a restart), this method automatically loads and indexes
     /// all persisted records from disk before proceeding.
     pub async fn retrieve(&self, query: &str, k: usize) -> Result<Vec<TemporalRecord>> {
+        self.retrieve_with_partition_filter(
+            query,
+            k,
+            self.partition.as_ref(),
+            self.explicit_cross_model_share,
+        )
+        .await
+    }
+
+    /// Partition-isolated hybrid retrieval (`P1.5`): returns only consolidated records
+    /// whose `(workspace_digest, role, model_id, trust_scope)` partition is accessible
+    /// to `viewer` (blocking cross-model access unless opted in, and unconditionally
+    /// blocking cross-model [`crate::cognitive::self_improvement::NegativeEvidence`]), marking returned records with
+    /// `unverified_stale_memory = "true"`.
+    pub async fn retrieve_for_partition(
+        &self,
+        query: &str,
+        k: usize,
+        viewer: &MemoryPartitionMetadata,
+        explicit_cross_model_share: bool,
+    ) -> Result<Vec<TemporalRecord>> {
+        self.retrieve_with_partition_filter(query, k, Some(viewer), explicit_cross_model_share)
+            .await
+    }
+
+    async fn retrieve_with_partition_filter(
+        &self,
+        query: &str,
+        k: usize,
+        viewer: Option<&MemoryPartitionMetadata>,
+        explicit_cross_model_share: bool,
+    ) -> Result<Vec<TemporalRecord>> {
         if k == 0 {
             return Ok(Vec::new());
         }
@@ -1931,8 +2098,19 @@ impl LongTermStore {
         let emb_map = self.embeddings.read().unwrap_or_else(|e| e.into_inner());
         let rec_map = self.records.read().unwrap_or_else(|e| e.into_inner());
 
+        let is_allowed = |id: &str| -> bool {
+            match (viewer, rec_map.get(id)) {
+                (Some(v), Some(rec)) => {
+                    Self::record_visible_to_viewer(rec, v, explicit_cross_model_share)
+                }
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        };
+
         let mut scored: Vec<(String, f32)> = emb_map
             .iter()
+            .filter(|(id, _)| is_allowed(id))
             .map(|(id, emb)| {
                 let sim = VectorIndex::cosine_similarity(&query_embedding, emb);
                 (id.clone(), sim)
@@ -1949,17 +2127,19 @@ impl LongTermStore {
         let mut result_ids: Vec<String> = semantic_hits.iter().map(|(id, _)| id.clone()).collect();
         let mut seen: HashSet<String> = result_ids.iter().cloned().collect();
 
-        // Graph expansion: for each semantic hit, add 1-hop causal neighbors.
+        // Graph expansion: for each semantic hit, add 1-hop causal neighbors
+        // that also satisfy the partition boundary (`P1.5`).
         for (id, _) in &semantic_hits {
             if let Some(record) = rec_map.get(id) {
                 for parent in &record.causal_parents {
-                    if !seen.contains(parent) && rec_map.contains_key(parent) {
+                    if !seen.contains(parent) && rec_map.contains_key(parent) && is_allowed(parent)
+                    {
                         seen.insert(parent.clone());
                         result_ids.push(parent.clone());
                     }
                 }
                 for child in &record.causal_children {
-                    if !seen.contains(child) && rec_map.contains_key(child) {
+                    if !seen.contains(child) && rec_map.contains_key(child) && is_allowed(child) {
                         seen.insert(child.clone());
                         result_ids.push(child.clone());
                     }
@@ -1975,7 +2155,15 @@ impl LongTermStore {
 
         let results: Vec<TemporalRecord> = result_ids
             .iter()
-            .filter_map(|id| rec_map.get(id).cloned())
+            .filter_map(|id| {
+                let mut rec = rec_map.get(id)?.clone();
+                if viewer.is_some() {
+                    rec.metadata
+                        .entry("unverified_stale_memory".to_string())
+                        .or_insert_with(|| "true".to_string());
+                }
+                Some(rec)
+            })
             .collect();
 
         Ok(results)

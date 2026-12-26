@@ -498,6 +498,233 @@ pub(crate) fn render_engine_status_report(
     Ok(lines.join("\n"))
 }
 
+/// Build the structured JSON document for `selfware engine parity --json` (`P0.1`).
+#[allow(dead_code)]
+pub(crate) fn build_engine_parity_json(
+    report: &crate::engine::BackendParityMatrixReport,
+) -> serde_json::Value {
+    let mut val = serde_json::to_value(report).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("lane_count".to_string(), json!(report.receipts.len()));
+        obj.insert(
+            "ready_lane_count".to_string(),
+            json!(report.ready_verified_lanes_count),
+        );
+        obj.insert(
+            "measured_on_host_count".to_string(),
+            json!(report.measured_lanes_count),
+        );
+    }
+    val
+}
+
+/// Render human-readable table output for `selfware engine parity` (`P0.1`).
+#[allow(dead_code)]
+pub(crate) fn render_engine_parity_text(
+    report: &crate::engine::BackendParityMatrixReport,
+) -> String {
+    let mut lines = vec![
+        "Selfware Deterministic Backend Parity Matrix (5 Runtime Lanes)".to_string(),
+        format!(
+            "  Host               : {}/{}{} (measured={}, ready={}, degraded={})",
+            report.host_os,
+            report.host_arch,
+            if report.simulated_hardware {
+                " [simulated]"
+            } else {
+                ""
+            },
+            report.measured_lanes_count,
+            report.ready_verified_lanes_count,
+            report.degraded_lanes_count
+        ),
+        format!(
+            "  Prompt UTF-8 bytes : {}",
+            report
+                .receipts
+                .first()
+                .map_or(0, |l| l.prompt_utf8_byte_len)
+        ),
+    ];
+    if let Some(first) = report.receipts.first() {
+        lines.push(format!("  Served model ID    : {}", first.served_model_id));
+        lines.push(format!("  GGUF SHA-256       : {}", first.gguf_sha256));
+        lines.push(format!(
+            "  Template SHA-256   : {}",
+            first.tokenizer_chat_template_revision
+        ));
+        lines.push(format!(
+            "  Prompt SHA-256     : {}",
+            first.prompt_utf8_sha256
+        ));
+        lines.push(format!(
+            "  Tools SHA-256      : {}",
+            first.tool_schema_sha256
+        ));
+    }
+    lines.push(format!(
+        "  {:<22} {:<10} {:<24} {:<18} {}",
+        "LANE", "STATUS", "VERIFICATION", "RECEIPT SHA-256", "DETAIL"
+    ));
+    for row in &report.receipts {
+        let status = match &row.availability {
+            crate::engine::BackendAvailability::Ready => "READY",
+            crate::engine::BackendAvailability::Degraded { .. } => "DEGRADED",
+            crate::engine::BackendAvailability::Unavailable { .. } => "OFF",
+        };
+        let detail = row
+            .availability
+            .reason()
+            .unwrap_or("verified ready on current host");
+        let short_receipt = row
+            .receipt_binding_sha256
+            .get(..16)
+            .unwrap_or(&row.receipt_binding_sha256);
+        lines.push(format!(
+            "  {:<22} {:<10} {:<24} {:<18} {}",
+            row.lane.as_str(),
+            status,
+            row.hardware_verification_status.as_str(),
+            short_receipt,
+            detail
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Execute `selfware engine parity [--model <PATH>] [--json]` (`P0.1`).
+#[allow(dead_code)]
+pub(crate) fn run_engine_parity_command(
+    gguf_path: Option<&Path>,
+    as_json: bool,
+    json_global: bool,
+) -> Result<()> {
+    let mut emitted = false;
+    run_engine_parity_command_tracked(gguf_path, as_json, json_global, &mut emitted)
+}
+
+/// Tracked variant of [`run_engine_parity_command`] matching `run_engine_command_with_options_tracked`.
+#[allow(dead_code)]
+pub(crate) fn run_engine_parity_command_tracked(
+    gguf_path: Option<&Path>,
+    as_json: bool,
+    json_global: bool,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
+    let emit_json = as_json || json_global || crate::output::is_json_mode();
+    let upstream_llama = find_llama_server();
+    match crate::engine::build_host_backend_parity_matrix(
+        gguf_path,
+        upstream_llama.as_deref(),
+        None,
+    ) {
+        Ok(report) => {
+            if emit_json {
+                write_json_stdout(&build_engine_parity_json(&report))?;
+                *json_stdout_emitted = true;
+            } else {
+                write_stdout_line(&render_engine_parity_text(&report))?;
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if emit_json {
+                let code = classify_engine_cli_error_code(&err);
+                write_json_stdout(&json!({
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                    "error_code": code,
+                    "guardrails_triggered": [code],
+                }))?;
+                *json_stdout_emitted = true;
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Pre-Clap fast-path dispatcher for `selfware [--json] engine parity [--json] [--model <PATH>]`.
+#[allow(dead_code)]
+pub(crate) fn parse_engine_parity_cli_args<I, S>(
+    args: I,
+) -> Option<Result<(Option<PathBuf>, bool, bool)>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let collected: Vec<String> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_string_lossy().into_owned())
+        .collect();
+    if collected.len() < 3 {
+        return None;
+    }
+    let mut idx = 1usize;
+    let mut json_global = false;
+    while idx < collected.len() {
+        let tok = collected[idx].as_str();
+        if tok == "--json" {
+            json_global = true;
+            idx += 1;
+        } else if tok == "--offline" || tok == "-q" || tok == "--quiet" {
+            idx += 1;
+        } else if (tok == "-c" || tok == "--config") && idx + 1 < collected.len() {
+            idx += 2;
+        } else if tok.starts_with("--config=") {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if collected.get(idx).map(String::as_str) != Some("engine")
+        || collected.get(idx + 1).map(String::as_str) != Some("parity")
+    {
+        return None;
+    }
+    let mut as_json = false;
+    let mut model_path: Option<PathBuf> = None;
+    let mut cursor = idx + 2;
+    while cursor < collected.len() {
+        let arg = collected[cursor].as_str();
+        if arg == "--json" {
+            as_json = true;
+            cursor += 1;
+        } else if arg == "--model" || arg == "--path" {
+            let Some(val) = collected.get(cursor + 1) else {
+                return Some(Err(anyhow::anyhow!(
+                    "`selfware engine parity {arg}` requires a GGUF file path"
+                )));
+            };
+            model_path = Some(PathBuf::from(val));
+            cursor += 2;
+        } else if let Some(val) = arg
+            .strip_prefix("--model=")
+            .or_else(|| arg.strip_prefix("--path="))
+        {
+            model_path = Some(PathBuf::from(val));
+            cursor += 1;
+        } else {
+            return Some(Err(anyhow::anyhow!(
+                "unrecognized argument `{arg}` for `selfware engine parity` (supported: `--json`, `--model <PATH>`)"
+            )));
+        }
+    }
+    Some(Ok((model_path, as_json, json_global)))
+}
+
+/// Dispatch `selfware engine parity [--json] [--model <PATH>]` directly from raw argv when present.
+#[allow(dead_code)]
+pub(crate) fn try_parse_and_run_engine_parity_args<I, S>(args: I) -> Option<Result<()>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let parsed = parse_engine_parity_cli_args(args)?;
+    Some(parsed.and_then(|(path, as_json, json_global)| {
+        run_engine_parity_command(path.as_deref(), as_json, json_global)
+    }))
+}
+
 /// Resolve `(ctx_size, context_explicit)` for `selfware engine {run, serve, preflight}`:
 /// 1. Explicit CLI `--ctx-size` / `--ctx` (`Some(n)`) -> `(n, true)`
 /// 2. Explicit `context_length` in `selfware.toml` / `SELFWARE_CONTEXT_LENGTH`
@@ -724,6 +951,7 @@ pub(crate) fn engine_command_wants_json(cmd: &EngineCommands) -> bool {
         | EngineCommands::Preflight { json, .. }
         | EngineCommands::Packs { json }
         | EngineCommands::Plan { json, .. }
+        | EngineCommands::Parity { json, .. }
         | EngineCommands::Run { json, .. } => *json,
         EngineCommands::Serve { .. } => false,
     }
@@ -907,6 +1135,24 @@ fn run_engine_command_inner(
                 write_json_stdout(&build_engine_probe_json(&report))?;
             } else {
                 write_stdout_line(&render_engine_probe_text(&report))?;
+            }
+            Ok(())
+        }
+        EngineCommands::Parity {
+            model,
+            json: as_json,
+        } => {
+            let emit_json = *as_json || json_global;
+            let upstream_llama = find_llama_server();
+            let report = crate::engine::build_host_backend_parity_matrix(
+                model.as_deref(),
+                upstream_llama.as_deref(),
+                None,
+            )?;
+            if emit_json {
+                write_json_stdout(&build_engine_parity_json(&report))?;
+            } else {
+                write_stdout_line(&render_engine_parity_text(&report))?;
             }
             Ok(())
         }
@@ -5069,5 +5315,53 @@ mod tests {
             json!(false),
             "unhashed/wrong-digest file for `64k` must report cached=false, got: {forged_val}"
         );
+    }
+
+    #[test]
+    fn engine_parity_cli_renders_all_five_lanes_and_parses_json_flag() {
+        let parsed = parse_engine_parity_cli_args(["selfware", "engine", "parity", "--json"])
+            .expect("recognized engine parity argv")
+            .expect("valid engine parity flags");
+        assert_eq!(parsed, (None, true, false));
+
+        let report = crate::engine::build_host_backend_parity_matrix(None, None, None)
+            .expect("build host backend parity matrix");
+        assert_eq!(report.receipts.len(), 5);
+
+        let json_doc = build_engine_parity_json(&report);
+        assert_eq!(json_doc["lane_count"], json!(5));
+        let lanes = json_doc["receipts"].as_array().expect("receipts array");
+        let lane_names: Vec<&str> = lanes
+            .iter()
+            .filter_map(|row| row["lane"].as_str())
+            .collect();
+        assert_eq!(
+            lane_names,
+            vec![
+                "selfware-cpu",
+                "selfware-cuda",
+                "selfware-vulkan",
+                "upstream-cpu-or-cuda",
+                "prism-runtime",
+            ]
+        );
+        for row in lanes {
+            let receipt_sha = row["receipt_binding_sha256"].as_str().unwrap();
+            assert!(crate::engine::is_valid_sha256_hex(receipt_sha));
+            let prompt_sha = row["prompt_utf8_sha256"].as_str().unwrap();
+            assert!(crate::engine::is_valid_sha256_hex(prompt_sha));
+        }
+
+        let text = render_engine_parity_text(&report);
+        assert!(text.contains("Selfware Deterministic Backend Parity Matrix (5 Runtime Lanes)"));
+        assert!(text.contains("selfware-cpu"));
+        assert!(text.contains("selfware-cuda"));
+        assert!(text.contains("selfware-vulkan"));
+        assert!(text.contains("upstream-cpu-or-cuda"));
+        assert!(text.contains("prism-runtime"));
+
+        try_parse_and_run_engine_parity_args(["selfware", "engine", "parity", "--json"])
+            .expect("dispatched engine parity --json")
+            .expect("engine parity --json execution succeeded");
     }
 }

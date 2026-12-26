@@ -302,7 +302,14 @@ impl Tool for FileFimEdit {
 
             if let Ok(mut child) = check.spawn() {
                 let mut group_guard =
-                    crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+                    crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+                if let Err(err) = group_guard.ensure_containment_or_kill() {
+                    let _ = child.kill().await;
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                    return Err(anyhow::Error::new(err)
+                        .context("Failed to contain rustfmt syntax check subprocess"));
+                }
                 if let Some(mut stdin) = child.stdin.take() {
                     use tokio::io::AsyncWriteExt;
                     let bytes = new_content.clone().into_bytes();
@@ -314,32 +321,54 @@ impl Tool for FileFimEdit {
                 // formatting diffs; the old `exit >= 2` test never fired, so
                 // parse errors were written anyway. Classify by output instead,
                 // the same way the verification syntax gate does.
-                if let Ok(Ok(out)) = tokio::time::timeout(
+                match tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    child.wait_with_output(),
+                    crate::tools::process_guard::wait_with_output_without_reaping_capped(
+                        &mut child,
+                        crate::tools::process_guard::MAX_GROUPED_OUTPUT_BYTES,
+                    ),
                 )
                 .await
                 {
-                    group_guard.disarm();
-                    let combined = format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    );
-                    if fim_rustfmt_blocks(out.status.success(), &combined) {
-                        let first: String = String::from_utf8_lossy(&out.stderr)
-                            .lines()
-                            .map(str::trim)
-                            .find(|l| !l.is_empty())
-                            .unwrap_or("parse error")
-                            .chars()
-                            .take(150)
-                            .collect();
-                        return Err(anyhow!(
-                            "FIM-generated code has Rust syntax errors ({first}; rustfmt, {}). \
-                             Refusing to write to prevent corruption.",
-                            edition.describe()
-                        ));
+                    Ok(Ok(out)) => {
+                        if group_guard.has_active_job_processes_after_grace(
+                            std::time::Duration::from_millis(100),
+                        ) {
+                            let _ = group_guard
+                                .kill_and_wait_bounded(std::time::Duration::from_secs(1));
+                            return Err(anyhow!(
+                                "rustfmt syntax check left lingering descendant processes; process tree terminated"
+                            ));
+                        }
+                        group_guard.disarm();
+                        let combined = format!(
+                            "{}\n{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        );
+                        if fim_rustfmt_blocks(out.status.success(), &combined) {
+                            let first: String = String::from_utf8_lossy(&out.stderr)
+                                .lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("parse error")
+                                .chars()
+                                .take(150)
+                                .collect();
+                            return Err(anyhow!(
+                                "FIM-generated code has Rust syntax errors ({first}; rustfmt, {}). \
+                                 Refusing to write to prevent corruption.",
+                                edition.describe()
+                            ));
+                        }
+                    }
+                    _ => {
+                        let _ =
+                            group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+                        let _ = child.kill().await;
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(1), child.wait())
+                                .await;
                     }
                 }
             }

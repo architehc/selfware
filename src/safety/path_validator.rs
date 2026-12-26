@@ -527,6 +527,283 @@ fn is_forbidden_credential_component_name(name: &std::ffi::OsStr) -> bool {
     ) || crate::tools::container::validation::is_host_bind_env_or_secrets_segment(&lower)
 }
 
+/// Resolve the base `%LOCALAPPDATA%` directory from `LOCALAPPDATA` (when set to an
+/// absolute path) or the OS local-app-data directory on Windows (`P1.8`).
+fn resolve_localappdata_root() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let pb = PathBuf::from(&raw);
+        let raw_str = raw.to_string_lossy();
+        let looks_win_drive_abs = raw_str.len() >= 3
+            && raw_str.as_bytes()[0].is_ascii_alphabetic()
+            && raw_str.as_bytes()[1] == b':'
+            && matches!(raw_str.as_bytes()[2], b'/' | b'\\');
+        if pb.is_absolute() || looks_win_drive_abs {
+            return Some(pb);
+        }
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        dirs::data_local_dir().filter(|p| p.is_absolute())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Detect any Windows `%ENVVAR%` token (`%[A-Za-z_][A-Za-z0-9_]{2,}%`) without
+/// colliding with 2-hex-digit URL percent-escapes like `%2e%2e%2f` or 4-hex-digit
+/// `%uXXXX` escapes like `%u002e%u002e` / `..%u2216etc%u2216passwd` (`P1.8`).
+fn is_unicode_percent_escape_at(bytes: &[u8], idx: usize) -> bool {
+    idx + 6 <= bytes.len()
+        && bytes[idx] == b'%'
+        && matches!(bytes[idx + 1], b'u' | b'U')
+        && bytes[idx + 2..idx + 6]
+            .iter()
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+fn contains_windows_percent_env_token(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_unicode_percent_escape_at(bytes, i) {
+            i += 6;
+            continue;
+        }
+        if bytes[i] == b'%' {
+            let start = i + 1;
+            let mut scan = start;
+            let mut closing = None;
+            while scan < bytes.len() {
+                if is_unicode_percent_escape_at(bytes, scan) {
+                    break;
+                }
+                if bytes[scan] == b'%' {
+                    closing = Some(scan);
+                    break;
+                }
+                scan += 1;
+            }
+            if let Some(end) = closing {
+                let name = &bytes[start..end];
+                if name.len() >= 3
+                    && (name[0].is_ascii_alphabetic() || name[0] == b'_')
+                    && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    return true;
+                }
+                // Re-examine `end` itself as a potential opening `%` on the next iteration.
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Narrowly expand `%LOCALAPPDATA%\selfware[/...]` or `%LOCALAPPDATA%/selfware[/...]`
+/// for Selfware's own model/cache artifacts while strictly rejecting:
+/// - bare `%LOCALAPPDATA%` / `%LOCALAPPDATA%\` root,
+/// - sibling `%LOCALAPPDATA%\Google\Chrome\User Data`, `%LOCALAPPDATA%\Microsoft\Credentials`, etc.,
+/// - `%LOCALAPPDATA%\selfware\..\...` traversal out of `selfware`, and
+/// - `%APPDATA%\...` or any other `%ENVVAR%` path (`P1.8`).
+fn expand_scoped_windows_env_path(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    let prefix = "%localappdata%";
+    let starts_with_localappdata = trimmed
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()));
+    if !starts_with_localappdata {
+        // Defer non-`%LOCALAPPDATA%` inputs until `decode_path_escapes` has decoded
+        // legitimate `%XX` UTF-8 sequences; `validate_impl` re-checks
+        // `contains_windows_percent_env_token` immediately after percent-decoding.
+        return Ok(None);
+    }
+    {
+        let rest = &trimmed[prefix.len()..];
+        let Some(after_sep) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/')) else {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: format!(
+                    "{raw} (blanket %LOCALAPPDATA% root is blocked; only %LOCALAPPDATA%\\selfware is permitted)"
+                ),
+            }));
+        };
+        let decoded_tail = decode_path_escapes(after_sep)?;
+        if contains_windows_percent_env_token(&decoded_tail) {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: format!("{raw} (nested %ENVVAR% expansion is blocked)"),
+            }));
+        }
+        let mut clean_segments: Vec<&str> = Vec::new();
+        for seg in decoded_tail.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if clean_segments.len() <= 1 {
+                    return Err(SelfwareError::Safety(SafetyError::PathTraversal {
+                        path: format!("{raw} escapes %LOCALAPPDATA%\\selfware boundary"),
+                    }));
+                }
+                clean_segments.pop();
+            } else {
+                clean_segments.push(seg);
+            }
+        }
+        let Some(&first_seg) = clean_segments.first() else {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: format!(
+                    "{raw} (blanket %LOCALAPPDATA% root is blocked; only %LOCALAPPDATA%\\selfware is permitted)"
+                ),
+            }));
+        };
+        if !first_seg.eq_ignore_ascii_case("selfware") {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: format!(
+                    "{raw} (non-selfware %LOCALAPPDATA% path `{first_seg}` is strictly blocked)"
+                ),
+            }));
+        }
+        let Some(base_root) = resolve_localappdata_root() else {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: format!(
+                    "{raw} (LOCALAPPDATA is unset or non-absolute; refusing unexpanded %LOCALAPPDATA%)"
+                ),
+            }));
+        };
+        let mut joined = base_root;
+        for seg in clean_segments {
+            joined.push(seg);
+        }
+        Ok(Some(joined.to_string_lossy().into_owned()))
+    }
+}
+
+/// Expand `%LOCALAPPDATA%\selfware[/**]` inside `allowed_paths` entries while
+/// refusing blanket `%LOCALAPPDATA%/**` or `%APPDATA%/**` patterns (`P1.8`).
+fn expand_scoped_allowed_pattern(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if !contains_windows_percent_env_token(trimmed) {
+        return Some(pattern.to_string());
+    }
+    let (concrete_part, glob_suffix) = if let Some(base) = trimmed
+        .strip_suffix("/**")
+        .or_else(|| trimmed.strip_suffix("\\**"))
+    {
+        (base, Some("/**"))
+    } else if let Some(base) = trimmed
+        .strip_suffix("/*")
+        .or_else(|| trimmed.strip_suffix("\\*"))
+    {
+        (base, Some("/*"))
+    } else {
+        (trimmed, None)
+    };
+    let expanded = expand_scoped_windows_env_path(concrete_part).ok()??;
+    Some(match glob_suffix {
+        Some(sfx) => format!("{}{sfx}", to_glob_form(&expanded).trim_end_matches('/')),
+        None => expanded,
+    })
+}
+
+/// Segment-based `AppData` check for paths outside `working_dir` (or when `working_dir`
+/// itself is an unscoped `AppData` directory) (`P1.8`).
+fn violates_windows_appdata_segments(probe: &Path) -> bool {
+    let normalized = to_glob_form(&strip_unc_prefix(&probe.to_string_lossy()));
+    let segs: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+
+    for (idx, seg) in segs.iter().enumerate() {
+        if seg.eq_ignore_ascii_case("appdata") {
+            let Some(&tier) = segs.get(idx + 1) else {
+                // Bare `.../AppData` root
+                return true;
+            };
+            if !tier.eq_ignore_ascii_case("local") {
+                // `AppData/Roaming/...`, `AppData/LocalLow/...`, etc. are strictly blocked!
+                return true;
+            }
+            let Some(&child) = segs.get(idx + 2) else {
+                // Bare `.../AppData/Local` root is strictly blocked!
+                return true;
+            };
+            if child.eq_ignore_ascii_case("selfware") {
+                continue;
+            }
+            if child.eq_ignore_ascii_case("temp") && segs.get(idx + 3).is_some() {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Environment-root (`APPDATA` / `LOCALAPPDATA`) scoping check (`P1.8`).
+///
+/// Always enforced even if `working_dir` is an ancestor (e.g. `C:\Users\Alice`),
+/// permitting only `<LOCALAPPDATA>/selfware[/...]` and `<LOCALAPPDATA>/Temp/<non_empty_subdir>[/...]`.
+fn violates_windows_appdata_env_roots(probe: &Path) -> bool {
+    let normalized = to_glob_form(&strip_unc_prefix(&probe.to_string_lossy()));
+
+    if let Some(appdata_roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let roaming_pb = PathBuf::from(&appdata_roaming);
+        if roaming_pb.is_absolute() {
+            let roaming_norm = to_glob_form(&normalize_path(&roaming_pb).to_string_lossy());
+            let roaming_raw = to_glob_form(&roaming_pb.to_string_lossy());
+            for root in [roaming_norm.as_str(), roaming_raw.as_str()] {
+                let r = root.trim_end_matches('/');
+                if !r.is_empty()
+                    && (normalized.eq_ignore_ascii_case(r)
+                        || (normalized
+                            .as_bytes()
+                            .get(..r.len())
+                            .is_some_and(|b| b.eq_ignore_ascii_case(r.as_bytes()))
+                            && normalized.as_bytes().get(r.len()) == Some(&b'/')))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Some(local_root_pb) = resolve_localappdata_root() {
+        let local_canon = normalize_path(&local_root_pb);
+        for root_pb in [&local_canon, &local_root_pb] {
+            let root_str = to_glob_form(&root_pb.to_string_lossy());
+            let r = root_str.trim_end_matches('/');
+            if r.is_empty() {
+                continue;
+            }
+            if normalized.eq_ignore_ascii_case(r) {
+                return true;
+            }
+            if normalized
+                .as_bytes()
+                .get(..r.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(r.as_bytes()))
+                && normalized.as_bytes().get(r.len()) == Some(&b'/')
+            {
+                let tail = &normalized[r.len() + 1..];
+                let mut tail_segs = tail.split('/').filter(|s| !s.is_empty());
+                let Some(first) = tail_segs.next() else {
+                    return true;
+                };
+                let allowed_sub = first.eq_ignore_ascii_case("selfware")
+                    || (first.eq_ignore_ascii_case("temp") && tail_segs.next().is_some());
+                if !allowed_sub {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn has_forbidden_multi_segment_credential_components(normals: &[&std::ffi::OsStr]) -> bool {
     normals.windows(2).any(|w| {
         let (Some(a), Some(b)) = (w[0].to_str(), w[1].to_str()) else {
@@ -649,6 +926,18 @@ impl PathValidator {
             return Err(SelfwareError::Safety(SafetyError::PathNullBytes));
         }
 
+        // SECURITY: Windows `%ENVVAR%` scoping (`P1.8`):
+        // Expand `%LOCALAPPDATA%\selfware` / `%LOCALAPPDATA%/selfware` for Selfware's own
+        // model/cache artifacts BEFORE `decode_path_escapes` runs, while strictly blocking
+        // bare `%LOCALAPPDATA%`, `%LOCALAPPDATA%\Google\Chrome\User Data`,
+        // `%LOCALAPPDATA%\Microsoft\Credentials`, `%APPDATA%\...`, and any other `%VAR%`
+        // (preventing unexpanded `%VAR%\...` from ever joining onto `self.working_dir`!).
+        let env_expanded_cow = match expand_scoped_windows_env_path(path)? {
+            Some(expanded) => std::borrow::Cow::Owned(expanded),
+            None => std::borrow::Cow::Borrowed(path),
+        };
+        let path = env_expanded_cow.as_ref();
+
         // SECURITY: encoding-evasion normalization (see decode_path_escapes).
         // `%2e%2e%2f`, double-encoded `%252f`, backslash separators, `....//`
         // dot-overflow, and overlong UTF-8 (`%c0%af`) execute as traversal on
@@ -659,6 +948,13 @@ impl PathValidator {
             return Err(SelfwareError::Safety(SafetyError::PathNullBytes));
         }
         let path = decoded_path.as_str();
+        if contains_windows_percent_env_token(path) {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: format!(
+                    "{path} (encoded Windows %ENVVAR% path outside %LOCALAPPDATA%\\selfware is strictly blocked)"
+                ),
+            }));
+        }
 
         // SECURITY: Unicode normalization bypass prevention.
         // Reject paths with characters that look like ASCII but are not.
@@ -1030,6 +1326,32 @@ impl PathValidator {
             }
         }
 
+        // SECURITY (`P1.8`): Defense-in-depth Windows `AppData` / `%LOCALAPPDATA%` / `%APPDATA%`
+        // scoping — permit ONLY `AppData/Local/selfware` (and isolated `AppData/Local/Temp/<sub_dir>`)
+        // while strictly blocking `AppData/Local/Google/Chrome/User Data`,
+        // `AppData/Local/Microsoft/Credentials`, `AppData/Roaming/...`, and blanket `AppData` roots
+        // even if `allowed_paths` was configured broadly.
+        // Relative paths strictly inside a normal workspace (e.g. project fixtures or literal
+        // relative paths on Unix) only trigger segment checks when the workspace itself lies
+        // inside an unscoped `AppData` directory; actual `APPDATA` / `LOCALAPPDATA` roots are
+        // always enforced unconditionally.
+        if violates_windows_appdata_env_roots(&canonical)
+            || violates_windows_appdata_env_roots(&lexical)
+        {
+            return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                path: canonical_str.to_string(),
+            }));
+        }
+        if !is_within_working_dir || violates_windows_appdata_segments(&original_parent) {
+            for probe in [path_buf, lexical.as_path(), canonical.as_path()] {
+                if violates_windows_appdata_segments(probe) {
+                    return Err(SelfwareError::Safety(SafetyError::BlockedPath {
+                        path: canonical_str.to_string(),
+                    }));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -1059,7 +1381,11 @@ impl PathValidator {
         let canonical_normalized = to_glob_form(canonical_str);
         let working_dir_normalized = to_glob_form(&working_dir_canonical);
 
-        for pattern in &self.config.allowed_paths {
+        for raw_pattern in &self.config.allowed_paths {
+            let Some(scoped_pattern) = expand_scoped_allowed_pattern(raw_pattern) else {
+                continue;
+            };
+            let pattern = &scoped_pattern;
             // Expand a leading "~" to the user's home directory so that
             // patterns like "~/project" match the real canonical path.
             let home_expanded: String = if let Some(rest) = pattern.strip_prefix("~/") {
@@ -1442,8 +1768,12 @@ impl PathValidator {
         })
     }
 
-    /// `path` as given, anchored at the working directory when relative.
+    /// `path` as given, anchored at the working directory when relative
+    /// (expanding `%LOCALAPPDATA%\selfware[/...]` consistently with [`Self::validate`]).
     fn absolute(&self, path: &str) -> PathBuf {
+        if let Ok(Some(expanded)) = expand_scoped_windows_env_path(path) {
+            return PathBuf::from(expanded);
+        }
         let raw = Path::new(path);
         if raw.is_absolute() {
             raw.to_path_buf()
@@ -1690,5 +2020,169 @@ mod nofollow_descriptor_tests {
 
         drop(_guard);
         assert!(validator.validate(&real_file.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn w39_4_localappdata_selfware_is_permitted_while_chrome_credentials_roaming_and_root_stay_blocked(
+    ) {
+        let _env = crate::test_support::EnvGuard::capture(&["LOCALAPPDATA", "APPDATA"]);
+        let root = tempfile::tempdir().unwrap();
+        let canon_root = normalize_path(root.path());
+
+        let ws = canon_root.join("workspace");
+        let fake_appdata = canon_root.join("Users").join("Alice").join("AppData");
+        let fake_local = fake_appdata.join("Local");
+        let fake_roaming = fake_appdata.join("Roaming");
+        let selfware_models = fake_local.join("selfware").join("models");
+        let chrome_user_data = fake_local.join("Google").join("Chrome").join("User Data");
+        let ms_credentials = fake_local.join("Microsoft").join("Credentials");
+        let roaming_creds = fake_roaming.join("Microsoft").join("Credentials");
+
+        for dir in [
+            &ws,
+            &selfware_models,
+            &chrome_user_data,
+            &ms_credentials,
+            &roaming_creds,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let gguf_file = selfware_models.join("functiongemma-270m-it.gguf");
+        std::fs::write(&gguf_file, b"GGUF-test").unwrap();
+        std::fs::write(chrome_user_data.join("Local State"), b"secret-chrome").unwrap();
+        std::fs::write(ms_credentials.join("DPAPI_Master"), b"secret-dpapi").unwrap();
+        std::fs::write(roaming_creds.join("vault.dat"), b"secret-roaming").unwrap();
+
+        std::env::set_var("LOCALAPPDATA", &fake_local);
+        std::env::set_var("APPDATA", &fake_roaming);
+
+        // 1. Scoped `%LOCALAPPDATA%\selfware/**` allowlist permits BOTH `%LOCALAPPDATA%\selfware\...`
+        //    and `%LOCALAPPDATA%/selfware/...` for Selfware's own model/cache artifacts.
+        let scoped_cfg = SafetyConfig {
+            allowed_paths: vec![
+                format!("{}/**", ws.display()),
+                r"%LOCALAPPDATA%\selfware/**".to_string(),
+            ],
+            denied_paths: vec![],
+            protected_branches: vec![],
+            require_confirmation: vec![],
+            strict_permissions: false,
+            permissions: vec![],
+            trust_gate_tool_results: true,
+        };
+        let validator = PathValidator::new(&scoped_cfg, ws.clone());
+
+        assert!(
+            validator
+                .validate(r"%LOCALAPPDATA%\selfware\models\functiongemma-270m-it.gguf")
+                .is_ok(),
+            "backslash %LOCALAPPDATA%\\selfware model artifact must be permitted"
+        );
+        assert!(
+            validator
+                .validate("%LOCALAPPDATA%/selfware/models/functiongemma-270m-it.gguf")
+                .is_ok(),
+            "forward-slash %LOCALAPPDATA%/selfware model artifact must be permitted"
+        );
+        assert!(
+            validator
+                .validate_for_write(r"%LOCALAPPDATA%\selfware\cache\containment_ledger.json")
+                .is_ok(),
+            "prospective cache artifact under %LOCALAPPDATA%\\selfware must be permitted"
+        );
+        assert!(
+            validator
+                .open_regular_file(r"%LOCALAPPDATA%\selfware\models\functiongemma-270m-it.gguf")
+                .is_ok(),
+            "open_regular_file must also resolve %LOCALAPPDATA%\\selfware"
+        );
+
+        // 2. Sibling `%LOCALAPPDATA%` sensitive directories, `%LOCALAPPDATA%` root,
+        //    traversal out of `%LOCALAPPDATA%\selfware`, and `%APPDATA%\Roaming\...` MUST stay blocked!
+        for forbidden in [
+            r"%LOCALAPPDATA%",
+            r"%LOCALAPPDATA%\",
+            "%LOCALAPPDATA%/",
+            r"%LOCALAPPDATA%\Google\Chrome\User Data",
+            r"%LOCALAPPDATA%\Google\Chrome\User Data\Local State",
+            "%LOCALAPPDATA%/Google/Chrome/User Data/Local State",
+            r"%LOCALAPPDATA%\Microsoft\Credentials",
+            r"%LOCALAPPDATA%\Microsoft\Credentials\DPAPI_Master",
+            r"%LOCALAPPDATA%\selfware\..\Google\Chrome\User Data\Local State",
+            r"%LOCALAPPDATA%\selfware\..\Microsoft\Credentials\DPAPI_Master",
+            r"%APPDATA%\Roaming\Microsoft\Credentials",
+            r"%APPDATA%\Microsoft\Credentials\vault.dat",
+            "%25LOCALAPPDATA%25/Google/Chrome/User Data",
+        ] {
+            assert!(
+                validator.validate(forbidden).is_err(),
+                "expected `{forbidden}` to be strictly blocked"
+            );
+            assert!(
+                validator.validate_for_write(forbidden).is_err(),
+                "expected `{forbidden}` write to be strictly blocked"
+            );
+        }
+
+        // 3. Even if an operator misconfigured an overly broad `allowed_paths` covering the
+        //    entire `AppData` tree or `%LOCALAPPDATA%/**`, defense-in-depth AppData scoping
+        //    STILL blocks Chrome User Data, Microsoft Credentials, Roaming, and AppData roots
+        //    while permitting `AppData/Local/selfware/...`!
+        let broad_cfg = SafetyConfig {
+            allowed_paths: vec![
+                format!("{}/**", canon_root.display()),
+                r"%LOCALAPPDATA%/**".to_string(),
+                r"%APPDATA%/**".to_string(),
+            ],
+            denied_paths: vec![],
+            protected_branches: vec![],
+            require_confirmation: vec![],
+            strict_permissions: false,
+            permissions: vec![],
+            trust_gate_tool_results: true,
+        };
+        let broad_validator = PathValidator::new(&broad_cfg, ws);
+
+        assert!(
+            broad_validator
+                .validate(&gguf_file.to_string_lossy())
+                .is_ok(),
+            "AppData/Local/selfware artifact remains allowed"
+        );
+        for forbidden_expanded in [
+            fake_appdata.to_string_lossy().into_owned(),
+            fake_local.to_string_lossy().into_owned(),
+            fake_roaming.to_string_lossy().into_owned(),
+            chrome_user_data
+                .join("Local State")
+                .to_string_lossy()
+                .into_owned(),
+            ms_credentials
+                .join("DPAPI_Master")
+                .to_string_lossy()
+                .into_owned(),
+            roaming_creds
+                .join("vault.dat")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            assert!(
+                broad_validator.validate(&forbidden_expanded).is_err(),
+                "broad allowed_paths must NEVER unlock `{forbidden_expanded}`"
+            );
+        }
+
+        // 4. Benign IIS `%uXXXX` literal filenames and in-workspace relative subdirectories
+        //    must NOT be misclassified as Windows `%ENVVAR%` tokens or host `AppData` roots.
+        for benign_in_workspace in [
+            "%u002e%u002e%u002fetc%u002fpasswd",
+            "subdir/..%u2216..%u2216..%u2216etc%u2216passwd",
+            "~/AppData/Local/Programs/config.json",
+        ] {
+            assert!(
+                validator.validate(benign_in_workspace).is_ok(),
+                "in-workspace relative literal `{benign_in_workspace}` must not false-positive"
+            );
+        }
     }
 }

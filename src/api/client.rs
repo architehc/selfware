@@ -1543,6 +1543,17 @@ impl ApiClient {
         ZERO_CONTENT_LONG_CALL_THRESHOLD_MS
     }
 
+    pub(crate) fn has_zero_content_threshold_override(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.zero_content_threshold_override_ms.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     fn circuit_open_error(&self) -> ApiError {
         if let Some(cause) = self.circuit_breaker.last_error() {
             ApiError::Network(format!(
@@ -1930,6 +1941,16 @@ impl ApiClient {
         if elapsed_ms >= self.zero_content_long_call_threshold_ms() && zero_content_response(&resp)
         {
             return Err(ApiError::ZeroContentLongCall { elapsed_ms }.into());
+        }
+        if !self.has_zero_content_threshold_override()
+            && resp.usage.completion_tokens == 0
+            && zero_content_response(&resp)
+        {
+            return Err(ApiError::InvalidUsage(
+                "provider returned HTTP 200 with usage.completion_tokens == 0, empty content, empty tool_calls, and empty reasoning_content"
+                    .into(),
+            )
+            .into());
         }
 
         let effective_prompt_for_floor = if winning_coverage.prompt {
@@ -2513,6 +2534,16 @@ impl ApiClient {
                         .clone()
                         .unwrap_or_else(|| "unknown".into());
                     let elapsed_ms = started.elapsed().as_millis() as u64;
+                    if !self.has_zero_content_threshold_override()
+                        && response.usage.completion_tokens == 0
+                        && zero_content_response(&response)
+                    {
+                        return Err(ApiError::InvalidUsage(
+                            "provider returned HTTP 200 with usage.completion_tokens == 0, empty content, empty tool_calls, and empty reasoning_content"
+                                .into(),
+                        )
+                        .into());
+                    }
                     self.progress_emitter.emit(
                         crate::agent::progress::ProgressEvent::LlmResponseReceived {
                             finish_reason,
@@ -4241,6 +4272,16 @@ impl ApiClient {
         {
             return Err(ApiError::ZeroContentLongCall { elapsed_ms }.into());
         }
+        if !self.has_zero_content_threshold_override()
+            && response.usage.completion_tokens == 0
+            && zero_content_response(&response)
+        {
+            return Err(ApiError::InvalidUsage(
+                "provider returned HTTP 200 with usage.completion_tokens == 0, empty content, empty tool_calls, and empty reasoning_content"
+                    .into(),
+            )
+            .into());
+        }
         Ok(response)
     }
 }
@@ -4808,5 +4849,64 @@ mod offline_egress_tests {
                 .field,
             "agent.step_timeout_secs"
         );
+    }
+
+    #[tokio::test]
+    async fn zero_completion_tokens_empty_http_200_stop_is_rejected_as_runtime_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for body in [
+                r#"{"id":"c-0","object":"chat.completion","created":0,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}"#,
+                r#"{"id":"c-1","object":"chat.completion","created":0,"model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"391"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":0,"total_tokens":12}}"#,
+            ] {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                }
+            }
+        });
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("http://{addr}/v1"));
+        cfg.retry.max_retries = 0;
+        let client = ApiClient::new(&cfg).expect("build ApiClient");
+
+        // 1. Deceptive HTTP 200 `"stop"` with `completion_tokens == 0`, empty `content`,
+        //    empty `tool_calls`, and empty `reasoning_content` MUST fail closed.
+        let err = client
+            .chat(
+                vec![Message::user("What is 17 * 23?")],
+                None,
+                ThinkingMode::Disabled,
+            )
+            .await
+            .expect_err("zero-token empty HTTP 200 stop must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<ApiError>(),
+                Some(ApiError::InvalidUsage(msg)) if msg.contains("usage.completion_tokens == 0")
+            ),
+            "expected ApiError::InvalidUsage for zero-token empty completion, got: {err:#}"
+        );
+
+        // 2. Non-empty content (`"391"`) succeeds even when a provider omits/zeros completion usage.
+        let ok_resp = client
+            .chat(
+                vec![Message::user("What is 17 * 23?")],
+                None,
+                ThinkingMode::Disabled,
+            )
+            .await
+            .expect("non-empty content response succeeds");
+        assert_eq!(ok_resp.choices[0].message.content.text_all(), "391");
+
+        srv.await.unwrap();
     }
 }

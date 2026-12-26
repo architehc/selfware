@@ -1263,6 +1263,15 @@ pub(crate) enum EngineCommands {
         #[arg(long, default_value_t = 300)]
         prefix_cache_idle_secs: u64,
     },
+    /// Execute the 5-lane deterministic backend parity matrix (CPU, CUDA, Vulkan, upstream llama-server, Prism)
+    Parity {
+        /// Optional path to a local GGUF model file to bind into parity receipts
+        #[arg(long, alias = "path", value_name = "MODEL_PATH")]
+        model: Option<std::path::PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone, Debug)]

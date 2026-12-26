@@ -483,48 +483,839 @@ fn redact_json_argv_array(arr: &mut [serde_json::Value], for_model: bool) -> usi
     redacted_count
 }
 
+/// Scope tracking whether JSON traversal is visiting runtime values or a JSON Schema
+/// definition subtree (`tools[].function.parameters`, `tools[].parameters`,
+/// `inputSchema`, `outputSchema`, `response_format.json_schema.schema`, `$defs`,
+/// `definitions`, or a heuristically recognized JSON Schema descriptor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonRedactionScope {
+    /// Runtime JSON payloads (messages, tool_calls arguments, config, env/headers maps).
+    RuntimeValue,
+    /// JSON Schema definition subtrees where structural keywords and property names
+    /// describe types rather than holding runtime secret maps.
+    JsonSchema,
+}
+
+/// Returns `true` when `val` is a valid JSON Schema `"type"` value: one of the seven
+/// JSON Schema primitive types or a non-empty array thereof (`["string", "null"]`).
+pub fn is_valid_json_schema_type_value(val: &serde_json::Value) -> bool {
+    let is_prim = |s: &str| {
+        matches!(
+            s,
+            "object" | "string" | "integer" | "number" | "boolean" | "array" | "null"
+        )
+    };
+    match val {
+        serde_json::Value::String(s) => is_prim(s.as_str()),
+        serde_json::Value::Array(arr) => {
+            !arr.is_empty() && arr.iter().all(|v| v.as_str().is_some_and(is_prim))
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `key` is a recognized JSON Schema keyword (Draft-04 through 2020-12,
+/// OpenAPI schema extensions, or `x-*` vendor annotations).
+pub fn is_known_json_schema_keyword(key: &str) -> bool {
+    key.starts_with("x-")
+        || matches!(
+            key,
+            "type"
+                | "properties"
+                | "patternProperties"
+                | "additionalProperties"
+                | "unevaluatedProperties"
+                | "items"
+                | "prefixItems"
+                | "additionalItems"
+                | "unevaluatedItems"
+                | "contains"
+                | "minContains"
+                | "maxContains"
+                | "required"
+                | "dependentRequired"
+                | "dependentSchemas"
+                | "dependencies"
+                | "propertyNames"
+                | "enum"
+                | "const"
+                | "description"
+                | "title"
+                | "default"
+                | "examples"
+                | "example"
+                | "oneOf"
+                | "anyOf"
+                | "allOf"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "format"
+                | "pattern"
+                | "$defs"
+                | "definitions"
+                | "$schema"
+                | "$id"
+                | "$ref"
+                | "$dynamicRef"
+                | "$dynamicAnchor"
+                | "$anchor"
+                | "$vocabulary"
+                | "$comment"
+                | "minimum"
+                | "maximum"
+                | "exclusiveMinimum"
+                | "exclusiveMaximum"
+                | "multipleOf"
+                | "minItems"
+                | "maxItems"
+                | "uniqueItems"
+                | "minLength"
+                | "maxLength"
+                | "minProperties"
+                | "maxProperties"
+                | "contentMediaType"
+                | "contentEncoding"
+                | "contentSchema"
+                | "nullable"
+                | "readOnly"
+                | "writeOnly"
+                | "deprecated"
+                | "strict"
+                | "discriminator"
+                | "xml"
+                | "externalDocs"
+        )
+}
+
+/// Returns `true` for JSON Schema structural/constraint keywords whose values define
+/// schema grammar/types and must NEVER be redacted.
+pub fn is_json_schema_structural_unchanged_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "required"
+            | "dependentRequired"
+            | "enum"
+            | "format"
+            | "pattern"
+            | "$schema"
+            | "$id"
+            | "$ref"
+            | "$dynamicRef"
+            | "$dynamicAnchor"
+            | "$anchor"
+            | "$vocabulary"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "multipleOf"
+            | "minItems"
+            | "maxItems"
+            | "uniqueItems"
+            | "minLength"
+            | "maxLength"
+            | "minProperties"
+            | "maxProperties"
+            | "minContains"
+            | "maxContains"
+            | "nullable"
+            | "readOnly"
+            | "writeOnly"
+            | "deprecated"
+            | "strict"
+            | "contentMediaType"
+            | "contentEncoding"
+    )
+}
+
+/// Returns `true` for JSON Schema keywords whose object values map arbitrary user-chosen
+/// property/definition names (`env`, `headers`, `api_key`, `token`, `password`, `access_set`, …)
+/// to child JSON Schema descriptors.
+pub fn is_json_schema_map_of_subschemas_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+    )
+}
+
+/// Returns `true` for JSON Schema keywords whose values are single child schemas
+/// (Object/Bool) or arrays of child schemas.
+pub fn is_json_schema_subschema_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "additionalProperties"
+            | "unevaluatedProperties"
+            | "items"
+            | "prefixItems"
+            | "additionalItems"
+            | "unevaluatedItems"
+            | "contains"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "oneOf"
+            | "anyOf"
+            | "allOf"
+            | "contentSchema"
+    )
+}
+
+/// Heuristic recognizer for a JSON Schema descriptor object (`{"type": "object", "properties": ...}`,
+/// `{"type": "object", "additionalProperties": {"type": "string"}}`, `{"$ref": "#/$defs/..."}`, etc.).
+///
+/// Requires all keys in `map` to be recognized JSON Schema keywords so runtime objects
+/// holding user fields (`{"type": "string", "api_key": "sk-..."}`) cannot masquerade as schemas.
+pub fn is_json_schema_descriptor(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if map.is_empty() || !map.keys().all(|k| is_known_json_schema_keyword(k)) {
+        return false;
+    }
+
+    if let Some(type_val) = map.get("type") {
+        if !is_valid_json_schema_type_value(type_val) {
+            return false;
+        }
+        return map.iter().any(|(k, v)| match k.as_str() {
+            "type" => false,
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                v.is_object()
+            }
+            "additionalProperties"
+            | "unevaluatedProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "propertyNames"
+            | "contains" => v.is_boolean() || v.is_object(),
+            "items" | "additionalItems" | "unevaluatedItems" => {
+                v.is_boolean() || v.is_object() || v.is_array()
+            }
+            "required" => v
+                .as_array()
+                .is_some_and(|arr| arr.iter().all(serde_json::Value::is_string)),
+            "enum" | "examples" | "oneOf" | "anyOf" | "allOf" | "prefixItems" => v.is_array(),
+            "description" | "title" | "format" | "pattern" | "$schema" | "$id" | "$ref"
+            | "$comment" | "contentMediaType" | "contentEncoding" => v.is_string(),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+            | "minItems" | "maxItems" | "minLength" | "maxLength" | "minProperties"
+            | "maxProperties" | "minContains" | "maxContains" => v.is_number(),
+            "nullable" | "readOnly" | "writeOnly" | "deprecated" | "strict" | "uniqueItems" => {
+                v.is_boolean()
+            }
+            "default" | "const" | "example" => true,
+            _ => false,
+        });
+    }
+
+    if map.get("$schema").is_some_and(serde_json::Value::is_string) {
+        return true;
+    }
+    if map
+        .get("$ref")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| s.starts_with('#') || s.contains("://") || s.ends_with(".json"))
+    {
+        return true;
+    }
+    for comb in ["oneOf", "anyOf", "allOf"] {
+        if map
+            .get(comb)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().all(|el| {
+                        el.as_object().is_some_and(|m| {
+                            !m.is_empty() && m.keys().all(|k| is_known_json_schema_keyword(k))
+                        })
+                    })
+            })
+        {
+            return true;
+        }
+    }
+    map.get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|props| {
+            !props.is_empty()
+                && props.values().all(|sub| {
+                    sub.is_boolean()
+                        || sub.as_object().is_some_and(|m| {
+                            !m.is_empty() && m.keys().all(|k| is_known_json_schema_keyword(k))
+                        })
+                })
+        })
+}
+
+/// Returns `true` when `val` is a non-empty object mapping definition names to JSON Schema objects
+/// (used for `$defs` and `definitions` encountered at the root of a payload).
+pub fn is_map_of_json_schemas(val: &serde_json::Value) -> bool {
+    val.as_object().is_some_and(|m| {
+        !m.is_empty()
+            && m.values().all(|sub| {
+                sub.is_boolean()
+                    || sub.as_object().is_some_and(|sm| {
+                        !sm.is_empty()
+                            && sm.keys().all(|sk| is_known_json_schema_keyword(sk))
+                            && (sm.get("type").is_some_and(is_valid_json_schema_type_value)
+                                || is_json_schema_descriptor(sm))
+                    })
+            })
+    })
+}
+
+/// Returns `true` when traversing child `(key, val)` inside `RuntimeValue` object `parent_map`
+/// transitions into `JsonRedactionScope::JsonSchema`.
+pub fn child_enters_json_schema_scope(
+    parent_map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    val: &serde_json::Value,
+) -> bool {
+    let Some(val_obj) = val.as_object() else {
+        return false;
+    };
+    if matches!(
+        key,
+        "inputSchema" | "outputSchema" | "input_schema" | "output_schema"
+    ) {
+        return true;
+    }
+    if key == "parameters"
+        && (parent_map.contains_key("name")
+            || parent_map.contains_key("description")
+            || parent_map.get("type").and_then(serde_json::Value::as_str) == Some("function"))
+    {
+        return true;
+    }
+    if key == "schema"
+        && (parent_map.contains_key("name")
+            || parent_map.contains_key("strict")
+            || parent_map.get("type").and_then(serde_json::Value::as_str) == Some("json_schema"))
+    {
+        return true;
+    }
+    is_json_schema_descriptor(val_obj)
+}
+
+/// Parity predicate with `scripts/windows_agent_improve/contract.py::schema_types_are_replayable`:
+/// returns `false` whenever any `"type"` value in a JSON Schema tree was corrupted by redaction
+/// (`"<redacted>"`, `"[REDACTED]"`, or any string containing `REDACT` case-insensitively).
+pub fn schema_types_are_replayable(node: &serde_json::Value) -> bool {
+    let is_redacted_type_str =
+        |s: &str| s == "<redacted>" || s == REDACTED || s.to_ascii_uppercase().contains("REDACT");
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(t) = map.get("type") {
+                match t {
+                    serde_json::Value::String(s) if is_redacted_type_str(s) => return false,
+                    serde_json::Value::Array(arr)
+                        if arr
+                            .iter()
+                            .any(|el| el.as_str().is_some_and(is_redacted_type_str)) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            map.values().all(schema_types_are_replayable)
+        }
+        serde_json::Value::Array(items) => items.iter().all(schema_types_are_replayable),
+        _ => true,
+    }
+}
+
+pub(crate) fn is_non_secret_standard_env_var(raw_name: &str) -> bool {
+    matches!(
+        raw_name.trim().to_ascii_uppercase().as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TERM"
+            | "LANG"
+            | "LC_ALL"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "CARGO_HOME"
+            | "CARGO_TARGET_DIR"
+            | "RUSTUP_HOME"
+            | "NODE_ENV"
+            | "NODE_PATH"
+            | "PYTHONPATH"
+            | "TMPDIR"
+    )
+}
+
+pub(crate) fn is_non_secret_standard_header(raw_name: &str) -> bool {
+    let norm: String = raw_name
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\''))
+        .chars()
+        .map(|c| {
+            if c == '-' || c == '.' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    matches!(
+        norm.as_str(),
+        "content_type"
+            | "content_length"
+            | "content_encoding"
+            | "accept"
+            | "accept_encoding"
+            | "accept_language"
+            | "user_agent"
+            | "cache_control"
+            | "connection"
+            | "host"
+            | "origin"
+            | "referer"
+    )
+}
+
 /// Scrub split CLI argv credential pairs in place for log/session-log JSON arrays.
 pub(crate) fn redact_json_argv_for_logs(arr: &mut [serde_json::Value]) {
     redact_json_argv_array(arr, false);
 }
 
-/// Redact secrets from a JSON value (recursively)
-pub fn redact_json(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(s) => {
-            let redacted = redact_secrets(s);
-            if redacted != *s {
-                *s = redacted.into_owned();
-            }
+/// Redact secrets from a JSON value with explicit [`JsonRedactionScope`] awareness.
+pub fn redact_json_with_scope(value: &mut serde_json::Value, scope: JsonRedactionScope) {
+    let effective_scope = match (scope, value.as_object()) {
+        (JsonRedactionScope::RuntimeValue, Some(obj)) if is_json_schema_descriptor(obj) => {
+            JsonRedactionScope::JsonSchema
         }
-        serde_json::Value::Array(arr) => {
-            redact_json_argv_array(arr, false);
-            for item in arr {
-                redact_json(item);
-            }
-        }
-        serde_json::Value::Object(obj) => {
-            // Check if key suggests sensitive data
-            let sensitive_keys: Vec<String> = obj
-                .keys()
-                .filter(|k| is_sensitive_key(k))
-                .cloned()
-                .collect();
+        _ => scope,
+    };
 
-            for key in sensitive_keys {
-                if let Some(val) = obj.get_mut(&key) {
-                    if val.is_string() {
-                        *val = serde_json::Value::String(REDACTED.to_string());
+    match effective_scope {
+        JsonRedactionScope::JsonSchema => match value {
+            serde_json::Value::String(s) => {
+                let redacted = redact_secrets(s);
+                if redacted != *s {
+                    *s = redacted.into_owned();
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    redact_json_with_scope(item, JsonRedactionScope::JsonSchema);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                for (key, val) in obj.iter_mut() {
+                    if is_json_schema_structural_unchanged_keyword(key) {
+                        continue;
+                    } else if is_json_schema_map_of_subschemas_keyword(key) {
+                        if let serde_json::Value::Object(sub_map) = val {
+                            for (_, sub_schema) in sub_map.iter_mut() {
+                                redact_json_with_scope(sub_schema, JsonRedactionScope::JsonSchema);
+                            }
+                        } else {
+                            redact_json_with_scope(val, JsonRedactionScope::JsonSchema);
+                        }
+                    } else if key == "dependencies" {
+                        if let serde_json::Value::Object(dep_map) = val {
+                            for (_, dep_val) in dep_map.iter_mut() {
+                                if dep_val.is_object() {
+                                    redact_json_with_scope(dep_val, JsonRedactionScope::JsonSchema);
+                                }
+                            }
+                        }
+                    } else {
+                        redact_json_with_scope(val, JsonRedactionScope::JsonSchema);
                     }
                 }
             }
-
-            // Recursively check all values
-            for (_, val) in obj.iter_mut() {
-                redact_json(val);
+            _ => {}
+        },
+        JsonRedactionScope::RuntimeValue => match value {
+            serde_json::Value::String(s) => {
+                let redacted = redact_secrets(s);
+                if redacted != *s {
+                    *s = redacted.into_owned();
+                }
             }
+            serde_json::Value::Array(arr) => {
+                redact_json_argv_array(arr, false);
+                for item in arr {
+                    redact_json_with_scope(item, JsonRedactionScope::RuntimeValue);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                let parent_snapshot = obj.clone();
+                let parent_is_access_set_fn = obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("access_set"));
+
+                for (key, val) in obj.iter_mut() {
+                    if child_enters_json_schema_scope(&parent_snapshot, key, val) {
+                        redact_json_with_scope(val, JsonRedactionScope::JsonSchema);
+                        continue;
+                    }
+                    if matches!(key.as_str(), "$defs" | "definitions")
+                        && is_map_of_json_schemas(val)
+                    {
+                        if let serde_json::Value::Object(defs_map) = val {
+                            for (_, sub_schema) in defs_map.iter_mut() {
+                                redact_json_with_scope(sub_schema, JsonRedactionScope::JsonSchema);
+                            }
+                        }
+                        continue;
+                    }
+                    if key == "arguments" {
+                        match val {
+                            serde_json::Value::String(s) => {
+                                let trimmed = s.trim_start();
+                                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                                    && serde_json::from_str::<serde_json::Value>(s).is_ok()
+                                {
+                                    if let Ok(mut parsed) =
+                                        serde_json::from_str::<serde_json::Value>(s)
+                                    {
+                                        let before = parsed.clone();
+                                        if parent_is_access_set_fn {
+                                            if let Some(v_field) = parsed
+                                                .as_object_mut()
+                                                .and_then(|m| m.get_mut("value"))
+                                            {
+                                                if !v_field.is_null() {
+                                                    *v_field = serde_json::Value::String(
+                                                        REDACTED.to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        redact_json_with_scope(
+                                            &mut parsed,
+                                            JsonRedactionScope::RuntimeValue,
+                                        );
+                                        if parsed != before {
+                                            if let Ok(encoded) = serde_json::to_string(&parsed) {
+                                                *s = encoded;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                let redacted = redact_secrets(s);
+                                if redacted != *s {
+                                    *s = redacted.into_owned();
+                                }
+                            }
+                            serde_json::Value::Object(_) => {
+                                if parent_is_access_set_fn {
+                                    if let Some(v_field) =
+                                        val.as_object_mut().and_then(|m| m.get_mut("value"))
+                                    {
+                                        if !v_field.is_null() {
+                                            *v_field =
+                                                serde_json::Value::String(REDACTED.to_string());
+                                        }
+                                    }
+                                }
+                                redact_json_with_scope(val, JsonRedactionScope::RuntimeValue);
+                            }
+                            other => {
+                                redact_json_with_scope(other, JsonRedactionScope::RuntimeValue);
+                            }
+                        }
+                        continue;
+                    }
+                    if key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("environment") {
+                        if let serde_json::Value::Object(env_map) = val {
+                            for (ek, ev) in env_map.iter_mut() {
+                                if ev.is_null() {
+                                    continue;
+                                } else if is_non_secret_standard_env_var(ek) {
+                                    redact_json_with_scope(ev, JsonRedactionScope::RuntimeValue);
+                                } else if ev.is_string() {
+                                    *ev = serde_json::Value::String(REDACTED.to_string());
+                                } else {
+                                    redact_json_with_scope(ev, JsonRedactionScope::RuntimeValue);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if key.eq_ignore_ascii_case("headers") {
+                        if let serde_json::Value::Object(hdr_map) = val {
+                            for (hk, hv) in hdr_map.iter_mut() {
+                                if hv.is_null() {
+                                    continue;
+                                } else if is_non_secret_standard_header(hk) {
+                                    redact_json_with_scope(hv, JsonRedactionScope::RuntimeValue);
+                                } else if hv.is_string() {
+                                    *hv = serde_json::Value::String(REDACTED.to_string());
+                                } else {
+                                    redact_json_with_scope(hv, JsonRedactionScope::RuntimeValue);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if key.eq_ignore_ascii_case("access_set") {
+                        if let serde_json::Value::Object(inner) = val {
+                            for (ik, iv) in inner.iter_mut() {
+                                if ik.eq_ignore_ascii_case("value") && !iv.is_null() {
+                                    *iv = serde_json::Value::String(REDACTED.to_string());
+                                } else {
+                                    redact_json_with_scope(iv, JsonRedactionScope::RuntimeValue);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if is_sensitive_key(key) && val.is_string() {
+                        *val = serde_json::Value::String(REDACTED.to_string());
+                    } else {
+                        redact_json_with_scope(val, JsonRedactionScope::RuntimeValue);
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+/// Redact secrets from a JSON value (recursively), preserving JSON Schema subtrees.
+pub fn redact_json(value: &mut serde_json::Value) {
+    redact_json_with_scope(value, JsonRedactionScope::RuntimeValue);
+}
+
+/// Redact a JSON document whose strings a model will read again, with explicit
+/// [`JsonRedactionScope`] awareness so JSON Schema definitions stay intact while
+/// runtime tool calls, env/headers maps, and sensitive fields are redacted.
+pub fn redact_json_for_model_with_scope(value: &mut serde_json::Value, scope: JsonRedactionScope) {
+    let effective_scope = match (scope, value.as_object()) {
+        (JsonRedactionScope::RuntimeValue, Some(obj)) if is_json_schema_descriptor(obj) => {
+            JsonRedactionScope::JsonSchema
         }
-        _ => {}
+        _ => scope,
+    };
+
+    match effective_scope {
+        JsonRedactionScope::JsonSchema => match value {
+            serde_json::Value::String(s) => {
+                let redaction = redact_for_model(s, RedactionContext::Generic);
+                if redaction.redacted > 0 {
+                    *s = redaction.content;
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    redact_json_for_model_with_scope(item, JsonRedactionScope::JsonSchema);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                for (key, val) in obj.iter_mut() {
+                    if is_json_schema_structural_unchanged_keyword(key) {
+                        continue;
+                    } else if is_json_schema_map_of_subschemas_keyword(key) {
+                        if let serde_json::Value::Object(sub_map) = val {
+                            for (_, sub_schema) in sub_map.iter_mut() {
+                                redact_json_for_model_with_scope(
+                                    sub_schema,
+                                    JsonRedactionScope::JsonSchema,
+                                );
+                            }
+                        } else {
+                            redact_json_for_model_with_scope(val, JsonRedactionScope::JsonSchema);
+                        }
+                    } else if key == "dependencies" {
+                        if let serde_json::Value::Object(dep_map) = val {
+                            for (_, dep_val) in dep_map.iter_mut() {
+                                if dep_val.is_object() {
+                                    redact_json_for_model_with_scope(
+                                        dep_val,
+                                        JsonRedactionScope::JsonSchema,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        redact_json_for_model_with_scope(val, JsonRedactionScope::JsonSchema);
+                    }
+                }
+            }
+            _ => {}
+        },
+        JsonRedactionScope::RuntimeValue => match value {
+            serde_json::Value::String(s) => {
+                let redaction = redact_for_model(s, RedactionContext::Generic);
+                if redaction.redacted > 0 {
+                    *s = redaction.content;
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                redact_json_argv_array(arr, true);
+                for item in arr {
+                    redact_json_for_model_with_scope(item, JsonRedactionScope::RuntimeValue);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                let parent_snapshot = obj.clone();
+                let parent_is_access_set_fn = obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("access_set"));
+
+                for (key, val) in obj.iter_mut() {
+                    if child_enters_json_schema_scope(&parent_snapshot, key, val) {
+                        redact_json_for_model_with_scope(val, JsonRedactionScope::JsonSchema);
+                        continue;
+                    }
+                    if matches!(key.as_str(), "$defs" | "definitions")
+                        && is_map_of_json_schemas(val)
+                    {
+                        if let serde_json::Value::Object(defs_map) = val {
+                            for (_, sub_schema) in defs_map.iter_mut() {
+                                redact_json_for_model_with_scope(
+                                    sub_schema,
+                                    JsonRedactionScope::JsonSchema,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if key == "arguments" {
+                        match val {
+                            serde_json::Value::String(s) => {
+                                let trimmed = s.trim_start();
+                                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                                    if let Ok(mut parsed) =
+                                        serde_json::from_str::<serde_json::Value>(s)
+                                    {
+                                        let before = parsed.clone();
+                                        if parent_is_access_set_fn {
+                                            if let Some(v_field) = parsed
+                                                .as_object_mut()
+                                                .and_then(|m| m.get_mut("value"))
+                                            {
+                                                if v_field.is_string() {
+                                                    *v_field = serde_json::Value::String(
+                                                        REDACTED.to_string(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        redact_json_for_model_with_scope(
+                                            &mut parsed,
+                                            JsonRedactionScope::RuntimeValue,
+                                        );
+                                        if parsed != before {
+                                            if let Ok(encoded) = serde_json::to_string(&parsed) {
+                                                *s = encoded;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                let redaction = redact_for_model(s, RedactionContext::Generic);
+                                if redaction.redacted > 0 {
+                                    *s = redaction.content;
+                                }
+                            }
+                            serde_json::Value::Object(_) => {
+                                if parent_is_access_set_fn {
+                                    if let Some(v_field) =
+                                        val.as_object_mut().and_then(|m| m.get_mut("value"))
+                                    {
+                                        if v_field.is_string() {
+                                            *v_field =
+                                                serde_json::Value::String(REDACTED.to_string());
+                                        }
+                                    }
+                                }
+                                redact_json_for_model_with_scope(
+                                    val,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            }
+                            other => {
+                                redact_json_for_model_with_scope(
+                                    other,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if key.eq_ignore_ascii_case("env") || key.eq_ignore_ascii_case("environment") {
+                        if let serde_json::Value::Object(env_map) = val {
+                            for (ek, ev) in env_map.iter_mut() {
+                                if ev.is_null() {
+                                    continue;
+                                } else if is_non_secret_standard_env_var(ek) {
+                                    redact_json_for_model_with_scope(
+                                        ev,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                } else if ev.is_string() {
+                                    *ev = serde_json::Value::String(REDACTED.to_string());
+                                } else {
+                                    redact_json_for_model_with_scope(
+                                        ev,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if key.eq_ignore_ascii_case("headers") {
+                        if let serde_json::Value::Object(hdr_map) = val {
+                            for (hk, hv) in hdr_map.iter_mut() {
+                                if hv.is_null() {
+                                    continue;
+                                } else if is_non_secret_standard_header(hk) {
+                                    redact_json_for_model_with_scope(
+                                        hv,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                } else if hv.is_string() {
+                                    *hv = serde_json::Value::String(REDACTED.to_string());
+                                } else {
+                                    redact_json_for_model_with_scope(
+                                        hv,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if key.eq_ignore_ascii_case("access_set") {
+                        if let serde_json::Value::Object(inner) = val {
+                            for (ik, iv) in inner.iter_mut() {
+                                if ik.eq_ignore_ascii_case("value") && iv.is_string() {
+                                    *iv = serde_json::Value::String(REDACTED.to_string());
+                                } else {
+                                    redact_json_for_model_with_scope(
+                                        iv,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if is_sensitive_key(key) && val.is_string() {
+                        *val = serde_json::Value::String(REDACTED.to_string());
+                    } else {
+                        redact_json_for_model_with_scope(val, JsonRedactionScope::RuntimeValue);
+                    }
+                }
+            }
+            _ => {}
+        },
     }
 }
 
@@ -532,32 +1323,10 @@ pub fn redact_json(value: &mut serde_json::Value) {
 /// checkpoint's messages and tool results are restored into the model's
 /// context on resume. String leaves go through [`redact_for_model`] (secret
 /// values only, lines intact, inline markers); values under a sensitive key
-/// name are replaced whole, as in [`redact_json`].
+/// name are replaced whole, as in [`redact_json`], while JSON Schema subtrees
+/// are preserved intact.
 pub fn redact_json_for_model(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(s) => {
-            let redaction = redact_for_model(s, RedactionContext::Generic);
-            if redaction.redacted > 0 {
-                *s = redaction.content;
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            redact_json_argv_array(arr, true);
-            for item in arr {
-                redact_json_for_model(item);
-            }
-        }
-        serde_json::Value::Object(obj) => {
-            for (key, val) in obj.iter_mut() {
-                if is_sensitive_key(key) && val.is_string() {
-                    *val = serde_json::Value::String(REDACTED.to_string());
-                } else {
-                    redact_json_for_model(val);
-                }
-            }
-        }
-        _ => {}
-    }
+    redact_json_for_model_with_scope(value, JsonRedactionScope::RuntimeValue);
 }
 
 /// Split `key` ONLY on explicit non-alphanumeric delimiters (`_`, `-`, `.`, `:`, `/`)
@@ -4111,10 +4880,98 @@ fn redact_text_for_model(
 fn redact_json_leaves_for_model(
     value: &mut serde_json::Value,
     parent_key: Option<&str>,
+    scope: JsonRedactionScope,
     context: RedactionContext,
     states: &mut std::collections::HashMap<String, KeyBlockState>,
     count: &mut usize,
 ) {
+    let effective_scope = match (scope, value.as_object()) {
+        (JsonRedactionScope::RuntimeValue, Some(obj)) if is_json_schema_descriptor(obj) => {
+            JsonRedactionScope::JsonSchema
+        }
+        _ => scope,
+    };
+
+    if effective_scope == JsonRedactionScope::JsonSchema {
+        match value {
+            serde_json::Value::String(s) => {
+                let state = states.entry("__json_schema__".to_string()).or_default();
+                let before = *count;
+                let redacted = redact_text_for_model(s, context, state, count);
+                if *count != before {
+                    *s = redacted;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    redact_json_leaves_for_model(
+                        item,
+                        None,
+                        JsonRedactionScope::JsonSchema,
+                        context,
+                        states,
+                        count,
+                    );
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    if is_json_schema_structural_unchanged_keyword(key) {
+                        continue;
+                    } else if is_json_schema_map_of_subschemas_keyword(key) {
+                        if let serde_json::Value::Object(sub_map) = item {
+                            for (_, sub_schema) in sub_map.iter_mut() {
+                                redact_json_leaves_for_model(
+                                    sub_schema,
+                                    None,
+                                    JsonRedactionScope::JsonSchema,
+                                    context,
+                                    states,
+                                    count,
+                                );
+                            }
+                        } else {
+                            redact_json_leaves_for_model(
+                                item,
+                                None,
+                                JsonRedactionScope::JsonSchema,
+                                context,
+                                states,
+                                count,
+                            );
+                        }
+                    } else if key == "dependencies" {
+                        if let serde_json::Value::Object(dep_map) = item {
+                            for (_, dep_val) in dep_map.iter_mut() {
+                                if dep_val.is_object() {
+                                    redact_json_leaves_for_model(
+                                        dep_val,
+                                        None,
+                                        JsonRedactionScope::JsonSchema,
+                                        context,
+                                        states,
+                                        count,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        redact_json_leaves_for_model(
+                            item,
+                            None,
+                            JsonRedactionScope::JsonSchema,
+                            context,
+                            states,
+                            count,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
     match value {
         serde_json::Value::String(s) => {
             // A whole leaf under a secret-named field (`"access_token": "…"`,
@@ -4149,7 +5006,14 @@ fn redact_json_leaves_for_model(
         serde_json::Value::Array(items) => {
             *count += redact_json_argv_array(items, true);
             for item in items {
-                redact_json_leaves_for_model(item, parent_key, context, states, count);
+                redact_json_leaves_for_model(
+                    item,
+                    parent_key,
+                    JsonRedactionScope::RuntimeValue,
+                    context,
+                    states,
+                    count,
+                );
             }
         }
         serde_json::Value::Object(map) => {
@@ -4161,14 +5025,34 @@ fn redact_json_leaves_for_model(
             if is_grep_match {
                 for key in ["context_before", "content", "context_after"] {
                     if let Some(item) = map.get_mut(key) {
-                        redact_json_leaves_for_model(item, Some("content"), context, states, count);
-                    }
-                }
-                for (key, item) in map.iter_mut() {
-                    if !matches!(key.as_str(), "context_before" | "content" | "context_after") {
                         redact_json_leaves_for_model(
                             item,
-                            Some(key.as_str()),
+                            Some("content"),
+                            JsonRedactionScope::RuntimeValue,
+                            context,
+                            states,
+                            count,
+                        );
+                    }
+                }
+                let parent_snapshot = map.clone();
+                for (key, item) in map.iter_mut() {
+                    if !matches!(key.as_str(), "context_before" | "content" | "context_after") {
+                        let next_scope =
+                            if child_enters_json_schema_scope(&parent_snapshot, key, item) {
+                                JsonRedactionScope::JsonSchema
+                            } else {
+                                JsonRedactionScope::RuntimeValue
+                            };
+                        let next_parent = if next_scope == JsonRedactionScope::JsonSchema {
+                            None
+                        } else {
+                            Some(key.as_str())
+                        };
+                        redact_json_leaves_for_model(
+                            item,
+                            next_parent,
+                            next_scope,
                             context,
                             states,
                             count,
@@ -4176,8 +5060,42 @@ fn redact_json_leaves_for_model(
                     }
                 }
             } else {
+                let parent_snapshot = map.clone();
                 for (key, item) in map.iter_mut() {
-                    redact_json_leaves_for_model(item, Some(key.as_str()), context, states, count);
+                    if child_enters_json_schema_scope(&parent_snapshot, key, item) {
+                        redact_json_leaves_for_model(
+                            item,
+                            None,
+                            JsonRedactionScope::JsonSchema,
+                            context,
+                            states,
+                            count,
+                        );
+                    } else if matches!(key.as_str(), "$defs" | "definitions")
+                        && is_map_of_json_schemas(item)
+                    {
+                        if let serde_json::Value::Object(defs_map) = item {
+                            for (_, sub_schema) in defs_map.iter_mut() {
+                                redact_json_leaves_for_model(
+                                    sub_schema,
+                                    None,
+                                    JsonRedactionScope::JsonSchema,
+                                    context,
+                                    states,
+                                    count,
+                                );
+                            }
+                        }
+                    } else {
+                        redact_json_leaves_for_model(
+                            item,
+                            Some(key.as_str()),
+                            JsonRedactionScope::RuntimeValue,
+                            context,
+                            states,
+                            count,
+                        );
+                    }
                 }
             }
         }
@@ -4200,7 +5118,14 @@ pub fn redact_for_model(input: &str, context: RedactionContext) -> ModelRedactio
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(input) {
             let mut states = std::collections::HashMap::new();
-            redact_json_leaves_for_model(&mut value, None, context, &mut states, &mut count);
+            redact_json_leaves_for_model(
+                &mut value,
+                None,
+                JsonRedactionScope::RuntimeValue,
+                context,
+                &mut states,
+                &mut count,
+            );
             if count == 0 {
                 return ModelRedaction {
                     content: input.to_string(),
@@ -4905,5 +5830,305 @@ mod p0_g_redact_hardening_tests {
             assert!(!dumped.contains("argv_csec_999"));
             assert!(!dumped.contains("argv_atok_888"));
         }
+    }
+
+    #[test]
+    fn p1_6_schema_preserving_redaction_keeps_real_openai_tool_schemas_byte_identical_across_all_redactors(
+    ) {
+        use crate::tools::access::AccessSetTool;
+        use crate::tools::http::HttpRequest;
+        use crate::tools::process::ProcessStart;
+        use crate::tools::shell_exec::ShellExec;
+        use crate::tools::Tool;
+
+        let access_tool = AccessSetTool::new();
+        let real_tools: [&dyn Tool; 4] = [&ShellExec, &HttpRequest, &ProcessStart, &access_tool];
+        let tools_json = serde_json::Value::Array(
+            real_tools
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name(),
+                            "description": tool.description(),
+                            "parameters": tool.schema()
+                        }
+                    })
+                })
+                .collect(),
+        );
+
+        let aws_secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let bearer_secret = "sk-live-SchemaPreservingBearerSecret9876543210";
+        let top_api_key = "sk-proj-TopLevelApiKeySecretValue1234567890";
+        let custom_env_secret = "CustomRuntimeEnvSecretVal_112233";
+        let custom_hdr_secret = "CustomRuntimeHeaderSecretVal_445566";
+        let access_val_secret = "AccessSetKeyringSecretVal_778899";
+
+        let request = serde_json::json!({
+            "model": "qwen3.5-27b",
+            "api_key": top_api_key,
+            "tools": tools_json,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "deploy_audit",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "env": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"}
+                            },
+                            "headers": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"}
+                            },
+                            "api_key": {
+                                "type": "string",
+                                "description": "Identifier of configured key slot"
+                            },
+                            "token": {
+                                "type": ["string", "null"],
+                                "minLength": 1,
+                                "maxLength": 128
+                            }
+                        },
+                        "required": ["env", "headers"],
+                        "additionalProperties": false,
+                        "$defs": {
+                            "SecretHeaderMap": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            },
+            "mcp_tools": [
+                {
+                    "name": "mcp_http",
+                    "inputSchema": HttpRequest.schema(),
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "headers": {
+                                "type": "object",
+                                "additionalProperties": {"type": "string"}
+                            },
+                            "secret": {"type": "boolean"}
+                        }
+                    }
+                }
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": format!(
+                        "Deploy with AWS_SECRET_ACCESS_KEY={aws_secret} and Authorization: Bearer {bearer_secret}"
+                    )
+                },
+                {
+                    "role": "assistant",
+                    "content": serde_json::Value::Null,
+                    "tool_calls": [
+                        {
+                            "id": "call_shell_1",
+                            "type": "function",
+                            "function": {
+                                "name": "shell_exec",
+                                "arguments": serde_json::json!({
+                                    "command": "./deploy.sh",
+                                    "env": {
+                                        "PATH": "/usr/local/bin:/usr/bin",
+                                        "AWS_SECRET_ACCESS_KEY": aws_secret,
+                                        "DEPLOY_APP_CRED": custom_env_secret
+                                    }
+                                }).to_string()
+                            }
+                        },
+                        {
+                            "id": "call_http_2",
+                            "type": "function",
+                            "function": {
+                                "name": "http_request",
+                                "arguments": serde_json::json!({
+                                    "url": "https://api.example.invalid/v1/deploy",
+                                    "headers": {
+                                        "Content-Type": "application/json",
+                                        "Authorization": format!("Bearer {bearer_secret}"),
+                                        "X-Tenant-Custom": custom_hdr_secret
+                                    }
+                                }).to_string()
+                            }
+                        },
+                        {
+                            "id": "call_access_3",
+                            "type": "function",
+                            "function": {
+                                "name": "access_set",
+                                "arguments": {
+                                    "kind": "api-key",
+                                    "target": "openai",
+                                    "value": access_val_secret
+                                }
+                            }
+                        }
+                    ]
+                }
+            ],
+            "extra_body": {
+                "env": {
+                    "AWS_SECRET_ACCESS_KEY": aws_secret,
+                    "EXTRA_CUSTOM_ENV": custom_env_secret
+                },
+                "headers": {
+                    "Authorization": format!("Bearer {bearer_secret}"),
+                    "X-Extra-Custom": custom_hdr_secret
+                }
+            }
+        });
+
+        let expected_tools_bytes = serde_json::to_string(&request["tools"]).unwrap();
+        let expected_response_format_bytes =
+            serde_json::to_string(&request["response_format"]).unwrap();
+        let expected_mcp_tools_bytes = serde_json::to_string(&request["mcp_tools"]).unwrap();
+
+        let mut via_turn_artifacts = request.clone();
+        crate::agent::turn_artifacts::sanitize_request_body(&mut via_turn_artifacts);
+
+        let via_usage = crate::api::usage::redact_json_value_secrets(&request);
+
+        let mut via_redact_json = request.clone();
+        redact_json(&mut via_redact_json);
+
+        let mut via_redact_json_for_model = request.clone();
+        redact_json_for_model(&mut via_redact_json_for_model);
+
+        for (label, doc) in [
+            ("turn_artifacts::sanitize_request_body", &via_turn_artifacts),
+            ("api::usage::redact_json_value_secrets", &via_usage),
+            ("safety::redact::redact_json", &via_redact_json),
+            (
+                "safety::redact::redact_json_for_model",
+                &via_redact_json_for_model,
+            ),
+        ] {
+            let shell_env = &doc["tools"][0]["function"]["parameters"]["properties"]["env"];
+            assert_eq!(
+                shell_env["type"], "object",
+                "{label} corrupted shell_exec.env.type"
+            );
+            assert_eq!(
+                shell_env["additionalProperties"]["type"], "string",
+                "{label} corrupted shell_exec.env.additionalProperties.type"
+            );
+
+            let http_headers = &doc["tools"][1]["function"]["parameters"]["properties"]["headers"];
+            assert_eq!(
+                http_headers["type"], "object",
+                "{label} corrupted http_request.headers.type"
+            );
+            assert_eq!(
+                http_headers["additionalProperties"]["type"], "string",
+                "{label} corrupted http_request.headers.additionalProperties.type"
+            );
+
+            assert!(
+                schema_types_are_replayable(&doc["tools"]),
+                "{label} emitted non-replayable redacted schema type in tools"
+            );
+            assert!(
+                schema_types_are_replayable(&doc["response_format"]),
+                "{label} emitted non-replayable redacted schema type in response_format"
+            );
+            assert!(
+                schema_types_are_replayable(&doc["mcp_tools"]),
+                "{label} emitted non-replayable redacted schema type in mcp_tools"
+            );
+
+            assert_eq!(
+                serde_json::to_string(&doc["tools"]).unwrap(),
+                expected_tools_bytes,
+                "{label} modified tools JSON schema bytes"
+            );
+            assert_eq!(
+                serde_json::to_string(&doc["response_format"]).unwrap(),
+                expected_response_format_bytes,
+                "{label} modified response_format JSON schema bytes"
+            );
+            assert_eq!(
+                serde_json::to_string(&doc["mcp_tools"]).unwrap(),
+                expected_mcp_tools_bytes,
+                "{label} modified mcp_tools JSON schema bytes"
+            );
+
+            let dumped = serde_json::to_string(doc).unwrap();
+            for secret in [
+                aws_secret,
+                bearer_secret,
+                top_api_key,
+                custom_env_secret,
+                custom_hdr_secret,
+                access_val_secret,
+            ] {
+                assert!(
+                    !dumped.contains(secret),
+                    "{label} leaked runtime secret `{secret}` in: {dumped}"
+                );
+            }
+        }
+
+        // Also verify schema description/default inline secrets still get scrubbed without touching types.
+        let mut schema_with_leaked_default = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "api_key": {
+                    "type": "string",
+                    "description": format!("Example leaked key {top_api_key}"),
+                    "default": bearer_secret
+                }
+            },
+            "required": ["api_key"]
+        });
+        let mut s_turn = schema_with_leaked_default.clone();
+        crate::agent::turn_artifacts::sanitize_request_body(&mut s_turn);
+        let s_usage = crate::api::usage::redact_json_value_secrets(&schema_with_leaked_default);
+        let mut s_model = schema_with_leaked_default.clone();
+        redact_json_for_model(&mut s_model);
+        redact_json(&mut schema_with_leaked_default);
+
+        for (label, s_doc) in [
+            ("turn_artifacts", &s_turn),
+            ("api::usage", &s_usage),
+            ("redact_json", &schema_with_leaked_default),
+            ("redact_json_for_model", &s_model),
+        ] {
+            assert_eq!(s_doc["type"], "object", "{label}");
+            assert_eq!(s_doc["properties"]["api_key"]["type"], "string", "{label}");
+            assert_eq!(s_doc["required"], serde_json::json!(["api_key"]), "{label}");
+            assert!(schema_types_are_replayable(s_doc), "{label}");
+            let s_str = s_doc.to_string();
+            assert!(
+                !s_str.contains(top_api_key),
+                "{label} leaked description secret"
+            );
+            assert!(
+                !s_str.contains(bearer_secret),
+                "{label} leaked default secret"
+            );
+        }
+
+        // Verify negative control on `schema_types_are_replayable`.
+        assert!(!schema_types_are_replayable(&serde_json::json!({
+            "type": "object",
+            "properties": {"env": {"type": "<redacted>"}}
+        })));
+        assert!(!schema_types_are_replayable(&serde_json::json!({
+            "type": "object",
+            "properties": {"env": {"type": "[REDACTED]"}}
+        })));
     }
 }

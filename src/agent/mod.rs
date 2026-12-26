@@ -137,7 +137,7 @@ pub(crate) mod session_usage;
 pub(crate) mod stale_citations;
 mod streaming;
 pub(crate) use streaming::visible_response_text;
-pub(crate) mod task_policy;
+pub mod task_policy;
 mod task_runner;
 mod tool_collect;
 pub(crate) mod tool_dispatch;
@@ -155,6 +155,7 @@ pub use loop_control::{AgentLoop, AgentState};
 pub use planning::Planner;
 pub use review_coverage::{ReviewCoverageReport, ReviewPhase};
 pub use review_shards::ShardRunReport;
+pub(crate) use task_runner::RESTORED_FILE_NOTE;
 pub use task_runner::{RequirementsAuditStatus, RunBudgets, RunSummary, VerificationSummary};
 pub use tui_events::{AgentEvent, EventEmitter, NoopEmitter};
 pub use verification_scope::{DeviceVerificationWitness, TaskVerificationScope};
@@ -1304,9 +1305,13 @@ pub struct Agent {
     /// records and the outer ones see the latch. Reset at run start.
     terminal_telemetry_recorded: bool,
     /// Directory for the persisted learning state (`improvement_engine.json`,
-    /// `metrics/snapshots.jsonl`, episodic memory). `None` = the platform
-    /// data dir + `selfware`; tests point it at a temp dir.
+    /// `metrics/snapshots.jsonl`, episodic memory). `None` = `default_learning_root`;
+    /// tests point it at a shared temp dir when verifying cross-instance reloads.
     learning_data_dir: Option<std::path::PathBuf>,
+    /// Per-instance default learning root (platform data dir in production;
+    /// isolated per-Agent temp dir in `#[cfg(test)]` so concurrent `--lib`
+    /// unit tests never overwrite each other's `improvement_engine.json`).
+    default_learning_root: std::path::PathBuf,
     /// Append-only lifecycle event log (`~/.selfware/state/events.jsonl`;
     /// a per-process temp file in unit tests; tests may point it elsewhere).
     pub(crate) event_log: crate::lifecycle::EventLog,
@@ -1698,6 +1703,18 @@ pub struct Agent {
     /// The task is a pure conversational turn (`chat_turn::is_pure_chat`),
     /// classified with `task_is_read_only` at task start.
     task_is_chat: bool,
+    /// Task-scoped explicit blanket mutation prohibition (`P1.2`), latched at
+    /// task start (and cleared on task exit via RAII / reset) when the task
+    /// explicitly forbids file/state edits (e.g. `"Review read-only; make no changes"`).
+    /// Enforced fail-closed across every mutating tool even in `AutoEdit` and `Yolo`.
+    explicit_mutation_prohibited: Arc<AtomicBool>,
+    /// Monotonic unique workspace-hash baseline slot (`P1.4`), avoiding heap-address
+    /// ABA collisions across dropped/recreated `Agent` instances and cleaning up on `Drop`.
+    pub(crate) workspace_baseline_slot: WorkspaceBaselineSlot,
+    /// Terminal measured filesystem + Git outcome snapshot (`P1.4` / `P2.3`) latched
+    /// at the end of `run_task` / `continue_execution` so CLI telemetry reports
+    /// accurate non-Git `files_changed` without claiming an unavailable Git baseline.
+    pub(crate) last_task_outcome: Option<crate::errors::TaskEffectsTelemetry>,
     /// Monotonic sequence incremented after every successful state-changing tool.
     mutation_sequence: usize,
     /// Mutation sequence number covered by the most recent successful verification.
@@ -1893,6 +1910,419 @@ pub(crate) struct R4PersistOverrides {
     pub config_path: Option<std::path::PathBuf>,
     pub home_dir: Option<std::path::PathBuf>,
     pub trust_file: Option<std::path::PathBuf>,
+}
+
+/// Task-scoped RAII guard clearing `Agent::explicit_mutation_prohibited` when
+/// `run_task` or `continue_execution` exits, errors, or is cancelled/dropped (`P1.2`).
+pub(super) struct ExplicitMutationProhibitedGuard {
+    latch: Arc<AtomicBool>,
+}
+
+impl Drop for ExplicitMutationProhibitedGuard {
+    fn drop(&mut self) {
+        self.latch.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Monotonic unique ID + RAII cleanup for an `Agent`'s `WorkspaceHashBaseline` slot.
+pub(crate) struct WorkspaceBaselineSlot(pub(crate) usize);
+
+impl WorkspaceBaselineSlot {
+    pub(crate) fn new() -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for WorkspaceBaselineSlot {
+    fn drop(&mut self) {
+        task_runner::remove_workspace_baseline_slot(self.0);
+    }
+}
+
+fn strip_followup_and_code_fences_for_policy(task: &str) -> String {
+    let active = if task.starts_with("Follow-up guidance for your previous ") {
+        if let Some(pos) = task.rfind("\n\nNew guidance:\n") {
+            let guidance = task[pos + "\n\nNew guidance:\n".len()..].trim();
+            if !guidance.is_empty() {
+                guidance
+            } else {
+                task
+            }
+        } else {
+            task
+        }
+    } else {
+        task
+    };
+    let mut out = String::with_capacity(active.len());
+    let mut in_fence = false;
+    for line in active.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn normalize_policy_prose(raw: &str) -> String {
+    let replaced = raw.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase();
+    let mut out = String::with_capacity(replaced.len());
+    for (idx, line) in replaced.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        out.push_str(&collapsed);
+    }
+    out
+}
+
+fn prohibition_clause_carves_out_exception(rest: &str) -> bool {
+    const EXCEPTIONS: &[&str] = &[
+        "other than",
+        "except",
+        "besides",
+        "apart from",
+        "aside from",
+        "beyond",
+        "save for",
+        "outside of",
+        "unless",
+        "anything else",
+        "any other",
+    ];
+    let clause_end = rest.find(['.', '\n', ';', '!', '?']).unwrap_or(rest.len());
+    let clause = rest[..clause_end].trim_start();
+    if clause == "other"
+        || clause.starts_with("other ")
+        || clause.starts_with("other,")
+        || clause.starts_with("other.")
+    {
+        return true;
+    }
+    EXCEPTIONS.iter().any(|e| clause.contains(e))
+}
+
+fn phrase_is_negated_before(before: &str, phrase: &str) -> bool {
+    if phrase.starts_with("do not") || phrase.starts_with("don't") || phrase.starts_with("without ")
+    {
+        return false;
+    }
+    let clause_start = before
+        .rfind(['.', '\n', ';', '!', '?', ','])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let tail = &before[clause_start..];
+    let win_start = tail
+        .char_indices()
+        .rev()
+        .take(20)
+        .last()
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let win = &tail[win_start..];
+    win.ends_with("not ")
+        || win.ends_with("n't ")
+        || win.ends_with("non-")
+        || win.ends_with("non ")
+        || win.ends_with("never ")
+}
+
+fn contains_unexcepted_prohibition_phrase(lower: &str, phrase: &str) -> bool {
+    lower.match_indices(phrase).any(|(at, m)| {
+        let before_char = lower[..at].chars().next_back();
+        let after_char = lower[at + m.len()..].chars().next();
+        if before_char.is_some_and(char::is_alphanumeric)
+            || after_char.is_some_and(char::is_alphanumeric)
+        {
+            return false;
+        }
+        if phrase_is_negated_before(&lower[..at], phrase) {
+            return false;
+        }
+        !prohibition_clause_carves_out_exception(&lower[at + m.len()..])
+    })
+}
+
+fn replace_word_exact(text: &str, word: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (at, m) in text.match_indices(word) {
+        let before = text[..at].chars().next_back();
+        let after = text[at + m.len()..].chars().next();
+        if !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric) {
+            out.push_str(&text[cursor..at]);
+            out.push_str(replacement);
+            cursor = at + m.len();
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn task_has_scoped_positive_edit_request(prose: &str) -> bool {
+    let masked = tool_dispatch::mask_filepath_tokens_in_prompt(prose).to_lowercase();
+    // Neutralize nominalizations ("the implementation", "modifications") that
+    // share substrings with imperative verbs (`"implement"`, `"modify"`, `"delete"`).
+    let mut sanitized = masked;
+    for noun in [
+        "implementations",
+        "implementation",
+        "modifications",
+        "modification",
+        "deletions",
+        "deletion",
+        "additions",
+        "addition",
+        "creations",
+        "creation",
+        "refactorings",
+    ] {
+        sanitized = replace_word_exact(&sanitized, noun, "artifact");
+    }
+    // Neutralize prose-deliverable idioms ("write a report", "write a summary")
+    // ONLY when not directed into a file ("write a report to report.md" -> "to file").
+    for prose_idiom in [
+        "write a report",
+        "write the report",
+        "write a summary",
+        "write the summary",
+        "write an analysis",
+        "write the analysis",
+        "write an explanation",
+        "write the explanation",
+        "write a review",
+        "write the review",
+        "write up a ",
+        "write up an ",
+        "write up the ",
+        "create a report",
+        "create a summary",
+    ] {
+        let mut rebuilt = String::with_capacity(sanitized.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = sanitized[cursor..].find(prose_idiom) {
+            let abs = cursor + rel;
+            rebuilt.push_str(&sanitized[cursor..abs]);
+            let after = sanitized[abs + prose_idiom.len()..].trim_start();
+            if after.starts_with("to file")
+                || after.starts_with("in file")
+                || after.starts_with("into file")
+            {
+                rebuilt.push_str(prose_idiom);
+            } else {
+                rebuilt.push_str("provide prose");
+            }
+            cursor = abs + prose_idiom.len();
+        }
+        rebuilt.push_str(&sanitized[cursor..]);
+        sanitized = rebuilt;
+    }
+    if tool_dispatch::task_requires_mutation(&sanitized) {
+        return true;
+    }
+    // Also detect unnegated imperative verbs ("touch <file>", "patch <file>",
+    // "rewrite <file>", "overwrite <file>") that are not in `task_requires_mutation`.
+    const EXTRA_EDIT_VERBS: &[&str] = &["touch ", "patch ", "rewrite ", "overwrite "];
+    const NEGATORS: &[&str] = &["not ", "n't ", "never ", "without ", "avoid ", "no "];
+    for verb in EXTRA_EDIT_VERBS {
+        let mut start = 0usize;
+        while let Some(pos) = sanitized[start..].find(verb) {
+            let abs = start + pos;
+            let before_char = sanitized[..abs].chars().next_back();
+            if !before_char.is_some_and(char::is_alphanumeric) {
+                let prefix = &sanitized[..abs];
+                let clause_start = prefix
+                    .rfind(['.', '\n', ';', '!', '?', ','])
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let tail = &prefix[clause_start..];
+                let win_start = tail
+                    .char_indices()
+                    .rev()
+                    .take(18)
+                    .last()
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                let negated = NEGATORS.iter().any(|n| tail[win_start..].contains(n));
+                if !negated {
+                    return true;
+                }
+            }
+            start = abs + verb.len();
+        }
+    }
+    false
+}
+
+/// Passive report/question/analysis read-only task classification (`P1.2`).
+///
+/// Separate from [`task_explicitly_prohibits_mutations`]: passive read-only
+/// prompts (`"Summarize what this codebase does"`) suppress force-mutation
+/// nudges without arming an explicit blanket mutation prohibition unless the
+/// user explicitly forbade mutations.
+pub fn task_looks_read_only(task: &str) -> bool {
+    let masked = Agent::mask_filepath_tokens_for_policy(task);
+    task_policy::task_is_read_only(&masked)
+}
+
+/// True when `task` carries an **explicit blanket mutation prohibition** (`P1.2`),
+/// such as `"Review read-only; make no changes"`, `"no file changes"`,
+/// `"do not make any changes"`, `"do not edit any"`, `"without editing"`,
+/// `"inspect only"`, or `"do not edit"` / `"do not modify"` / `"do not touch"`
+/// with no scoped positive edit request targeting another file.
+///
+/// Scoped constraints paired with a positive edit target (`"edit foo.rs, do not edit bar.rs"`,
+/// `"update src/a.rs but don't touch src/b.rs"`, `"do not edit any other files"`,
+/// `"do not change any code other than adding comments"`) return `false`.
+pub fn task_explicitly_prohibits_mutations(task: &str) -> bool {
+    let stripped = strip_followup_and_code_fences_for_policy(task);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = normalize_policy_prose(trimmed);
+
+    // Tier A: Explicit blanket mode / zero-change prohibitions across the whole task.
+    const UNCONDITIONAL_BLANKET_PROHIBITIONS: &[&str] = &[
+        "make no changes",
+        "make no file changes",
+        "make no code changes",
+        "make no edits",
+        "make no modifications",
+        "no file changes",
+        "no code changes",
+        "no workspace changes",
+        "no files may be changed",
+        "no files should be changed",
+        "no files may be modified",
+        "no files should be modified",
+        "do not make any changes",
+        "don't make any changes",
+        "do not make changes",
+        "don't make changes",
+        "without making changes",
+        "without making any changes",
+        "do not edit any files",
+        "don't edit any files",
+        "do not edit anything",
+        "don't edit anything",
+        "do not modify any files",
+        "don't modify any files",
+        "do not modify anything",
+        "don't modify anything",
+        "do not change any files",
+        "don't change any files",
+        "do not change anything",
+        "don't change anything",
+        "do not touch any files",
+        "don't touch any files",
+        "do not touch anything",
+        "don't touch anything",
+        "do not write any files",
+        "don't write any files",
+        "do not write anything",
+        "don't write anything",
+        "without modifying any files",
+        "without modifying anything",
+        "without editing any files",
+        "without editing anything",
+        "review read-only",
+        "review read only",
+        "read-only review",
+        "read only review",
+        "read-only audit",
+        "read only audit",
+        "audit read-only",
+        "audit read only",
+        "strictly read-only",
+        "strictly read only",
+        "purely read-only",
+        "purely read only",
+        "inspect only",
+        "inspection only",
+    ];
+    if UNCONDITIONAL_BLANKET_PROHIBITIONS
+        .iter()
+        .any(|phrase| contains_unexcepted_prohibition_phrase(&lower, phrase))
+    {
+        return true;
+    }
+
+    // Tier B: General no-edit / read-only instructions, honored as a blanket
+    // prohibition ONLY when the task contains no scoped positive edit request
+    // targeting another file or artifact.
+    const CONTEXTUAL_PROHIBITIONS: &[&str] = &[
+        "do not edit any",
+        "don't edit any",
+        "do not modify any",
+        "don't modify any",
+        "do not write any",
+        "don't write any",
+        "do not change any",
+        "don't change any",
+        "do not touch any",
+        "don't touch any",
+        "without modifying any",
+        "without editing",
+        "without modifying",
+        "without changing",
+        "without touching",
+        "do not edit",
+        "don't edit",
+        "do not modify",
+        "don't modify",
+        "do not touch",
+        "don't touch",
+        "do not change",
+        "don't change",
+        "do not write",
+        "don't write",
+        "do not alter",
+        "don't alter",
+        "do not code",
+        "don't code",
+        "no edits",
+        "no modifications",
+        "no changes",
+        "stay read-only",
+        "stay read only",
+        "run read-only",
+        "run read only",
+        "is read-only",
+        "is read only",
+        "be read-only",
+        "be read only",
+    ];
+    let has_instructional_read_only_clause = lower
+        .split(['.', '\n', ';', '!', '?'])
+        .map(str::trim)
+        .any(|clause| {
+            clause == "read-only"
+                || clause == "read only"
+                || clause.ends_with("(read-only)")
+                || clause.ends_with("(read only)")
+                || clause.ends_with("[read-only]")
+                || clause.ends_with("[read only]")
+                || clause.starts_with("read-only:")
+                || clause.starts_with("read only:")
+                || clause.starts_with("read-only,")
+                || clause.starts_with("read only,")
+        });
+    let has_contextual_prohibition = has_instructional_read_only_clause
+        || CONTEXTUAL_PROHIBITIONS
+            .iter()
+            .any(|phrase| contains_unexcepted_prohibition_phrase(&lower, phrase));
+    if !has_contextual_prohibition {
+        return false;
+    }
+    !task_has_scoped_positive_edit_request(trimmed)
 }
 
 /// How an interrupted task was resumed after an approved provider switch (`P0.4`).
@@ -2993,6 +3423,7 @@ impl Agent {
             test_interactive: false,
             terminal_telemetry_recorded: false,
             learning_data_dir: None,
+            default_learning_root: learning_data_dir,
             event_log: crate::lifecycle::EventLog::default_location(),
             task_lifecycle: None,
             task_control,
@@ -3114,6 +3545,9 @@ impl Agent {
             force_mutation_pending: false,
             task_is_read_only: false,
             task_is_chat: false,
+            explicit_mutation_prohibited: Arc::new(AtomicBool::new(false)),
+            workspace_baseline_slot: WorkspaceBaselineSlot::new(),
+            last_task_outcome: None,
             mutation_sequence: 0,
             last_successful_verification_mutation_sequence: 0,
             last_failed_verification_summary: None,
@@ -8600,12 +9034,47 @@ impl Agent {
     }
 
     pub fn current_task_requires_mutation(&self) -> bool {
-        if self.current_task_is_read_only() || self.task_is_chat {
+        if self.current_task_is_read_only()
+            || self.is_explicit_mutation_prohibited()
+            || self.task_is_chat
+        {
             return false;
         }
         let masked =
             Self::mask_filepath_tokens_for_policy(self.active_task_context_for_classification());
         tool_dispatch::task_requires_mutation(&masked)
+    }
+
+    /// True when the active task carries an explicit blanket mutation prohibition (`P1.2`).
+    #[inline]
+    pub fn is_explicit_mutation_prohibited(&self) -> bool {
+        self.explicit_mutation_prohibited
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[inline]
+    pub(super) fn set_explicit_mutation_prohibited(&self, prohibited: bool) {
+        self.explicit_mutation_prohibited
+            .store(prohibited, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Latch `explicit_mutation_prohibited` for `task` and return an RAII guard
+    /// that unconditionally clears it when the task scope exits or is dropped (`P1.2`).
+    pub(super) fn arm_explicit_mutation_prohibition_guard(
+        &self,
+        task: &str,
+    ) -> ExplicitMutationProhibitedGuard {
+        let prohibited = task_explicitly_prohibits_mutations(task);
+        self.set_explicit_mutation_prohibited(prohibited);
+        ExplicitMutationProhibitedGuard {
+            latch: Arc::clone(&self.explicit_mutation_prohibited),
+        }
+    }
+
+    /// Authoritative post-task filesystem and Git effects snapshot (`P1.4` / `P2.3`),
+    /// when a task has completed on this `Agent`.
+    pub fn last_task_outcome(&self) -> Option<&crate::errors::TaskEffectsTelemetry> {
+        self.last_task_outcome.as_ref()
     }
 
     /// True when the current task was classified read-only (review /
@@ -8617,15 +9086,16 @@ impl Agent {
         self.task_is_read_only
     }
 
-    /// Wire the task-aware policy ONCE at task start: classify the task
-    /// context as read-only (review/analysis/report AND no mutation
-    /// required) and store the decision. Deterministic and unit-testable
-    /// via `task_policy::task_is_read_only`.
+    /// Wire the task-aware policy ONCE at task start: classify both passive
+    /// report/question read-only tasks (`task_looks_read_only`) and explicit
+    /// blanket mutation prohibitions (`task_explicitly_prohibits_mutations`)
+    /// and store the decisions.
     pub(super) fn classify_task_policy(&mut self) {
-        let (task_is_read_only, task_is_chat) = {
+        let (explicit_prohibited, task_is_read_only, task_is_chat) = {
             let active_ctx = self.active_task_context_for_classification();
-            let masked_ctx = Self::mask_filepath_tokens_for_policy(active_ctx);
-            let read_only = self.read_only_mode || task_policy::task_is_read_only(&masked_ctx);
+            let explicit_prohibited = task_explicitly_prohibits_mutations(active_ctx);
+            let read_only =
+                self.read_only_mode || explicit_prohibited || task_looks_read_only(active_ctx);
             // The whole learning context, not the classification text: a task
             // that names tools it must call ("This task explicitly requires
             // these tools ...") is never chat.
@@ -8635,9 +9105,11 @@ impl Agent {
             } else {
                 active_ctx
             };
-            let is_chat = !self.read_only_mode && chat_turn::is_pure_chat(chat_ctx);
-            (read_only, is_chat)
+            let is_chat =
+                !self.read_only_mode && !explicit_prohibited && chat_turn::is_pure_chat(chat_ctx);
+            (explicit_prohibited, read_only, is_chat)
         };
+        self.set_explicit_mutation_prohibited(explicit_prohibited);
         self.task_is_read_only = task_is_read_only;
         self.task_is_chat = task_is_chat;
     }
@@ -8646,6 +9118,8 @@ impl Agent {
     /// resetting a task so counters from a prior run never leak into the
     /// next classification.
     pub(super) fn reset_failure_mode_counters(&mut self) {
+        self.set_explicit_mutation_prohibited(false);
+        self.last_task_outcome = None;
         self.has_written_any_file = false;
         self.files_checklist_seen = false;
         self.force_mutation_pending = false;
@@ -13550,5 +14024,71 @@ mod scout_failover_tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn p1_2_task_explicitly_prohibits_mutations_separates_blanket_prohibitions_from_scoped_edits() {
+        let blanket_positives = [
+            "Review read-only; make no changes",
+            "Read only; make no changes to this repository.",
+            "Audit src/agent/ with no file changes.",
+            "Inspect the CLI and do not make any changes.",
+            "Please review src/lib.rs and don't make any changes.",
+            "Audit the parser; do not edit any files.",
+            "Check src/cli/mod.rs — don't edit any code.",
+            "Review the config loader; do not modify any files.",
+            "Inspect src/safety/; don't modify any code.",
+            "Analyze the codebase; do not write any files.",
+            "Summarize the architecture without modifying any files.",
+            "Review the implementation without editing.",
+            "Audit the security checks without making changes.",
+            "Perform a read-only review of src/agent/.",
+            "Run a read-only audit of tool dispatch.",
+            "Audit read-only and report findings.",
+            "Strictly read-only analysis of src/cli/mod.rs.",
+            "Inspect only: check how build_session_result works.",
+            "Inspect src/agent/mod.rs. Do not edit.",
+            "Explain how tool_dispatch works; do not modify.",
+            "Audit src/safety/ — do not touch.",
+        ];
+        for prompt in blanket_positives {
+            assert!(
+                super::task_explicitly_prohibits_mutations(prompt),
+                "expected blanket mutation prohibition for: {prompt}"
+            );
+        }
+
+        // Passive report/question prompts look read-only without explicit mutation prohibition.
+        for passive in [
+            "Summarize what this codebase does.",
+            "Explain how build_session_result works in src/cli/mod.rs.",
+        ] {
+            assert!(
+                super::task_looks_read_only(passive),
+                "expected task_looks_read_only for passive prompt: {passive}"
+            );
+            assert!(
+                !super::task_explicitly_prohibits_mutations(passive),
+                "passive prompt without explicit prohibition must not latch blanket block: {passive}"
+            );
+        }
+
+        // Scoped positive edit requests with protected-file constraints or exception carve-outs
+        // MUST NOT trigger blanket mutation prohibition.
+        let scoped_edit_negatives = [
+            "edit foo.rs, do not edit bar.rs",
+            "update src/a.rs but don't touch src/b.rs",
+            "fix calculator.py, do not modify test_calculator.py, report the result",
+            "implement parse_port in src/lib.rs; do not edit any other files",
+            "Create docs/CONTEXT_NOTES.md and add doc comments. Do not change any code other than adding comments.",
+            "refactor src/lib.rs without modifying any tests",
+            "Implement a read-only cache view in src/cache.rs",
+        ];
+        for prompt in scoped_edit_negatives {
+            assert!(
+                !super::task_explicitly_prohibits_mutations(prompt),
+                "scoped edit task must NOT trigger blanket mutation prohibition: {prompt}"
+            );
+        }
     }
 }

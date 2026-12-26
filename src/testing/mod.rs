@@ -7,6 +7,7 @@
 //! - Code review
 //! - Mock LLM API server (test-only)
 
+pub mod forensic_evidence;
 pub mod language_qa;
 pub mod mock_api;
 pub mod qa_profiles;

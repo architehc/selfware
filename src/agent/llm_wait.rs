@@ -13,12 +13,142 @@
 //! chunk receiver (see `recv_or_tick`) and render the event themselves.
 
 use super::progress::ProgressEvent;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// Cadence of the waiting heartbeat.
 pub(crate) const LLM_WAIT_TICK: Duration = Duration::from_secs(15);
+
+/// Default user-visible cancel shortcut hint during bounded prefill waits (`P1.7`).
+pub const DEFAULT_PREFILL_CANCEL_HINT: &str = "Ctrl-C / Esc to cancel";
+
+/// Elapsed threshold after which periodic visible prefill progress updates include
+/// explicit cancel shortcuts (`P1.7`).
+pub const PREFILL_VISIBLE_HINT_THRESHOLD: Duration = Duration::from_secs(2);
+
+/// Elapsed threshold after which long prefill waits surface selectable faster
+/// model/runtime alternatives (`P1.7`).
+pub const PREFILL_ALTERNATIVES_THRESHOLD: Duration = Duration::from_secs(10);
+
+/// Maximum cancel polling interval (`25ms << 2s` hard ack ceiling, `P1.7`).
+pub const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Structured prefill and first-token timing telemetry (`P1.7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefillProgressSnapshot {
+    pub elapsed_ms: u64,
+    pub prefill_phase: String,
+    pub estimated_prompt_tokens: usize,
+    pub prefix_cache_reused_tokens: usize,
+    pub first_token_latency_ms: Option<u64>,
+    pub decode_elapsed_ms: u64,
+    pub cancel_hint: String,
+    pub selectable_alternatives: Vec<String>,
+}
+
+/// Recommend selectable faster model/runtime alternatives once prefill exceeds
+/// [`PREFILL_ALTERNATIVES_THRESHOLD`] (`P1.7`).
+pub fn selectable_faster_alternatives(current_model: &str, elapsed: Duration) -> Vec<String> {
+    if elapsed < PREFILL_ALTERNATIVES_THRESHOLD {
+        return Vec::new();
+    }
+    let family = crate::memory::normalize_model_id(current_model);
+    let mut alts = Vec::with_capacity(3);
+    if family != "inkling" {
+        alts.push("/model inkling (lighter local tier)".to_string());
+    }
+    if family != "bonsai" {
+        alts.push("/model bonsai (compact local tier)".to_string());
+    }
+    if family != "functiongemma" && alts.len() < 2 {
+        alts.push("/model functiongemma (fast tool router)".to_string());
+    }
+    alts.push("/model <external-runtime> (faster remote/vLLM endpoint)".to_string());
+    alts
+}
+
+impl PrefillProgressSnapshot {
+    /// Construct a snapshot during active prefill before the first token arrives.
+    pub fn new_prefill(
+        elapsed: Duration,
+        estimated_prompt_tokens: usize,
+        prefix_cache_reused_tokens: usize,
+        current_model: &str,
+    ) -> Self {
+        let clamped_reused = prefix_cache_reused_tokens.min(estimated_prompt_tokens);
+        Self {
+            elapsed_ms: elapsed.as_millis() as u64,
+            prefill_phase: LlmWaitPhase::Prefill.as_str().to_string(),
+            estimated_prompt_tokens,
+            prefix_cache_reused_tokens: clamped_reused,
+            first_token_latency_ms: None,
+            decode_elapsed_ms: 0,
+            cancel_hint: DEFAULT_PREFILL_CANCEL_HINT.to_string(),
+            selectable_alternatives: selectable_faster_alternatives(current_model, elapsed),
+        }
+    }
+
+    /// Advance the snapshot once first token or decode progress has been observed.
+    pub fn update_decode(
+        &mut self,
+        total_elapsed: Duration,
+        first_token_latency: Option<Duration>,
+        prefix_cache_reused_tokens: usize,
+        phase: LlmWaitPhase,
+    ) {
+        let total_ms = total_elapsed.as_millis() as u64;
+        self.elapsed_ms = total_ms;
+        self.prefill_phase = phase.label();
+        if self.estimated_prompt_tokens > 0 {
+            self.prefix_cache_reused_tokens =
+                prefix_cache_reused_tokens.min(self.estimated_prompt_tokens);
+        } else {
+            self.prefix_cache_reused_tokens = prefix_cache_reused_tokens;
+        }
+        if let Some(ttft) = first_token_latency {
+            let ttft_ms = ttft.as_millis() as u64;
+            self.first_token_latency_ms = Some(ttft_ms);
+            self.decode_elapsed_ms = total_ms.saturating_sub(ttft_ms);
+            // Once tokens are actively decoding, prefill stall alternatives no longer apply.
+            self.selectable_alternatives.clear();
+        }
+    }
+
+    /// Render a concise, user-visible prefill status line showing elapsed time,
+    /// prompt vs. prefix-cache token breakdown, cancel shortcut, and faster
+    /// selectable `/model` alternatives when prefill exceeds threshold (`P1.7`).
+    pub fn format_visible_status(&self, include_elapsed: bool) -> String {
+        let mut parts = Vec::with_capacity(5);
+        parts.push("Prefill".to_string());
+        if self.estimated_prompt_tokens > 0 {
+            let prompt_compact = crate::output::live::compact_count(self.estimated_prompt_tokens);
+            let cached_compact =
+                crate::output::live::compact_count(self.prefix_cache_reused_tokens);
+            let uncached = self
+                .estimated_prompt_tokens
+                .saturating_sub(self.prefix_cache_reused_tokens);
+            let uncached_compact = crate::output::live::compact_count(uncached);
+            parts.push(format!(
+                "~{prompt_compact} prompt ({cached_compact} prefix-cached, ~{uncached_compact} prefill)"
+            ));
+        }
+        if include_elapsed {
+            parts.push(format!("{}s", self.elapsed_ms / 1000));
+        }
+        if !self.cancel_hint.is_empty() {
+            parts.push(self.cancel_hint.clone());
+        }
+        if !self.selectable_alternatives.is_empty() {
+            parts.push(format!(
+                "faster: {}",
+                self.selectable_alternatives.join(" | ")
+            ));
+        }
+        parts.join(" · ")
+    }
+}
 
 /// Where a model call is when the heartbeat fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +263,7 @@ pub(crate) fn tokens_so_far_with_tools(
 
 /// Await `fut` (a non-streaming model call), invoking `on_tick` with an
 /// `awaiting_response` heartbeat every [`LLM_WAIT_TICK`] until it resolves.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn await_with_ticks<F, T>(
     fut: F,
     mut ticker: LlmWaitTicker,
@@ -384,6 +515,7 @@ pub(crate) enum RecvOrTick<T> {
 /// a fast continuous stream (e.g. a minutes-long reasoning block) still gets
 /// its heartbeat instead of starving the timer branch. Cancel-safe:
 /// `mpsc::Receiver::recv` loses nothing when the tick branch wins.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn recv_or_tick<T>(
     rx: &mut mpsc::Receiver<T>,
     ticker: &LlmWaitTicker,
@@ -398,6 +530,168 @@ pub(crate) async fn recv_or_tick<T>(
     }
 }
 
+/// Cancel-bounded variant of [`await_with_phase_ticks`] that polls `is_cancelled`
+/// every [`CANCEL_POLL_INTERVAL`] (`25ms << 2s` hard ack ceiling) and immediately
+/// drops `fut` returning `None` when cancelled (`P1.7`).
+pub(crate) async fn await_with_phase_ticks_cancellable<F, T, C>(
+    fut: F,
+    ticker: &mut LlmWaitTicker,
+    phase: LlmWaitPhase,
+    is_cancelled: C,
+    mut on_tick: impl FnMut(ProgressEvent),
+) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+    C: Fn() -> bool,
+{
+    if is_cancelled() {
+        return None;
+    }
+    tokio::pin!(fut);
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            out = &mut fut => return Some(out),
+            _ = tokio::time::sleep_until(ticker.next_due()) => {
+                if is_cancelled() {
+                    return None;
+                }
+                on_tick(ticker.fire(phase, 0, LlmWaitTokenSource::None));
+            }
+            _ = tokio::time::sleep(CANCEL_POLL_INTERVAL) => {
+                if is_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Cancel-bounded variant of [`recv_or_tick`] that returns `None` within
+/// [`CANCEL_POLL_INTERVAL`] (`25ms << 2s`) when `is_cancelled()` becomes true.
+pub(crate) async fn recv_or_tick_cancellable<T, C>(
+    rx: &mut mpsc::Receiver<T>,
+    ticker: &LlmWaitTicker,
+    is_cancelled: C,
+) -> Option<RecvOrTick<T>>
+where
+    C: Fn() -> bool,
+{
+    if is_cancelled() {
+        return None;
+    }
+    if Instant::now() >= ticker.next_due() {
+        return Some(RecvOrTick::Tick);
+    }
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            item = rx.recv() => return Some(RecvOrTick::Item(item)),
+            _ = tokio::time::sleep_until(ticker.next_due()) => return Some(RecvOrTick::Tick),
+            _ = tokio::time::sleep(CANCEL_POLL_INTERVAL) => {
+                if is_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/agent/llm_wait/llm_wait_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_7_prefill_and_cancel_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn prefill_progress_snapshot_surfaces_token_breakdown_cancel_hint_and_alternatives_past_threshold(
+    ) {
+        // Below 10s threshold: token breakdown + cancel shortcut present, alternatives empty.
+        let early = PrefillProgressSnapshot::new_prefill(
+            Duration::from_secs(4),
+            128_000,
+            32_000,
+            "lfm3-omni",
+        );
+        assert_eq!(early.elapsed_ms, 4_000);
+        assert_eq!(early.prefill_phase, "prefill");
+        assert_eq!(early.estimated_prompt_tokens, 128_000);
+        assert_eq!(early.prefix_cache_reused_tokens, 32_000);
+        assert_eq!(early.first_token_latency_ms, None);
+        assert_eq!(early.decode_elapsed_ms, 0);
+        assert!(early.cancel_hint.contains("Ctrl-C"));
+        assert!(early.selectable_alternatives.is_empty());
+        let early_status = early.format_visible_status(true);
+        assert!(early_status.contains("Prefill"));
+        assert!(early_status.contains("prefix-cached"));
+        assert!(early_status.contains("4s"));
+        assert!(early_status.contains("Ctrl-C / Esc to cancel"));
+
+        // At/above 10s threshold: selectable faster `/model` alternatives appear!
+        let slow = PrefillProgressSnapshot::new_prefill(
+            Duration::from_secs(12),
+            128_000,
+            32_000,
+            "lfm3-omni",
+        );
+        assert!(!slow.selectable_alternatives.is_empty());
+        assert!(slow
+            .selectable_alternatives
+            .iter()
+            .any(|a| a.contains("/model inkling")));
+        let slow_status = slow.format_visible_status(true);
+        assert!(slow_status.contains("faster:"));
+        assert!(slow_status.contains("/model inkling"));
+
+        // Once first token arrives, TTFT and decode_elapsed_ms are recorded and
+        // stall alternatives clear cleanly.
+        let mut decoding = slow;
+        decoding.update_decode(
+            Duration::from_millis(14_500),
+            Some(Duration::from_millis(12_100)),
+            32_000,
+            LlmWaitPhase::Streaming,
+        );
+        assert_eq!(decoding.first_token_latency_ms, Some(12_100));
+        assert_eq!(decoding.decode_elapsed_ms, 2_400);
+        assert_eq!(decoding.prefill_phase, "streaming");
+        assert!(decoding.selectable_alternatives.is_empty());
+    }
+
+    #[tokio::test]
+    async fn await_with_phase_ticks_cancellable_acknowledges_cancel_well_under_2s() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel_flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_clone.store(true, Ordering::Release);
+        });
+
+        let started = std::time::Instant::now();
+        let mut ticker = LlmWaitTicker::start();
+        let res = await_with_phase_ticks_cancellable(
+            std::future::pending::<u32>(),
+            &mut ticker,
+            LlmWaitPhase::Prefill,
+            || cancel_flag.load(Ordering::Acquire),
+            |_ev| {},
+        )
+        .await;
+        assert!(res.is_none(), "cancelled wait must return None");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel acknowledgement must be <= 2s, took {:?}",
+            started.elapsed()
+        );
+    }
+}

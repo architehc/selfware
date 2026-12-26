@@ -690,10 +690,19 @@ impl MultiAgentChat {
                     res_guard.settle(None, false, 0);
                 }
                 settled.store(true, Ordering::Release);
+                let err_msg = if matches!(
+                    e.downcast_ref::<crate::errors::ApiError>(),
+                    Some(crate::errors::ApiError::InvalidUsage(msg))
+                        if msg.contains("usage.completion_tokens == 0")
+                ) {
+                    "Model returned empty completion".to_string()
+                } else {
+                    e.to_string()
+                };
                 if let Some(ref tx) = event_tx {
                     let _ = tx.try_send(MultiAgentEvent::AgentFailed {
                         agent_id,
-                        error: e.to_string(),
+                        error: err_msg.clone(),
                     });
                 }
                 AgentResult {
@@ -704,7 +713,7 @@ impl MultiAgentChat {
                     usage: None,
                     duration,
                     success: false,
-                    error: Some(e.to_string()),
+                    error: Some(err_msg),
                 }
             }
             Err(_) => {

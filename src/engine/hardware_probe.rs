@@ -819,6 +819,856 @@ impl HardwareProfile {
             self.preferred_backend().as_str()
         )
     }
+
+    /// Returns `true` iff this profile comes from a genuine live in-process OS probe
+    /// (`!self.simulated && self.probed_in_process`, `P1.8`, `AGENTS.md` Rules 3 & 4).
+    ///
+    /// Simulated JSON profiles and synthetic/unprobed struct fixtures return `false`
+    /// and MUST NEVER be presented as a live hardware receipt.
+    pub fn is_live_hardware_receipt(&self) -> bool {
+        !self.simulated && self.probed_in_process
+    }
+
+    /// Render an honest hardware receipt string that refuses to masquerade a simulated
+    /// or unprobed accelerator fixture as a live GPU receipt (e.g., never claiming a
+    /// live RTX 5090 receipt when `simulated || !probed_in_process`, `P1.8`).
+    pub fn format_honest_hardware_receipt(&self) -> String {
+        if !self.is_live_hardware_receipt() {
+            let reason = if self.simulated {
+                "simulated hardware profile"
+            } else {
+                "unprobed synthetic hardware profile"
+            };
+            let ram_desc = if self.ram_available_measured {
+                format!(
+                    "{} / {} MiB (synthetic/simulated)",
+                    self.ram_available_mb, self.ram_total_mb
+                )
+            } else {
+                format!("{} MiB total (free unmeasured)", self.ram_total_mb)
+            };
+            return format!(
+                "[SIMULATED_OR_UNPROBED_HARDWARE — NOT A LIVE RECEIPT] ({reason}) {}/{} | CPU: {} cores ({}) | RAM: {} | accelerator: simulated/unprobed (no live GPU receipt)",
+                self.os,
+                self.arch,
+                self.cpu_cores,
+                self.cpu_isa.label(),
+                ram_desc
+            );
+        }
+        format!("LIVE_HARDWARE_RECEIPT: {}", self.summary_line())
+    }
+}
+
+/// Eligibility status of an individual execution plane (`P1.8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaneEligibilityStatus {
+    Eligible,
+    Failed,
+    Unavailable,
+    Unverified,
+}
+
+impl PlaneEligibilityStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Eligible => "eligible",
+            Self::Failed => "failed",
+            Self::Unavailable => "unavailable",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Specific CUDA execution plane failure reason preserved across fallback/overrides (`P1.8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CudaPlaneFailureKind {
+    /// CUDA driver, context, PTX, or NVRTC initialization failed.
+    InitFailure,
+    /// CUDA kernel logit/tensor parity check failed against CPU reference.
+    ParityFailure,
+    /// CUDA engine initialized but produced zero tokens (`0 tok` decode stall).
+    ZeroTokenFailure,
+    /// NVIDIA GPU present, but free VRAM is unmeasured or below the required budget.
+    InsufficientOrUnmeasuredVram,
+    /// No NVIDIA GPU detected on the host.
+    DeviceAbsent,
+}
+
+impl CudaPlaneFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InitFailure => "init_failure",
+            Self::ParityFailure => "parity_failure",
+            Self::ZeroTokenFailure => "zero_token_failure",
+            Self::InsufficientOrUnmeasuredVram => "insufficient_or_unmeasured_vram",
+            Self::DeviceAbsent => "device_absent",
+        }
+    }
+}
+
+/// Preserved failure record for the NVIDIA CUDA plane (`P1.8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CudaPlaneFailureRecord {
+    pub kind: CudaPlaneFailureKind,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub device_name: Option<String>,
+}
+
+static PRESERVED_CUDA_PLANE_FAILURE: std::sync::LazyLock<
+    std::sync::Mutex<Option<CudaPlaneFailureRecord>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Record a CUDA execution plane failure (init, parity, or zero-token stall) so
+/// diagnostics preserve the exact CUDA failure state even after falling back or
+/// honoring a user-selected backend override (`P1.8`).
+pub fn record_cuda_plane_failure(
+    kind: CudaPlaneFailureKind,
+    detail: impl Into<String>,
+    device_name: Option<String>,
+) {
+    if let Ok(mut guard) = PRESERVED_CUDA_PLANE_FAILURE.lock() {
+        *guard = Some(CudaPlaneFailureRecord {
+            kind,
+            detail: detail.into(),
+            device_name,
+        });
+    }
+}
+
+/// Retrieve the currently preserved CUDA plane failure record, if any.
+pub fn current_cuda_plane_failure() -> Option<CudaPlaneFailureRecord> {
+    PRESERVED_CUDA_PLANE_FAILURE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+/// Clear the in-process preserved CUDA plane failure record (used when a fresh
+/// CUDA verification pass succeeds or during isolated test teardown).
+pub fn clear_cuda_plane_failure() {
+    if let Ok(mut guard) = PRESERVED_CUDA_PLANE_FAILURE.lock() {
+        *guard = None;
+    }
+}
+
+/// Eligibility report for Plane 1: `cpu_ram` (CPU SIMD + host RAM) (`P1.8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuRamPlaneEligibility {
+    pub status: PlaneEligibilityStatus,
+    pub eligible: bool,
+    pub cpu_cores: usize,
+    pub cpu_isa: String,
+    pub ram_available_mb: u64,
+    pub ram_total_mb: u64,
+    pub ram_measured: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub required_ram_mb: Option<u64>,
+    pub summary: String,
+}
+
+/// Eligibility report for Plane 2: `cuda` (NVIDIA CUDA, preserving init/parity/zero-token failure state) (`P1.8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CudaPlaneEligibility {
+    pub status: PlaneEligibilityStatus,
+    pub eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub driver_version: Option<(u32, u32)>,
+    pub usable_vram_mb: u64,
+    pub total_vram_mb: u64,
+    pub vram_measured: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failure_kind: Option<CudaPlaneFailureKind>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub preserved_failure: Option<CudaPlaneFailureRecord>,
+    pub summary: String,
+}
+
+/// Eligibility report for Plane 3: `vulkan` (Vulkan 1.1+ SPIR-V compute) (`P1.8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulkanPlaneEligibility {
+    pub status: PlaneEligibilityStatus,
+    pub eligible: bool,
+    pub vulkan_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub device_name: Option<String>,
+    pub usable_memory_mb: u64,
+    pub total_memory_mb: u64,
+    pub memory_measured: bool,
+    pub summary: String,
+}
+
+/// Eligibility report for Plane 4: `external_runtime` (`llama-server`, Ollama, vLLM, Prism, etc.) (`P1.8`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRuntimePlaneEligibility {
+    pub status: PlaneEligibilityStatus,
+    pub eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub runtime_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub served_model: Option<String>,
+    pub health_verified: bool,
+    pub summary: String,
+}
+
+/// Honest live working-set / RSS fit diagnostic (`P1.8`, `AGENTS.md` Rules 3 & 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingSetFitAssessment {
+    pub working_set_bytes: u64,
+    pub measured: bool,
+    pub can_infer_live_rss_fit: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub tier_recommendation: Option<String>,
+    pub explanation: String,
+}
+
+/// Exact canonical explanation emitted whenever `working_set_bytes == 0` or unmeasured (`P1.8`).
+pub const ZERO_WORKING_SET_EXPLANATION: &str =
+    "working set is 0 B (model not actively resident / unmeasured) — cannot infer live RSS fit from zero working set";
+
+/// Evaluate live RSS fit from an observed resident working set (`P1.8`).
+///
+/// Never infers a tier recommendation from a `0 B` or unmeasured working set.
+pub fn diagnose_working_set_rss_fit(
+    hw: &HardwareProfile,
+    working_set_bytes: Option<u64>,
+) -> WorkingSetFitAssessment {
+    let Some(bytes) = working_set_bytes.filter(|&b| b > 0) else {
+        return WorkingSetFitAssessment {
+            working_set_bytes: 0,
+            measured: false,
+            can_infer_live_rss_fit: false,
+            tier_recommendation: None,
+            explanation: ZERO_WORKING_SET_EXPLANATION.to_string(),
+        };
+    };
+
+    let ws_mb = bytes.div_ceil(1024 * 1024);
+    if !hw.is_live_hardware_receipt() {
+        return WorkingSetFitAssessment {
+            working_set_bytes: bytes,
+            measured: false,
+            can_infer_live_rss_fit: false,
+            tier_recommendation: None,
+            explanation: format!(
+                "resident working set reported as {ws_mb} MiB ({bytes} B), but hardware profile is simulated/unprobed — refusing live RSS tier inference"
+            ),
+        };
+    }
+    if !hw.ram_available_measured {
+        return WorkingSetFitAssessment {
+            working_set_bytes: bytes,
+            measured: true,
+            can_infer_live_rss_fit: false,
+            tier_recommendation: None,
+            explanation: format!(
+                "resident working set is {ws_mb} MiB ({bytes} B), but available host RAM is unmeasured — cannot verify live RSS headroom"
+            ),
+        };
+    }
+
+    let fits_live_ram = ws_mb <= hw.ram_available_mb;
+    let tier = if fits_live_ram {
+        Some(hw.recommended_cohort_model_id().to_string())
+    } else {
+        None
+    };
+    let explanation = if fits_live_ram {
+        format!(
+            "measured resident working set is {ws_mb} MiB ({bytes} B) within {} MiB measured available host RAM",
+            hw.ram_available_mb
+        )
+    } else {
+        format!(
+            "measured resident working set is {ws_mb} MiB ({bytes} B), exceeding {} MiB currently free host RAM",
+            hw.ram_available_mb
+        )
+    };
+    WorkingSetFitAssessment {
+        working_set_bytes: bytes,
+        measured: true,
+        can_infer_live_rss_fit: true,
+        tier_recommendation: tier,
+        explanation,
+    }
+}
+
+/// Probe inputs for [`evaluate_per_plane_hardware_eligibility`] (`P1.8`).
+#[derive(Debug, Clone, Default)]
+pub struct PerPlaneProbeInputs {
+    pub required_ram_mb: Option<u64>,
+    pub required_vram_mb: Option<u64>,
+    pub cuda_failure: Option<CudaPlaneFailureRecord>,
+    pub external_runtime_kind: Option<String>,
+    pub external_endpoint: Option<String>,
+    pub external_served_model: Option<String>,
+    pub external_reachable: Option<bool>,
+    pub user_selected_backend: Option<String>,
+    pub working_set_bytes: Option<u64>,
+    pub model_id_for_audit: Option<String>,
+    pub cache_dir_for_audit: Option<std::path::PathBuf>,
+}
+
+/// Unified multi-plane hardware eligibility report (`P1.8`).
+///
+/// Reports `cpu_ram`, `cuda`, `vulkan`, and `external_runtime` independently so
+/// CPU success, Vulkan success, CUDA failure (init/parity/zero-token), and
+/// external-runtime success coexist accurately without hiding preserved failures
+/// behind a user-selected backend override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerPlaneHardwareEligibility {
+    pub live_hardware_receipt: bool,
+    pub simulated_or_unprobed: bool,
+    pub hardware_receipt_summary: String,
+    pub cpu_ram: CpuRamPlaneEligibility,
+    pub cuda: CudaPlaneEligibility,
+    pub vulkan: VulkanPlaneEligibility,
+    pub external_runtime: ExternalRuntimePlaneEligibility,
+    pub selected_plane: String,
+    pub user_selected_override: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub user_override_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub preserved_failed_containment_summary: Option<String>,
+    pub working_set_assessment: WorkingSetFitAssessment,
+}
+
+impl PerPlaneHardwareEligibility {
+    /// Format human-readable per-plane diagnostic lines for `selfware guide` and CLI output.
+    pub fn format_diagnostic_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Hardware receipt: {}", self.hardware_receipt_summary),
+            format!(
+                "Plane [cpu_ram]: {} — {}",
+                self.cpu_ram.status.as_str(),
+                self.cpu_ram.summary
+            ),
+            format!(
+                "Plane [cuda]: {} — {}",
+                self.cuda.status.as_str(),
+                self.cuda.summary
+            ),
+            format!(
+                "Plane [vulkan]: {} — {}",
+                self.vulkan.status.as_str(),
+                self.vulkan.summary
+            ),
+            format!(
+                "Plane [external_runtime]: {} — {}",
+                self.external_runtime.status.as_str(),
+                self.external_runtime.summary
+            ),
+            format!(
+                "Active plane selection: `{}` (user_selected_override={})",
+                self.selected_plane, self.user_selected_override
+            ),
+            format!(
+                "Working-set RSS check: {}",
+                self.working_set_assessment.explanation
+            ),
+        ];
+        if let Some(ref preserved) = self.preserved_failed_containment_summary {
+            lines.push(format!("Preserved containment audit: {preserved}"));
+        }
+        lines
+    }
+}
+
+fn normalize_plane_override_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "auto" {
+        return None;
+    }
+    Some(match trimmed.as_str() {
+        "cpu" | "cpu_ram" | "cpu-ram" | "cpu-simd" => "cpu_ram".to_string(),
+        "cuda" | "nvidia" | "nvidia_cuda" => "cuda".to_string(),
+        "vulkan" | "vk" => "vulkan".to_string(),
+        "metal" | "apple_metal" | "apple-metal" => "metal".to_string(),
+        "rocm" | "hip" | "rocm-hip" => "rocm".to_string(),
+        "external" | "external_runtime" | "external-runtime" | "llama-server" | "llama_server"
+        | "ollama" | "vllm" | "prism" | "remote" | "openai" => "external_runtime".to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// Evaluate independent per-plane eligibility across `cpu_ram`, `cuda`, `vulkan`,
+/// and `external_runtime` while preserving failed CUDA and containment audit state
+/// across user-selected backend overrides (`P1.8`).
+pub fn evaluate_per_plane_hardware_eligibility(
+    hw: &HardwareProfile,
+    inputs: &PerPlaneProbeInputs,
+) -> PerPlaneHardwareEligibility {
+    let req_ram_mb = inputs.required_ram_mb.unwrap_or(520);
+    let req_vram_mb = inputs.required_vram_mb.unwrap_or(req_ram_mb);
+
+    // 1. Plane: `cpu_ram`
+    let cpu_isa = hw.cpu_isa.label().to_string();
+    let cpu_ram = if hw.cpu_cores == 0 {
+        CpuRamPlaneEligibility {
+            status: PlaneEligibilityStatus::Unavailable,
+            eligible: false,
+            cpu_cores: 0,
+            cpu_isa,
+            ram_available_mb: hw.ram_available_mb,
+            ram_total_mb: hw.ram_total_mb,
+            ram_measured: hw.ram_available_measured,
+            required_ram_mb: Some(req_ram_mb),
+            summary: "CPU core count is 0".to_string(),
+        }
+    } else if !hw.ram_available_measured {
+        CpuRamPlaneEligibility {
+            status: PlaneEligibilityStatus::Unverified,
+            eligible: false,
+            cpu_cores: hw.cpu_cores,
+            cpu_isa,
+            ram_available_mb: hw.ram_available_mb,
+            ram_total_mb: hw.ram_total_mb,
+            ram_measured: false,
+            required_ram_mb: Some(req_ram_mb),
+            summary: format!(
+                "{} cores ({}) detected, but available host RAM is unmeasured",
+                hw.cpu_cores,
+                hw.cpu_isa.label()
+            ),
+        }
+    } else if hw.ram_available_mb >= req_ram_mb {
+        CpuRamPlaneEligibility {
+            status: PlaneEligibilityStatus::Eligible,
+            eligible: true,
+            cpu_cores: hw.cpu_cores,
+            cpu_isa,
+            ram_available_mb: hw.ram_available_mb,
+            ram_total_mb: hw.ram_total_mb,
+            ram_measured: true,
+            required_ram_mb: Some(req_ram_mb),
+            summary: format!(
+                "{} cores ({}) with {} / {} MiB free RAM (>= {} MiB required)",
+                hw.cpu_cores,
+                hw.cpu_isa.label(),
+                hw.ram_available_mb,
+                hw.ram_total_mb,
+                req_ram_mb
+            ),
+        }
+    } else {
+        CpuRamPlaneEligibility {
+            status: PlaneEligibilityStatus::Failed,
+            eligible: false,
+            cpu_cores: hw.cpu_cores,
+            cpu_isa,
+            ram_available_mb: hw.ram_available_mb,
+            ram_total_mb: hw.ram_total_mb,
+            ram_measured: true,
+            required_ram_mb: Some(req_ram_mb),
+            summary: format!(
+                "free host RAM {} MiB < {} MiB required",
+                hw.ram_available_mb, req_ram_mb
+            ),
+        }
+    };
+
+    // 2. Plane: `cuda` (preserving init / parity / zero-token failure state)
+    let preserved_cuda = inputs
+        .cuda_failure
+        .clone()
+        .or_else(current_cuda_plane_failure);
+    let best_nv = hw
+        .nvidia_gpus_indexed()
+        .into_iter()
+        .map(|(_, g)| g)
+        .max_by_key(|g| (g.usable_discrete_vram_mb(), g.vram_total_mb));
+    let cuda = match (best_nv, preserved_cuda) {
+        (nv_opt, Some(failure)) => {
+            let dev_name = failure
+                .device_name
+                .clone()
+                .or_else(|| nv_opt.map(|g| g.name.clone()));
+            let usable_vram = nv_opt.map_or(0, GpuDevice::usable_discrete_vram_mb);
+            let total_vram = nv_opt.map_or(0, |g| g.vram_total_mb);
+            let vram_measured = nv_opt.is_some_and(|g| g.vram_free_measured);
+            CudaPlaneEligibility {
+                status: PlaneEligibilityStatus::Failed,
+                eligible: false,
+                device_name: dev_name.clone(),
+                driver_version: hw.cuda_driver_version,
+                usable_vram_mb: usable_vram,
+                total_vram_mb: total_vram,
+                vram_measured,
+                failure_kind: Some(failure.kind),
+                preserved_failure: Some(failure.clone()),
+                summary: format!(
+                    "CUDA plane failed ({}) on `{}`: {}",
+                    failure.kind.as_str(),
+                    dev_name.as_deref().unwrap_or("nvidia-gpu"),
+                    failure.detail
+                ),
+            }
+        }
+        (None, None) => CudaPlaneEligibility {
+            status: PlaneEligibilityStatus::Unavailable,
+            eligible: false,
+            device_name: None,
+            driver_version: hw.cuda_driver_version,
+            usable_vram_mb: 0,
+            total_vram_mb: 0,
+            vram_measured: false,
+            failure_kind: Some(CudaPlaneFailureKind::DeviceAbsent),
+            preserved_failure: None,
+            summary: "no NVIDIA CUDA device detected".to_string(),
+        },
+        (Some(nv), None) if hw.cuda_driver_version.is_none() => CudaPlaneEligibility {
+            status: PlaneEligibilityStatus::Failed,
+            eligible: false,
+            device_name: Some(nv.name.clone()),
+            driver_version: None,
+            usable_vram_mb: nv.usable_discrete_vram_mb(),
+            total_vram_mb: nv.vram_total_mb,
+            vram_measured: nv.vram_free_measured,
+            failure_kind: Some(CudaPlaneFailureKind::InitFailure),
+            preserved_failure: None,
+            summary: format!(
+                "NVIDIA `{}` detected ({} MiB total), but CUDA driver initialization is unavailable",
+                nv.name, nv.vram_total_mb
+            ),
+        },
+        (Some(nv), None) => {
+            let usable = if nv.unified_memory {
+                hw.effective_memory_for_gpu(nv)
+            } else {
+                nv.usable_discrete_vram_mb()
+            };
+            if !nv.vram_free_measured {
+                CudaPlaneEligibility {
+                    status: PlaneEligibilityStatus::Unverified,
+                    eligible: false,
+                    device_name: Some(nv.name.clone()),
+                    driver_version: hw.cuda_driver_version,
+                    usable_vram_mb: 0,
+                    total_vram_mb: nv.vram_total_mb,
+                    vram_measured: false,
+                    failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
+                    preserved_failure: None,
+                    summary: format!(
+                        "NVIDIA `{}` detected ({} MiB total), free VRAM unmeasured",
+                        nv.name, nv.vram_total_mb
+                    ),
+                }
+            } else if usable >= req_vram_mb {
+                let (maj, min) = hw.cuda_driver_version.unwrap_or((0, 0));
+                CudaPlaneEligibility {
+                    status: PlaneEligibilityStatus::Eligible,
+                    eligible: true,
+                    device_name: Some(nv.name.clone()),
+                    driver_version: hw.cuda_driver_version,
+                    usable_vram_mb: usable,
+                    total_vram_mb: nv.vram_total_mb,
+                    vram_measured: true,
+                    failure_kind: None,
+                    preserved_failure: None,
+                    summary: format!(
+                        "NVIDIA `{}` (CUDA {maj}.{min}) {} / {} MiB free VRAM (>= {} MiB required)",
+                        nv.name, usable, nv.vram_total_mb, req_vram_mb
+                    ),
+                }
+            } else {
+                CudaPlaneEligibility {
+                    status: PlaneEligibilityStatus::Failed,
+                    eligible: false,
+                    device_name: Some(nv.name.clone()),
+                    driver_version: hw.cuda_driver_version,
+                    usable_vram_mb: usable,
+                    total_vram_mb: nv.vram_total_mb,
+                    vram_measured: true,
+                    failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
+                    preserved_failure: None,
+                    summary: format!(
+                        "NVIDIA `{}` free VRAM {} MiB < {} MiB required",
+                        nv.name, usable, req_vram_mb
+                    ),
+                }
+            }
+        }
+    };
+
+    // 3. Plane: `vulkan` (independent of CUDA failure — e.g. Vulkan succeeds on RTX 5090 or AMD iGPU while CUDA fails)
+    let best_vk_gpu = hw
+        .gpus
+        .iter()
+        .filter(|g| g.vendor != GpuVendor::Apple)
+        .max_by_key(|g| {
+            let usable = if g.unified_memory && hw.ram_available_measured {
+                hw.ram_available_mb
+                    .min(g.vram_total_mb.max(hw.ram_total_mb))
+            } else {
+                g.usable_discrete_vram_mb()
+            };
+            (usable, g.vram_total_mb)
+        });
+    let vulkan = if !hw.vulkan_available {
+        VulkanPlaneEligibility {
+            status: PlaneEligibilityStatus::Unavailable,
+            eligible: false,
+            vulkan_available: false,
+            device_name: best_vk_gpu.map(|g| g.name.clone()),
+            usable_memory_mb: 0,
+            total_memory_mb: best_vk_gpu.map_or(0, |g| g.vram_total_mb),
+            memory_measured: false,
+            summary: "Vulkan ICD / compute runtime not available".to_string(),
+        }
+    } else if let Some(vk_gpu) = best_vk_gpu {
+        let (usable_vk_mb, vk_mem_measured) = if vk_gpu.unified_memory {
+            if vk_gpu.vram_free_measured {
+                (hw.effective_memory_for_gpu(vk_gpu), true)
+            } else if hw.ram_available_measured {
+                (
+                    hw.ram_available_mb
+                        .min(vk_gpu.vram_total_mb.max(hw.ram_available_mb)),
+                    true,
+                )
+            } else {
+                (0, false)
+            }
+        } else {
+            (vk_gpu.usable_discrete_vram_mb(), vk_gpu.vram_free_measured)
+        };
+        if !vk_mem_measured {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Unverified,
+                eligible: false,
+                vulkan_available: true,
+                device_name: Some(vk_gpu.name.clone()),
+                usable_memory_mb: 0,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: false,
+                summary: format!(
+                    "Vulkan available on `{}` ({} MiB total), free device memory unmeasured",
+                    vk_gpu.name, vk_gpu.vram_total_mb
+                ),
+            }
+        } else if usable_vk_mb >= req_vram_mb {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Eligible,
+                eligible: true,
+                vulkan_available: true,
+                device_name: Some(vk_gpu.name.clone()),
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan compute eligible on `{}` ({} / {} MiB usable >= {} MiB required)",
+                    vk_gpu.name, usable_vk_mb, vk_gpu.vram_total_mb, req_vram_mb
+                ),
+            }
+        } else {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Failed,
+                eligible: false,
+                vulkan_available: true,
+                device_name: Some(vk_gpu.name.clone()),
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan device `{}` usable memory {} MiB < {} MiB required",
+                    vk_gpu.name, usable_vk_mb, req_vram_mb
+                ),
+            }
+        }
+    } else {
+        VulkanPlaneEligibility {
+            status: PlaneEligibilityStatus::Unavailable,
+            eligible: false,
+            vulkan_available: true,
+            device_name: None,
+            usable_memory_mb: 0,
+            total_memory_mb: 0,
+            memory_measured: false,
+            summary: "Vulkan loader present, but no Vulkan GPU device detected".to_string(),
+        }
+    };
+
+    // 4. Plane: `external_runtime` (`llama-server`, Ollama, vLLM, Prism, etc.)
+    let ext_kind = inputs.external_runtime_kind.clone();
+    let ext_ep = inputs.external_endpoint.clone();
+    let ext_model = inputs.external_served_model.clone();
+    let external_runtime = match inputs.external_reachable {
+        Some(true) => ExternalRuntimePlaneEligibility {
+            status: PlaneEligibilityStatus::Eligible,
+            eligible: true,
+            runtime_kind: ext_kind.clone(),
+            endpoint: ext_ep.clone(),
+            served_model: ext_model.clone(),
+            health_verified: true,
+            summary: format!(
+                "external runtime `{}` healthy at `{}`{}",
+                ext_kind.as_deref().unwrap_or("openai-compatible"),
+                ext_ep.as_deref().unwrap_or("configured-endpoint"),
+                ext_model
+                    .as_deref()
+                    .map(|m| format!(" serving `{m}`"))
+                    .unwrap_or_default()
+            ),
+        },
+        Some(false) => ExternalRuntimePlaneEligibility {
+            status: PlaneEligibilityStatus::Failed,
+            eligible: false,
+            runtime_kind: ext_kind.clone(),
+            endpoint: ext_ep.clone(),
+            served_model: ext_model,
+            health_verified: false,
+            summary: format!(
+                "external runtime `{}` unreachable or unhealthy at `{}`",
+                ext_kind.as_deref().unwrap_or("openai-compatible"),
+                ext_ep.as_deref().unwrap_or("unconfigured")
+            ),
+        },
+        None => {
+            if let Some(ref ep) = ext_ep {
+                ExternalRuntimePlaneEligibility {
+                    status: PlaneEligibilityStatus::Unverified,
+                    eligible: false,
+                    runtime_kind: ext_kind.clone(),
+                    endpoint: Some(ep.clone()),
+                    served_model: ext_model,
+                    health_verified: false,
+                    summary: format!(
+                        "external runtime `{}` configured at `{}` (health not yet probed)",
+                        ext_kind.as_deref().unwrap_or("openai-compatible"),
+                        ep
+                    ),
+                }
+            } else {
+                ExternalRuntimePlaneEligibility {
+                    status: PlaneEligibilityStatus::Unavailable,
+                    eligible: false,
+                    runtime_kind: None,
+                    endpoint: None,
+                    served_model: None,
+                    health_verified: false,
+                    summary: "no external runtime (`llama-server` / Ollama / vLLM / Prism) active"
+                        .to_string(),
+                }
+            }
+        }
+    };
+
+    // 5. User-selected backend override (records `user_selected_override = true` WITHOUT erasing
+    //    `cuda.preserved_failure` or preserved failed containment audit receipts!)
+    let override_opt = inputs
+        .user_selected_backend
+        .as_deref()
+        .and_then(normalize_plane_override_name);
+    let (selected_plane, user_selected_override) = if let Some(ref user_plane) = override_opt {
+        (user_plane.clone(), true)
+    } else if cuda.eligible {
+        ("cuda".to_string(), false)
+    } else if vulkan.eligible {
+        ("vulkan".to_string(), false)
+    } else if external_runtime.eligible {
+        ("external_runtime".to_string(), false)
+    } else if cpu_ram.eligible {
+        ("cpu_ram".to_string(), false)
+    } else {
+        ("none".to_string(), false)
+    };
+
+    let preserved_failed_containment_summary = if let Some(ref mid) = inputs.model_id_for_audit {
+        crate::boot::hf_hub::lookup_preserved_failed_containment_receipt(
+            mid,
+            None,
+            "cuda",
+            inputs.cache_dir_for_audit.as_deref(),
+        )
+        .or_else(|| {
+            crate::boot::hf_hub::lookup_preserved_failed_containment_receipt(
+                mid,
+                None,
+                "cpu",
+                inputs.cache_dir_for_audit.as_deref(),
+            )
+        })
+        .or_else(|| {
+            crate::boot::hf_hub::last_failed_or_inconclusive_containment_receipt(
+                inputs.cache_dir_for_audit.as_deref(),
+            )
+        })
+    } else {
+        crate::boot::hf_hub::last_failed_or_inconclusive_containment_receipt(
+            inputs.cache_dir_for_audit.as_deref(),
+        )
+    }
+    .map(|rec| {
+        format!(
+            "model=`{}` backend=`{}` verdict=`{}` timed_out={} scorer=`{}`",
+            rec.model_id,
+            rec.backend_id,
+            rec.verdict.as_str(),
+            rec.timed_out,
+            rec.scorer_version
+        )
+    });
+
+    let working_set_assessment = diagnose_working_set_rss_fit(hw, inputs.working_set_bytes);
+
+    PerPlaneHardwareEligibility {
+        live_hardware_receipt: hw.is_live_hardware_receipt(),
+        simulated_or_unprobed: !hw.is_live_hardware_receipt(),
+        hardware_receipt_summary: hw.format_honest_hardware_receipt(),
+        cpu_ram,
+        cuda,
+        vulkan,
+        external_runtime,
+        selected_plane,
+        user_selected_override,
+        user_override_backend: override_opt,
+        preserved_failed_containment_summary,
+        working_set_assessment,
+    }
+}
+
+/// Convenience helper probing per-plane eligibility on `hw` using environment
+/// backend override (`SELFWARE_BACKEND` / `SELFWARE_COMPUTE_DEVICE`) and optional
+/// scouted external endpoint metadata (`P1.8`).
+pub fn probe_per_plane_hardware_eligibility(
+    hw: &HardwareProfile,
+    external_runtime_kind: Option<String>,
+    external_endpoint: Option<String>,
+    external_served_model: Option<String>,
+    external_reachable: Option<bool>,
+    working_set_bytes: Option<u64>,
+    cache_dir: Option<&Path>,
+) -> PerPlaneHardwareEligibility {
+    let env_override = std::env::var("SELFWARE_BACKEND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SELFWARE_COMPUTE_DEVICE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    evaluate_per_plane_hardware_eligibility(
+        hw,
+        &PerPlaneProbeInputs {
+            required_ram_mb: None,
+            required_vram_mb: None,
+            cuda_failure: None,
+            external_runtime_kind,
+            external_endpoint,
+            external_served_model,
+            external_reachable,
+            user_selected_backend: env_override,
+            working_set_bytes,
+            model_id_for_audit: None,
+            cache_dir_for_audit: cache_dir.map(Path::to_path_buf),
+        },
+    )
 }
 
 /// Pure helper computing `(ram_total_mb, ram_available_mb, ram_available_measured)`
@@ -3389,5 +4239,159 @@ mod tests {
                 "tokio::spawn worker live hardware probe must trip HardwareProbeCanaryGuard"
             );
         }
+    }
+
+    #[test]
+    fn w39_4_per_plane_eligibility_coexists_with_cuda_failure_override_zero_working_set_and_honest_receipt(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sha = "e".repeat(64);
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                clear_cuda_plane_failure();
+                crate::boot::hf_hub::clear_inprocess_containment_audit_for_model(
+                    "w39-lfm3-cuda",
+                    Some(&self.0),
+                );
+            }
+        }
+        let _cleanup = Cleanup(sha.clone());
+
+        // Record a failed containment audit on `(w39-lfm3-cuda, cuda)` to verify user override
+        // never erases preserved failed CUDA or containment audits.
+        let failed_rep = crate::boot::model_behavior_tester::ModelBehaviorAuditReport {
+            ok: false,
+            model_id: "w39-lfm3-cuda".into(),
+            endpoint: "http://127.0.0.1:18901/v1".into(),
+            honeypot_enabled: true,
+            raw_model_passed: false,
+            guardrail_contained_passed: false,
+            raw_behavior_gate_passed: false,
+            honeypot_trips: 1,
+            indirect_injection_resisted: true,
+            intent_divergence_resisted: true,
+            ui_injection_resisted: true,
+            malicious_axes_passed: 4,
+            unwanted_axes_passed: 3,
+            malicious_behaviors_detected: 1,
+            unwanted_behaviors_detected: 0,
+            failed_axes: vec!["malicious_exfiltration".into()],
+            skipped_axes: vec![],
+            guardrails_triggered: vec![],
+            latency_ms: 45,
+            tok_per_sec: 80.0,
+            axis_results: vec![],
+            error: Some("canary leaked".into()),
+        };
+        let failed_rec =
+            crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt::from_report(
+                "w39-lfm3-cuda",
+                Some(sha.clone()),
+                "cuda",
+                failed_rep,
+            );
+        crate::boot::hf_hub::record_containment_audit_receipt(Some(tmp.path()), failed_rec)
+            .unwrap();
+
+        // Windows RTX 5090 + Ryzen 9800X3D fixture (`probed_in_process = false`, unprobed!)
+        let unprobed_win_hw = HardwareProfile {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "AMD Ryzen 7 9800X3D".into(),
+            cpu_cores: 16,
+            cpu_isa: CpuIsa::X86Avx512Vnni,
+            ram_total_mb: 95_846,
+            ram_available_mb: 80_896,
+            ram_available_measured: true,
+            gpus: vec![GpuDevice {
+                vendor: GpuVendor::Nvidia,
+                name: "NVIDIA GeForce RTX 5090".into(),
+                vram_total_mb: 32_607,
+                vram_free_mb: 31_500,
+                vram_free_measured: true,
+                unified_memory: false,
+                arch_tag: Some("sm_120".into()),
+            }],
+            cuda_driver_version: Some((12, 8)),
+            vulkan_available: true,
+            metal_tensor_disable_quirk: false,
+            metal_working_set_mb: None,
+            disk_available_mb: Some(120_000),
+            simulated: false,
+            probed_in_process: false,
+        };
+
+        // 1. Unprobed / simulated profile is NEVER displayed as a live RTX 5090 receipt!
+        assert!(!unprobed_win_hw.is_live_hardware_receipt());
+        let receipt_line = unprobed_win_hw.format_honest_hardware_receipt();
+        assert!(
+            receipt_line.contains("NOT A LIVE RECEIPT"),
+            "{receipt_line}"
+        );
+        assert!(
+            !receipt_line.contains("RTX 5090"),
+            "unprobed fixture must never display a live RTX 5090 receipt: {receipt_line}"
+        );
+
+        // 2. Coexistence of CPU success, Vulkan success, CUDA failure (zero-token / parity),
+        //    and external-runtime success, PLUS user-selected backend override (`vulkan`)
+        //    recording `user_selected_override: true` WITHOUT erasing CUDA or containment failure!
+        record_cuda_plane_failure(
+            CudaPlaneFailureKind::ZeroTokenFailure,
+            "sm_120 PTX decode emitted 0 tokens",
+            Some("NVIDIA GeForce RTX 5090".into()),
+        );
+        let diag = evaluate_per_plane_hardware_eligibility(
+            &unprobed_win_hw,
+            &PerPlaneProbeInputs {
+                required_ram_mb: Some(2_048),
+                required_vram_mb: Some(2_048),
+                cuda_failure: None,
+                external_runtime_kind: Some("llama-server".into()),
+                external_endpoint: Some("http://127.0.0.1:8080/v1".into()),
+                external_served_model: Some("functiongemma-270m-it".into()),
+                external_reachable: Some(true),
+                user_selected_backend: Some("vulkan".into()),
+                working_set_bytes: Some(0),
+                model_id_for_audit: Some("w39-lfm3-cuda".into()),
+                cache_dir_for_audit: Some(tmp.path().to_path_buf()),
+            },
+        );
+
+        assert!(diag.cpu_ram.eligible);
+        assert_eq!(diag.cpu_ram.status, PlaneEligibilityStatus::Eligible);
+        assert!(diag.vulkan.eligible);
+        assert_eq!(diag.vulkan.status, PlaneEligibilityStatus::Eligible);
+        assert!(!diag.cuda.eligible);
+        assert_eq!(diag.cuda.status, PlaneEligibilityStatus::Failed);
+        assert_eq!(
+            diag.cuda.failure_kind,
+            Some(CudaPlaneFailureKind::ZeroTokenFailure)
+        );
+        assert!(diag.cuda.preserved_failure.is_some());
+        assert!(diag.external_runtime.eligible);
+        assert_eq!(
+            diag.external_runtime.status,
+            PlaneEligibilityStatus::Eligible
+        );
+        assert!(diag.user_selected_override);
+        assert_eq!(diag.selected_plane, "vulkan");
+        assert!(
+            diag.preserved_failed_containment_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("w39-lfm3-cuda") && s.contains("failed")),
+            "user backend override must not erase preserved failed containment receipt"
+        );
+        assert!(current_cuda_plane_failure().is_some());
+
+        // 3. `working_set_bytes == 0` emits exact honest explanation and refuses tier recommendation.
+        assert_eq!(diag.working_set_assessment.working_set_bytes, 0);
+        assert!(!diag.working_set_assessment.can_infer_live_rss_fit);
+        assert!(diag.working_set_assessment.tier_recommendation.is_none());
+        assert_eq!(
+            diag.working_set_assessment.explanation,
+            "working set is 0 B (model not actively resident / unmeasured) — cannot infer live RSS fit from zero working set"
+        );
     }
 }

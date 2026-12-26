@@ -3550,6 +3550,209 @@ fn resolve_verified_entry_receipt(
 /// Canonical structured error code for outbound egress blocked in offline mode.
 pub const OFFLINE_EGRESS_BLOCKED_CODE: &str = "offline_egress_blocked";
 
+/// Canonical structured error code when a cold local cache would require opening
+/// the network to download a model without explicit interactive user consent (`P1.8`).
+pub const COLD_OFFLINE_CONSENT_REQUIRED_CODE: &str = "cold_offline_network_consent_required";
+
+/// Typed error returned when cold offline fallback or cold model enablement is
+/// invoked without a verified cached GGUF on disk and without explicit user consent
+/// to open the network (e.g. non-TTY, unattended, or interactive decline, `P1.8`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdOfflineNetworkConsentRequiredError {
+    pub model_id: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub target_url: String,
+    pub reason: String,
+}
+
+impl ColdOfflineNetworkConsentRequiredError {
+    pub fn new(
+        model_id: impl Into<String>,
+        file_name: impl Into<String>,
+        size_bytes: u64,
+        raw_url: &str,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            model_id: model_id.into(),
+            file_name: file_name.into(),
+            size_bytes,
+            target_url: crate::config::redact_endpoint(raw_url.trim()),
+            reason: reason.into(),
+        }
+    }
+
+    pub const fn code(&self) -> &'static str {
+        COLD_OFFLINE_CONSENT_REQUIRED_CODE
+    }
+}
+
+impl std::fmt::Display for ColdOfflineNetworkConsentRequiredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let size_mb = self.size_bytes.div_ceil(1024 * 1024);
+        write!(
+            f,
+            "{}: model `{}` (`{}`, ~{} MiB) is not cached locally and opening the network to `{}` requires explicit user consent ({})",
+            COLD_OFFLINE_CONSENT_REQUIRED_CODE,
+            self.model_id,
+            self.file_name,
+            size_mb,
+            self.target_url,
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for ColdOfflineNetworkConsentRequiredError {}
+
+/// Returns `true` when `HF_HUB_OFFLINE` or `TRANSFORMERS_OFFLINE` is truthy.
+pub fn is_hf_offline_env_active() -> bool {
+    env_flag_truthy("HF_HUB_OFFLINE") || env_flag_truthy("TRANSFORMERS_OFFLINE")
+}
+
+/// Gate cold-cache model downloads behind explicit user consent (`P1.8`).
+///
+/// - If `spec` is already cached & SHA-256 verified inside `cache_dir`, returns `Ok(true)`
+///   immediately with zero network I/O and no prompt.
+/// - If `offline || is_process_offline_mode() || is_hf_offline_env_active()`, fails closed
+///   with [`OfflineEgressBlockedError`] (`0` network bytes, even if `explicit_yes == true`).
+/// - If `explicit_yes == true` (and not offline), returns `Ok(true)`.
+/// - If `unattended || !is_tty`, fails closed with [`ColdOfflineNetworkConsentRequiredError`]
+///   without opening the network.
+/// - Otherwise prompts `[y/N]` via `io.ask(...)`; returns `Ok(true)` ONLY on explicit `y`/`yes`.
+pub fn confirm_cold_offline_model_download_io(
+    spec: &crate::boot::model::BootModelSpec,
+    cache_dir: &Path,
+    explicit_yes: bool,
+    is_tty: bool,
+    unattended: bool,
+    offline: bool,
+    io: &mut dyn crate::boot::wizard::BootIo,
+) -> Result<bool> {
+    let cached_path = cache_dir.join(spec.file_name);
+    if crate::boot::model::verify_catalog_model_file_cached(&cached_path, spec) {
+        return Ok(true);
+    }
+
+    if offline || is_process_offline_mode() || is_hf_offline_env_active() {
+        return Err(offline_egress_blocked_error(
+            "cold_offline_model_download",
+            crate::config::redact_endpoint(spec.url),
+            format!(
+                "cold cache for `{}` (`{}`) at `{}` cannot open network while `--offline` / offline mode is active",
+                spec.id,
+                spec.file_name,
+                cache_dir.display()
+            ),
+        ));
+    }
+
+    if explicit_yes && !unattended {
+        return Ok(true);
+    }
+
+    if unattended || !is_tty {
+        let mode_label = if unattended {
+            "unattended session refuses unconsented cold-cache network download"
+        } else {
+            "non-TTY stdin refuses unconsented cold-cache network download; re-run interactively or pass `--yes` when online"
+        };
+        return Err(anyhow::Error::new(
+            ColdOfflineNetworkConsentRequiredError::new(
+                spec.id,
+                spec.file_name,
+                spec.size_bytes,
+                spec.url,
+                mode_label,
+            ),
+        ));
+    }
+
+    let size_mb = spec.size_bytes.div_ceil(1024 * 1024);
+    let redacted_url = crate::config::redact_endpoint(spec.url);
+    let prompt = format!(
+        "Cold local cache: model `{}` (`{}`, ~{} MiB) is not cached in `{}`.\nOpen the network and download SHA-256-verified weights from `{}`? [y/N]: ",
+        spec.id,
+        spec.file_name,
+        size_mb,
+        cache_dir.display(),
+        redacted_url
+    );
+    let ans = io.ask(&prompt)?;
+    Ok(matches!(
+        ans.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// Resolve a verified local fallback GGUF from `cache_dir` (zero network I/O when cached),
+/// or—when the local cache is cold—require explicit user consent via
+/// [`confirm_cold_offline_model_download_io`] BEFORE opening the network or downloading
+/// any model weights (`P1.8`).
+///
+/// Fails closed with zero network traffic in `--offline` / air-gap, unattended, non-TTY,
+/// or user-declined `[y/N]` flows.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_or_download_cold_offline_gguf_with_consent_io(
+    cache_dir: &Path,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    preferred_model_or_path: Option<&str>,
+    explicit_yes: bool,
+    is_tty: bool,
+    unattended: bool,
+    air_gap: bool,
+    io: &mut dyn crate::boot::wizard::BootIo,
+) -> Result<ResolvedOfflineGguf> {
+    if let Ok(cached) =
+        resolve_cached_offline_gguf(cache_dir, exe_dir, cwd, preferred_model_or_path)
+    {
+        return Ok(cached);
+    }
+
+    let target_spec = match preferred_model_or_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pref) => find_boot_model_spec(pref)
+            .or_else(|| {
+                crate::cli::guide_cmd::find_guide_model(pref)
+                    .and_then(|e| find_boot_model_spec(e.model_id))
+            })
+            .ok_or_else(|| {
+                anyhow::Error::new(OfflineModelSelectionError::UnknownOfflineModelSelection {
+                    requested: pref.to_string(),
+                })
+            })?,
+        None => crate::boot::model::shipped_boot_model_spec(),
+    };
+
+    let consented = confirm_cold_offline_model_download_io(
+        target_spec,
+        cache_dir,
+        explicit_yes,
+        is_tty,
+        unattended,
+        air_gap,
+        io,
+    )?;
+    if !consented {
+        return Err(anyhow::Error::new(
+            ColdOfflineNetworkConsentRequiredError::new(
+                target_spec.id,
+                target_spec.file_name,
+                target_spec.size_bytes,
+                target_spec.url,
+                "user declined cold-cache model download prompt; network was not opened",
+            ),
+        ));
+    }
+
+    let _downloaded = crate::boot::model::ensure_pinned_model_spec(cache_dir, target_spec).await?;
+    resolve_cached_offline_gguf(cache_dir, exe_dir, cwd, Some(target_spec.id))
+}
+
 /// Process-wide atomic `--offline` latch activated immediately after CLI parsing
 /// (and before telemetry/OTLP or early-dispatch subcommands run).
 static PROCESS_OFFLINE_MODE: AtomicBool = AtomicBool::new(false);
@@ -6637,5 +6840,139 @@ mod tests {
         assert!(!restarted
             .tombstoned_tasks()
             .contains(&"Multi-Dir Transactional Task".to_string()));
+    }
+
+    #[tokio::test]
+    async fn w39_4_cold_offline_consent_fails_closed_without_network_in_offline_nontty_unattended_and_declined_tty(
+    ) {
+        use crate::boot::wizard::ScriptedIo;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cold_cache = tmp.path().join("cold_boot_cache");
+        std::fs::create_dir_all(&cold_cache).unwrap();
+        let spec = crate::boot::model::shipped_boot_model_spec();
+
+        // 1. `--offline` / air-gap fails closed immediately with `OfflineEgressBlockedError`
+        //    (even if `explicit_yes == true`) and asks zero prompts / opens zero network sockets.
+        let mut io_offline = ScriptedIo::new(["y"]);
+        let err_offline = resolve_or_download_cold_offline_gguf_with_consent_io(
+            &cold_cache,
+            None,
+            None,
+            None,
+            true,
+            true,
+            false,
+            true,
+            &mut io_offline,
+        )
+        .await
+        .expect_err(
+            "cold cache in --offline / air-gap mode must fail closed without touching network",
+        );
+        assert!(
+            err_offline
+                .downcast_ref::<OfflineEgressBlockedError>()
+                .is_some(),
+            "expected OfflineEgressBlockedError, got: {err_offline:#}"
+        );
+        assert!(!cold_cache.join(spec.file_name).exists());
+
+        // 2. Process offline latch (`ScopedProcessOfflineMode`) also blocks cold download fail-closed.
+        {
+            let _latch = ScopedProcessOfflineMode::enter(true);
+            let mut io_latched = ScriptedIo::new(["y"]);
+            let err_latched = confirm_cold_offline_model_download_io(
+                spec,
+                &cold_cache,
+                true,
+                true,
+                false,
+                false,
+                &mut io_latched,
+            )
+            .expect_err("process offline latch must block cold download");
+            assert!(err_latched
+                .downcast_ref::<OfflineEgressBlockedError>()
+                .is_some());
+        }
+
+        // 3. Non-TTY mode without `--yes` fails closed without prompting or touching the network.
+        let mut io_nontty = ScriptedIo::new(["y"]);
+        let err_nontty = resolve_or_download_cold_offline_gguf_with_consent_io(
+            &cold_cache,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &mut io_nontty,
+        )
+        .await
+        .expect_err("non-TTY cold fallback must fail closed");
+        assert!(
+            err_nontty
+                .downcast_ref::<ColdOfflineNetworkConsentRequiredError>()
+                .is_some(),
+            "expected ColdOfflineNetworkConsentRequiredError, got: {err_nontty:#}"
+        );
+        assert!(!cold_cache.join(spec.file_name).exists());
+
+        // 4. Unattended mode fails closed even when `explicit_yes == true` so unattended runs
+        //    never open unexpected cold model downloads on a cold cache.
+        let mut io_unattended = ScriptedIo::new(["y"]);
+        let err_unattended = resolve_or_download_cold_offline_gguf_with_consent_io(
+            &cold_cache,
+            None,
+            None,
+            None,
+            true,
+            true,
+            true,
+            false,
+            &mut io_unattended,
+        )
+        .await
+        .expect_err("unattended cold fallback must fail closed");
+        assert!(err_unattended
+            .downcast_ref::<ColdOfflineNetworkConsentRequiredError>()
+            .is_some());
+
+        // 5. Interactive TTY asks explicit `[y/N]` consent: declining (`""` or `"n"`) returns
+        //    `Ok(false)` / `ColdOfflineNetworkConsentRequiredError` without opening the network,
+        //    while explicit `"y"` grants consent.
+        let mut io_decline = ScriptedIo::new(["n"]);
+        let err_decline = resolve_or_download_cold_offline_gguf_with_consent_io(
+            &cold_cache,
+            None,
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            &mut io_decline,
+        )
+        .await
+        .expect_err("declining interactive consent prompt must fail closed without network");
+        assert!(err_decline
+            .downcast_ref::<ColdOfflineNetworkConsentRequiredError>()
+            .is_some());
+        assert!(!cold_cache.join(spec.file_name).exists());
+
+        let mut io_accept = ScriptedIo::new(["yes"]);
+        let accepted = confirm_cold_offline_model_download_io(
+            spec,
+            &cold_cache,
+            false,
+            true,
+            false,
+            false,
+            &mut io_accept,
+        )
+        .expect("interactive `yes` grants cold download consent");
+        assert!(accepted);
     }
 }

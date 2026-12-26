@@ -97,6 +97,14 @@ pub enum AgentError {
     #[error("Task failed: {message}")]
     TaskFailed { message: String },
 
+    #[error(
+        "MutationRequiredNoChanges: task required file changes, but finished after {turns} turn(s) with 0 mutations ({reason})"
+    )]
+    MutationRequiredNoChanges { turns: usize, reason: String },
+
+    #[error("ExplicitEditContractViolation: {reason}")]
+    EditContractViolation { reason: String },
+
     #[error("Visual assertion failed: {description}. Expected: {expected}, Got: {actual}. Recovery hint: {recovery_hint}")]
     VisualAssertionFailed {
         description: String,
@@ -619,6 +627,38 @@ pub fn is_confirmation_error(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Alias for [`is_confirmation_error`] (`AgentError::ConfirmationRequired` in cause chain).
+pub fn is_confirmation_required_error(e: &anyhow::Error) -> bool {
+    is_confirmation_error(e)
+}
+
+/// True when `e`'s cause chain carries a user/signal cancellation (`Cancelled`, `Terminated`,
+/// `CancelledWithReason`, or `ApiError::ShutdownRequested`).
+pub fn is_cancelled_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            as_agent_error(cause),
+            Some(
+                AgentError::Cancelled
+                    | AgentError::Terminated(_)
+                    | AgentError::CancelledWithReason(_)
+            )
+        ) || matches!(as_api_error(cause), Some(ApiError::ShutdownRequested(_)))
+    })
+}
+
+/// Downcast a cause in an `anyhow::Error` chain to [`SafetyError`] (direct or inside [`SelfwareError::Safety`]).
+pub fn as_safety_error<'a>(
+    cause: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a SafetyError> {
+    cause
+        .downcast_ref::<SafetyError>()
+        .or_else(|| match cause.downcast_ref::<SelfwareError>() {
+            Some(SelfwareError::Safety(safety_err)) => Some(safety_err),
+            _ => None,
+        })
+}
+
 /// The tool named by a [`AgentError::ConfirmationRequired`] anywhere in
 /// `e`'s cause chain.
 pub fn confirmation_required_tool(e: &anyhow::Error) -> Option<String> {
@@ -655,6 +695,162 @@ pub fn is_no_action_error(e: &anyhow::Error) -> bool {
     let error_string = format!("{e:#}");
     error_string.contains("failed to take action after")
         || error_string.contains("Agent failed to take action")
+}
+
+/// True when `e`'s cause chain carries [`AgentError::MutationRequiredNoChanges`].
+pub fn is_mutation_required_no_changes_error(e: &anyhow::Error) -> bool {
+    as_mutation_required_no_changes(e).is_some()
+}
+
+/// Extract `(turns, reason)` from [`AgentError::MutationRequiredNoChanges`] anywhere in `e`'s cause chain.
+pub fn as_mutation_required_no_changes(e: &anyhow::Error) -> Option<(usize, &str)> {
+    e.chain().find_map(|cause| match as_agent_error(cause) {
+        Some(AgentError::MutationRequiredNoChanges { turns, reason }) => {
+            Some((*turns, reason.as_str()))
+        }
+        _ => None,
+    })
+}
+
+/// True when `e`'s cause chain carries [`AgentError::EditContractViolation`].
+pub fn is_edit_contract_violation_error(e: &anyhow::Error) -> bool {
+    as_edit_contract_violation(e).is_some()
+}
+
+/// Extract `reason` from [`AgentError::EditContractViolation`] anywhere in `e`'s cause chain.
+pub fn as_edit_contract_violation(e: &anyhow::Error) -> Option<&str> {
+    e.chain().find_map(|cause| match as_agent_error(cause) {
+        Some(AgentError::EditContractViolation { reason }) => Some(reason.as_str()),
+        _ => None,
+    })
+}
+
+/// True when an error string describes a turn, step, call, or task wall-clock timeout.
+pub fn is_timeout_error_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("wall-clock timeout")
+        || lower.contains("wall-clock time budget")
+        || lower.contains("step timeout")
+        || lower.contains("per-call time cap exceeded")
+        || lower.contains("agent.max_call_secs")
+        || lower.contains("task cancelled by timeout")
+        || lower.contains("task cancelled: timeout")
+        || lower.contains("task deadline exceeded")
+        || lower.contains("task timeout exceeded")
+        || lower.contains("api request timed out")
+        || lower.contains("gateway timeout:")
+        || lower.contains("tool execution timed out")
+        || lower.starts_with("timeout:")
+        || lower.starts_with("call_time_cap:")
+}
+
+/// True when `e`'s cause chain carries a typed or canonical step/turn/call/task timeout.
+pub fn is_timeout_error_chain(e: &anyhow::Error) -> bool {
+    for cause in e.chain() {
+        if cause.is::<crate::api::client::WallClockBudgetExceeded>()
+            || cause.is::<crate::api::client::CallTimeBudgetExceeded>()
+        {
+            return true;
+        }
+        match as_agent_error(cause) {
+            Some(AgentError::StepTimeout { .. }) => return true,
+            Some(AgentError::CancelledWithReason(reason))
+                if reason.to_ascii_lowercase().contains("timeout") =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        if matches!(
+            as_api_error(cause),
+            Some(ApiError::Timeout | ApiError::GatewayTimeout { .. })
+        ) {
+            return true;
+        }
+        if matches!(cause.downcast_ref::<ToolError>(), Some(ToolError::Timeout))
+            || matches!(
+                cause.downcast_ref::<SelfwareError>(),
+                Some(SelfwareError::Tool(ToolError::Timeout))
+            )
+        {
+            return true;
+        }
+    }
+    is_timeout_error_text(&format!("{e:#}"))
+}
+
+/// Canonical disambiguated task execution status (`P1.4`).
+///
+/// Separates task completion semantics (`task_succeeded` vs `task_partial`,
+/// `task_failed`, `task_timed_out`) from subprocess termination
+/// (`runner_process_finished`), replacing ambiguous `harness_completed` flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskExecutionStatus {
+    TaskSucceeded,
+    TaskPartial,
+    TaskFailed,
+    TaskTimedOut,
+}
+
+impl TaskExecutionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskSucceeded => "task_succeeded",
+            Self::TaskPartial => "task_partial",
+            Self::TaskFailed => "task_failed",
+            Self::TaskTimedOut => "task_timed_out",
+        }
+    }
+
+    pub fn is_succeeded(self) -> bool {
+        matches!(self, Self::TaskSucceeded)
+    }
+
+    pub fn is_timed_out(self) -> bool {
+        matches!(self, Self::TaskTimedOut)
+    }
+}
+
+impl std::fmt::Display for TaskExecutionStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Canonical `git_baseline_status` value when the workspace has a Git work tree (`P1.4`).
+pub const GIT_BASELINE_PRESENT: &str = "git_baseline_present";
+/// Canonical `git_baseline_status` value when the workspace has no Git repository (`P1.4`).
+pub const GIT_BASELINE_UNAVAILABLE: &str = "unavailable: no Git baseline";
+
+/// Structured headless & harness telemetry separating filesystem mutations (tracked via
+/// pre-task vs post-run SHA-256 snapshots) from Git patch telemetry and disambiguating
+/// runner process completion from task execution success (`P1.4`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TaskEffectsTelemetry {
+    /// True once the runner/agent execution loop finished (never implies task success).
+    pub runner_process_finished: bool,
+    /// Reconciled task outcome (`task_succeeded | task_partial | task_failed | task_timed_out`).
+    pub task_status: TaskExecutionStatus,
+    /// Count of mutating tool operations that committed to disk during this run.
+    pub filesystem_mutations_observed: usize,
+    /// Sorted workspace-relative paths whose SHA-256 content hash changed vs pre-task baseline
+    /// (works identically in Git and non-Git directories).
+    pub files_changed_by_hash: Vec<String>,
+    /// End-of-run `files_changed` list (annotated with rollbacks when applicable).
+    pub files_changed: Vec<String>,
+    /// True iff `workspace_root` resides inside a Git work tree.
+    pub git_diff_available: bool,
+    /// `"git_baseline_present"` or `"unavailable: no Git baseline"`.
+    pub git_baseline_status: String,
+    /// Byte length of the Git patch (`Some(...)` only when `git_diff_available`, `None` otherwise).
+    pub git_patch_bytes: Option<usize>,
+    /// `(added_lines, deleted_lines)` of the Git patch (`Some(...)` only when `git_diff_available`).
+    pub git_patch_lines: Option<(usize, usize)>,
+    /// Exact verification checks executed during the run (never claims unrun checks).
+    pub verification_actually_performed: Vec<String>,
+    /// True iff provider token accounting is complete with zero estimated fallbacks.
+    pub token_accounting_complete: bool,
 }
 
 #[derive(Error, Debug)]
@@ -1153,5 +1349,48 @@ mod setup_readiness_and_confirmation_tests {
             "init --with-boot-assistant failed to provision boot-assistant model (config was saved; retry with `selfware boot --chat`)",
         );
         assert_eq!(get_exit_code(&dl_sha_err), EXIT_ERROR);
+    }
+
+    #[test]
+    fn mutation_required_and_edit_contract_errors_map_to_nonzero_failed_and_status_serializes() {
+        let mut_err = anyhow::Error::new(AgentError::MutationRequiredNoChanges {
+            turns: 4,
+            reason: "NO_CHANGES_REQUIRED_EDIT".to_string(),
+        })
+        .context("task completion check");
+        assert!(is_mutation_required_no_changes_error(&mut_err));
+        assert_eq!(
+            as_mutation_required_no_changes(&mut_err),
+            Some((4, "NO_CHANGES_REQUIRED_EDIT"))
+        );
+        assert_eq!(get_exit_code(&mut_err), EXIT_ERROR);
+        assert_eq!(RunEnd::classify_error(&mut_err), RunEnd::Failed);
+
+        let contract_err = anyhow::Error::new(AgentError::EditContractViolation {
+            reason: "substituted file_write for required file_edit".to_string(),
+        });
+        assert!(is_edit_contract_violation_error(&contract_err));
+        assert_eq!(
+            as_edit_contract_violation(&contract_err),
+            Some("substituted file_write for required file_edit")
+        );
+        assert_eq!(get_exit_code(&contract_err), EXIT_ERROR);
+        assert_eq!(RunEnd::classify_error(&contract_err), RunEnd::Failed);
+
+        let step_to = anyhow::Error::new(AgentError::StepTimeout { seconds: 30 });
+        assert!(is_timeout_error_chain(&step_to));
+        assert!(!is_timeout_error_chain(&contract_err));
+
+        for (variant, expected) in [
+            (TaskExecutionStatus::TaskSucceeded, "\"task_succeeded\""),
+            (TaskExecutionStatus::TaskPartial, "\"task_partial\""),
+            (TaskExecutionStatus::TaskFailed, "\"task_failed\""),
+            (TaskExecutionStatus::TaskTimedOut, "\"task_timed_out\""),
+        ] {
+            let json = serde_json::to_string(&variant).unwrap();
+            assert_eq!(json, expected);
+            let roundtrip: TaskExecutionStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip, variant);
+        }
     }
 }

@@ -40,8 +40,9 @@ use super::compute_backend::{
     ComputeBackendKind, ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
 use super::gguf_loader::{
-    sample_logits_with_scratch, GgufModelFile, GgufTokenizer, IncrementalTokenState,
-    RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
+    is_non_finite_logits_halt, non_finite_logits_fault, sample_logits_with_scratch, GgufModelFile,
+    GgufTokenizer, IncrementalTokenState, RopeTableCache, SamplingScratch, SplitMix64,
+    DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
@@ -2181,6 +2182,10 @@ impl NativeLlamaEngine {
                 rms_eps,
                 &mut self.scratch.normed,
             );
+            if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                self.scratch.logits.fill(f32::NAN);
+                return Ok(());
+            }
             cpu_matvec_single(
                 raw_file,
                 &self.output_weight,
@@ -3164,6 +3169,11 @@ impl NativeLlamaEngine {
             &mut rng,
             &mut self.scratch.sampling,
         );
+        if is_non_finite_logits_halt(next_tok) {
+            let vocab_size = self.scratch.logits.len();
+            self.reset_kv();
+            return Err(non_finite_logits_fault(0, vocab_size));
+        }
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -3209,6 +3219,11 @@ impl NativeLlamaEngine {
                 &mut rng,
                 &mut self.scratch.sampling,
             );
+            if is_non_finite_logits_halt(next_tok) {
+                let vocab_size = self.scratch.logits.len();
+                self.reset_kv();
+                return Err(non_finite_logits_fault(decode_steps, vocab_size));
+            }
         }
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
 
@@ -5161,5 +5176,72 @@ mod tests {
         assert_eq!(engine.cached_prefix_len(), 0);
         assert_eq!(engine.kv_stats().seq_len, 0);
         engine.on_prefill_batch_complete = None;
+    }
+
+    #[test]
+    fn non_finite_logits_step0_and_midstream_return_typed_fault_in_llama() {
+        let spec = llama_spec();
+        let gguf =
+            GgufModelFile::from_bytes(build_micro_gguf_bytes_with_ctx(&spec, Some(128))).unwrap();
+        let mut engine = NativeLlamaEngine::from_gguf_with_kv_and_device(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_GPU_MIN_BATCH_OPS,
+        )
+        .expect("load CPU micro llama");
+
+        let opts = NativeGenOptions {
+            max_tokens: 4,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: true,
+            stop_token_ids: Vec::new(),
+        };
+        let mut inject_step1_nan = |logits: &mut [f32], prev: Option<u32>| {
+            if prev.is_some() {
+                logits.fill(f32::NAN);
+            }
+        };
+        let mid_err = engine
+            .generate_streaming_inner_cancellable(
+                "hello",
+                &opts,
+                |_s| true,
+                true,
+                Some(&mut inject_step1_nan),
+                None,
+            )
+            .expect_err("mid-stream non-finite logits must error in Llama");
+        assert!(mid_err.to_string().contains("decode step 1"), "{mid_err}");
+        assert!(mid_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert_eq!(engine.cached_prefix_len(), 0);
+
+        engine.output_norm.fill(f32::NAN);
+        let mut noop = |_s: &str| true;
+        let step0_err = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect_err("step-0 non-finite logits must error in Llama");
+        assert!(
+            step0_err.to_string().contains("decode step 0"),
+            "{step0_err}"
+        );
+        assert!(step0_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert_eq!(engine.cached_prefix_len(), 0);
     }
 }

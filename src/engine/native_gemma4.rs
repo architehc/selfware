@@ -2523,6 +2523,10 @@ impl NativeGemma4Engine {
                     rms_eps,
                     &mut self.scratch.normed,
                 );
+                if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                    self.scratch.logits.fill(f32::NAN);
+                    return Ok(());
+                }
                 self.gpu_used_in_session = true;
                 match gpu.matvec_quant(
                     self.output_weight.qtype,
@@ -2553,6 +2557,10 @@ impl NativeGemma4Engine {
                 rms_eps,
                 &mut self.scratch.normed,
             );
+            if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                self.scratch.logits.fill(f32::NAN);
+                return Ok(());
+            }
             self.pool.matvec(
                 raw_file,
                 &self.output_weight,
@@ -2565,7 +2573,9 @@ impl NativeGemma4Engine {
         if self.config.final_logit_softcapping > 0.0 {
             let cap = self.config.final_logit_softcapping;
             for l in &mut self.scratch.logits {
-                *l = cap * (*l / cap).tanh();
+                if l.is_finite() {
+                    *l = cap * (*l / cap).tanh();
+                }
             }
         }
         Ok(())
@@ -4852,6 +4862,11 @@ impl NativeGemma4Engine {
 
         let mut rng = SplitMix64::new(seed);
         let mut next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
+        if super::gguf_loader::is_non_finite_logits_halt(next_tok) {
+            let vocab_size = self.scratch.logits.len();
+            self.reset_kv();
+            return Err(super::gguf_loader::non_finite_logits_fault(0, vocab_size));
+        }
         let mut pos = start_pos;
         let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
@@ -4891,6 +4906,14 @@ impl NativeGemma4Engine {
             decode_steps += 1;
             pos += 1;
             next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
+            if super::gguf_loader::is_non_finite_logits_halt(next_tok) {
+                let vocab_size = self.scratch.logits.len();
+                self.reset_kv();
+                return Err(super::gguf_loader::non_finite_logits_fault(
+                    decode_steps,
+                    vocab_size,
+                ));
+            }
         }
 
         if !callback_stopped
@@ -8068,5 +8091,45 @@ mod tests {
         partial[0] = f32::INFINITY;
         partial[11] = 0.5;
         assert_eq!(sample_logits(&partial, 0.0, 40, 0.95, &mut rng), 11);
+    }
+
+    #[test]
+    fn non_finite_logits_step0_returns_typed_fault_in_gemma4() {
+        let gguf_bytes = build_micro_gemma4_bytes(true, false, false, false);
+        let gguf = GgufModelFile::from_bytes(gguf_bytes).expect("parse micro gemma4");
+        let mut engine = NativeGemma4Engine::from_gguf_with_kv_and_device(
+            gguf,
+            128,
+            Some(KvPrecision::F16),
+            ComputeDevicePreference::Cpu,
+            usize::MAX,
+        )
+        .expect("load CPU gemma4");
+        engine.gpu = None;
+        engine.output_norm.fill(f32::NAN);
+
+        let mut pieces = Vec::new();
+        let mut on_piece = |p: &str| {
+            pieces.push(p.to_string());
+            true
+        };
+        let err = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "abc",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut on_piece,
+        )
+        .expect_err("step-0 non-finite logits must error in Gemma 4");
+        assert!(err.to_string().contains("decode step 0"), "{err}");
+        assert!(err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert!(pieces.is_empty());
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
     }
 }

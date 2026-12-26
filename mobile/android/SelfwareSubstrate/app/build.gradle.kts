@@ -13,8 +13,8 @@ android {
         // API 29+ (Android 10+); on-device SpeechRecognizer is guarded at API 31+ with 16 kHz local PCM fallback on API 29-30.
         minSdk = 29
         targetSdk = 35
-        versionCode = 925
-        versionName = "0.9.25"
+        versionCode = 926
+        versionName = "0.9.26"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

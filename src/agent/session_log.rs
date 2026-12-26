@@ -792,24 +792,207 @@ fn redact_sensitive_json_subtree(value: &mut serde_json::Value) {
 }
 
 /// Recursively redact every string leaf (plus sensitive JSON subtrees and split CLI argv pairs)
-/// in a JSON value in place (`S-2`).
+/// in a JSON value in place (`S-2`), while preserving JSON Schema definitions (`P1.6`).
 fn redact_json_value_strings(value: &mut serde_json::Value) {
+    redact_json_value_strings_with_scope(
+        value,
+        crate::safety::redact::JsonRedactionScope::RuntimeValue,
+    );
+}
+
+fn redact_json_value_strings_with_scope(
+    value: &mut serde_json::Value,
+    scope: crate::safety::redact::JsonRedactionScope,
+) {
     use crate::observability::telemetry::redact_secrets;
+    use crate::safety::redact::{
+        child_enters_json_schema_scope, is_json_schema_descriptor,
+        is_json_schema_map_of_subschemas_keyword, is_json_schema_structural_unchanged_keyword,
+        is_map_of_json_schemas, is_non_secret_standard_env_var, is_non_secret_standard_header,
+        JsonRedactionScope,
+    };
+
+    let effective_scope = match (scope, value.as_object()) {
+        (JsonRedactionScope::RuntimeValue, Some(obj)) if is_json_schema_descriptor(obj) => {
+            JsonRedactionScope::JsonSchema
+        }
+        _ => scope,
+    };
+
+    if effective_scope == JsonRedactionScope::JsonSchema {
+        match value {
+            serde_json::Value::String(s) => *s = redact_secrets(s),
+            serde_json::Value::Array(arr) => {
+                for v in arr {
+                    redact_json_value_strings_with_scope(v, JsonRedactionScope::JsonSchema);
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                for (k, v) in obj.iter_mut() {
+                    if is_json_schema_structural_unchanged_keyword(k) {
+                        continue;
+                    } else if is_json_schema_map_of_subschemas_keyword(k) {
+                        if let serde_json::Value::Object(sub_map) = v {
+                            for (_, sub_schema) in sub_map.iter_mut() {
+                                redact_json_value_strings_with_scope(
+                                    sub_schema,
+                                    JsonRedactionScope::JsonSchema,
+                                );
+                            }
+                        } else {
+                            redact_json_value_strings_with_scope(v, JsonRedactionScope::JsonSchema);
+                        }
+                    } else if k == "dependencies" {
+                        if let serde_json::Value::Object(dep_map) = v {
+                            for (_, dep_val) in dep_map.iter_mut() {
+                                if dep_val.is_object() {
+                                    redact_json_value_strings_with_scope(
+                                        dep_val,
+                                        JsonRedactionScope::JsonSchema,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        redact_json_value_strings_with_scope(v, JsonRedactionScope::JsonSchema);
+                    }
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
 
     match value {
         serde_json::Value::String(s) => *s = redact_secrets(s),
         serde_json::Value::Array(arr) => {
             crate::safety::redact::redact_json_argv_for_logs(arr);
             for v in arr {
-                redact_json_value_strings(v);
+                redact_json_value_strings_with_scope(v, JsonRedactionScope::RuntimeValue);
             }
         }
         serde_json::Value::Object(obj) => {
+            let parent_snapshot = obj.clone();
+            let parent_is_access_set_fn = obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("access_set"));
+
             for (k, v) in obj.iter_mut() {
-                if crate::safety::redact::is_sensitive_subtree_key(k) {
+                if child_enters_json_schema_scope(&parent_snapshot, k, v) {
+                    redact_json_value_strings_with_scope(v, JsonRedactionScope::JsonSchema);
+                } else if matches!(k.as_str(), "$defs" | "definitions") && is_map_of_json_schemas(v)
+                {
+                    if let serde_json::Value::Object(defs_map) = v {
+                        for (_, sub_schema) in defs_map.iter_mut() {
+                            redact_json_value_strings_with_scope(
+                                sub_schema,
+                                JsonRedactionScope::JsonSchema,
+                            );
+                        }
+                    }
+                } else if k == "arguments" {
+                    match v {
+                        serde_json::Value::String(s) => {
+                            let trimmed = s.trim_start();
+                            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                                if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(s)
+                                {
+                                    let before = parsed.clone();
+                                    if parent_is_access_set_fn {
+                                        if let Some(v_field) =
+                                            parsed.as_object_mut().and_then(|m| m.get_mut("value"))
+                                        {
+                                            redact_sensitive_json_subtree(v_field);
+                                        }
+                                    }
+                                    redact_json_value_strings_with_scope(
+                                        &mut parsed,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                    if parsed != before {
+                                        if let Ok(encoded) = serde_json::to_string(&parsed) {
+                                            *s = encoded;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            *s = redact_secrets(s);
+                        }
+                        serde_json::Value::Object(_) => {
+                            if parent_is_access_set_fn {
+                                if let Some(v_field) =
+                                    v.as_object_mut().and_then(|m| m.get_mut("value"))
+                                {
+                                    redact_sensitive_json_subtree(v_field);
+                                }
+                            }
+                            redact_json_value_strings_with_scope(
+                                v,
+                                JsonRedactionScope::RuntimeValue,
+                            );
+                        }
+                        other => {
+                            redact_json_value_strings_with_scope(
+                                other,
+                                JsonRedactionScope::RuntimeValue,
+                            );
+                        }
+                    }
+                } else if k.eq_ignore_ascii_case("env") || k.eq_ignore_ascii_case("environment") {
+                    if let serde_json::Value::Object(env_map) = v {
+                        for (ek, ev) in env_map.iter_mut() {
+                            if ev.is_null() {
+                                continue;
+                            } else if is_non_secret_standard_env_var(ek) {
+                                redact_json_value_strings_with_scope(
+                                    ev,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            } else {
+                                redact_sensitive_json_subtree(ev);
+                            }
+                        }
+                    } else {
+                        redact_sensitive_json_subtree(v);
+                    }
+                } else if k.eq_ignore_ascii_case("headers") {
+                    if let serde_json::Value::Object(hdr_map) = v {
+                        for (hk, hv) in hdr_map.iter_mut() {
+                            if hv.is_null() {
+                                continue;
+                            } else if is_non_secret_standard_header(hk) {
+                                redact_json_value_strings_with_scope(
+                                    hv,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            } else {
+                                redact_sensitive_json_subtree(hv);
+                            }
+                        }
+                    } else {
+                        redact_sensitive_json_subtree(v);
+                    }
+                } else if k.eq_ignore_ascii_case("access_set") {
+                    if let serde_json::Value::Object(inner) = v {
+                        for (ik, iv) in inner.iter_mut() {
+                            if ik.eq_ignore_ascii_case("value") {
+                                redact_sensitive_json_subtree(iv);
+                            } else {
+                                redact_json_value_strings_with_scope(
+                                    iv,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            }
+                        }
+                    } else {
+                        redact_sensitive_json_subtree(v);
+                    }
+                } else if crate::safety::redact::is_sensitive_subtree_key(k) {
                     redact_sensitive_json_subtree(v);
                 } else {
-                    redact_json_value_strings(v);
+                    redact_json_value_strings_with_scope(v, JsonRedactionScope::RuntimeValue);
                 }
             }
         }
@@ -1931,5 +2114,50 @@ mod task_end_outcome_tests {
         assert_eq!(details["bypass"], json!("enabled"));
         assert_eq!(details["compass"], json!("north"));
         assert_eq!(details["nested_list"][1]["bypass"], json!("still_enabled"));
+    }
+
+    #[test]
+    fn p1_6_session_log_preserves_json_schema_definitions_while_redacting_runtime_secrets() {
+        use crate::safety::redact::schema_types_are_replayable;
+        use crate::tools::http::HttpRequest;
+        use crate::tools::shell_exec::ShellExec;
+        use crate::tools::Tool;
+
+        let tools = json!([
+            {"type": "function", "function": {"name": ShellExec.name(), "description": ShellExec.description(), "parameters": ShellExec.schema()}},
+            {"type": "function", "function": {"name": HttpRequest.name(), "description": HttpRequest.description(), "parameters": HttpRequest.schema()}}
+        ]);
+        let expected_tools = serde_json::to_string(&tools).unwrap();
+
+        let mut ev = SessionLogEvent {
+            timestamp: Utc::now(),
+            session_id: "p1-6-schema-test".into(),
+            event_type: SessionEventType::ToolCall,
+            task_id: None,
+            tool_name: Some("shell_exec".into()),
+            input: None,
+            arguments: None,
+            result: None,
+            success: Some(true),
+            duration_ms: Some(5),
+            details: Some(json!({
+                "tools": tools,
+                "api_key": "sk-live-SessionLogSecretKey1234567890",
+                "env": {"AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"},
+                "headers": {"Authorization": "Bearer SessionLogBearerSecret999"}
+            })),
+        };
+
+        redact_session_log_event(&mut ev);
+        let details = ev.details.unwrap();
+        assert!(schema_types_are_replayable(&details["tools"]));
+        assert_eq!(
+            serde_json::to_string(&details["tools"]).unwrap(),
+            expected_tools
+        );
+        let dumped = details.to_string();
+        assert!(!dumped.contains("sk-live-SessionLogSecretKey1234567890"));
+        assert!(!dumped.contains("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(!dumped.contains("SessionLogBearerSecret999"));
     }
 }

@@ -1556,18 +1556,195 @@ fn redact_json_array_elements(arr: &[serde_json::Value]) -> Vec<serde_json::Valu
 /// Recursively scrub sensitive credentials, headers, env maps, `access_set.value`,
 /// URL userinfo/query tokens, Bearer/Basic headers, vendor tokens (`sk-`, `ghp_`,
 /// `gho_`, `github_pat_`, `hf_`, `AKIA`, `xox[baprs]-`), and PEM private keys from
-/// an arbitrary [`serde_json::Value`].
+/// an arbitrary [`serde_json::Value`] while preserving JSON Schema definitions (`P1.6`).
 pub fn redact_json_value_secrets(value: &serde_json::Value) -> serde_json::Value {
+    redact_json_value_secrets_with_scope(
+        value,
+        crate::safety::redact::JsonRedactionScope::RuntimeValue,
+    )
+}
+
+/// Schema-scope-aware variant of [`redact_json_value_secrets`].
+pub fn redact_json_value_secrets_with_scope(
+    value: &serde_json::Value,
+    scope: crate::safety::redact::JsonRedactionScope,
+) -> serde_json::Value {
+    use crate::safety::redact::{
+        child_enters_json_schema_scope, is_json_schema_descriptor,
+        is_json_schema_map_of_subschemas_keyword, is_json_schema_structural_unchanged_keyword,
+        is_map_of_json_schemas, JsonRedactionScope,
+    };
     use serde_json::{Map, Value};
+
+    let effective_scope = match (scope, value.as_object()) {
+        (JsonRedactionScope::RuntimeValue, Some(map)) if is_json_schema_descriptor(map) => {
+            JsonRedactionScope::JsonSchema
+        }
+        _ => scope,
+    };
+
+    if effective_scope == JsonRedactionScope::JsonSchema {
+        return match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+            Value::String(s) => Value::String(scrub_inline_secrets_for_preview(s)),
+            Value::Array(arr) => Value::Array(
+                arr.iter()
+                    .map(|el| {
+                        redact_json_value_secrets_with_scope(el, JsonRedactionScope::JsonSchema)
+                    })
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = Map::with_capacity(map.len());
+                for (k, v) in map {
+                    if is_json_schema_structural_unchanged_keyword(k) {
+                        out.insert(k.clone(), v.clone());
+                    } else if is_json_schema_map_of_subschemas_keyword(k) {
+                        if let Value::Object(sub_map) = v {
+                            let mut sub_out = Map::with_capacity(sub_map.len());
+                            for (sub_k, sub_v) in sub_map {
+                                sub_out.insert(
+                                    sub_k.clone(),
+                                    redact_json_value_secrets_with_scope(
+                                        sub_v,
+                                        JsonRedactionScope::JsonSchema,
+                                    ),
+                                );
+                            }
+                            out.insert(k.clone(), Value::Object(sub_out));
+                        } else {
+                            out.insert(
+                                k.clone(),
+                                redact_json_value_secrets_with_scope(
+                                    v,
+                                    JsonRedactionScope::JsonSchema,
+                                ),
+                            );
+                        }
+                    } else if k == "dependencies" {
+                        if let Value::Object(dep_map) = v {
+                            let mut dep_out = Map::with_capacity(dep_map.len());
+                            for (dep_k, dep_v) in dep_map {
+                                let scrubbed_dep = if dep_v.is_object() {
+                                    redact_json_value_secrets_with_scope(
+                                        dep_v,
+                                        JsonRedactionScope::JsonSchema,
+                                    )
+                                } else {
+                                    dep_v.clone()
+                                };
+                                dep_out.insert(dep_k.clone(), scrubbed_dep);
+                            }
+                            out.insert(k.clone(), Value::Object(dep_out));
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    } else {
+                        out.insert(
+                            k.clone(),
+                            redact_json_value_secrets_with_scope(v, JsonRedactionScope::JsonSchema),
+                        );
+                    }
+                }
+                Value::Object(out)
+            }
+        };
+    }
 
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
         Value::String(s) => Value::String(scrub_inline_secrets_for_preview(s)),
         Value::Array(arr) => Value::Array(redact_json_array_elements(arr)),
         Value::Object(map) => {
+            let parent_is_access_set_fn = map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| normalize_secret_key_name(n) == "access_set");
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
+                if child_enters_json_schema_scope(map, k, v) {
+                    out.insert(
+                        k.clone(),
+                        redact_json_value_secrets_with_scope(v, JsonRedactionScope::JsonSchema),
+                    );
+                    continue;
+                }
+                if matches!(k.as_str(), "$defs" | "definitions") && is_map_of_json_schemas(v) {
+                    if let Value::Object(defs_map) = v {
+                        let mut defs_out = Map::with_capacity(defs_map.len());
+                        for (dk, dv) in defs_map {
+                            defs_out.insert(
+                                dk.clone(),
+                                redact_json_value_secrets_with_scope(
+                                    dv,
+                                    JsonRedactionScope::JsonSchema,
+                                ),
+                            );
+                        }
+                        out.insert(k.clone(), Value::Object(defs_out));
+                        continue;
+                    }
+                }
+
                 let norm = normalize_secret_key_name(k);
+                if norm == "arguments" {
+                    let scrubbed_args = match v {
+                        Value::String(s) => {
+                            let trimmed = s.trim_start();
+                            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                                if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                                    let mut adjusted = parsed.clone();
+                                    if parent_is_access_set_fn {
+                                        if let Some(v_field) = adjusted
+                                            .as_object_mut()
+                                            .and_then(|m| m.get_mut("value"))
+                                        {
+                                            if !v_field.is_null() {
+                                                *v_field = Value::String("[REDACTED]".to_string());
+                                            }
+                                        }
+                                    }
+                                    let scrubbed_parsed = redact_json_value_secrets_with_scope(
+                                        &adjusted,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                    if scrubbed_parsed != parsed {
+                                        Value::String(
+                                            serde_json::to_string(&scrubbed_parsed).unwrap_or_else(
+                                                |_| scrub_inline_secrets_for_preview(s),
+                                            ),
+                                        )
+                                    } else {
+                                        Value::String(scrub_inline_secrets_for_preview(s))
+                                    }
+                                } else {
+                                    Value::String(scrub_inline_secrets_for_preview(s))
+                                }
+                            } else {
+                                Value::String(scrub_inline_secrets_for_preview(s))
+                            }
+                        }
+                        Value::Object(arg_map) if parent_is_access_set_fn => {
+                            let mut adjusted = arg_map.clone();
+                            if let Some(v_field) = adjusted.get_mut("value") {
+                                if !v_field.is_null() {
+                                    *v_field = Value::String("[REDACTED]".to_string());
+                                }
+                            }
+                            redact_json_value_secrets_with_scope(
+                                &Value::Object(adjusted),
+                                JsonRedactionScope::RuntimeValue,
+                            )
+                        }
+                        other => redact_json_value_secrets_with_scope(
+                            other,
+                            JsonRedactionScope::RuntimeValue,
+                        ),
+                    };
+                    out.insert(k.clone(), scrubbed_args);
+                    continue;
+                }
+
                 if norm == "access_set" {
                     let scrubbed_access = match v {
                         Value::Object(inner) => {
@@ -2754,5 +2931,88 @@ mod tests {
         assert!(preview.contains("\"render_pass\":true"), "{preview}");
         assert!(!preview.contains("sk_secret_live_987654321"), "{preview}");
         assert!(!preview.contains("csec_live_123456789"), "{preview}");
+    }
+
+    #[test]
+    fn p1_6_redact_json_value_secrets_preserves_openai_and_mcp_tool_schemas_byte_for_byte() {
+        use crate::safety::redact::schema_types_are_replayable;
+        use crate::tools::access::AccessSetTool;
+        use crate::tools::http::HttpRequest;
+        use crate::tools::process::ProcessStart;
+        use crate::tools::shell_exec::ShellExec;
+        use crate::tools::Tool;
+
+        let access_tool = AccessSetTool::new();
+        let top_api_key = concat!("sk-", "live-UsageTopApiKeySecret9988776655");
+        let req = serde_json::json!({
+            "model": "qwen3.5",
+            "api_key": top_api_key,
+            "tools": [
+                {"type": "function", "function": {"name": ShellExec.name(), "description": ShellExec.description(), "parameters": ShellExec.schema()}},
+                {"type": "function", "function": {"name": HttpRequest.name(), "description": HttpRequest.description(), "parameters": HttpRequest.schema()}},
+                {"type": "function", "function": {"name": ProcessStart.name(), "description": ProcessStart.description(), "parameters": ProcessStart.schema()}},
+                {"type": "function", "function": {"name": access_tool.name(), "description": access_tool.description(), "parameters": access_tool.schema()}}
+            ],
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "shell_exec",
+                                "arguments": "{\"command\":\"env\",\"env\":{\"AWS_SECRET_ACCESS_KEY\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\",\"CUSTOM_TENANT_VAR\":\"UsageEnvSecret123\"}}"
+                            }
+                        },
+                        {
+                            "id": "c2",
+                            "type": "function",
+                            "function": {
+                                "name": "http_request",
+                                "arguments": "{\"url\":\"https://api.local\",\"headers\":{\"Authorization\":\"Bearer UsageHeaderBearerSecret456\"}}"
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let expected_tools = serde_json::to_string(&req["tools"]).unwrap();
+        let scrubbed = redact_json_value_secrets(&req);
+
+        assert_eq!(
+            scrubbed["tools"][0]["function"]["parameters"]["properties"]["env"]["type"],
+            "object"
+        );
+        assert_eq!(
+            scrubbed["tools"][0]["function"]["parameters"]["properties"]["env"]
+                ["additionalProperties"]["type"],
+            "string"
+        );
+        assert_eq!(
+            scrubbed["tools"][1]["function"]["parameters"]["properties"]["headers"]["type"],
+            "object"
+        );
+        assert_eq!(
+            scrubbed["tools"][1]["function"]["parameters"]["properties"]["headers"]
+                ["additionalProperties"]["type"],
+            "string"
+        );
+        assert!(schema_types_are_replayable(&scrubbed["tools"]));
+        assert_eq!(
+            serde_json::to_string(&scrubbed["tools"]).unwrap(),
+            expected_tools
+        );
+
+        let dumped = scrubbed.to_string();
+        for secret in [
+            top_api_key,
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "UsageEnvSecret123",
+            "UsageHeaderBearerSecret456",
+        ] {
+            assert!(!dumped.contains(secret), "leaked `{secret}` in {dumped}");
+        }
     }
 }

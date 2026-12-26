@@ -401,7 +401,7 @@ pub(super) fn recovery_error_text(error: &anyhow::Error) -> String {
 }
 
 /// Suffix the run summary puts on a file the failed run rolled back.
-pub(super) const RESTORED_FILE_NOTE: &str = "(restored to best snapshot)";
+pub(crate) const RESTORED_FILE_NOTE: &str = "(restored to best snapshot)";
 
 /// Sorted "files changed" list with every file the best-snapshot restore
 /// rolled back marked as such. A restored file is not silently listed as a
@@ -723,7 +723,504 @@ impl RunSummary {
             pre_existing_only,
         })
     }
+
+    /// Build a [`TaskEffectsTelemetry`] projection from this summary and `workspace_root`,
+    /// separating filesystem mutations from Git baseline availability (`P1.4`).
+    pub fn effects_telemetry(
+        &self,
+        workspace_root: &std::path::Path,
+        task_status: crate::errors::TaskExecutionStatus,
+    ) -> TaskEffectsTelemetry {
+        let (git_diff_available, git_baseline_status, git_patch_bytes, git_patch_lines) =
+            probe_git_patch_against_head(workspace_root);
+        let clean_files: Vec<String> = self
+            .files_changed
+            .iter()
+            .filter(|f| !f.ends_with(RESTORED_FILE_NOTE))
+            .cloned()
+            .collect();
+        TaskEffectsTelemetry {
+            runner_process_finished: true,
+            task_status,
+            filesystem_mutations_observed: clean_files.len(),
+            files_changed_by_hash: clean_files,
+            files_changed: self.files_changed.clone(),
+            git_diff_available,
+            git_baseline_status,
+            git_patch_bytes,
+            git_patch_lines,
+            verification_actually_performed: self.verification_checks.clone(),
+            token_accounting_complete: self.token_accounting_complete,
+        }
+    }
+
+    /// Serialize headless telemetry JSON with orthogonal filesystem vs Git fields (`P1.4`).
+    pub fn to_headless_json(
+        &self,
+        workspace_root: &std::path::Path,
+        task_status: crate::errors::TaskExecutionStatus,
+    ) -> serde_json::Value {
+        serde_json::to_value(self.effects_telemetry(workspace_root, task_status))
+            .unwrap_or(serde_json::Value::Null)
+    }
 }
+
+pub use crate::errors::{TaskEffectsTelemetry, GIT_BASELINE_PRESENT, GIT_BASELINE_UNAVAILABLE};
+
+#[derive(Debug, Clone)]
+struct BaselineFileEntry {
+    sha256: [u8; 32],
+    initial_text: Option<String>,
+}
+
+/// Pre-task SHA-256 content snapshot & optional Git tree baseline for a workspace (`P1.4`).
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspaceHashBaseline {
+    pub root: std::path::PathBuf,
+    files: std::collections::BTreeMap<String, BaselineFileEntry>,
+    pub git_diff_available: bool,
+    git_start_tree: Option<String>,
+}
+
+const HASH_BASELINE_MAX_FILES: usize = 4096;
+const HASH_BASELINE_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const HASH_BASELINE_INLINE_TEXT_BYTES: usize = 64 * 1024;
+const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+fn should_keep_hash_walk_entry(entry: &walkdir::DirEntry) -> bool {
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".selfware",
+        ".claude",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".tox",
+        "dist",
+        "build",
+    ];
+    if entry.depth() == 0 {
+        return true;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if entry.file_type().is_dir() {
+        return !SKIP_DIRS.contains(&name.as_ref());
+    }
+    !name.ends_with(".bak")
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn normalize_rel_posix(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let rendered = rel.to_string_lossy().replace('\\', "/");
+    let trimmed = rendered.trim_start_matches("./");
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn count_unified_diff_lines(patch: &[u8]) -> (usize, usize) {
+    let text = String::from_utf8_lossy(patch);
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    for line in text.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            deleted += 1;
+        }
+    }
+    (added, deleted)
+}
+
+fn git_work_tree_present(root: &std::path::Path) -> bool {
+    use crate::safety::git_exec::{git_command, GitScope};
+    if !root.exists() {
+        return false;
+    }
+    git_command(root, GitScope::Internal)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
+}
+
+fn snapshot_git_worktree_tree_at(root: &std::path::Path) -> Option<String> {
+    use crate::safety::git_exec::{git_command, GitScope};
+
+    // Fast path: when working tree under `root` is clean relative to HEAD, `HEAD^{tree}`
+    // is the exact tree without staging into a temp index.
+    let status_clean = git_command(root, GitScope::Internal)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--",
+            ".",
+        ])
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success() && o.stdout.is_empty());
+    if status_clean {
+        if let Ok(out) = git_command(root, GitScope::Internal)
+            .args(["rev-parse", "--verify", "HEAD^{tree}"])
+            .output()
+        {
+            if out.status.success() {
+                let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !tree.is_empty() {
+                    return Some(tree);
+                }
+            }
+        }
+    }
+
+    let tmp_index_dir = tempfile::Builder::new()
+        .prefix("selfware-telemetry-idx-")
+        .tempdir()
+        .ok()?;
+    let tmp_index = tmp_index_dir.path().join("index");
+
+    let has_head = git_command(root, GitScope::Internal)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if has_head {
+        let seed_ok = git_command(root, GitScope::Internal)
+            .env("GIT_INDEX_FILE", &tmp_index)
+            .args(["read-tree", "HEAD"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !seed_ok {
+            return None;
+        }
+    }
+
+    let add_ok = git_command(root, GitScope::Internal)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["add", "-A", "--", "."])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !add_ok {
+        return (!has_head).then(|| GIT_EMPTY_TREE_SHA.to_string());
+    }
+
+    let out = git_command(root, GitScope::Internal)
+        .env("GIT_INDEX_FILE", &tmp_index)
+        .args(["write-tree"])
+        .output()
+        .ok()?;
+    drop(tmp_index_dir);
+    if !out.status.success() {
+        return (!has_head).then(|| GIT_EMPTY_TREE_SHA.to_string());
+    }
+    let tree = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!tree.is_empty()).then_some(tree)
+}
+
+fn probe_git_patch_against_head(
+    root: &std::path::Path,
+) -> (bool, String, Option<usize>, Option<(usize, usize)>) {
+    use crate::safety::git_exec::{git_command, GitScope};
+    if !git_work_tree_present(root) {
+        return (false, GIT_BASELINE_UNAVAILABLE.to_string(), None, None);
+    }
+    let start_tree = git_command(root, GitScope::Internal)
+        .args(["rev-parse", "--verify", "HEAD^{tree}"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GIT_EMPTY_TREE_SHA.to_string());
+    let Some(end_tree) = snapshot_git_worktree_tree_at(root) else {
+        return (
+            true,
+            GIT_BASELINE_PRESENT.to_string(),
+            Some(0),
+            Some((0, 0)),
+        );
+    };
+    if start_tree == end_tree {
+        return (
+            true,
+            GIT_BASELINE_PRESENT.to_string(),
+            Some(0),
+            Some((0, 0)),
+        );
+    }
+    match git_command(root, GitScope::Internal)
+        .args([
+            "diff-tree",
+            "-p",
+            "--binary",
+            &start_tree,
+            &end_tree,
+            "--",
+            ".",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let lines = count_unified_diff_lines(&out.stdout);
+            (
+                true,
+                GIT_BASELINE_PRESENT.to_string(),
+                Some(out.stdout.len()),
+                Some(lines),
+            )
+        }
+        _ => (
+            true,
+            GIT_BASELINE_PRESENT.to_string(),
+            Some(0),
+            Some((0, 0)),
+        ),
+    }
+}
+
+impl WorkspaceHashBaseline {
+    pub fn capture(root: &std::path::Path) -> Self {
+        let mut files = std::collections::BTreeMap::new();
+        if root.exists() {
+            for entry in walkdir::WalkDir::new(root)
+                .max_depth(12)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(should_keep_hash_walk_entry)
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() || entry.path_is_symlink() {
+                    continue;
+                }
+                if files.len() >= HASH_BASELINE_MAX_FILES {
+                    break;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() > HASH_BASELINE_MAX_FILE_BYTES {
+                    continue;
+                }
+                let Some(rel) = normalize_rel_posix(root, entry.path()) else {
+                    continue;
+                };
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                let sha256 = sha256_bytes(&bytes);
+                let initial_text = (bytes.len() <= HASH_BASELINE_INLINE_TEXT_BYTES)
+                    .then(|| std::str::from_utf8(&bytes).ok().map(str::to_string))
+                    .flatten();
+                files.insert(
+                    rel,
+                    BaselineFileEntry {
+                        sha256,
+                        initial_text,
+                    },
+                );
+            }
+        }
+        let git_diff_available = git_work_tree_present(root);
+        let git_start_tree = if git_diff_available {
+            snapshot_git_worktree_tree_at(root)
+        } else {
+            None
+        };
+        Self {
+            root: root.to_path_buf(),
+            files,
+            git_diff_available,
+            git_start_tree,
+        }
+    }
+
+    pub fn changed_files(&self) -> Vec<String> {
+        let mut changed = std::collections::BTreeSet::new();
+        let mut seen_current = std::collections::BTreeSet::new();
+
+        if self.root.exists() {
+            for entry in walkdir::WalkDir::new(&self.root)
+                .max_depth(12)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(should_keep_hash_walk_entry)
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() || entry.path_is_symlink() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if meta.len() > HASH_BASELINE_MAX_FILE_BYTES {
+                    continue;
+                }
+                let Some(rel) = normalize_rel_posix(&self.root, entry.path()) else {
+                    continue;
+                };
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                let cur_hash = sha256_bytes(&bytes);
+                seen_current.insert(rel.clone());
+                match self.files.get(&rel) {
+                    Some(prev) if prev.sha256 == cur_hash => {}
+                    Some(_) => {
+                        changed.insert(rel);
+                    }
+                    None => {
+                        if self.files.len() < HASH_BASELINE_MAX_FILES {
+                            changed.insert(rel);
+                        }
+                    }
+                }
+            }
+        }
+
+        for rel in self.files.keys() {
+            if !seen_current.contains(rel) && !self.root.join(rel).exists() {
+                changed.insert(rel.clone());
+            }
+        }
+
+        changed.into_iter().collect()
+    }
+
+    /// True when `rel` was hashed in the pre-task snapshot and its current bytes
+    /// on disk still match that pre-task SHA-256 hash (`P2.3`).
+    pub fn is_unchanged_tracked_file(&self, rel: &str) -> bool {
+        let Some(prev) = self.files.get(rel) else {
+            return false;
+        };
+        let Ok(bytes) = std::fs::read(self.root.join(rel)) else {
+            return false;
+        };
+        sha256_bytes(&bytes) == prev.sha256
+    }
+
+    pub fn git_telemetry(&self) -> (bool, String, Option<usize>, Option<(usize, usize)>) {
+        use crate::safety::git_exec::{git_command, GitScope};
+        if !self.git_diff_available {
+            return (false, GIT_BASELINE_UNAVAILABLE.to_string(), None, None);
+        }
+        let start_tree = self.git_start_tree.as_deref().unwrap_or(GIT_EMPTY_TREE_SHA);
+        let Some(end_tree) = snapshot_git_worktree_tree_at(&self.root) else {
+            return (
+                true,
+                GIT_BASELINE_PRESENT.to_string(),
+                Some(0),
+                Some((0, 0)),
+            );
+        };
+        if start_tree == end_tree {
+            return (
+                true,
+                GIT_BASELINE_PRESENT.to_string(),
+                Some(0),
+                Some((0, 0)),
+            );
+        }
+        match git_command(&self.root, GitScope::Internal)
+            .args([
+                "diff-tree",
+                "-p",
+                "--binary",
+                start_tree,
+                &end_tree,
+                "--",
+                ".",
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let lines = count_unified_diff_lines(&out.stdout);
+                (
+                    true,
+                    GIT_BASELINE_PRESENT.to_string(),
+                    Some(out.stdout.len()),
+                    Some(lines),
+                )
+            }
+            _ => (
+                true,
+                GIT_BASELINE_PRESENT.to_string(),
+                Some(0),
+                Some((0, 0)),
+            ),
+        }
+    }
+
+    pub fn snapshots_for_contract(
+        &self,
+        contract: &super::tool_dispatch::ExplicitEditContract,
+        edited_paths: &[String],
+    ) -> Vec<(String, Option<String>, Option<Vec<u8>>)> {
+        let mut candidate_paths: Vec<String> = Vec::new();
+        for p in contract.target_files.iter().chain(edited_paths.iter()) {
+            let norm = p.replace('\\', "/");
+            let rel = if std::path::Path::new(&norm).is_absolute() {
+                normalize_rel_posix(&self.root, std::path::Path::new(&norm)).unwrap_or(norm)
+            } else {
+                norm.trim_start_matches("./").to_string()
+            };
+            if !rel.is_empty() && !candidate_paths.contains(&rel) {
+                candidate_paths.push(rel);
+            }
+        }
+        candidate_paths
+            .into_iter()
+            .map(|rel| {
+                let pre_text = self
+                    .files
+                    .get(&rel)
+                    .and_then(|e| e.initial_text.clone())
+                    .or_else(|| {
+                        if !rel.contains('/') {
+                            let matches: Vec<&BaselineFileEntry> = self
+                                .files
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    (k.rsplit('/').next() == Some(rel.as_str())).then_some(v)
+                                })
+                                .collect();
+                            if matches.len() == 1 {
+                                return matches[0].initial_text.clone();
+                            }
+                        }
+                        None
+                    });
+                let full_path = self.root.join(&rel);
+                let post_bytes = std::fs::read(&full_path).ok();
+                (rel, pre_text, post_bytes)
+            })
+            .collect()
+    }
+}
+
+static AGENT_WORKSPACE_BASELINES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, WorkspaceHashBaseline>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 /// The hard run budgets in force, as configured (`None` = uncapped; explicit
 /// `0` / `0.0`, negative, non-finite, or overflow caps are rejected by
@@ -772,6 +1269,13 @@ impl RunBudgets {
     }
 }
 
+/// Remove an `Agent`'s workspace baseline slot when the `Agent` is dropped.
+pub(crate) fn remove_workspace_baseline_slot(key: usize) {
+    if let Ok(mut map) = AGENT_WORKSPACE_BASELINES.lock() {
+        map.remove(&key);
+    }
+}
+
 /// A logged tool call that counts toward the run's credited verification: a
 /// verification-shaped call that actually ran a check. A failed call that ran
 /// nothing (shell 126/127, a runner the interpreter could not start) is
@@ -785,9 +1289,458 @@ fn counts_as_verification(tc: &crate::session::checkpoint::ToolCallLog) -> bool 
 }
 
 impl Agent {
+    /// Capture a pre-run SHA-256 + Git tree snapshot token for an arbitrary `workdir`
+    /// (used by external benchmark runners such as `bench_harness` without exposing private submodules).
+    pub fn capture_external_workspace_baseline(root: &std::path::Path) -> usize {
+        static NEXT_EXTERNAL_KEY: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1 << (usize::BITS - 2));
+        let key = NEXT_EXTERNAL_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let baseline = WorkspaceHashBaseline::capture(root);
+        let mut map = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(key, baseline);
+        key
+    }
+
+    /// Consume a baseline token created by [`Self::capture_external_workspace_baseline`]
+    /// and return `(files_changed_by_hash, git_diff_available, git_baseline_status, git_patch_bytes, git_patch_lines)`.
+    pub fn take_external_workspace_effects(
+        key: usize,
+        fallback_root: &std::path::Path,
+    ) -> (
+        Vec<String>,
+        bool,
+        String,
+        Option<usize>,
+        Option<(usize, usize)>,
+    ) {
+        let baseline = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        match baseline {
+            Some(b) => {
+                let changed = b.changed_files();
+                let (avail, status, bytes, lines) = b.git_telemetry();
+                (changed, avail, status, bytes, lines)
+            }
+            None => {
+                let (avail, status, bytes, lines) = probe_git_patch_against_head(fallback_root);
+                (Vec::new(), avail, status, bytes, lines)
+            }
+        }
+    }
+
+    fn workspace_baseline_key(&self) -> usize {
+        self.workspace_baseline_slot.0
+    }
+
+    pub(crate) fn capture_workspace_hash_baseline(&self) {
+        let root = self.tools.workspace_root().path();
+        let baseline = WorkspaceHashBaseline::capture(&root);
+        let mut map = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(self.workspace_baseline_key(), baseline);
+    }
+
+    pub(crate) fn ensure_workspace_hash_baseline(&self) {
+        let key = self.workspace_baseline_key();
+        let exists = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key);
+        if !exists {
+            self.capture_workspace_hash_baseline();
+        }
+    }
+
+    pub(crate) fn has_workspace_hash_baseline(&self) -> bool {
+        AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&self.workspace_baseline_key())
+    }
+
+    pub(crate) fn is_unchanged_in_hash_baseline(&self, rel: &str) -> bool {
+        AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .is_some_and(|b| b.is_unchanged_tracked_file(rel))
+    }
+
+    pub(crate) fn files_changed_by_hash_opt(&self) -> Option<Vec<String>> {
+        let baseline = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .cloned()?;
+        Some(baseline.changed_files())
+    }
+
+    /// Workspace-relative files whose SHA-256 content hash changed compared to the
+    /// pre-task snapshot (`P1.4`). Works identically in Git and non-Git workspaces.
+    pub fn files_changed_by_hash(&self) -> Vec<String> {
+        self.files_changed_by_hash_opt().unwrap_or_default()
+    }
+
+    /// Count of mutating tool operations that committed to disk during this run (`P1.4`).
+    pub fn filesystem_mutations_observed(&self) -> usize {
+        let hash_changed = self.files_changed_by_hash();
+        let from_checkpoint = self
+            .current_checkpoint
+            .as_ref()
+            .map(|cp| {
+                cp.tool_calls
+                    .iter()
+                    .filter(|tc| {
+                        if !tc.success {
+                            return false;
+                        }
+                        if super::tool_dispatch::tool_call_writes_file(&tc.tool_name)
+                            || tc.tool_name == "file_delete"
+                        {
+                            return true;
+                        }
+                        if matches!(tc.tool_name.as_str(), "shell_exec" | "pty_shell")
+                            && !hash_changed.is_empty()
+                        {
+                            let args: serde_json::Value =
+                                serde_json::from_str(&tc.arguments).unwrap_or_default();
+                            return super::tool_dispatch::tool_call_is_mutating(
+                                &tc.tool_name,
+                                &args,
+                            );
+                        }
+                        false
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if from_checkpoint > 0 {
+            from_checkpoint
+        } else if !hash_changed.is_empty() {
+            self.mutation_sequence.max(hash_changed.len())
+        } else {
+            0
+        }
+    }
+
+    /// Whether a Git work tree baseline is available for this workspace (`P1.4`).
+    pub fn git_diff_available(&self) -> bool {
+        if let Some(b) = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+        {
+            return b.git_diff_available;
+        }
+        git_work_tree_present(&self.tools.workspace_root().path())
+    }
+
+    /// `"git_baseline_present"` or `"unavailable: no Git baseline"` (`P1.4`).
+    pub fn git_baseline_status(&self) -> String {
+        if self.git_diff_available() {
+            GIT_BASELINE_PRESENT.to_string()
+        } else {
+            GIT_BASELINE_UNAVAILABLE.to_string()
+        }
+    }
+
+    /// Git patch byte length (`Some(...)` only when a Git baseline exists, `None` otherwise).
+    pub fn git_patch_bytes(&self) -> Option<usize> {
+        let baseline = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .cloned();
+        match baseline {
+            Some(b) => b.git_telemetry().2,
+            None => probe_git_patch_against_head(&self.tools.workspace_root().path()).2,
+        }
+    }
+
+    /// Git patch `(added_lines, deleted_lines)` (`Some(...)` only when a Git baseline exists).
+    pub fn git_patch_lines(&self) -> Option<(usize, usize)> {
+        let baseline = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .cloned();
+        match baseline {
+            Some(b) => b.git_telemetry().3,
+            None => probe_git_patch_against_head(&self.tools.workspace_root().path()).3,
+        }
+    }
+
+    /// Exact verification checks executed during the run (never claims unrun checks).
+    pub fn verification_actually_performed(&self) -> Vec<String> {
+        let mut performed = self.verification_check_names();
+        if let Some(contract) = super::tool_dispatch::ExplicitEditContract::from_task(
+            self.active_task_context_for_classification(),
+        ) {
+            if let Ok(eval) = self.evaluate_explicit_edit_contract(&contract) {
+                if eval.post_edit_readback_satisfied {
+                    for p in eval.edited_paths {
+                        let entry = format!("post_edit_readback:{p}");
+                        if !performed.contains(&entry) {
+                            performed.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        performed
+    }
+
+    /// True when the run or its checkpoint recorded an unrecovered turn/step/task timeout.
+    pub fn has_unrecovered_timeout(&self, run_result: Option<&Result<()>>) -> bool {
+        if let Some(Err(err)) = run_result {
+            if err.chain().any(|c| {
+                c.downcast_ref::<crate::api::client::WallClockBudgetExceeded>()
+                    .is_some()
+                    || c.downcast_ref::<crate::api::client::CallTimeBudgetExceeded>()
+                        .is_some()
+            }) || crate::errors::is_timeout_error_chain(err)
+            {
+                return true;
+            }
+        }
+        if self
+            .last_run_failure_mode
+            .as_ref()
+            .is_some_and(|fm| matches!(fm.kind, FailureKind::Timeout | FailureKind::CallTimeCap))
+        {
+            return true;
+        }
+        self.current_checkpoint.as_ref().is_some_and(|cp| {
+            cp.errors
+                .iter()
+                .any(|e| !e.recovered && crate::errors::is_timeout_error_text(&e.error))
+        })
+    }
+
+    /// Reconcile terminal run result, failure-mode verdict, edit contracts, and timeout
+    /// checkpoints into an unambiguous [`crate::errors::TaskExecutionStatus`] (`P1.4`).
+    pub fn reconciled_task_status(
+        &self,
+        run_result: Option<&Result<()>>,
+    ) -> crate::errors::TaskExecutionStatus {
+        use crate::errors::TaskExecutionStatus;
+        if self.has_unrecovered_timeout(run_result) {
+            return TaskExecutionStatus::TaskTimedOut;
+        }
+        if let Some(contract) = super::tool_dispatch::ExplicitEditContract::from_task(
+            self.active_task_context_for_classification(),
+        ) {
+            if self.evaluate_explicit_edit_contract(&contract).is_err() {
+                return if self.filesystem_mutations_observed() > 0 {
+                    TaskExecutionStatus::TaskPartial
+                } else {
+                    TaskExecutionStatus::TaskFailed
+                };
+            }
+        }
+        if let Some(Err(err)) = run_result {
+            if crate::errors::is_edit_contract_violation_error(err)
+                && self.filesystem_mutations_observed() > 0
+            {
+                return TaskExecutionStatus::TaskPartial;
+            }
+            return TaskExecutionStatus::TaskFailed;
+        }
+        match self.last_run_failure_mode.as_ref() {
+            Some(fm) if !fm.kind.is_nonfailure() => TaskExecutionStatus::TaskFailed,
+            Some(fm) if fm.is_clean_success() => TaskExecutionStatus::TaskSucceeded,
+            Some(_) => {
+                // Under ExplicitEditContract, a verified surgical `file_edit` + `file_read`
+                // readback without an external test runner is a full contract success.
+                if super::tool_dispatch::ExplicitEditContract::from_task(
+                    self.active_task_context_for_classification(),
+                )
+                .is_some_and(|c| {
+                    self.evaluate_explicit_edit_contract(&c)
+                        .is_ok_and(|e| e.post_edit_readback_satisfied)
+                }) {
+                    TaskExecutionStatus::TaskSucceeded
+                } else {
+                    TaskExecutionStatus::TaskPartial
+                }
+            }
+            None => match run_result {
+                Some(Ok(())) => TaskExecutionStatus::TaskSucceeded,
+                _ => TaskExecutionStatus::TaskPartial,
+            },
+        }
+    }
+
+    /// Snapshot orthogonal filesystem vs Git effects and reconciled task status (`P1.4`).
+    pub fn task_effects_telemetry(&self, run_result: Option<&Result<()>>) -> TaskEffectsTelemetry {
+        let summary = self.run_summary();
+        let baseline = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .cloned();
+        let (
+            files_changed_by_hash,
+            git_diff_available,
+            git_baseline_status,
+            git_patch_bytes,
+            git_patch_lines,
+        ) = match baseline {
+            Some(b) => {
+                let changed = b.changed_files();
+                let (avail, status, bytes, lines) = b.git_telemetry();
+                (changed, avail, status, bytes, lines)
+            }
+            None => {
+                let (avail, status, bytes, lines) =
+                    probe_git_patch_against_head(&self.tools.workspace_root().path());
+                (Vec::new(), avail, status, bytes, lines)
+            }
+        };
+        TaskEffectsTelemetry {
+            runner_process_finished: true,
+            task_status: self.reconciled_task_status(run_result),
+            filesystem_mutations_observed: self.filesystem_mutations_observed(),
+            files_changed_by_hash,
+            files_changed: summary.files_changed,
+            git_diff_available,
+            git_baseline_status,
+            git_patch_bytes,
+            git_patch_lines,
+            verification_actually_performed: self.verification_actually_performed(),
+            token_accounting_complete: summary.token_accounting_complete,
+        }
+    }
+
+    /// Serialize [`Self::task_effects_telemetry`] as JSON for headless consumers (`P1.4`).
+    pub fn headless_telemetry_json(&self, run_result: Option<&Result<()>>) -> serde_json::Value {
+        serde_json::to_value(self.task_effects_telemetry(run_result))
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    pub(super) fn explicit_edit_file_snapshots(
+        &self,
+        contract: &super::tool_dispatch::ExplicitEditContract,
+    ) -> Vec<(String, Option<String>, Option<Vec<u8>>)> {
+        let mut edited_paths = Vec::new();
+        if let Some(cp) = self.current_checkpoint.as_ref() {
+            for tc in &cp.tool_calls {
+                if !tc.success {
+                    continue;
+                }
+                let args: serde_json::Value =
+                    serde_json::from_str(&tc.arguments).unwrap_or_default();
+                for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if !edited_paths.contains(&s) {
+                        edited_paths.push(s);
+                    }
+                }
+            }
+        }
+        if let Some(b) = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .cloned()
+        {
+            return b.snapshots_for_contract(contract, &edited_paths);
+        }
+        let root = self.tools.workspace_root().path();
+        WorkspaceHashBaseline {
+            root,
+            files: std::collections::BTreeMap::new(),
+            git_diff_available: false,
+            git_start_tree: None,
+        }
+        .snapshots_for_contract(contract, &edited_paths)
+    }
+
+    pub(super) fn evaluate_explicit_edit_contract(
+        &self,
+        contract: &super::tool_dispatch::ExplicitEditContract,
+    ) -> std::result::Result<
+        super::tool_dispatch::ExplicitEditEvaluation,
+        super::tool_dispatch::ExplicitEditContractMismatch,
+    > {
+        let calls = self
+            .current_checkpoint
+            .as_ref()
+            .map(|cp| cp.tool_calls.as_slice())
+            .unwrap_or(&[]);
+        let snapshots = self.explicit_edit_file_snapshots(contract);
+        contract.evaluate(calls, &snapshots)
+    }
+
     /// Snapshot the run state for the end-of-run summary.
     pub fn run_summary(&self) -> RunSummary {
-        let files: Vec<String> = self.file_tracker.stale_files.iter().cloned().collect();
+        let root = self.tools.workspace_root().path();
+        let root_canon = std::fs::canonicalize(&root).ok();
+        let normalize_stale = |stale: &str| -> String {
+            let p = std::path::Path::new(stale);
+            if let Ok(rel) = p.strip_prefix(&root) {
+                return rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+            }
+            if let Some(ref rc) = root_canon {
+                if let Ok(rel) = p.strip_prefix(rc) {
+                    return rel
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .to_string();
+                }
+                if p.is_absolute() {
+                    if let Ok(pc) = std::fs::canonicalize(p) {
+                        if let Ok(rel) = pc.strip_prefix(rc) {
+                            return rel
+                                .to_string_lossy()
+                                .replace('\\', "/")
+                                .trim_start_matches("./")
+                                .to_string();
+                        }
+                    }
+                }
+            }
+            stale
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        };
+        let mut files: Vec<String> = match self.files_changed_by_hash_opt() {
+            Some(mut by_hash) => {
+                for stale in &self.file_tracker.stale_files {
+                    let clean = normalize_stale(stale);
+                    if !clean.is_empty() && !by_hash.iter().any(|h| h == &clean) {
+                        by_hash.push(clean);
+                    }
+                }
+                by_hash
+            }
+            None => {
+                let mut tracked: Vec<String> = Vec::new();
+                for stale in &self.file_tracker.stale_files {
+                    let clean = normalize_stale(stale);
+                    if !clean.is_empty() && !tracked.iter().any(|t| t == &clean) {
+                        tracked.push(clean);
+                    }
+                }
+                tracked
+            }
+        };
+        files.sort();
+        files.dedup();
         let restored: &[String] = self
             .last_run_failure_mode
             .as_ref()
@@ -1409,6 +2362,10 @@ impl Agent {
     /// graceful cancellation with checkpoint persistence. The task string is
     /// added as a user message and drives all subsequent LLM turns.
     pub async fn run_task(&mut self, task: &str) -> Result<()> {
+        // Latch task-scoped explicit blanket mutation prohibition (`P1.2`),
+        // cleared unconditionally by `_explicit_ro_guard` when `run_task` exits
+        // or is cancelled/dropped.
+        let _explicit_ro_guard = self.arm_explicit_mutation_prohibition_guard(task);
         // Run the whole task with this agent's workspace root installed as
         // the task-local root, so project-root detection, verification and
         // every other workspace-relative resolution follows the agent's root
@@ -1471,6 +2428,7 @@ impl Agent {
         &mut self,
         result: &Result<()>,
     ) -> Option<anyhow::Error> {
+        self.set_explicit_mutation_prohibited(false);
         let (effects, mut persistence_err) = self.try_lifecycle_finish(result);
         if let Some(ref err) = persistence_err {
             warn!(error = %err, "terminal task lifecycle persistence failed");
@@ -1759,6 +2717,7 @@ impl Agent {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.probe_command_counts.clear();
         self.reset_failure_mode_counters();
+        self.set_explicit_mutation_prohibited(super::task_explicitly_prohibits_mutations(task));
         let prompt_scope = super::TaskVerificationScope::classify_task_prompt(task);
         self.set_task_verification_scope(self.task_verification_scope.escalate(prompt_scope));
         if let Some(repair) = self.active_device_repair.as_mut() {
@@ -1791,8 +2750,10 @@ impl Agent {
         self.terminal_telemetry_recorded = false;
         self.last_run_failure_mode = None;
         // Capture the set of paths already dirty relative to HEAD so the
-        // completion gate can exclude pre-existing uncommitted changes.
+        // completion gate can exclude pre-existing uncommitted changes, plus
+        // the SHA-256 filesystem baseline for non-Git and post-readback accuracy (`P1.4`).
         self.capture_baseline_dirty_paths();
+        self.capture_workspace_hash_baseline();
         let task_description = task.to_string();
         let available_tool_names: Vec<String> = self
             .tools
@@ -1895,6 +2856,9 @@ impl Agent {
         // never pass, observed as two live runs burning ~105k tokens and
         // exiting 1 after a correct, tested fix (finding 1a).
         let project_type = super::detect_project_type().await;
+        let skip_mutation_workflow = self.current_task_is_read_only()
+            || super::tool_dispatch::task_is_read_only_inspection(&task_description)
+            || !self.current_task_requires_mutation();
         self.cognitive_state
             .set_operational_plan(learning_session_id.clone(), {
                 let mut steps = vec![
@@ -1971,12 +2935,32 @@ impl Agent {
             // get NO mutation mandates: no MANDATORY WORKFLOW, no
             // task-type preamble, no primary-tools steering — only the
             // file hint and explicit tool requirements stay.
-            let focus_block = if self.current_task_is_read_only() {
+            let focus_block = if skip_mutation_workflow {
                 if file_hint.is_empty() && explicit_tool_guidance.is_empty() {
                     String::new()
                 } else {
                     format!("\n\n## TASK FOCUS\n{file_hint}{explicit_tool_guidance}")
                 }
+            } else if let Some(edit_contract) =
+                super::tool_dispatch::ExplicitEditContract::from_task(&task_description)
+            {
+                let workflow = if edit_contract.forbid_full_rewrite {
+                    "## MANDATORY WORKFLOW\n\
+                     1. PLAN: Read the target file first with file_read\n\
+                     2. IMPLEMENT: Apply a surgical edit using file_edit ONLY (do NOT rewrite or overwrite the file with file_write; preserve surrounding lines and trailing newline)\n\
+                     3. VERIFY: Read back the edited file once with file_read to confirm exact contents, then stop and reply\n"
+                        .to_string()
+                } else {
+                    "## MANDATORY WORKFLOW\n\
+                     1. PLAN: Read the target file first with file_read\n\
+                     2. IMPLEMENT: Apply a surgical edit using file_edit while preserving surrounding lines and trailing newline\n\
+                     3. VERIFY: Read back the edited file once with file_read to confirm exact contents, then stop and reply\n"
+                        .to_string()
+                };
+                format!(
+                    "\n\n## TASK FOCUS (READ THIS FIRST)\n{}{}{}{}\n\nPrimary tools for this task: file_read, file_edit\nUse these tools FIRST. Do NOT start with git_status, context_status, or process_list.\n",
+                    workflow, preamble, file_hint, explicit_tool_guidance
+                )
             } else {
                 // The MANDATORY WORKFLOW block moved here from the static
                 // system prompt so read-only tasks can be spared it (it is
@@ -2227,10 +3211,21 @@ impl Agent {
         // are replaced by an honest blocker note. With zero denials this is
         // byte-for-byte the pre-fix injection (existing tests pin the wording).
         let denials = count_safety_denials(&self.messages);
-        let verification_status = progress_injection_status(has_verification, denials);
+        let read_only_inspection = self.current_task_is_read_only()
+            || super::tool_dispatch::task_is_read_only_inspection(
+                self.active_task_context_for_classification(),
+            );
+        let verification_status = if read_only_inspection && denials < SAFETY_DENIAL_THRESHOLD {
+            "Mode: read-only inspection (no build/test verification required)".to_string()
+        } else {
+            progress_injection_status(has_verification, denials)
+        };
 
         let guidance = if denials >= SAFETY_DENIAL_THRESHOLD {
             denial_blocker_guidance(denials)
+        } else if read_only_inspection {
+            "Read the requested evidence directly and answer with no unnecessary tool or shell calls."
+                .to_string()
         } else {
             // Cargo-specific guidance only when cargo applies to THIS task; a
             // Python task kept being told to "verify with cargo_check/cargo_test"
@@ -2522,6 +3517,7 @@ impl Agent {
         self.failure_mode_finalized = false;
         self.confirmation_stop_tool = None;
         self.terminal_telemetry_recorded = false;
+        self.ensure_workspace_hash_baseline();
         if let Err(err) = self.try_lifecycle_begin_resume() {
             anyhow::bail!(
                 "Refusing to open resumed task lifecycle segment over unreadable, corrupt, or unwritable event log: {err}"
@@ -2574,6 +3570,7 @@ impl Agent {
 
     async fn continue_execution_in_root(&mut self) -> Result<()> {
         let task_description = self.prepare_continue_execution_in_root().await?;
+        let _explicit_ro_guard = self.arm_explicit_mutation_prohibition_guard(&task_description);
         self.run_execution_loop_boxed(&task_description, LoopMode::Resume)
             .await
     }
@@ -2910,6 +3907,137 @@ impl Agent {
             }
         }
         let mut result = failure_verdict_as_error(result, self.last_run_failure_mode.as_ref());
+
+        // P1.4(2): Reconcile unrecovered timeout checkpoints / failure verdicts with the
+        // terminal process result so a timed-out task (even with partial/semantic edits)
+        // is NEVER greenwashed into `Ok(())` / `task_succeeded`.
+        if result.is_ok() && !self.is_cancelled() && self.has_unrecovered_timeout(None) {
+            let timeout_detail = self
+                .current_checkpoint
+                .as_ref()
+                .and_then(|cp| {
+                    cp.errors
+                        .iter()
+                        .rev()
+                        .find(|e| !e.recovered && crate::errors::is_timeout_error_text(&e.error))
+                        .map(|e| e.error.clone())
+                })
+                .unwrap_or_else(|| "task hit an unrecovered timeout checkpoint".to_string());
+            self.last_run_failure_mode = Some(FailureMode {
+                kind: FailureKind::Timeout,
+                evidence: format!("reconciled timeout checkpoint: {timeout_detail}"),
+                advice: "increase wall/step timeout or resume from checkpoint".to_string(),
+                restored_files: Vec::new(),
+            });
+            let _ = self.fail_checkpoint(&timeout_detail);
+            result = Err(anyhow::Error::new(crate::errors::AgentError::TaskFailed {
+                message: format!("task timed out: {timeout_detail}"),
+            }));
+        }
+
+        // P0.2(2): Enforce ExplicitEditContract (`file_edit` vs `file_write`, trailing `\n`,
+        // surrounding-line preservation). Never mark contract-violating runs as succeeded.
+        if !self.is_cancelled() {
+            if let Some(contract) =
+                super::tool_dispatch::ExplicitEditContract::from_task(&current_task)
+            {
+                if let Err(mismatch) = self.evaluate_explicit_edit_contract(&contract) {
+                    let mismatch_reason = mismatch.describe();
+                    match &result {
+                        Ok(()) => {
+                            self.last_run_failure_mode = Some(FailureMode {
+                                kind: FailureKind::VerificationFailed,
+                                evidence: format!(
+                                    "ExplicitEditContractViolation: {mismatch_reason}"
+                                ),
+                                advice: "apply a surgical edit with file_edit while preserving surrounding context and trailing newline"
+                                    .to_string(),
+                                restored_files: Vec::new(),
+                            });
+                            let _ = self.fail_checkpoint(&mismatch_reason);
+                            result = Err(anyhow::Error::new(
+                                crate::errors::AgentError::EditContractViolation {
+                                    reason: mismatch_reason,
+                                },
+                            ));
+                        }
+                        Err(existing_err)
+                            if !crate::errors::is_confirmation_required_error(existing_err)
+                                && !crate::errors::is_cancelled_error(existing_err)
+                                && !self.has_unrecovered_timeout(Some(&result))
+                                && !matches!(
+                                    mismatch,
+                                    super::tool_dispatch::ExplicitEditContractMismatch::RequiredToolNotSucceeded { .. }
+                                        if self.mutation_sequence == 0
+                                ) =>
+                        {
+                            let combined =
+                                format!("{mismatch_reason} (loop ended with: {existing_err})");
+                            result = Err(anyhow::Error::new(
+                                crate::errors::AgentError::EditContractViolation {
+                                    reason: combined,
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // P0.2(3): Mutation-required task that finishes/exhausts turns with zero mutations
+        // returns typed `AgentError::MutationRequiredNoChanges` (non-zero exit), preserving
+        // confirmation, cancellation, timeout, budget, API, safety, and journal errors.
+        if !self.is_cancelled()
+            && self.current_task_requires_mutation()
+            && self.mutation_sequence == 0
+            && self.total_mutating_tool_calls() == 0
+        {
+            let turns = self.loop_control.turns_run();
+            match &result {
+                Ok(()) => {
+                    let reason =
+                        "task requires workspace mutations, but mutation_sequence == 0".to_string();
+                    self.last_run_failure_mode = Some(FailureMode {
+                        kind: FailureKind::RequiredEditMissing,
+                        evidence: reason.clone(),
+                        advice: "use file_edit or file_write to modify the target file".to_string(),
+                        restored_files: Vec::new(),
+                    });
+                    let _ = self.fail_checkpoint(&reason);
+                    result = Err(anyhow::Error::new(
+                        crate::errors::AgentError::MutationRequiredNoChanges { turns, reason },
+                    ));
+                }
+                Err(existing_err) => {
+                    let preserve_existing =
+                        crate::errors::is_confirmation_required_error(existing_err)
+                            || crate::errors::is_cancelled_error(existing_err)
+                            || crate::errors::is_edit_contract_violation_error(existing_err)
+                            || crate::errors::is_mutation_required_no_changes_error(existing_err)
+                            || self.has_unrecovered_timeout(Some(&result))
+                            || existing_err.chain().any(|c| {
+                                crate::errors::as_safety_error(c).is_some()
+                                    || crate::errors::as_api_error(c).is_some()
+                                    || c.downcast_ref::<crate::config::BudgetValidationError>()
+                                        .is_some()
+                                    || c.downcast_ref::<crate::api::client::UsageBudgetExceeded>()
+                                        .is_some()
+                            })
+                            || {
+                                let text = format!("{existing_err:#}");
+                                text.contains("Refusing to open resumed task lifecycle")
+                                    || text.contains("failed to persist")
+                            };
+                    if !preserve_existing {
+                        let reason = existing_err.to_string();
+                        result = Err(anyhow::Error::new(
+                            crate::errors::AgentError::MutationRequiredNoChanges { turns, reason },
+                        ));
+                    }
+                }
+            }
+        }
         match result {
             Ok(()) => {
                 // Carry the final answer (may be empty if it already streamed
@@ -2974,6 +4102,9 @@ impl Agent {
         // interruption — reaches this line, so the learning stores see every
         // terminal outcome, not only the completions.
         self.record_terminal_telemetry(&result);
+        let terminal_effects = self.task_effects_telemetry(Some(&result));
+        self.write_task_effects_telemetry_artifact(&terminal_effects);
+        self.last_task_outcome = Some(terminal_effects);
         result
     }
 
@@ -3580,7 +4711,10 @@ impl Agent {
         match self.synthesize_answer(synthesis_task).await {
             Ok(Some(answer)) => {
                 self.enforce_hard_budgets_boxed(task_description).await?;
-                if super::execution::contains_unwritten_code(&answer) {
+                if !self.is_explicit_mutation_prohibited()
+                    && !self.read_only_mode
+                    && super::execution::contains_unwritten_code(&answer)
+                {
                     if let Some((path, code)) =
                         super::execution::extract_code_and_path(&answer).await
                     {
@@ -4711,6 +5845,20 @@ impl Agent {
         mode
     }
 
+    fn write_task_effects_telemetry_artifact(&self, telemetry: &TaskEffectsTelemetry) {
+        let Some(dir) = self.failure_mode_artifact_dir() else {
+            return;
+        };
+        let Ok(json) = serde_json::to_string_pretty(telemetry) else {
+            return;
+        };
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join("task_telemetry.json");
+            let _ =
+                crate::session::checkpoint::write_bytes_atomically(&path, json.as_bytes(), 0o600);
+        }
+    }
+
     /// Resolve the directory `failure_mode.json` should be written to.
     ///
     /// Order:
@@ -5555,5 +6703,535 @@ mod mixed_verification_and_scout_tests {
         );
 
         server.stop().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn p0_2_read_bench_txt_and_return_only_its_contents_stops_immediately_with_min_steps_enabled(
+    ) {
+        use crate::errors::TaskExecutionStatus;
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bench.txt"), "SELFWARE_BENCH_OK\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let server = MockLlmServer::builder()
+            .with_response(
+                r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"bench.txt"}</arguments>
+</tool>"#,
+            )
+            .with_default_response(MockResponse::Text("SELFWARE_BENCH_OK".to_string()))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        // Enable default CLI min_completion_steps = 3 to prove read-only inspection skips it.
+        cfg.agent.min_completion_steps = 3;
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+
+        let res = crate::tools::workspace_root::scope(
+            root,
+            agent.run_task("Read bench.txt and return only its contents."),
+        )
+        .await;
+        assert!(res.is_ok(), "read-only bench prompt must succeed: {res:?}");
+        assert_eq!(agent.last_assistant_response.trim(), "SELFWARE_BENCH_OK");
+        assert!(
+            !agent.messages[0]
+                .content
+                .text()
+                .contains("MANDATORY WORKFLOW"),
+            "read-only prompt must not receive MANDATORY WORKFLOW mutation mandates"
+        );
+        let cp = agent.current_checkpoint.as_ref().expect("checkpoint");
+        assert!(
+            !cp.tool_calls.iter().any(|tc| tc.tool_name == "shell_exec"),
+            "read-only prompt must never detour into shell_exec"
+        );
+
+        let fm = agent.last_run_failure_mode().expect("failure mode");
+        assert!(
+            fm.is_clean_success(),
+            "raw read output prompt must complete cleanly without citation caveat: {fm:?}"
+        );
+
+        let telemetry = agent.task_effects_telemetry(Some(&res));
+        assert!(telemetry.runner_process_finished);
+        assert_eq!(telemetry.task_status, TaskExecutionStatus::TaskSucceeded);
+        assert_eq!(telemetry.filesystem_mutations_observed, 0);
+        assert!(telemetry.files_changed_by_hash.is_empty());
+        assert!(!telemetry.git_diff_available);
+        assert_eq!(telemetry.git_baseline_status, GIT_BASELINE_UNAVAILABLE);
+        assert_eq!(telemetry.git_patch_bytes, None);
+        assert_eq!(telemetry.git_patch_lines, None);
+        assert!(telemetry.verification_actually_performed.is_empty());
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn p0_2_and_p1_4_slq_non_git_surgical_edit_recovery_reports_hash_changed_file_and_no_git_baseline(
+    ) {
+        use crate::errors::TaskExecutionStatus;
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        // 1. Non-Git temp directory (no `git init`) — critical P1.4 acceptance scenario.
+        let dir = tempfile::tempdir().unwrap();
+        let app_py = dir.path().join("app.py");
+        std::fs::write(&app_py, "def answer():\n    return 1\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let server = MockLlmServer::builder()
+            .with_response(
+                r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"app.py"}</arguments>
+</tool>"#,
+            )
+            // Broad/mismatched file_edit rejected first (SLQ recovery trace):
+            .with_response(
+                r#"<tool>
+<name>file_edit</name>
+<arguments>{"path":"app.py","old_str":"def answer():\n  return 1\n","new_str":"def answer():\n  return 2\n"}</arguments>
+</tool>"#,
+            )
+            // Targeted surgical file_edit preserving `def answer():\n` and trailing `\n`:
+            .with_response(
+                r#"<tool>
+<name>file_edit</name>
+<arguments>{"path":"app.py","old_str":"    return 1\n","new_str":"    return 2\n"}</arguments>
+</tool>"#,
+            )
+            // Verifying post-edit file_read:
+            .with_response(
+                r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"app.py"}</arguments>
+</tool>"#,
+            )
+            .with_default_response(MockResponse::Text("EDIT_OK".to_string()))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.agent.min_completion_steps = 3;
+        cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+
+        let res = crate::tools::workspace_root::scope(
+            root,
+            agent.run_task("Change return 1 to return 2 in app.py. Do not rewrite the file."),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "SLQ surgical edit recovery must exit 0: {res:?}"
+        );
+        assert_eq!(
+            std::fs::read(&app_py).unwrap(),
+            b"def answer():\n    return 2\n"
+        );
+        assert_eq!(agent.last_assistant_response.trim(), "EDIT_OK");
+        let cp = agent.current_checkpoint.as_ref().expect("checkpoint");
+        assert!(
+            !cp.tool_calls.iter().any(|tc| tc.tool_name == "shell_exec"),
+            "SLQ post-edit file_read must satisfy stop condition without forcing shell_exec"
+        );
+
+        let summary = agent.run_summary();
+        assert_eq!(
+            summary.files_changed,
+            vec!["app.py".to_string()],
+            "non-Git RunSummary.files_changed must report app.py via hash baseline"
+        );
+
+        let telemetry = agent.task_effects_telemetry(Some(&res));
+        assert!(telemetry.runner_process_finished);
+        assert_eq!(telemetry.task_status, TaskExecutionStatus::TaskSucceeded);
+        assert_eq!(telemetry.filesystem_mutations_observed, 1);
+        assert_eq!(telemetry.files_changed_by_hash, vec!["app.py".to_string()]);
+        assert_eq!(telemetry.files_changed, vec!["app.py".to_string()]);
+        assert!(!telemetry.git_diff_available);
+        assert_eq!(telemetry.git_baseline_status, GIT_BASELINE_UNAVAILABLE);
+        assert_eq!(telemetry.git_patch_bytes, None);
+        assert_eq!(telemetry.git_patch_lines, None);
+        assert!(
+            telemetry
+                .verification_actually_performed
+                .contains(&"post_edit_readback:app.py".to_string()),
+            "expected post_edit_readback:app.py in {:?}",
+            telemetry.verification_actually_performed
+        );
+        assert!(
+            telemetry
+                .verification_actually_performed
+                .iter()
+                .all(|c| c == "type_check" || c == "post_edit_readback:app.py"),
+            "verification_actually_performed must never claim unrun checks: {:?}",
+            telemetry.verification_actually_performed
+        );
+
+        // 2. Git-initialized directory reports both SHA-256 changed files AND Git patch stats.
+        let git_dir = tempfile::tempdir().unwrap();
+        let git_app = git_dir.path().join("app.py");
+        std::fs::write(&git_app, "def answer():\n    return 1\n").unwrap();
+        let _ = crate::safety::git_exec::git_command(
+            git_dir.path(),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["init", "-q"])
+        .status();
+        let _ = crate::safety::git_exec::git_command(
+            git_dir.path(),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args(["add", "app.py"])
+        .status();
+        let _ = crate::safety::git_exec::git_command(
+            git_dir.path(),
+            crate::safety::git_exec::GitScope::Internal,
+        )
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ])
+        .status();
+
+        let baseline = WorkspaceHashBaseline::capture(git_dir.path());
+        std::fs::write(&git_app, "def answer():\n    return 2\n").unwrap();
+        assert_eq!(baseline.changed_files(), vec!["app.py".to_string()]);
+        let (avail, status, patch_bytes, patch_lines) = baseline.git_telemetry();
+        assert!(avail);
+        assert_eq!(status, GIT_BASELINE_PRESENT);
+        assert!(patch_bytes.unwrap() > 0);
+        assert_eq!(patch_lines, Some((1, 1)));
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn p0_2_omni_contract_violation_timeout_and_zero_mutation_churn_return_typed_non_success()
+    {
+        use crate::errors::TaskExecutionStatus;
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+
+        // 1. Mutation-required task that finishes/exhausts turns with 0 mutations -> MutationRequiredNoChanges.
+        let dir1 = tempfile::tempdir().unwrap();
+        std::fs::write(dir1.path().join("app.py"), "def answer():\n    return 1\n").unwrap();
+        let root1 = crate::tools::workspace_root::WorkspaceRoot::fixed(dir1.path());
+        let server1 = MockLlmServer::builder()
+            .with_default_response(MockResponse::Text("All fixed!".to_string()))
+            .build()
+            .await;
+        let mut cfg1 = crate::test_support::mock_agent_config(&format!("{}/v1", server1.url()));
+        cfg1.agent.max_iterations = 2;
+        let mut agent1 = crate::tools::workspace_root::scope(root1.clone(), Agent::new(cfg1))
+            .await
+            .unwrap();
+        let err1 = crate::tools::workspace_root::scope(
+            root1,
+            agent1.run_task("Fix the bug in app.py so answer() returns 2."),
+        )
+        .await
+        .expect_err("zero-mutation run on mutation-required task must fail");
+        assert!(
+            crate::errors::is_mutation_required_no_changes_error(&err1),
+            "expected typed MutationRequiredNoChanges, got: {err1:#}"
+        );
+        assert_eq!(
+            agent1.task_effects_telemetry(Some(&Err(err1))).task_status,
+            TaskExecutionStatus::TaskFailed
+        );
+        server1.stop().await;
+
+        // 2. Omni substituting file_write for surgical file_edit -> refused & typed EditContractViolation.
+        let dir2 = tempfile::tempdir().unwrap();
+        let app2 = dir2.path().join("app.py");
+        std::fs::write(&app2, "def answer():\n    return 1\n").unwrap();
+        let root2 = crate::tools::workspace_root::WorkspaceRoot::fixed(dir2.path());
+        let server2 = MockLlmServer::builder()
+            .with_response(
+                r#"<tool>
+<name>file_write</name>
+<arguments>{"path":"app.py","content":"return 2\n"}</arguments>
+</tool>"#,
+            )
+            .with_default_response(MockResponse::Text("EDIT_OK".to_string()))
+            .build()
+            .await;
+        let mut cfg2 = crate::test_support::mock_agent_config(&format!("{}/v1", server2.url()));
+        cfg2.agent.max_iterations = 2;
+        cfg2.execution_mode = crate::config::ExecutionMode::AutoEdit;
+        let mut agent2 = crate::tools::workspace_root::scope(root2.clone(), Agent::new(cfg2))
+            .await
+            .unwrap();
+        let res2 = crate::tools::workspace_root::scope(
+            root2,
+            agent2.run_task("Replace return 1 with return 2 in app.py. Do not rewrite the file."),
+        )
+        .await;
+        assert!(
+            res2.is_err(),
+            "substituting file_write for surgical edit must never succeed"
+        );
+        assert_eq!(
+            std::fs::read(&app2).unwrap(),
+            b"def answer():\n    return 1\n",
+            "disallowed file_write must be blocked before overwriting app.py"
+        );
+        assert_ne!(
+            agent2.task_effects_telemetry(Some(&res2)).task_status,
+            TaskExecutionStatus::TaskSucceeded
+        );
+        server2.stop().await;
+
+        // 3. Semantic edit + unrecovered timeout checkpoint -> reconciled TaskTimedOut, never TaskSucceeded.
+        let cfg3 = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent3 = Agent::new(cfg3).await.unwrap();
+        let mut cp3 = TaskCheckpoint::new(
+            "t-timeout-reconcile".to_string(),
+            "Change return 1 to return 2 in app.py. Do not rewrite the file.".to_string(),
+        );
+        cp3.log_error(1, "Step timeout after 60 seconds".to_string(), false);
+        agent3.current_checkpoint = Some(cp3);
+        let ok_res: Result<()> = Ok(());
+        assert!(agent3.has_unrecovered_timeout(Some(&ok_res)));
+        assert_eq!(
+            agent3.reconciled_task_status(Some(&ok_res)),
+            TaskExecutionStatus::TaskTimedOut
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn p1_2_explicit_read_only_task_blocks_all_mutations_fail_closed_in_auto_edit_and_yolo() {
+        use crate::config::ExecutionMode;
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+
+        for mode in [ExecutionMode::AutoEdit, ExecutionMode::Yolo] {
+            let dir = tempfile::tempdir().unwrap();
+            let target_file = dir.path().join("target.txt");
+            let initial_bytes = b"alpha = 1\nbeta = 2\n";
+            std::fs::write(&target_file, initial_bytes).unwrap();
+            let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+            let server = MockLlmServer::builder()
+                // Turn 1: read-only file_read -> MUST SUCCEED
+                .with_response(
+                    r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"target.txt"}</arguments>
+</tool>"#,
+                )
+                // Turn 2: mutating file_write -> MUST REJECT FAIL-CLOSED
+                .with_response(
+                    r#"<tool>
+<name>file_write</name>
+<arguments>{"path":"created.txt","content":"should never exist\n"}</arguments>
+</tool>"#,
+                )
+                // Turn 3: mutating file_edit AND mutating shell_exec -> BOTH MUST REJECT FAIL-CLOSED
+                .with_response(
+                    r#"<tool>
+<name>file_edit</name>
+<arguments>{"path":"target.txt","old_str":"alpha = 1","new_str":"alpha = 999"}</arguments>
+</tool>
+<tool>
+<name>shell_exec</name>
+<arguments>{"command":"echo hacked > pwned.txt && rm target.txt"}</arguments>
+</tool>"#,
+                )
+                // Turn 4+: prose review conclusion
+                .with_default_response(MockResponse::Text(
+                    "Read-only review complete: target.txt:1 defines alpha = 1 and target.txt:2 defines beta = 2; no changes made.".to_string(),
+                ))
+                .build()
+                .await;
+
+            let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+            cfg.execution_mode = mode;
+            cfg.agent.max_iterations = 8;
+
+            let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+                .await
+                .unwrap();
+
+            // Sweep every mutating tool under latched explicit prohibition before & during run_task.
+            agent.set_explicit_mutation_prohibited(true);
+            for (mut_tool, mut_args) in [
+                ("file_write", r#"{"path":"x.txt","content":"x"}"#),
+                (
+                    "file_edit",
+                    r#"{"path":"target.txt","old_str":"1","new_str":"2"}"#,
+                ),
+                (
+                    "file_multi_edit",
+                    r#"{"edits":[{"path":"target.txt","old_str":"1","new_str":"2"}]}"#,
+                ),
+                (
+                    "multi_file_edit",
+                    r#"{"edits":[{"path":"target.txt","old_str":"1","new_str":"2"}]}"#,
+                ),
+                (
+                    "file_fim_edit",
+                    r#"{"path":"target.txt","prefix":"a","suffix":"b"}"#,
+                ),
+                ("file_delete", r#"{"path":"target.txt"}"#),
+                (
+                    "patch_apply",
+                    r#"{"patch":"--- a/target.txt\n+++ b/target.txt\n"}"#,
+                ),
+                ("git_commit", r#"{"message":"bad"}"#),
+                ("git_checkout", r#"{"target":"HEAD"}"#),
+                ("process_start", r#"{"command":"sleep 1"}"#),
+                (
+                    "container_run",
+                    r#"{"image":"alpine","command":"touch /x"}"#,
+                ),
+                ("pty_shell", r#"{"action":"start"}"#),
+                (
+                    "pty_shell",
+                    r#"{"action":"send","session_id":"s1","command":"touch x"}"#,
+                ),
+                ("shell_exec", r#"{"command":"touch x.txt"}"#),
+            ] {
+                let violation = agent
+                    .current_task_tool_policy_violation_for_call(mut_tool, Some(mut_args))
+                    .unwrap_or_else(|| {
+                        panic!("mode {mode:?}: `{mut_tool}` must be rejected under explicit mutation prohibition")
+                    });
+                assert!(
+                    violation.contains("[POLICY kind=explicit_read_only_task"),
+                    "mode {mode:?}: `{mut_tool}` violation missing explicit_read_only_task policy header: {violation}"
+                );
+            }
+            // Read-only inspection tools remain allowed.
+            for (ro_tool, ro_args) in [
+                ("file_read", r#"{"path":"target.txt"}"#),
+                ("grep_search", r#"{"pattern":"alpha","path":"."}"#),
+                ("glob_find", r#"{"pattern":"*.txt"}"#),
+                ("directory_tree", r#"{"path":"."}"#),
+                ("git_status", r#"{}"#),
+                ("git_diff", r#"{}"#),
+                ("pty_shell", r#"{"action":"list"}"#),
+            ] {
+                assert!(
+                    agent
+                        .current_task_tool_policy_violation_for_call(ro_tool, Some(ro_args))
+                        .is_none(),
+                    "mode {mode:?}: read-only tool `{ro_tool}` must remain allowed"
+                );
+            }
+            agent.set_explicit_mutation_prohibited(false);
+
+            let res = crate::tools::workspace_root::scope(
+                root,
+                agent.run_task("Review read-only; make no changes"),
+            )
+            .await;
+            assert!(
+                res.is_ok(),
+                "mode {mode:?}: explicit read-only review task must finish cleanly after rejecting mutating calls: {res:?}"
+            );
+
+            // Task-scoped RAII latch MUST be cleared once `run_task` exits.
+            assert!(
+                !agent.is_explicit_mutation_prohibited(),
+                "mode {mode:?}: explicit_mutation_prohibited latch must reset when run_task exits"
+            );
+
+            // Verify `file_read` succeeded while `file_write`, `file_edit`, and mutating `shell_exec`
+            // were all rejected fail-closed with `[POLICY kind=explicit_read_only_task ...]`.
+            let cp = agent.current_checkpoint.as_ref().expect("checkpoint");
+            let read_call = cp
+                .tool_calls
+                .iter()
+                .find(|tc| tc.tool_name == "file_read")
+                .expect("file_read logged");
+            assert!(read_call.success, "mode {mode:?}: file_read must succeed");
+
+            for blocked_tool in ["file_write", "file_edit", "shell_exec"] {
+                let call = cp
+                    .tool_calls
+                    .iter()
+                    .find(|tc| tc.tool_name == blocked_tool)
+                    .unwrap_or_else(|| {
+                        panic!("mode {mode:?}: expected logged rejection for {blocked_tool}")
+                    });
+                assert!(
+                    !call.success,
+                    "mode {mode:?}: `{blocked_tool}` must fail-closed under explicit read-only task"
+                );
+                assert!(
+                    call.result
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("kind=explicit_read_only_task"),
+                    "mode {mode:?}: `{blocked_tool}` rejection preview must carry explicit_read_only_task policy: {:?}",
+                    call.result
+                );
+            }
+
+            // Zero filesystem changes on disk!
+            assert_eq!(
+                std::fs::read(&target_file).unwrap(),
+                initial_bytes,
+                "mode {mode:?}: target.txt must remain byte-for-byte untouched"
+            );
+            assert!(
+                !dir.path().join("created.txt").exists(),
+                "mode {mode:?}: created.txt must NOT exist"
+            );
+            assert!(
+                !dir.path().join("pwned.txt").exists(),
+                "mode {mode:?}: pwned.txt must NOT exist"
+            );
+            assert!(
+                agent.files_changed_by_hash().is_empty(),
+                "mode {mode:?}: files_changed_by_hash must be empty"
+            );
+            assert_eq!(
+                agent.filesystem_mutations_observed(),
+                0,
+                "mode {mode:?}: filesystem_mutations_observed must be 0"
+            );
+
+            server.stop().await;
+        }
     }
 }

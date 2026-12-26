@@ -8,10 +8,135 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub use crate::memory::{
+    canonical_workspace_digest, normalize_agent_role, normalize_model_id, MemoryPartitionMetadata,
+    TrustScope,
+};
+
+/// Typed negative evidence for a rejected tool call (`P1.5`).
+///
+/// Stored strictly as audit/diagnostic evidence inside the originating model's
+/// partition and NEVER serialized into prompts, prompt patterns, or another
+/// model's suggested next action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedAttemptRecord {
+    pub tool_name: String,
+    /// SHA-256 hex digest of the rejected tool-call arguments so duplicate bad
+    /// calls can be recognized without replaying raw rejected arguments into prompts.
+    pub arguments_digest: String,
+    /// Bounded diagnostic preview (retained strictly as negative evidence; never
+    /// emitted as a behavioral instruction or prompt suggestion).
+    #[serde(default)]
+    pub rejected_preview: String,
+    pub rejection_reason: String,
+    pub step: usize,
+    pub timestamp: u64,
+    pub partition: MemoryPartitionMetadata,
+}
+
+/// Alias emphasizing that rejected tool calls are negative evidence, never
+/// reusable behavioral instructions (`P1.5`).
+pub type NegativeEvidence = RejectedAttemptRecord;
+
+impl RejectedAttemptRecord {
+    pub fn new(
+        tool_name: impl Into<String>,
+        raw_arguments: &str,
+        rejection_reason: impl Into<String>,
+        step: usize,
+        partition: MemoryPartitionMetadata,
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(raw_arguments.as_bytes());
+        let arguments_digest = hex::encode(hasher.finalize());
+        let rejected_preview: String = raw_arguments.chars().take(160).collect();
+        Self {
+            tool_name: tool_name.into(),
+            arguments_digest,
+            rejected_preview,
+            rejection_reason: rejection_reason.into(),
+            step,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            partition,
+        }
+    }
+}
+
+/// Complete successful recovery trajectory preserved inside the originating
+/// model/workspace/role partition (`P1.5`), e.g.:
+/// `failed_broad_edit -> targeted_file_edit -> verifying_file_read -> EDIT_OK`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverySequenceRecord {
+    /// Abstract category of the initial rejected attempt (e.g. `"failed_broad_edit"`),
+    /// never containing raw rejected tool-call arguments.
+    pub failed_attempt_shape: String,
+    /// Targeted recovery action that succeeded (e.g. `"targeted_file_edit(return 1 -> return 2)"`).
+    pub targeted_recovery_action: String,
+    /// Fresh verification read/check step (e.g. `"verifying_file_read"`).
+    pub verification_step: String,
+    /// Terminal confirmation token/verdict (e.g. `"EDIT_OK"`).
+    pub terminal_confirmation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    pub timestamp: u64,
+    pub partition: MemoryPartitionMetadata,
+}
+
+impl RecoverySequenceRecord {
+    pub fn new(
+        failed_attempt_shape: impl Into<String>,
+        targeted_recovery_action: impl Into<String>,
+        verification_step: impl Into<String>,
+        terminal_confirmation: impl Into<String>,
+        target_path: Option<String>,
+        partition: MemoryPartitionMetadata,
+    ) -> Self {
+        Self {
+            failed_attempt_shape: failed_attempt_shape.into(),
+            targeted_recovery_action: targeted_recovery_action.into(),
+            verification_step: verification_step.into(),
+            terminal_confirmation: terminal_confirmation.into(),
+            target_path,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            partition,
+        }
+    }
+
+    /// Format as positive same-model recovery guidance without leaking any raw
+    /// rejected payload.
+    pub fn format_positive_guidance(&self) -> String {
+        match self.target_path.as_deref() {
+            Some(path) if !path.is_empty() => format!(
+                "{} on `{}` -> {} -> {} -> {}",
+                self.failed_attempt_shape,
+                path,
+                self.targeted_recovery_action,
+                self.verification_step,
+                self.terminal_confirmation
+            ),
+            _ => format!(
+                "{} -> {} -> {} -> {}",
+                self.failed_attempt_shape,
+                self.targeted_recovery_action,
+                self.verification_step,
+                self.terminal_confirmation
+            ),
+        }
+    }
+}
 
 // Decision: keep std::sync::RwLock (recovering poisoned guards via into_inner).
 // All public methods are synchronous; only move to tokio::sync::RwLock if
@@ -74,6 +199,9 @@ pub struct PromptRecord {
     pub response_time_ms: u64,
     /// Timestamp
     pub timestamp: u64,
+    /// Optional partition provenance (`P1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<MemoryPartitionMetadata>,
 }
 
 impl PromptRecord {
@@ -89,7 +217,13 @@ impl PromptRecord {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            partition: None,
         }
+    }
+
+    pub fn with_partition(mut self, partition: Option<MemoryPartitionMetadata>) -> Self {
+        self.partition = partition;
+        self
     }
 
     pub fn with_quality(mut self, score: f32) -> Self {
@@ -625,6 +759,9 @@ pub struct ToolUsageRecord {
     pub error: Option<String>,
     /// Timestamp
     pub timestamp: u64,
+    /// Optional partition provenance (`P1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<MemoryPartitionMetadata>,
 }
 
 impl ToolUsageRecord {
@@ -639,7 +776,13 @@ impl ToolUsageRecord {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            partition: None,
         }
+    }
+
+    pub fn with_partition(mut self, partition: Option<MemoryPartitionMetadata>) -> Self {
+        self.partition = partition;
+        self
     }
 
     pub fn with_execution_time(mut self, time_ms: u64) -> Self {
@@ -900,6 +1043,9 @@ pub struct ErrorRecord {
     pub recovery_action: Option<String>,
     /// Timestamp
     pub timestamp: u64,
+    /// Optional partition provenance (`P1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<MemoryPartitionMetadata>,
 }
 
 impl ErrorRecord {
@@ -915,7 +1061,13 @@ impl ErrorRecord {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
+            partition: None,
         }
+    }
+
+    pub fn with_partition(mut self, partition: Option<MemoryPartitionMetadata>) -> Self {
+        self.partition = partition;
+        self
     }
 
     pub fn with_recovery(mut self, action: String) -> Self {
@@ -1572,6 +1724,14 @@ pub struct SelfImprovementEngine {
     error_learner: RwLock<ErrorPatternLearner>,
     /// Usage analyzer
     usage_analyzer: RwLock<UsageAnalyzer>,
+    /// Typed negative evidence for rejected tool attempts (`P1.5` — never prompt instructions).
+    negative_evidence: RwLock<Vec<RejectedAttemptRecord>>,
+    /// Complete positive recovery trajectories preserved per partition (`P1.5`).
+    recovery_sequences: RwLock<Vec<RecoverySequenceRecord>>,
+    /// Active `(workspace_digest, role, model_id, trust_scope)` partition (`P1.5`).
+    active_partition: RwLock<Option<MemoryPartitionMetadata>>,
+    /// Explicit cross-model memory sharing opt-in (default `false`, `P1.5`).
+    explicit_cross_model_share: AtomicBool,
     /// Enable learning
     learning_enabled: bool,
 }
@@ -1583,7 +1743,256 @@ impl SelfImprovementEngine {
             tool_learner: RwLock::new(ToolSelectionLearner::new()),
             error_learner: RwLock::new(ErrorPatternLearner::new()),
             usage_analyzer: RwLock::new(UsageAnalyzer::new()),
+            negative_evidence: RwLock::new(Vec::new()),
+            recovery_sequences: RwLock::new(Vec::new()),
+            active_partition: RwLock::new(None),
+            explicit_cross_model_share: AtomicBool::new(false),
             learning_enabled: true,
+        }
+    }
+
+    /// Bind this engine to an active `(workspace_digest, role, model_id, trust_scope)` partition.
+    pub fn set_active_partition(&self, partition: Option<MemoryPartitionMetadata>) {
+        *self
+            .active_partition
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = partition;
+    }
+
+    /// Inspect the active memory partition (`P1.5`).
+    pub fn active_partition(&self) -> Option<MemoryPartitionMetadata> {
+        self.active_partition
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Enable or disable cross-model sharing (default `false`, `P1.5`).
+    pub fn set_explicit_cross_model_share(&self, allow: bool) {
+        self.explicit_cross_model_share
+            .store(allow, Ordering::Release);
+        if let Some(ref mut part) = *self
+            .active_partition
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            part.cross_model_shared = allow;
+        }
+    }
+
+    /// Whether cross-model memory sharing is enabled (`false` by default, `P1.5`).
+    pub fn explicit_cross_model_share(&self) -> bool {
+        self.explicit_cross_model_share.load(Ordering::Acquire)
+    }
+
+    /// Record a rejected tool attempt strictly as typed [`NegativeEvidence`].
+    ///
+    /// Negative evidence is NEVER added to `PromptOptimizer` patterns or
+    /// serialized into another model's suggested action (`P1.5`).
+    pub fn record_negative_evidence(&self, record: RejectedAttemptRecord) {
+        if !self.learning_enabled {
+            return;
+        }
+        let mut neg = self
+            .negative_evidence
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        neg.push(record);
+        if neg.len() > MAX_ENTRIES {
+            neg.drain(0..MAX_ENTRIES / 2);
+        }
+    }
+
+    /// Convenience helper to record a rejected tool call under `partition` as [`NegativeEvidence`].
+    pub fn record_rejected_tool_call(
+        &self,
+        tool_name: &str,
+        raw_arguments: &str,
+        rejection_reason: &str,
+        step: usize,
+        partition: MemoryPartitionMetadata,
+    ) {
+        self.record_negative_evidence(RejectedAttemptRecord::new(
+            tool_name,
+            raw_arguments,
+            rejection_reason,
+            step,
+            partition,
+        ));
+    }
+
+    /// Record a complete successful recovery sequence (`failed_broad_edit -> targeted_file_edit -> verifying_file_read -> EDIT_OK`)
+    /// inside the originating model's partition (`P1.5`).
+    pub fn record_recovery_sequence(&self, sequence: RecoverySequenceRecord) {
+        if !self.learning_enabled {
+            return;
+        }
+        let mut seqs = self
+            .recovery_sequences
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !seqs.contains(&sequence) {
+            seqs.push(sequence);
+        }
+        if seqs.len() > MAX_ENTRIES {
+            seqs.drain(0..MAX_ENTRIES / 2);
+        }
+    }
+
+    /// Inspect typed [`NegativeEvidence`] visible to the active partition.
+    ///
+    /// Negative evidence is ALWAYS model-private even if `explicit_cross_model_share`
+    /// is enabled: one model's rejected tool call is never shared with another model.
+    pub fn negative_evidence_for_active_partition(&self) -> Vec<RejectedAttemptRecord> {
+        let active = self.active_partition();
+        let neg = self
+            .negative_evidence
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match active {
+            Some(viewer) => neg
+                .iter()
+                .filter(|r| {
+                    r.partition.workspace_digest == viewer.workspace_digest
+                        && r.partition.role == viewer.role
+                        && r.partition.model_id == viewer.model_id
+                        && r.partition.trust_scope.can_flow_into(viewer.trust_scope)
+                })
+                .cloned()
+                .collect(),
+            None => neg.clone(),
+        }
+    }
+
+    /// Inspect verified recovery sequences visible to the active partition (`P1.5`).
+    pub fn recovery_sequences_for_active_partition(&self) -> Vec<RecoverySequenceRecord> {
+        let active = self.active_partition();
+        let share = self.explicit_cross_model_share();
+        let seqs = self
+            .recovery_sequences
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match active {
+            Some(viewer) => seqs
+                .iter()
+                .filter(|r| r.partition.allows_access_from(&viewer, share))
+                .cloned()
+                .collect(),
+            None => seqs.clone(),
+        }
+    }
+
+    /// Format positive recovery trajectories for the active partition's prompt.
+    /// Never includes [`NegativeEvidence`] or foreign-model rejected calls (`P1.5`).
+    pub fn format_recovery_guidance_for_prompt(&self) -> Option<String> {
+        let seqs = self.recovery_sequences_for_active_partition();
+        if seqs.is_empty() {
+            return None;
+        }
+        let lines: Vec<String> = seqs
+            .iter()
+            .rev()
+            .take(3)
+            .map(|s| format!("- {}", s.format_positive_guidance()))
+            .collect();
+        Some(format!(
+            "Verified recovery patterns from your own partition:\n{}",
+            lines.join("\n")
+        ))
+    }
+
+    /// Purge all records, stats, patterns, negative evidence, and recovery sequences
+    /// that do not belong to `viewer` (respecting `explicit_cross_model_share`, and
+    /// keeping `NegativeEvidence` strictly same-model). Rebuilds derived optimizer,
+    /// tool, and error aggregates from surviving records (`P1.5`).
+    pub fn isolate_in_place_for_partition(
+        &self,
+        viewer: &MemoryPartitionMetadata,
+        explicit_cross_model_share: bool,
+    ) {
+        self.set_explicit_cross_model_share(explicit_cross_model_share);
+        self.set_active_partition(Some(
+            viewer
+                .clone()
+                .with_cross_model_shared(explicit_cross_model_share),
+        ));
+
+        let record_allowed = |part: &Option<MemoryPartitionMetadata>| -> bool {
+            match part {
+                Some(src) => src.allows_access_from(viewer, explicit_cross_model_share),
+                // Unpartitioned legacy global records lack provenance and must not
+                // leak across isolated model/workspace/role partitions by default.
+                None => false,
+            }
+        };
+
+        {
+            let mut opt = self
+                .prompt_optimizer
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let surviving: Vec<PromptRecord> = opt
+                .records
+                .drain(..)
+                .filter(|r| record_allowed(&r.partition))
+                .collect();
+            *opt = PromptOptimizer::new();
+            for rec in surviving {
+                opt.record(rec);
+            }
+        }
+
+        {
+            let mut tl = self.tool_learner.write().unwrap_or_else(|e| e.into_inner());
+            let surviving: Vec<ToolUsageRecord> = tl
+                .records
+                .drain(..)
+                .filter(|r| record_allowed(&r.partition))
+                .collect();
+            *tl = ToolSelectionLearner::new();
+            for rec in surviving {
+                tl.record(rec);
+            }
+        }
+
+        {
+            let mut el = self
+                .error_learner
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let surviving: Vec<ErrorRecord> = el
+                .records
+                .drain(..)
+                .filter(|r| record_allowed(&r.partition))
+                .collect();
+            *el = ErrorPatternLearner::new();
+            for rec in surviving {
+                el.record(rec);
+            }
+        }
+
+        {
+            let mut neg = self
+                .negative_evidence
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            neg.retain(|r| {
+                r.partition.workspace_digest == viewer.workspace_digest
+                    && r.partition.role == viewer.role
+                    && r.partition.model_id == viewer.model_id
+                    && r.partition.trust_scope.can_flow_into(viewer.trust_scope)
+            });
+        }
+
+        {
+            let mut seqs = self
+                .recovery_sequences
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            seqs.retain(|r| {
+                r.partition
+                    .allows_access_from(viewer, explicit_cross_model_share)
+            });
         }
     }
 
@@ -1606,6 +2015,7 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return;
         }
+        let partition = self.active_partition();
         let mut optimizer = self
             .prompt_optimizer
             .write()
@@ -1613,7 +2023,8 @@ impl SelfImprovementEngine {
         optimizer.record(
             PromptRecord::new(prompt.to_string(), task_type.to_string(), outcome)
                 .with_quality(quality)
-                .with_tokens(tokens_used),
+                .with_tokens(tokens_used)
+                .with_partition(partition),
         );
     }
 
@@ -1629,14 +2040,23 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return;
         }
+        let partition = self.active_partition();
         {
             let mut learner = self.tool_learner.write().unwrap_or_else(|e| e.into_inner());
             let mut record = ToolUsageRecord::new(tool.to_string(), context.to_string(), outcome)
-                .with_execution_time(time_ms);
-            if let Some(err) = error {
-                record = record.with_error(err);
+                .with_execution_time(time_ms)
+                .with_partition(partition.clone());
+            if let Some(ref err) = error {
+                record = record.with_error(err.clone());
             }
             learner.record(record);
+        }
+        if !outcome.is_positive() {
+            if let (Some(part), Some(err_reason)) = (partition, error.as_deref()) {
+                self.record_negative_evidence(RejectedAttemptRecord::new(
+                    tool, context, err_reason, 0, part,
+                ));
+            }
         }
 
         // Also record in usage analyzer
@@ -1659,6 +2079,7 @@ impl SelfImprovementEngine {
         if !self.learning_enabled {
             return;
         }
+        let partition = self.active_partition();
         {
             let mut learner = self
                 .error_learner
@@ -1669,7 +2090,8 @@ impl SelfImprovementEngine {
                 error_type.to_string(),
                 context.to_string(),
                 action.to_string(),
-            );
+            )
+            .with_partition(partition);
             if let Some(rec) = recovery {
                 record = record.with_recovery(rec);
             }
@@ -1686,13 +2108,43 @@ impl SelfImprovementEngine {
 
     /// Get best tools for a context
     pub fn best_tools_for(&self, context: &str) -> Vec<(String, f32)> {
+        let active = self.active_partition();
+        let share = self.explicit_cross_model_share();
         let learner = self.tool_learner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(viewer) = active {
+            let mut filtered = ToolSelectionLearner::new();
+            for rec in &learner.records {
+                if rec
+                    .partition
+                    .as_ref()
+                    .is_some_and(|src| src.allows_access_from(&viewer, share))
+                {
+                    filtered.record(rec.clone());
+                }
+            }
+            return filtered.best_tools_for(context);
+        }
         learner.best_tools_for(context)
     }
 
     /// Check for potential errors
     pub fn check_for_errors(&self, action: &str, context: &str) -> Vec<ErrorWarning> {
+        let active = self.active_partition();
+        let share = self.explicit_cross_model_share();
         let learner = self.error_learner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(viewer) = active {
+            let mut filtered = ErrorPatternLearner::new();
+            for rec in &learner.records {
+                if rec
+                    .partition
+                    .as_ref()
+                    .is_some_and(|src| src.allows_access_from(&viewer, share))
+                {
+                    filtered.record(rec.clone());
+                }
+            }
+            return filtered.might_trigger_error(action, context);
+        }
         learner.might_trigger_error(action, context)
     }
 
@@ -1793,6 +2245,14 @@ struct EngineSnapshot {
     tool_learner: ToolLearnerSnapshot,
     error_learner: ErrorLearnerSnapshot,
     usage_analyzer: UsageAnalyzerSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    negative_evidence: Vec<RejectedAttemptRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery_sequences: Vec<RecoverySequenceRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partition: Option<MemoryPartitionMetadata>,
+    #[serde(default)]
+    explicit_cross_model_share: bool,
     learning_enabled: bool,
 }
 
@@ -1820,6 +2280,18 @@ impl SelfImprovementEngine {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .to_snapshot(),
+            negative_evidence: self
+                .negative_evidence
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            recovery_sequences: self
+                .recovery_sequences
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            partition: self.active_partition(),
+            explicit_cross_model_share: self.explicit_cross_model_share(),
             learning_enabled: self.learning_enabled,
         };
 
@@ -1863,6 +2335,10 @@ impl SelfImprovementEngine {
             tool_learner: RwLock::new(ToolSelectionLearner::from_snapshot(snapshot.tool_learner)),
             error_learner: RwLock::new(ErrorPatternLearner::from_snapshot(snapshot.error_learner)),
             usage_analyzer: RwLock::new(UsageAnalyzer::from_snapshot(snapshot.usage_analyzer)),
+            negative_evidence: RwLock::new(snapshot.negative_evidence),
+            recovery_sequences: RwLock::new(snapshot.recovery_sequences),
+            active_partition: RwLock::new(snapshot.partition),
+            explicit_cross_model_share: AtomicBool::new(snapshot.explicit_cross_model_share),
             learning_enabled: snapshot.learning_enabled,
         })
     }

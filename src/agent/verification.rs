@@ -2321,12 +2321,130 @@ impl Agent {
         committed_paths_since_baseline(&root, checkpoint.task_start_head.as_deref()).await
     }
 
+    fn explicit_edit_contract_for_gate(
+        &self,
+    ) -> Option<super::tool_dispatch::ExplicitEditContract> {
+        super::tool_dispatch::ExplicitEditContract::from_task(self.completion_gate_task())
+    }
+
+    pub(super) fn explicit_edit_verified_by_readback(&self) -> bool {
+        let Some(contract) = self.explicit_edit_contract_for_gate() else {
+            return false;
+        };
+        if !(self.mutation_sequence > 0 || self.has_written_any_file) {
+            return false;
+        }
+        let task_root = self.verification_task_root();
+        if self
+            .verification_failures
+            .blocking(&task_root, self.mutation_sequence)
+            .is_some()
+        {
+            return false;
+        }
+        if self.last_failed_verification_summary.is_some()
+            && self.last_failed_verification_mutation_sequence
+                >= self.last_successful_verification_mutation_sequence
+        {
+            return false;
+        }
+        self.evaluate_explicit_edit_contract(&contract)
+            .is_ok_and(|eval| eval.post_edit_readback_satisfied)
+    }
+
+    fn check_explicit_edit_contract_gate(&self) -> Option<String> {
+        let contract = self.explicit_edit_contract_for_gate()?;
+        match self.evaluate_explicit_edit_contract(&contract) {
+            Err(mismatch) => Some(format!(
+                "ExplicitEditContractViolation: {}. Use `{}` surgically while preserving \
+                 surrounding context and trailing newline, then read back the file with `file_read` \
+                 before completing.",
+                mismatch.describe(),
+                contract.required_tool
+            )),
+            Ok(eval)
+                if !eval.post_edit_readback_satisfied
+                    && !(self.has_successful_verification_tool_call()
+                        && self.has_fresh_successful_verification())
+                    && self.completion_gate_step_aside().is_none() =>
+            {
+                let targets = if eval.edited_paths.is_empty() {
+                    contract.target_files.join(", ")
+                } else {
+                    eval.edited_paths.join(", ")
+                };
+                Some(format!(
+                    "PostEditReadbackRequired: read back the edited file(s) ({targets}) with \
+                     `file_read` once to confirm the exact contents and trailing newline before completing."
+                ))
+            }
+            Ok(_) => None,
+        }
+    }
+
+    fn read_only_inspection_missing_evidence_read(&self, gate_task: &str) -> Option<String> {
+        if !super::tool_dispatch::task_is_read_only_inspection(gate_task) {
+            return None;
+        }
+        let has_read_call = self.current_checkpoint.as_ref().is_some_and(|cp| {
+            cp.tool_calls.iter().any(|tc| {
+                tc.success
+                    && (matches!(
+                        tc.tool_name.as_str(),
+                        "file_read"
+                            | "grep_search"
+                            | "directory_tree"
+                            | "glob_find"
+                            | "symbol_search"
+                            | "context_load_skeleton"
+                    ) || (matches!(tc.tool_name.as_str(), "shell_exec" | "pty_shell")
+                        && serde_json::from_str::<Value>(&tc.arguments)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("command").and_then(Value::as_str).map(str::to_string)
+                            })
+                            .is_some_and(|cmd| {
+                                super::tool_dispatch::shell_command_is_reader(&cmd)
+                            })))
+            })
+        }) || self
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" && !m.content.text_all().trim().is_empty());
+        if has_read_call {
+            return None;
+        }
+        let root = crate::tools::workspace_root::current_path();
+        let references_existing_file =
+            gate_task.split_whitespace().any(|tok| {
+                let clean = tok
+                    .trim_matches(|c: char| {
+                        matches!(
+                            c,
+                            ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+                        )
+                    })
+                    .trim_end_matches(['.', '!', '?']);
+                !clean.is_empty()
+                    && (clean.contains('.') || clean.contains('/') || clean.contains('\\'))
+                    && root.join(clean).is_file()
+            }) || (gate_task.to_ascii_lowercase().contains("bench file")
+                && root.join("bench.txt").is_file());
+        references_existing_file.then(|| {
+            "ReadRequiredBeforeAnswer: read the requested file with `file_read` first and answer \
+             directly from its contents; do not answer before reading."
+                .to_string()
+        })
+    }
+
     pub(super) async fn mutation_completion_gate(&self) -> Option<String> {
-        // Read-only task with zero mutations: the deliverable is the report
-        // itself, so no diff/source-edit demand may fire (4-model read-only
-        // study: NoSourceEdit killed review sessions that correctly never
-        // edited anything).
-        if self.current_task_is_read_only() && self.mutation_sequence == 0 {
+        let gate_task = self.completion_gate_task();
+        // Read-only task with zero mutations: the deliverable is the report /
+        // read answer itself, so no diff/source-edit demand may fire.
+        if (self.current_task_is_read_only()
+            || super::tool_dispatch::task_is_read_only_inspection(gate_task))
+            && self.mutation_sequence == 0
+        {
             return None;
         }
 
@@ -2419,7 +2537,11 @@ impl Agent {
             return None;
         }
 
-        let task = self.completion_gate_task();
+        if let Some(contract_msg) = self.check_explicit_edit_contract_gate() {
+            return Some(contract_msg);
+        }
+
+        let task = gate_task;
 
         if let Some(paths) = self.diff_paths_for_completion_gate().await {
             // A task whose final step is `git commit` leaves a clean working
@@ -2521,10 +2643,22 @@ impl Agent {
                     ),
                 ));
             }
-        } else if self.total_mutating_tool_calls() == 0 {
+        } else if self.total_mutating_tool_calls() == 0
+            && self.mutation_sequence == 0
+            && !self.has_written_any_file
+        {
             return Some(
                 "EmptyDiff: this task requires a code change, but no mutating tool has succeeded. \
                  Edit a source file before completing."
+                    .to_string(),
+            );
+        } else if self
+            .files_changed_by_hash_opt()
+            .is_some_and(|changed| changed.is_empty())
+        {
+            return Some(
+                "EmptyDiff: this task requires a code change, but no file contents changed on disk \
+                 compared to the pre-task snapshot. Edit a source file before completing."
                     .to_string(),
             );
         }
@@ -2533,6 +2667,7 @@ impl Agent {
             && self.last_successful_verification_mutation_sequence < self.mutation_sequence
             && self.has_code_affecting_mutation()
             && !self.accept_with_proof("StaleVerification")
+            && !self.explicit_edit_verified_by_readback()
         {
             if let Some(summary) = &self.last_failed_verification_summary {
                 let edits = self.describe_code_affecting_edits();
@@ -3270,6 +3405,14 @@ impl Agent {
     /// Synchronous evaluation of the formal verification credit & completion gate
     /// invariants (`formal/VerificationCreditGateBounds.lean` `G1..G11`).
     pub fn evaluate_verification_credit_gate(&self) -> Result<(), String> {
+        if let Some(contract) = self.explicit_edit_contract_for_gate() {
+            if let Err(mismatch) = self.evaluate_explicit_edit_contract(&contract) {
+                return Err(format!(
+                    "ExplicitEditContractViolation: {}",
+                    mismatch.describe()
+                ));
+            }
+        }
         let code_mutated = (self.has_written_any_file || self.mutation_sequence > 0)
             && self.has_code_affecting_mutation()
             && !(self.current_task_is_read_only() && self.mutation_sequence == 0);
@@ -3286,7 +3429,8 @@ impl Agent {
             if !((self.has_successful_verification_tool_call()
                 && self.has_fresh_successful_verification())
                 || self.only_unrunnable_verification_at_current_revision()
-                || self.only_preexisting_failures_at_current_revision())
+                || self.only_preexisting_failures_at_current_revision()
+                || self.explicit_edit_verified_by_readback())
             {
                 return Err("VerificationRequired: code-affecting mutation lacks a fresh passing verification at the current mutation_sequence".to_string());
             }
@@ -3319,6 +3463,7 @@ impl Agent {
         }
         if self.only_unrunnable_verification_at_current_revision()
             || self.only_preexisting_failures_at_current_revision()
+            || self.explicit_edit_verified_by_readback()
         {
             return None;
         }
@@ -4030,7 +4175,8 @@ impl Agent {
             readback_rejections,
             code_unverified,
             waiver: self.only_unrunnable_verification_at_current_revision()
-                || self.only_preexisting_failures_at_current_revision(),
+                || self.only_preexisting_failures_at_current_revision()
+                || self.explicit_edit_verified_by_readback(),
             written_after_pass: self.mutation_sequence
                 > self.last_successful_verification_mutation_sequence,
         }
@@ -4051,6 +4197,24 @@ impl Agent {
             .or(context_target)
             .and_then(exact_response_target);
 
+        let gate_task = self.completion_gate_task();
+        if let Some(contract) = self.explicit_edit_contract_for_gate() {
+            if let Err(
+                mismatch @ super::tool_dispatch::ExplicitEditContractMismatch::ForbiddenToolUsed {
+                    ..
+                },
+            ) = self.evaluate_explicit_edit_contract(&contract)
+            {
+                return Some(format!(
+                    "ExplicitEditContractViolation: {}. Use `{}` surgically while preserving \
+                     surrounding context and trailing newline, then read back the file with `file_read` \
+                     before completing.",
+                    mismatch.describe(),
+                    contract.required_tool
+                ));
+            }
+        }
+
         let missing_required_tools = self.missing_required_task_tools();
         if !missing_required_tools.is_empty() {
             let required_tool_list = missing_required_tools
@@ -4062,6 +4226,15 @@ impl Agent {
                 "This task explicitly requires {} before you may answer. Call the required tool now and use its result. Do NOT answer from memory, filenames, or prior knowledge.",
                 required_tool_list
             ));
+        }
+
+        if self.mutation_sequence == 0 {
+            if let Some(read_msg) = self.read_only_inspection_missing_evidence_read(gate_task) {
+                return Some(read_msg);
+            }
+        }
+        if let Some(contract_msg) = self.check_explicit_edit_contract_gate() {
+            return Some(contract_msg);
         }
 
         // Non-code artifacts use exact same-path readback rather than a build
@@ -4134,11 +4307,13 @@ impl Agent {
         // read-only task correctly never does — so it can never complete (found
         // running a 10k-step read-only code review that churned to the step cap).
         let is_read_only = self.current_task_is_read_only()
+            || super::tool_dispatch::task_is_read_only_inspection(gate_task)
             || (!self.current_task_context.is_empty()
                 && !super::tool_dispatch::task_requires_mutation(
                     self.task_context_for_classification(),
                 ));
-        let skip_min_steps_for_read_only = is_read_only;
+        let skip_min_steps_for_read_only =
+            is_read_only || self.explicit_edit_verified_by_readback();
 
         // The min-steps floor is pacing ("do not rush"), not a check of the
         // result: inside the deadline or budget window it steps aside (the result
@@ -4258,7 +4433,8 @@ impl Agent {
             let has_verification = (self.has_successful_verification_tool_call()
                 && self.has_fresh_successful_verification())
                 || self.only_unrunnable_verification_at_current_revision()
-                || self.only_preexisting_failures_at_current_revision();
+                || self.only_preexisting_failures_at_current_revision()
+                || self.explicit_edit_verified_by_readback();
             if !has_verification {
                 // Bootstrap exemption (W8b): with only scaffolding on disk
                 // there is nothing to verify yet — refuse completion with a
@@ -4375,7 +4551,8 @@ impl Agent {
                 || (self.has_successful_verification_tool_call()
                     && self.has_fresh_successful_verification())
                 || self.only_unrunnable_verification_at_current_revision()
-                || self.only_preexisting_failures_at_current_revision())
+                || self.only_preexisting_failures_at_current_revision()
+                || self.explicit_edit_verified_by_readback())
             {
                 return Some(format!(
                     "You must run at least one verification tool that fits this project ({}) \
@@ -4516,7 +4693,9 @@ impl Agent {
         // match the files. Wrong ones are fed back for a bounded number of
         // correction rounds, then the run completes with the unverified count
         // reported instead of a clean pass (AGENTS.md rule 3).
-        if let Some(directive) = self.citation_gate(is_read_only) {
+        let citation_read_only =
+            is_read_only && !super::tool_dispatch::task_requests_raw_read_output(gate_task);
+        if let Some(directive) = self.citation_gate(citation_read_only) {
             return Some(directive);
         }
 
@@ -10947,6 +11126,158 @@ mod m4_completion_gate_tests {
                     "truncated receipt `{bad_id}` without unclipped DOM+visual runner evidence must not ground citation"
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn p0_2_verification_gate_enforces_read_first_and_explicit_edit_contract_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bench.txt"), "SELFWARE_BENCH_OK\n").unwrap();
+        std::fs::write(dir.path().join("app.py"), "def answer():\n    return 1\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        crate::tools::workspace_root::scope(root, async {
+            // 1. Read-only inspection prompt requires reading bench.txt first, then passes immediately
+            //    even when min_completion_steps = 5.
+            let mut cfg = crate::config::Config::default();
+            cfg.agent.min_completion_steps = 5;
+            let mut ro_agent = Agent::new(cfg).await.unwrap();
+            ro_agent.current_task_context =
+                "Read bench.txt and return only its contents.".to_string();
+            ro_agent.classify_task_policy();
+            ro_agent.last_assistant_response = "SELFWARE_BENCH_OK".to_string();
+            ro_agent.current_checkpoint = Some(TaskCheckpoint::new(
+                "ro-bench".into(),
+                "Read bench.txt and return only its contents.".into(),
+            ));
+
+            let blocked = ro_agent
+                .check_completion_gate()
+                .await
+                .expect("must read bench.txt before answering");
+            assert!(blocked.contains("ReadRequiredBeforeAnswer"), "{blocked}");
+
+            ro_agent
+                .current_checkpoint
+                .as_mut()
+                .unwrap()
+                .log_tool_call(ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "file_read".into(),
+                    arguments: r#"{"path":"bench.txt"}"#.into(),
+                    result: Some("SELFWARE_BENCH_OK\n".into()),
+                    success: true,
+                    duration_ms: Some(1),
+                });
+            assert_eq!(
+                ro_agent.check_completion_gate().await,
+                None,
+                "read-only prompt must pass gate immediately after file_read with zero EmptyDiff or min_steps"
+            );
+
+            // 2. ExplicitEditContract rejects file_write substitution, dropped newline, and wiped surrounding lines,
+            //    and accepts targeted file_edit + verifying file_read without demanding shell_exec.
+            let mut edit_cfg = crate::config::Config::default();
+            edit_cfg.agent.min_completion_steps = 5;
+            let mut edit_agent = Agent::new(edit_cfg).await.unwrap();
+            edit_agent.task_verification_root = Some(dir.path().to_path_buf());
+            edit_agent.capture_workspace_hash_baseline();
+            let prompt = "Replace return 1 with return 2 in app.py. Do not rewrite the file.";
+            edit_agent.current_task_context = prompt.to_string();
+            edit_agent.classify_task_policy();
+            edit_agent.has_written_any_file = true;
+            edit_agent.mutation_sequence = 1;
+            edit_agent.last_assistant_response = "EDIT_OK".to_string();
+
+            // 2a. file_write substitution -> ExplicitEditContractViolation.
+            std::fs::write(dir.path().join("app.py"), "return 2\n").unwrap();
+            let mut bad_cp = TaskCheckpoint::new("omni-write".into(), prompt.into());
+            bad_cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".into(),
+                arguments: r#"{"path":"app.py","content":"return 2\n"}"#.into(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            edit_agent.current_checkpoint = Some(bad_cp);
+            let msg = edit_agent
+                .check_completion_gate()
+                .await
+                .expect("file_write substitution must block");
+            assert!(msg.contains("ExplicitEditContractViolation"), "{msg}");
+            assert!(edit_agent.evaluate_verification_credit_gate().is_err());
+
+            // 2b. file_edit that dropped trailing `\n` -> ExplicitEditContractViolation.
+            std::fs::write(dir.path().join("app.py"), "def answer():\n    return 2").unwrap();
+            let mut no_nl_cp = TaskCheckpoint::new("no-nl".into(), prompt.into());
+            no_nl_cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_edit".into(),
+                arguments: r#"{"path":"app.py","old_str":"    return 1\n","new_str":"    return 2"}"#
+                    .into(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            no_nl_cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".into(),
+                arguments: r#"{"path":"app.py"}"#.into(),
+                result: Some("def answer():\n    return 2".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            edit_agent.current_checkpoint = Some(no_nl_cp);
+            let msg_nl = edit_agent
+                .check_completion_gate()
+                .await
+                .expect("dropped trailing newline must block");
+            assert!(msg_nl.contains("trailing newline"), "{msg_nl}");
+
+            // 2c. Valid surgical file_edit without readback -> PostEditReadbackRequired;
+            //     after file_read -> passes cleanly with zero shell_exec!
+            std::fs::write(dir.path().join("app.py"), "def answer():\n    return 2\n").unwrap();
+            let mut slq_cp = TaskCheckpoint::new("slq-ok".into(), prompt.into());
+            slq_cp.log_tool_call(ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_edit".into(),
+                arguments:
+                    r#"{"path":"app.py","old_str":"    return 1\n","new_str":"    return 2\n"}"#
+                        .into(),
+                result: Some("ok".into()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            edit_agent.current_checkpoint = Some(slq_cp);
+            let readback_prompt = edit_agent
+                .check_completion_gate()
+                .await
+                .expect("must request post-edit file_read readback before stopping");
+            assert!(
+                readback_prompt.contains("PostEditReadbackRequired"),
+                "{readback_prompt}"
+            );
+
+            edit_agent
+                .current_checkpoint
+                .as_mut()
+                .unwrap()
+                .log_tool_call(ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "file_read".into(),
+                    arguments: r#"{"path":"app.py"}"#.into(),
+                    result: Some("def answer():\n    return 2\n".into()),
+                    success: true,
+                    duration_ms: Some(1),
+                });
+            assert_eq!(
+                edit_agent.check_completion_gate().await,
+                None,
+                "SLQ surgical edit + file_read readback must pass check_completion_gate without shell_exec"
+            );
+            assert_eq!(edit_agent.evaluate_verification_credit_gate(), Ok(()));
         })
         .await;
     }

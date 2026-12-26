@@ -1844,8 +1844,8 @@ class MobileDeviceMatrixTests(unittest.TestCase):
         self.assertIn("connectedDebugAndroidTest", ci_src)
         self.assertIn("hash-artifact", ci_src)
 
-        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.25.
-        self.assertIn('MARKETING_VERSION: "0.9.25"', proj_src)
+        # Verify project.yml targets iOS 17.0 across all targets and aligns MARKETING_VERSION to 0.9.26.
+        self.assertIn('MARKETING_VERSION: "0.9.26"', proj_src)
         self.assertIn('iOS: "17.0"', proj_src)
         self.assertGreaterEqual(proj_src.count('deploymentTarget: "17.0"'), 3)
 

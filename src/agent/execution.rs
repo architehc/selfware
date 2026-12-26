@@ -1491,11 +1491,10 @@ impl Agent {
     /// force-mutation recovery is pending, the guard is bypassed once and the
     /// pending flag is consumed.
     fn check_files_guard(&mut self, has_file_write_intent: bool) -> bool {
-        // Verified read-only task: no FILES: ceremony. The session intends
-        // zero edits — if the model edits anyway, the block+discard only
-        // burns turns re-issuing (qwen capstone: refused while complying on
-        // a read-only session, and the "edit not applied" misfire).
-        if self.current_task_is_read_only() {
+        if self.read_only_mode
+            || self.is_explicit_mutation_prohibited()
+            || self.current_task_is_read_only()
+        {
             return false;
         }
         let blocked = has_file_write_intent
@@ -3205,6 +3204,9 @@ impl Agent {
     }
 
     async fn maybe_auto_write_mixed_response_code(&mut self, content: &str) -> Result<()> {
+        if self.is_explicit_mutation_prohibited() || self.read_only_mode {
+            return Ok(());
+        }
         if !(self.current_task_requires_mutation() && contains_unwritten_code(content)) {
             return Ok(());
         }

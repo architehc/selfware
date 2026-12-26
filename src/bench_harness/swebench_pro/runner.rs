@@ -650,6 +650,41 @@ struct PerRunResult {
     official_resolved: Option<bool>,
 }
 
+impl PerRunResult {
+    fn reconciled_task_status(&self) -> crate::errors::TaskExecutionStatus {
+        use crate::errors::TaskExecutionStatus;
+        if self.timed_out || crate::errors::is_timeout_error_text(&self.error) {
+            TaskExecutionStatus::TaskTimedOut
+        } else if !self.error.is_empty() {
+            TaskExecutionStatus::TaskFailed
+        } else if self.exit_code == 0 {
+            TaskExecutionStatus::TaskSucceeded
+        } else if self.patch_bytes > 0 {
+            TaskExecutionStatus::TaskPartial
+        } else {
+            TaskExecutionStatus::TaskFailed
+        }
+    }
+}
+
+/// On-disk `result.json` payload combining [`PerRunResult`] with orthogonal
+/// filesystem vs Git telemetry and disambiguated [`crate::errors::TaskExecutionStatus`] (`P1.4`).
+#[derive(Serialize)]
+struct PerRunResultArtifact<'a> {
+    #[serde(flatten)]
+    base: &'a PerRunResult,
+    runner_process_finished: bool,
+    task_status: crate::errors::TaskExecutionStatus,
+    filesystem_mutations_observed: usize,
+    files_changed_by_hash: Vec<String>,
+    git_diff_available: bool,
+    git_baseline_status: String,
+    git_patch_bytes: Option<usize>,
+    git_patch_lines: Option<(usize, usize)>,
+    verification_actually_performed: Vec<String>,
+    token_accounting_complete: bool,
+}
+
 /// Create a fresh manifest pre-populated with every trial in `Planned` state.
 fn create_manifest(
     opts: &SwebenchProOpts,
@@ -1791,6 +1826,7 @@ fn run_one_candidate(
         .endpoint
         .clone()
         .unwrap_or_else(|| format!("http://127.0.0.1:{}/v1", opts.llama_opts.port));
+    let fs_baseline_key = crate::agent::Agent::capture_external_workspace_baseline(&workdir);
     let outcome = run_selfware(
         &opts.selfware_bin,
         &workdir,
@@ -1874,7 +1910,57 @@ fn run_one_candidate(
         candidate_num: candidate,
         official_resolved: None,
     };
-    write_json_atomic(&candidate_dir.join("result.json"), &result)?;
+    let (
+        raw_changed_by_hash,
+        git_diff_available,
+        git_baseline_status,
+        git_patch_bytes,
+        git_patch_lines,
+    ) = crate::agent::Agent::take_external_workspace_effects(fs_baseline_key, &workdir);
+    let files_changed_by_hash = outcome
+        .task_telemetry
+        .as_ref()
+        .map(|t| t.files_changed_by_hash.clone())
+        .unwrap_or(raw_changed_by_hash);
+    let filesystem_mutations_observed = outcome
+        .task_telemetry
+        .as_ref()
+        .map(|t| t.filesystem_mutations_observed)
+        .unwrap_or(files_changed_by_hash.len());
+    let verification_actually_performed = outcome
+        .task_telemetry
+        .as_ref()
+        .map(|t| t.verification_actually_performed.clone())
+        .unwrap_or_default();
+    let token_accounting_complete = outcome
+        .task_telemetry
+        .as_ref()
+        .map(|t| t.token_accounting_complete)
+        .or_else(|| {
+            outcome
+                .parsed_result
+                .as_ref()
+                .map(|r| r.token_accounting_complete)
+        })
+        .unwrap_or(false);
+    let artifact = PerRunResultArtifact {
+        base: &result,
+        runner_process_finished: outcome.runner_process_finished,
+        task_status: if outcome.timed_out {
+            crate::errors::TaskExecutionStatus::TaskTimedOut
+        } else {
+            result.reconciled_task_status()
+        },
+        filesystem_mutations_observed,
+        files_changed_by_hash,
+        git_diff_available,
+        git_baseline_status,
+        git_patch_bytes,
+        git_patch_lines,
+        verification_actually_performed,
+        token_accounting_complete,
+    };
+    write_json_atomic(&candidate_dir.join("result.json"), &artifact)?;
     eprintln!(
         "    patch: {} lines, {} bytes → {}",
         result.patch_lines,

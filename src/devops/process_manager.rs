@@ -1633,19 +1633,7 @@ fn try_wait_managed(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
         let Some(pid) = child.id() else {
             return child.try_wait();
         };
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if unsafe { info.si_pid() } == 0 {
+        if !crate::tools::process_guard::process_has_exited_without_reaping(pid)? {
             return Ok(None);
         }
         force_kill_process_group(Some(pid));
@@ -1964,14 +1952,17 @@ async fn monitor_process(
 
                         // The resource registry entry of a tool-started
                         // process still names the crashed pid: point it at
-                        // the accepted replacement.
+                        // the accepted replacement when tracked.
                         if let Some(pid) = pid {
-                            crate::resources::refresh_managed_process(
-                                crate::resources::ResourceRegistry::global(),
-                                &id,
-                                pid,
-                                crate::resources::driver::process_start_time(pid),
-                            );
+                            let registry = crate::resources::ResourceRegistry::global();
+                            if crate::resources::managed_process_entry(registry, &id).is_some() {
+                                crate::resources::refresh_managed_process(
+                                    registry,
+                                    &id,
+                                    pid,
+                                    crate::resources::driver::process_start_time(pid),
+                                );
+                            }
                         }
 
                         if let Some(stdout) = stdout {
@@ -2027,7 +2018,7 @@ async fn monitor_process(
                                 let mut child_guard = child_handle.write().await;
                                 child_guard
                                     .as_mut()
-                                    .is_some_and(|c| matches!(try_wait_managed(c), Ok(None)))
+                                    .is_some_and(|c| !matches!(try_wait_managed(c), Ok(Some(_))))
                             };
                             if still_alive {
                                 let mut procs = processes.write().await;

@@ -10,14 +10,14 @@ Selfware includes a Zed editor extension that launches `selfware lsp` for editor
 
 ## Prerequisites
 
-1. Install selfware via Cargo (`cargo install --locked selfware`) or download and inspect the signature/checksum-verifying `v0.9.25+` release installer (requires `curl`, `tar`/`unzip`, `sha256sum` or `shasum`, and `cosign` v2+):
+1. Install selfware via Cargo (`cargo install --locked selfware`) or download and inspect the signature/checksum-verifying `v0.9.26+` release installer (requires `curl`, `tar`/`unzip`, `sha256sum` or `shasum`, and `cosign` v2+):
    ```bash
    curl -fsSL https://github.com/architehc/selfware/releases/latest/download/install.sh -o install.sh
    less install.sh   # inspect before running
    bash install.sh
    ```
 
-   > **Release tag note:** Standalone `install.sh` / `install.ps1` release assets and signed `SHA256SUMS` manifests are attached starting in `v0.9.25`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.25` or newer (older pre-`v0.9.25` source-only tags do not attach standalone installer scripts, and `/releases/download/v0.9.25/...` resolves once tag `v0.9.25` is published on GitHub Releases). Before `v0.9.25` is published — or on hosts targeting older tags — use `cargo install --locked selfware`, build from source, or run `scripts/install.sh --from-archive` (`scripts/install.ps1 -FromArchive`) against a locally built archive.
+   > **Release tag note:** Standalone `install.sh` / `install.ps1` release assets and signed `SHA256SUMS` manifests are attached starting in `v0.9.26`. `/releases/latest/download/install.sh` (`install.ps1`) only resolves when the latest published GitHub Release is `v0.9.26` or newer (older pre-`v0.9.26` source-only tags do not attach standalone installer scripts, and `/releases/download/v0.9.26/...` resolves once tag `v0.9.26` is published on GitHub Releases). Before `v0.9.26` is published — or on hosts targeting older tags — use `cargo install --locked selfware`, build from source, or run `scripts/install.sh --from-archive` (`scripts/install.ps1 -FromArchive`) against a locally built archive.
 
 2. Have a running LLM backend (see [Getting Started](getting-started.md))
 

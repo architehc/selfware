@@ -42,10 +42,11 @@ jobs:
     timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "32"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-Wl,--no-keep-memory"
     strategy:
       fail-fast: false
       matrix:
@@ -64,10 +65,10 @@ jobs:
           sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-test"
-          SWAP_SIZE="8G"
+          SWAP_SIZE="16G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-test"
-            SWAP_SIZE="4G"
+            SWAP_SIZE="8G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
@@ -82,20 +83,20 @@ jobs:
       - name: Cache build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: test-${{ matrix.features }}
+          key: test-v2-${{ matrix.features }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Sweep stale cached build hashes and test binaries
         run: |
-          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
           df -h
 
       - name: Build
         if: matrix.features == 'default'
         run: |
           cargo build --verbose
-          cargo test --lib --no-run --verbose
-          cargo test --test unit --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --lib --no-run --verbose
+          CARGO_BUILD_JOBS=1 cargo test --test unit --no-run --verbose
 
       - name: Pre-compile heavy root crates sequentially (extras)
         if: matrix.features == 'extras'
@@ -115,7 +116,7 @@ jobs:
         run: cargo test --features extras --verbose -- --skip redteam_corpus_respects_gate_expectations
 
       - name: Drop linked test binaries before saving cache
-        run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+        run: bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
 
   # Run `Test macos-15 / default` and `Test macos-15 / extras` as parallel jobs
   # directly after `lint` on `macos-26` (GitHub's active Apple Silicon `arm64` +
@@ -319,6 +320,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           function Assert-ExitZero([string]$Step) {
             if ($LASTEXITCODE -ne 0) {
               throw "$Step failed with exit code $LASTEXITCODE"
@@ -332,6 +335,8 @@ jobs:
           Assert-ExitZero "selfware.exe boot --cards"
           .\target\debug\selfware.exe engine probe --json | Out-Null
           Assert-ExitZero "selfware.exe engine probe --json"
+          .\target\debug\selfware.exe engine parity --json | Out-Null
+          Assert-ExitZero "selfware.exe engine parity --json"
           .\target\debug\selfware.exe engine status --json | Out-Null
           Assert-ExitZero "selfware.exe engine status --json"
           .\target\debug\selfware.exe engine packs | Out-Null
@@ -344,6 +349,8 @@ jobs:
           Assert-ExitZero "selfware.exe models list --json"
           .\target\debug\selfware.exe models fit --json | Out-Null
           Assert-ExitZero "selfware.exe models fit --json"
+          cargo test --test windows_job_cancel_test
+          Assert-ExitZero "cargo test --test windows_job_cancel_test"
 
   windows-installer:
     name: Windows PowerShell installer (windows-latest)
@@ -795,10 +802,11 @@ jobs:
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_DEV_CODEGEN_UNITS: "4"
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_DEV_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_TEST_CODEGEN_UNITS: "32"
       CARGO_PROFILE_DEV_STRIP: "symbols"
       CARGO_PROFILE_TEST_STRIP: "symbols"
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-Wl,--no-keep-memory"
 
     steps:
       - name: Checkout
@@ -809,10 +817,10 @@ jobs:
           sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/share/dotnet /usr/local/share/chromium /opt/google/chrome /var/lib/docker /var/lib/containerd
           SWAP_DEST="/swapfile-nodefault"
-          SWAP_SIZE="8G"
+          SWAP_SIZE="16G"
           if mountpoint -q /mnt 2>/dev/null; then
             SWAP_DEST="/mnt/swapfile-nodefault"
-            SWAP_SIZE="4G"
+            SWAP_SIZE="8G"
           fi
           sudo fallocate -l "$SWAP_SIZE" "$SWAP_DEST" && sudo chmod 600 "$SWAP_DEST" && sudo mkswap "$SWAP_DEST" && sudo swapon "$SWAP_DEST" || true
           df -h
@@ -827,26 +835,26 @@ jobs:
       - name: Cache build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: nodefault
+          key: nodefault-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Sweep stale cached build hashes and test binaries
         run: |
-          bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+          bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
           df -h
 
       - name: Build (no default features)
         run: |
           cargo build --no-default-features
-          cargo test --no-default-features --lib --no-run
-          cargo test --no-default-features --test unit --no-run
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --lib --no-run
+          CARGO_BUILD_JOBS=1 cargo test --no-default-features --test unit --no-run
 
       # Red-team corpus gate: see the `redteam-gate` job.
       - name: Test (no default features)
         run: cargo test --no-default-features -- --skip redteam_corpus_respects_gate_expectations
 
       - name: Drop linked test binaries before saving cache
-        run: bash scripts/disk_guard.sh sweep target --keep-hashes 1 --drop-test-bins || true
+        run: bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
 
   selfware-web:
     name: Web WASM/WebGPU crate (fmt + clippy + unit tests)

@@ -13501,6 +13501,163 @@ unsafe fn alloc_host_buffer_raw(
     })
 }
 
+/// Deterministic canonical smoke-vector receipt verifying known CPU (and live
+/// Vulkan when a hardware Vulkan 1.1+ compute GPU is present) greedy token IDs
+/// and decoded content over a fixed `Q8_0` + `Q4_0` 2-step projection graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalSmokeVectorReport {
+    /// Greedy token IDs selected at step 0 and step 1 (`[3, 1]`).
+    pub token_ids: Vec<u32>,
+    /// Decoded content string assembled from the canonical smoke vocabulary (`"391"`).
+    pub content: String,
+    /// `true` when a live hardware Vulkan 1.1+ device also executed the exact same
+    /// `Q8_0` / `Q4_0` projection graph and matched CPU token IDs bit-for-bit.
+    pub vulkan_live_matched: bool,
+}
+
+/// Execute the canonical deterministic CPU/Vulkan `Q8_0` + `Q4_0` 2-step greedy
+/// smoke vector and assert exact expected token IDs (`[3, 1]`) and content (`"391"`).
+pub fn verify_canonical_cpu_vulkan_smoke_vector() -> Result<CanonicalSmokeVectorReport> {
+    use super::k_quants::{row_byte_size, vec_dot_row_f32};
+    use super::quant_kernels::{quantize_q4_0_block, quantize_q8_0_block, CpuIsa};
+
+    const VOCAB: [&str; 4] = ["<pad>", "1", "0", "39"];
+    const COLS: usize = 64;
+    const ROWS: usize = 4;
+
+    // Step 0 (`Q8_0` projection): row 3 ("39") strictly dominates activation `x0`.
+    let x0: Vec<f32> = (0..COLS)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.25 + 0.125)
+        .collect();
+    let mut w_q8 = Vec::with_capacity(ROWS * 2 * 34);
+    for r in 0..ROWS {
+        let gain = match r {
+            3 => 1.75f32,
+            1 => 0.35,
+            2 => -0.50,
+            _ => -1.10,
+        };
+        for b in 0..(COLS / 32) {
+            let mut src = [0.0f32; 32];
+            for k in 0..32 {
+                src[k] = x0[b * 32 + k] * gain;
+            }
+            w_q8.extend_from_slice(&quantize_q8_0_block(&src));
+        }
+    }
+
+    // Step 1 (`Q4_0` projection): row 1 ("1") strictly dominates activation `x1`.
+    let x1: Vec<f32> = (0..COLS)
+        .map(|i| (3.5 - (i % 8) as f32) * 0.20 + 0.10)
+        .collect();
+    let mut w_q4 = Vec::with_capacity(ROWS * 2 * 18);
+    for r in 0..ROWS {
+        let gain = match r {
+            1 => 1.85f32,
+            3 => 0.25,
+            0 => -0.60,
+            _ => -1.25,
+        };
+        for b in 0..(COLS / 32) {
+            let mut src = [0.0f32; 32];
+            for k in 0..32 {
+                src[k] = x1[b * 32 + k] * gain;
+            }
+            w_q4.extend_from_slice(&quantize_q4_0_block(&src));
+        }
+    }
+
+    let q8_rb = row_byte_size(GgmlType::Q8_0, COLS)?;
+    let q4_rb = row_byte_size(GgmlType::Q4_0, COLS)?;
+    let mut cpu_logits_0 = [0.0f32; ROWS];
+    let mut cpu_logits_1 = [0.0f32; ROWS];
+    for r in 0..ROWS {
+        cpu_logits_0[r] = vec_dot_row_f32(
+            GgmlType::Q8_0,
+            &w_q8[r * q8_rb..(r + 1) * q8_rb],
+            &x0,
+            CpuIsa::Scalar,
+        )?;
+        cpu_logits_1[r] = vec_dot_row_f32(
+            GgmlType::Q4_0,
+            &w_q4[r * q4_rb..(r + 1) * q4_rb],
+            &x1,
+            CpuIsa::Scalar,
+        )?;
+    }
+
+    let argmax = |logits: &[f32]| -> Result<u32> {
+        ensure!(!logits.is_empty() && logits.iter().all(|v| v.is_finite()));
+        let (best_idx, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .expect("non-empty logits");
+        Ok(best_idx as u32)
+    };
+
+    let tok0 = argmax(&cpu_logits_0)?;
+    let tok1 = argmax(&cpu_logits_1)?;
+    ensure!(
+        [tok0, tok1] == [3, 1],
+        "CPU canonical smoke vector drifted: expected token_ids=[3, 1], got [{tok0}, {tok1}]"
+    );
+
+    let mut vulkan_live_matched = false;
+    #[cfg(any(unix, windows))]
+    if let Ok(vk) = VulkanComputeBackend::try_new() {
+        let can_q8 = vk
+            .device_info()
+            .supports_qtype_without_quirk(GgmlType::Q8_0);
+        let can_q4 = vk
+            .device_info()
+            .supports_qtype_without_quirk(GgmlType::Q4_0);
+        if can_q8 && can_q4 {
+            let reg_q8 = vk.upload_weight_region(&w_q8)?;
+            let reg_q4 = vk.upload_weight_region(&w_q4)?;
+            let mut vk_logits_0 = [0.0f32; ROWS];
+            let mut vk_logits_1 = [0.0f32; ROWS];
+            vk.matvec_quant_at_offset(
+                GgmlType::Q8_0,
+                &reg_q8,
+                0,
+                ROWS,
+                COLS,
+                &x0,
+                &mut vk_logits_0,
+            )?;
+            vk.matvec_quant_at_offset(
+                GgmlType::Q4_0,
+                &reg_q4,
+                0,
+                ROWS,
+                COLS,
+                &x1,
+                &mut vk_logits_1,
+            )?;
+            let vk_tok0 = argmax(&vk_logits_0)?;
+            let vk_tok1 = argmax(&vk_logits_1)?;
+            ensure!(
+                [vk_tok0, vk_tok1] == [tok0, tok1],
+                "Vulkan canonical smoke vector token mismatch: vk=[{vk_tok0}, {vk_tok1}] vs cpu=[{tok0}, {tok1}]"
+            );
+            vulkan_live_matched = true;
+        }
+    }
+
+    let content = format!("{}{}", VOCAB[tok0 as usize], VOCAB[tok1 as usize]);
+    ensure!(
+        content == "391",
+        "canonical smoke vector content mismatch: expected `391`, got `{content}`"
+    );
+
+    Ok(CanonicalSmokeVectorReport {
+        token_ids: vec![tok0, tok1],
+        content,
+        vulkan_live_matched,
+    })
+}
+
 /// Verify numeric parity between all unguarded live Vulkan SPIR-V compute kernels (`SiluMulF32`,
 /// `RmsNormF32`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, `IQ3_S`,
 /// multi-token `B=4`, batched `matvec_quant_batch`, and `fused_swiglu_ffn`) and the
@@ -13531,7 +13688,7 @@ pub fn verify_vulkan_backend_cpu_parity_detailed(
     for i in 0..gate.len() {
         let expected = (gate[i] / (1.0 + (-gate[i]).exp())) * up[i];
         ensure!(
-            (out[i] - expected).abs() < 1e-4,
+            out[i].is_finite() && (out[i] - expected).abs() < 1e-4,
             "Vulkan silu_mul_f32 mismatch at {i}: got={} expected={expected}",
             out[i]
         );
@@ -13543,7 +13700,7 @@ pub fn verify_vulkan_backend_cpu_parity_detailed(
     for i in 0..gate.len() {
         let expected = gate[i] * inv_rms * up[i];
         ensure!(
-            (y_rms[i] - expected).abs() < 1e-4,
+            y_rms[i].is_finite() && (y_rms[i] - expected).abs() < 1e-4,
             "Vulkan rmsnorm_f32 mismatch at {i}: got={} expected={expected}",
             y_rms[i]
         );
@@ -15889,5 +16046,13 @@ mod tests {
                 "device and instance must both be destroyed when {missing_dev_dtor} fails: {log:?}"
             );
         }
+    }
+
+    #[test]
+    fn canonical_cpu_vulkan_smoke_vector_retains_expected_token_ids_and_content() {
+        let report = verify_canonical_cpu_vulkan_smoke_vector()
+            .expect("canonical CPU/Vulkan smoke vector must succeed");
+        assert_eq!(report.token_ids, vec![3, 1]);
+        assert_eq!(report.content, "391");
     }
 }

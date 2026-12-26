@@ -75,6 +75,32 @@ pub struct BrowserBenchReport {
 }
 
 impl BrowserBenchReport {
+    /// True once the browser benchmark runner finished its batch (`P1.4`).
+    pub fn runner_process_finished(&self) -> bool {
+        true
+    }
+
+    /// Per-task reconciled [`crate::errors::TaskExecutionStatus`] disambiguating
+    /// timeouts from passes and failures (`P1.4`).
+    pub fn task_statuses(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::errors::TaskExecutionStatus> {
+        use crate::errors::TaskExecutionStatus;
+        self.traces
+            .iter()
+            .map(|trace| {
+                let st = match &trace.final_outcome {
+                    TaskOutcome::Passed => TaskExecutionStatus::TaskSucceeded,
+                    TaskOutcome::Timeout => TaskExecutionStatus::TaskTimedOut,
+                    TaskOutcome::Failed { .. } | TaskOutcome::Error { .. } => {
+                        TaskExecutionStatus::TaskFailed
+                    }
+                };
+                (trace.task_id.clone(), st)
+            })
+            .collect()
+    }
+
     pub fn to_json(&self) -> serde_json::Result<String> {
         serde_json::to_string_pretty(self)
     }

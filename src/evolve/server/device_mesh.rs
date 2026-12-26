@@ -15291,7 +15291,7 @@ impl DeviceMeshHub {
                     probe_host,
                     req_port,
                     rec_cert_bytes,
-                    Duration::from_millis(500),
+                    Duration::from_millis(2_500),
                 );
                 if !target_reachable {
                     let bound_desc = record
@@ -16116,7 +16116,7 @@ impl DeviceMeshHub {
             probe_host,
             port,
             expected_cert_sha256,
-            Duration::from_millis(500),
+            Duration::from_millis(2_500),
         );
 
         if pid_alive || tls_live {
@@ -16319,7 +16319,7 @@ impl DeviceMeshHub {
             probe_host,
             port,
             expected_cert_sha256,
-            Duration::from_millis(500),
+            Duration::from_millis(2_500),
         );
         if !is_live {
             return Err(MeshError::SafetyRejected {
@@ -20674,7 +20674,7 @@ fn probe_live_tls_listener_cert_sha256(
     timeout: Duration,
 ) -> bool {
     let deadline = std::time::Instant::now() + timeout;
-    let connect_timeout = timeout.min(Duration::from_millis(250));
+    let connect_timeout = timeout.min(Duration::from_millis(750));
     let Ok(tcp) = std::net::TcpStream::connect_timeout(&addr, connect_timeout) else {
         return false;
     };

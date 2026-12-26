@@ -5248,10 +5248,18 @@ impl MobileNeuralRuntime {
                     completed_tokens: out.token_ids.len(),
                 });
             }
-            if !logits.iter().any(|v| v.is_finite()) {
-                break;
-            }
             let next_tok = crate::engine::gguf_loader::greedy_argmax_f32(logits);
+            if crate::engine::gguf_loader::is_non_finite_logits_halt(next_tok) {
+                let vocab_size = logits.len();
+                guard.engine.reset_kv();
+                return Err(NeuralError::Engine(
+                    crate::engine::gguf_loader::non_finite_logits_fault(
+                        extra_decode_steps,
+                        vocab_size,
+                    )
+                    .to_string(),
+                ));
+            }
             if guard.engine.tokenizer().is_eog(next_tok) {
                 break;
             }

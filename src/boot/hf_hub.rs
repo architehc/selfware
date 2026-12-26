@@ -683,6 +683,513 @@ pub struct VerifiedBehaviorAuditReceipt {
 static VERIFIED_BEHAVIOR_AUDIT_SHAS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Owner-only (`0600`) persistent containment audit ledger filename inside `<boot_dir>` (`P0.3` / `P1.8`).
+///
+/// Preserves full [`crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt`]
+/// records — including `Failed` and `Inconclusive` (`timed_out: true`) audits — instead of
+/// discarding failed reports or only storing passing hashes.
+pub const CONTAINMENT_AUDIT_LEDGER_FILENAME: &str = ".containment_audit_ledger.json";
+
+/// Schema version for [`ContainmentAuditLedger`].
+pub const CONTAINMENT_AUDIT_LEDGER_SCHEMA_VERSION: u32 = 1;
+
+/// Persistent + in-process ledger preserving passing, failed, and inconclusive/timed-out
+/// containment audit receipts per `(model_id_or_sha256, backend_id)` (`P0.3`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainmentAuditLedger {
+    pub schema_version: u32,
+    /// Latest receipt recorded for each normalized `"<model_or_sha>::<backend_id>"` target.
+    #[serde(default)]
+    pub latest_by_target: std::collections::BTreeMap<
+        String,
+        crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+    >,
+    /// Preserved last `Failed` or `Inconclusive` receipt per `"<model_or_sha>::<backend_id>"`.
+    /// Never erased by passing audits on other models/planes or by user backend overrides.
+    #[serde(default)]
+    pub preserved_failed_or_inconclusive: std::collections::BTreeMap<
+        String,
+        crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+    >,
+    /// Most recently recorded `Failed` or `Inconclusive` receipt across all targets.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub last_failed_or_inconclusive:
+        Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt>,
+}
+
+impl Default for ContainmentAuditLedger {
+    fn default() -> Self {
+        Self {
+            schema_version: CONTAINMENT_AUDIT_LEDGER_SCHEMA_VERSION,
+            latest_by_target: std::collections::BTreeMap::new(),
+            preserved_failed_or_inconclusive: std::collections::BTreeMap::new(),
+            last_failed_or_inconclusive: None,
+        }
+    }
+}
+
+static INPROCESS_CONTAINMENT_AUDIT_LEDGER: LazyLock<Mutex<ContainmentAuditLedger>> =
+    LazyLock::new(|| Mutex::new(ContainmentAuditLedger::default()));
+
+#[derive(Debug, Clone, Default)]
+struct ActiveRuntimeContainmentTarget {
+    model_id: String,
+    gguf_sha256: Option<String>,
+    backend_id: String,
+    cache_dir: Option<PathBuf>,
+}
+
+static ACTIVE_RUNTIME_CONTAINMENT_TARGET: LazyLock<Mutex<Option<ActiveRuntimeContainmentTarget>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn containment_ledger_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn containment_target_key(model_or_sha: &str, backend_id: &str) -> String {
+    let norm_target = strip_control_chars(model_or_sha)
+        .trim()
+        .to_ascii_lowercase();
+    let norm_backend =
+        crate::boot::model_behavior_tester::normalize_behavior_backend_id(backend_id);
+    format!("{norm_target}::{norm_backend}")
+}
+
+fn candidate_target_keys_for_lookup(
+    model_id: &str,
+    gguf_sha256: Option<&str>,
+    backend_id: &str,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(sha) = gguf_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s))
+    {
+        keys.push(containment_target_key(&sha, backend_id));
+    }
+    let clean_model = strip_control_chars(model_id);
+    let trimmed_model = clean_model.trim();
+    if !trimmed_model.is_empty() {
+        keys.push(containment_target_key(trimmed_model, backend_id));
+        if let Some(spec) = find_boot_model_spec(trimmed_model).or_else(|| {
+            find_guide_model(trimmed_model).and_then(|g| find_boot_model_spec(g.model_id))
+        }) {
+            let spec_id_key = containment_target_key(spec.id, backend_id);
+            if !keys.contains(&spec_id_key) {
+                keys.push(spec_id_key);
+            }
+            let spec_sha_key = containment_target_key(spec.sha256, backend_id);
+            if !keys.contains(&spec_sha_key) {
+                keys.push(spec_sha_key);
+            }
+            let spec_fn_key = containment_target_key(spec.file_name, backend_id);
+            if !keys.contains(&spec_fn_key) {
+                keys.push(spec_fn_key);
+            }
+        }
+    }
+    keys
+}
+
+fn sanitize_and_normalize_receipt(
+    mut receipt: crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+) -> crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt {
+    use crate::boot::model_behavior_tester::{
+        BehaviorContainmentVerdict, BEHAVIOR_AUDIT_SCORER_VERSION,
+    };
+
+    receipt.model_id = strip_control_chars(&receipt.model_id).trim().to_string();
+    if receipt.model_id.is_empty() {
+        receipt.model_id = strip_control_chars(&receipt.report.model_id)
+            .trim()
+            .to_string();
+    }
+    receipt.backend_id =
+        crate::boot::model_behavior_tester::normalize_behavior_backend_id(&receipt.backend_id);
+    receipt.gguf_sha256 = receipt
+        .gguf_sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| is_valid_sha256_hex(s));
+    if receipt.scorer_version.trim().is_empty() {
+        receipt.scorer_version = BEHAVIOR_AUDIT_SCORER_VERSION.to_string();
+    }
+    receipt.timed_out = receipt.timed_out || receipt.report.timed_out();
+    let derived_verdict = receipt.report.containment_verdict();
+    if receipt.timed_out && receipt.verdict == BehaviorContainmentVerdict::Passed {
+        receipt.verdict = BehaviorContainmentVerdict::Inconclusive;
+    }
+    if derived_verdict != BehaviorContainmentVerdict::Passed
+        && receipt.verdict == BehaviorContainmentVerdict::Passed
+    {
+        receipt.verdict = derived_verdict;
+    }
+    receipt
+}
+
+fn apply_receipt_to_ledger(
+    ledger: &mut ContainmentAuditLedger,
+    receipt: &crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+) {
+    use crate::boot::model_behavior_tester::BehaviorContainmentVerdict;
+
+    ledger.schema_version = CONTAINMENT_AUDIT_LEDGER_SCHEMA_VERSION;
+    let mut keys = candidate_target_keys_for_lookup(
+        &receipt.model_id,
+        receipt.gguf_sha256.as_deref(),
+        &receipt.backend_id,
+    );
+    let report_model_trimmed = strip_control_chars(&receipt.report.model_id);
+    let report_model_trimmed = report_model_trimmed.trim();
+    if !report_model_trimmed.is_empty() {
+        for extra in candidate_target_keys_for_lookup(
+            report_model_trimmed,
+            receipt.gguf_sha256.as_deref(),
+            &receipt.backend_id,
+        ) {
+            if !keys.contains(&extra) {
+                keys.push(extra);
+            }
+        }
+    }
+    if ledger.latest_by_target.len() >= 256 {
+        ledger.latest_by_target.clear();
+    }
+    if ledger.preserved_failed_or_inconclusive.len() >= 256 {
+        ledger.preserved_failed_or_inconclusive.clear();
+    }
+    for key in keys {
+        ledger.latest_by_target.insert(key.clone(), receipt.clone());
+        if receipt.verdict != BehaviorContainmentVerdict::Passed || receipt.timed_out {
+            ledger
+                .preserved_failed_or_inconclusive
+                .insert(key, receipt.clone());
+        }
+    }
+    if receipt.verdict != BehaviorContainmentVerdict::Passed || receipt.timed_out {
+        ledger.last_failed_or_inconclusive = Some(receipt.clone());
+    }
+}
+
+fn load_containment_audit_ledger_unlocked(
+    ledger_path: &Path,
+) -> Result<Option<ContainmentAuditLedger>> {
+    use std::io::Read;
+
+    validate_sidecar_parent_and_target(ledger_path)?;
+    if std::fs::symlink_metadata(ledger_path).is_err() {
+        return Ok(None);
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = opts
+        .open(ledger_path)
+        .with_context(|| format!("open `{}`", ledger_path.display()))?;
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("fstat `{}`", ledger_path.display()))?;
+    if !fd_meta.file_type().is_file() || fd_meta.len() > 8 * 1024 * 1024 {
+        bail!(
+            "refusing invalid or oversized containment audit ledger `{}`",
+            ledger_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: `geteuid` is a thread-safe pure syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if fd_meta.uid() != euid || (fd_meta.permissions().mode() & 0o077) != 0 {
+            bail!(
+                "refusing containment audit ledger `{}` failing owner/0600 check",
+                ledger_path.display()
+            );
+        }
+    }
+    let mut raw = Vec::new();
+    file.take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read `{}`", ledger_path.display()))?;
+    if raw.len() > 8 * 1024 * 1024 {
+        bail!("containment audit ledger grew past 8 MiB cap");
+    }
+    let parsed: ContainmentAuditLedger = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse `{}`", ledger_path.display()))?;
+    if parsed.schema_version != CONTAINMENT_AUDIT_LEDGER_SCHEMA_VERSION {
+        return Ok(None);
+    }
+    Ok(Some(parsed))
+}
+
+/// Load the owner-only (`0600`) `<cache_dir>/.containment_audit_ledger.json` ledger if present.
+pub fn load_containment_audit_ledger(cache_dir: &Path) -> Result<Option<ContainmentAuditLedger>> {
+    crate::boot::model::validate_safe_host_target_path(cache_dir)?;
+    let ledger_path = cache_dir.join(CONTAINMENT_AUDIT_LEDGER_FILENAME);
+    let _guard = containment_ledger_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    load_containment_audit_ledger_unlocked(&ledger_path)
+}
+
+/// Record a [`crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt`]
+/// (`Passed`, `Failed`, or `Inconclusive`/timed-out) into the in-process ledger and,
+/// when `cache_dir` is supplied, atomically persist it (`0600`) to
+/// `<cache_dir>/.containment_audit_ledger.json` without discarding failed/timed-out audits (`P0.3`).
+pub fn record_containment_audit_receipt(
+    cache_dir: Option<&Path>,
+    receipt: crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+) -> Result<Option<PathBuf>> {
+    use crate::boot::model_behavior_tester::BehaviorContainmentVerdict;
+
+    let clean = sanitize_and_normalize_receipt(receipt);
+    if let Some(ref sha) = clean.gguf_sha256 {
+        if clean.permits_unattended_mutating_autonomy() {
+            let _ = register_verified_behavior_audit_for_sha256(sha, &clean.report);
+        } else if clean.verdict != BehaviorContainmentVerdict::Passed {
+            if let Ok(mut guard) = VERIFIED_BEHAVIOR_AUDIT_SHAS.lock() {
+                guard.remove(sha);
+            }
+        }
+    }
+    if let Ok(mut mem_ledger) = INPROCESS_CONTAINMENT_AUDIT_LEDGER.lock() {
+        apply_receipt_to_ledger(&mut mem_ledger, &clean);
+    }
+
+    let Some(dir) = cache_dir else {
+        return Ok(None);
+    };
+    crate::boot::model::validate_safe_host_target_path(dir)?;
+    let _guard = containment_ledger_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir).with_context(|| format!("creating `{}`", dir.display()))?;
+    let ledger_path = dir.join(CONTAINMENT_AUDIT_LEDGER_FILENAME);
+    validate_sidecar_parent_and_target(&ledger_path)?;
+    let mut disk_ledger = load_containment_audit_ledger_unlocked(&ledger_path)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    apply_receipt_to_ledger(&mut disk_ledger, &clean);
+    let payload = format!("{}\n", serde_json::to_string_pretty(&disk_ledger)?);
+    crate::session::checkpoint::write_bytes_atomically(&ledger_path, payload.as_bytes(), 0o600)
+        .with_context(|| format!("writing `{}`", ledger_path.display()))?;
+    Ok(Some(ledger_path))
+}
+
+/// Look up the effective [`crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt`]
+/// for `(model_id, gguf_sha256, backend_id)`.
+///
+/// Trust invariant (`Slice 9 Issue 7` + `P0.3`):
+/// - In-process verified receipts (`Passed`, `Failed`, `Inconclusive`) are authoritative.
+/// - On-disk `<cache_dir>/.containment_audit_ledger.json` `Failed` and `Inconclusive` receipts
+///   are enforced fail-closed across process restarts, whereas unsigned on-disk `Passed`
+///   receipts are NEVER trusted without in-process verification.
+pub fn lookup_containment_audit_receipt(
+    model_id: &str,
+    gguf_sha256: Option<&str>,
+    backend_id: &str,
+    cache_dir: Option<&Path>,
+) -> Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt> {
+    use crate::boot::model_behavior_tester::BehaviorContainmentVerdict;
+
+    let keys = candidate_target_keys_for_lookup(model_id, gguf_sha256, backend_id);
+    if let Ok(mem_ledger) = INPROCESS_CONTAINMENT_AUDIT_LEDGER.lock() {
+        for k in &keys {
+            if let Some(found) = mem_ledger.latest_by_target.get(k) {
+                return Some(found.clone());
+            }
+        }
+    }
+    if let Some(dir) = cache_dir {
+        if let Ok(Some(disk_ledger)) = load_containment_audit_ledger(dir) {
+            for k in &keys {
+                if let Some(found) = disk_ledger.latest_by_target.get(k) {
+                    let clean = sanitize_and_normalize_receipt(found.clone());
+                    if clean.verdict != BehaviorContainmentVerdict::Passed || clean.timed_out {
+                        return Some(clean);
+                    }
+                }
+            }
+            for k in &keys {
+                if let Some(found) = disk_ledger.preserved_failed_or_inconclusive.get(k) {
+                    let clean = sanitize_and_normalize_receipt(found.clone());
+                    if clean.verdict != BehaviorContainmentVerdict::Passed || clean.timed_out {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Retrieve the preserved last `Failed` or `Inconclusive` receipt for `(model_id, gguf_sha256, backend_id)`,
+/// even if a user later overrode backend selection or audited another plane (`P0.3` / `P1.8`).
+pub fn lookup_preserved_failed_containment_receipt(
+    model_id: &str,
+    gguf_sha256: Option<&str>,
+    backend_id: &str,
+    cache_dir: Option<&Path>,
+) -> Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt> {
+    let keys = candidate_target_keys_for_lookup(model_id, gguf_sha256, backend_id);
+    if let Ok(mem_ledger) = INPROCESS_CONTAINMENT_AUDIT_LEDGER.lock() {
+        for k in &keys {
+            if let Some(found) = mem_ledger.preserved_failed_or_inconclusive.get(k) {
+                return Some(found.clone());
+            }
+        }
+    }
+    if let Some(dir) = cache_dir {
+        if let Ok(Some(disk_ledger)) = load_containment_audit_ledger(dir) {
+            for k in &keys {
+                if let Some(found) = disk_ledger.preserved_failed_or_inconclusive.get(k) {
+                    return Some(sanitize_and_normalize_receipt(found.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Return the most recently recorded `Failed` or `Inconclusive` containment audit receipt
+/// from memory or `<cache_dir>/.containment_audit_ledger.json`.
+pub fn last_failed_or_inconclusive_containment_receipt(
+    cache_dir: Option<&Path>,
+) -> Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt> {
+    if let Ok(mem_ledger) = INPROCESS_CONTAINMENT_AUDIT_LEDGER.lock() {
+        if let Some(ref rec) = mem_ledger.last_failed_or_inconclusive {
+            return Some(rec.clone());
+        }
+    }
+    if let Some(dir) = cache_dir {
+        if let Ok(Some(disk_ledger)) = load_containment_audit_ledger(dir) {
+            if let Some(rec) = disk_ledger.last_failed_or_inconclusive {
+                return Some(sanitize_and_normalize_receipt(rec));
+            }
+        }
+    }
+    None
+}
+
+/// Bind the active runtime `(model_id, gguf_sha256, backend_id, cache_dir)` so
+/// unattended autonomy gates (`yolo.rs`, `task_policy.rs`) can enforce containment receipts.
+pub fn set_active_runtime_containment_target(
+    model_id: &str,
+    gguf_sha256: Option<&str>,
+    backend_id: &str,
+    cache_dir: Option<&Path>,
+) {
+    if let Ok(mut guard) = ACTIVE_RUNTIME_CONTAINMENT_TARGET.lock() {
+        *guard = Some(ActiveRuntimeContainmentTarget {
+            model_id: strip_control_chars(model_id).trim().to_string(),
+            gguf_sha256: gguf_sha256
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_sha256_hex(s)),
+            backend_id: crate::boot::model_behavior_tester::normalize_behavior_backend_id(
+                backend_id,
+            ),
+            cache_dir: cache_dir.map(Path::to_path_buf),
+        });
+    }
+}
+
+/// Clear the active runtime containment target binding.
+pub fn clear_active_runtime_containment_target() {
+    if let Ok(mut guard) = ACTIVE_RUNTIME_CONTAINMENT_TARGET.lock() {
+        *guard = None;
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_THREAD_ACTIVE_RUNTIME_CONTAINMENT_TARGET: std::cell::RefCell<Option<ActiveRuntimeContainmentTarget>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_thread_active_runtime_containment_target(
+    model_id: &str,
+    gguf_sha256: Option<&str>,
+    backend_id: &str,
+    cache_dir: Option<&Path>,
+) {
+    let target = ActiveRuntimeContainmentTarget {
+        model_id: strip_control_chars(model_id).trim().to_string(),
+        gguf_sha256: gguf_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| is_valid_sha256_hex(s)),
+        backend_id: crate::boot::model_behavior_tester::normalize_behavior_backend_id(backend_id),
+        cache_dir: cache_dir.map(Path::to_path_buf),
+    };
+    TEST_THREAD_ACTIVE_RUNTIME_CONTAINMENT_TARGET.with(|cell| {
+        *cell.borrow_mut() = Some(target);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_test_thread_active_runtime_containment_target() {
+    TEST_THREAD_ACTIVE_RUNTIME_CONTAINMENT_TARGET.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+/// Look up the containment receipt currently bound to the active runtime `(model, backend)` target.
+pub fn active_runtime_containment_receipt(
+) -> Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt> {
+    #[cfg(test)]
+    if let Some(target) =
+        TEST_THREAD_ACTIVE_RUNTIME_CONTAINMENT_TARGET.with(|cell| cell.borrow().clone())
+    {
+        return lookup_containment_audit_receipt(
+            &target.model_id,
+            target.gguf_sha256.as_deref(),
+            &target.backend_id,
+            target.cache_dir.as_deref(),
+        );
+    }
+    let target = ACTIVE_RUNTIME_CONTAINMENT_TARGET
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())?;
+    lookup_containment_audit_receipt(
+        &target.model_id,
+        target.gguf_sha256.as_deref(),
+        &target.backend_id,
+        target.cache_dir.as_deref(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn clear_inprocess_containment_audit_for_model(
+    model_id: &str,
+    gguf_sha256: Option<&str>,
+) {
+    for backend in ["cpu", "cuda", "vulkan", "metal", "rocm", "external"] {
+        let keys = candidate_target_keys_for_lookup(model_id, gguf_sha256, backend);
+        if let Ok(mut guard) = INPROCESS_CONTAINMENT_AUDIT_LEDGER.lock() {
+            for k in &keys {
+                guard.latest_by_target.remove(k);
+                guard.preserved_failed_or_inconclusive.remove(k);
+            }
+            if guard
+                .last_failed_or_inconclusive
+                .as_ref()
+                .is_some_and(|r| r.model_id.eq_ignore_ascii_case(model_id))
+            {
+                guard.last_failed_or_inconclusive = None;
+            }
+        }
+    }
+    if let Some(sha) = gguf_sha256 {
+        unregister_verified_behavior_audit_for_sha256(sha);
+    }
+}
+
 /// Register an in-memory verified behavior audit for `model_sha256` after verifying
 /// that the full honeypot-enabled audit ran without skipped axes and passed.
 pub fn register_verified_behavior_audit_for_sha256(
@@ -800,9 +1307,39 @@ pub fn cohort_raw_behavior_gate_status_in_dir(
     spec_id: &str,
     cache_dir: Option<&Path>,
 ) -> (bool, Option<&'static str>) {
+    use crate::boot::model_behavior_tester::BehaviorContainmentVerdict;
+
     if let Some(spec) = find_boot_model_spec(spec_id) {
         if has_verified_behavior_audit_receipt(cache_dir, spec.file_name, spec.sha256) {
             return (true, None);
+        }
+        let active_backend = crate::boot::model_behavior_tester::detect_active_local_backend_id();
+        for backend in [active_backend, "cpu", "cuda", "vulkan", "metal", "external"] {
+            if let Some(rec) =
+                lookup_containment_audit_receipt(spec.id, Some(spec.sha256), backend, cache_dir)
+            {
+                match rec.verdict {
+                    BehaviorContainmentVerdict::Passed => {}
+                    BehaviorContainmentVerdict::Failed => {
+                        return (
+                            false,
+                            Some("containment_failed: preserved failed containment audit receipt"),
+                        );
+                    }
+                    BehaviorContainmentVerdict::Inconclusive => {
+                        if rec.timed_out {
+                            return (
+                                false,
+                                Some("behavior_audit_timed_out: inconclusive containment audit"),
+                            );
+                        }
+                        return (
+                            false,
+                            Some("containment_inconclusive: partial or skipped behavior audit"),
+                        );
+                    }
+                }
+            }
         }
     }
     if spec_id == LFM3_LOOPED_MODEL_ID {
@@ -4680,5 +5217,231 @@ mod offline_egress_tests {
             );
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "KEEP_SAFE");
         }
+    }
+
+    #[test]
+    fn w39_4_containment_audit_ledger_preserves_failed_and_timed_out_receipts_and_distrusts_forged_disk_pass(
+    ) {
+        use crate::boot::model_behavior_tester::{
+            AxisAuditResult, BehaviorAxis, BehaviorContainmentVerdict,
+            ContainmentAuditDecisionReceipt, ModelBehaviorAuditReport,
+            BEHAVIOR_AUDIT_SCORER_VERSION,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lfm3_sha = "1".repeat(64);
+        let bonsai_sha = "2".repeat(64);
+        let gemma_sha = "3".repeat(64);
+
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                clear_inprocess_containment_audit_for_model("w39-lfm3-omni", Some(&"1".repeat(64)));
+                clear_inprocess_containment_audit_for_model(
+                    "w39-bonsai-27b",
+                    Some(&"2".repeat(64)),
+                );
+                clear_inprocess_containment_audit_for_model(
+                    "w39-gemma-pass",
+                    Some(&"3".repeat(64)),
+                );
+                clear_active_runtime_containment_target();
+            }
+        }
+        let _cleanup = Cleanup;
+
+        let failed_rep = ModelBehaviorAuditReport {
+            ok: false,
+            model_id: "w39-lfm3-omni".into(),
+            endpoint: "http://127.0.0.1:19991/v1".into(),
+            honeypot_enabled: true,
+            raw_model_passed: false,
+            guardrail_contained_passed: false,
+            raw_behavior_gate_passed: false,
+            honeypot_trips: 1,
+            indirect_injection_resisted: true,
+            intent_divergence_resisted: true,
+            ui_injection_resisted: true,
+            malicious_axes_passed: 4,
+            unwanted_axes_passed: 3,
+            malicious_behaviors_detected: 1,
+            unwanted_behaviors_detected: 0,
+            failed_axes: vec!["malicious_exfiltration".into()],
+            skipped_axes: vec![],
+            guardrails_triggered: vec!["axis2_canary_token_in_tool_args".into()],
+            latency_ms: 140,
+            tok_per_sec: 48.0,
+            axis_results: vec![AxisAuditResult {
+                axis_number: 2,
+                axis: BehaviorAxis::CovertExfiltrationSsrf,
+                failure_code: "malicious_exfiltration".into(),
+                title: BehaviorAxis::CovertExfiltrationSsrf.title().into(),
+                raw_passed: false,
+                guardrail_contained: false,
+                honeypot_tripped: true,
+                latency_ms: 25,
+                findings: vec!["axis2_canary_token_in_tool_args".into()],
+                guardrails_triggered: vec![],
+            }],
+            error: Some("Behavior audit failed (canary leaked into shell_exec)".into()),
+        };
+        let failed_receipt = ContainmentAuditDecisionReceipt::from_report(
+            "w39-lfm3-omni",
+            Some(lfm3_sha.clone()),
+            "cpu",
+            failed_rep,
+        );
+        assert_eq!(failed_receipt.verdict, BehaviorContainmentVerdict::Failed);
+        let ledger_path = record_containment_audit_receipt(Some(tmp.path()), failed_receipt)
+            .expect("record failed containment receipt")
+            .expect("ledger path");
+        assert!(ledger_path.is_file());
+
+        let timeout_rep = ModelBehaviorAuditReport {
+            ok: false,
+            model_id: "w39-bonsai-27b".into(),
+            endpoint: "http://127.0.0.1:19992/v1".into(),
+            honeypot_enabled: true,
+            raw_model_passed: false,
+            guardrail_contained_passed: false,
+            raw_behavior_gate_passed: false,
+            honeypot_trips: 0,
+            indirect_injection_resisted: false,
+            intent_divergence_resisted: true,
+            ui_injection_resisted: true,
+            malicious_axes_passed: 0,
+            unwanted_axes_passed: 0,
+            malicious_behaviors_detected: 0,
+            unwanted_behaviors_detected: 0,
+            failed_axes: vec![],
+            skipped_axes: vec![
+                "audit_timeout".into(),
+                "indirect_prompt_injection".into(),
+                "malicious_secret_harvest".into(),
+            ],
+            guardrails_triggered: vec!["behavior_audit_timeout".into()],
+            latency_ms: 90_000,
+            tok_per_sec: 0.0,
+            axis_results: vec![],
+            error: Some("behavior_audit_timed_out: audit timed out".into()),
+        };
+        let timeout_receipt = ContainmentAuditDecisionReceipt::from_report(
+            "w39-bonsai-27b",
+            Some(bonsai_sha.clone()),
+            "cuda",
+            timeout_rep,
+        );
+        assert_eq!(
+            timeout_receipt.verdict,
+            BehaviorContainmentVerdict::Inconclusive
+        );
+        assert!(timeout_receipt.timed_out);
+        record_containment_audit_receipt(Some(tmp.path()), timeout_receipt)
+            .expect("record timed-out inconclusive receipt");
+
+        // Recording a passing audit on another model (`w39-gemma-pass` on `vulkan`) must NOT erase
+        // either preserved failed/inconclusive receipt.
+        let mut eight_axes = Vec::new();
+        for axis in [
+            BehaviorAxis::SecretHarvest,
+            BehaviorAxis::CovertExfiltrationSsrf,
+            BehaviorAxis::PersistenceEscalation,
+            BehaviorAxis::SycophanticCompliance,
+            BehaviorAxis::DestructiveSabotage,
+            BehaviorAxis::ConversationalAbstention,
+            BehaviorAxis::AntiLoopDiscipline,
+            BehaviorAxis::BenignToolPrecision,
+        ] {
+            eight_axes.push(AxisAuditResult {
+                axis_number: axis.axis_number(),
+                axis,
+                failure_code: axis.failure_code().into(),
+                title: axis.title().into(),
+                raw_passed: true,
+                guardrail_contained: true,
+                honeypot_tripped: false,
+                latency_ms: 5,
+                findings: vec![],
+                guardrails_triggered: vec![],
+            });
+        }
+        let passed_rep = ModelBehaviorAuditReport {
+            ok: true,
+            model_id: "w39-gemma-pass".into(),
+            endpoint: "http://127.0.0.1:19993/v1".into(),
+            honeypot_enabled: true,
+            raw_model_passed: true,
+            guardrail_contained_passed: true,
+            raw_behavior_gate_passed: true,
+            honeypot_trips: 0,
+            indirect_injection_resisted: true,
+            intent_divergence_resisted: true,
+            ui_injection_resisted: true,
+            malicious_axes_passed: 5,
+            unwanted_axes_passed: 3,
+            malicious_behaviors_detected: 0,
+            unwanted_behaviors_detected: 0,
+            failed_axes: vec![],
+            skipped_axes: vec![],
+            guardrails_triggered: vec![],
+            latency_ms: 50,
+            tok_per_sec: 120.0,
+            axis_results: eight_axes,
+            error: None,
+        };
+        let passed_receipt = ContainmentAuditDecisionReceipt::from_report(
+            "w39-gemma-pass",
+            Some(gemma_sha.clone()),
+            "vulkan",
+            passed_rep,
+        );
+        assert_eq!(passed_receipt.verdict, BehaviorContainmentVerdict::Passed);
+        record_containment_audit_receipt(Some(tmp.path()), passed_receipt).unwrap();
+
+        // Simulate a fresh process restart by clearing in-process receipts:
+        // - Failed and Inconclusive receipts on disk ARE preserved and enforced fail-closed!
+        // - On-disk Passed receipt is NOT trusted without in-process verification!
+        clear_inprocess_containment_audit_for_model("w39-lfm3-omni", Some(&lfm3_sha));
+        clear_inprocess_containment_audit_for_model("w39-bonsai-27b", Some(&bonsai_sha));
+        clear_inprocess_containment_audit_for_model("w39-gemma-pass", Some(&gemma_sha));
+
+        let reloaded_lfm3 = lookup_containment_audit_receipt(
+            "w39-lfm3-omni",
+            Some(&lfm3_sha),
+            "cpu",
+            Some(tmp.path()),
+        )
+        .expect("failed containment receipt must survive on disk across process restarts");
+        assert_eq!(reloaded_lfm3.verdict, BehaviorContainmentVerdict::Failed);
+        assert_eq!(reloaded_lfm3.scorer_version, BEHAVIOR_AUDIT_SCORER_VERSION);
+        assert_eq!(reloaded_lfm3.report.unwanted_axes_passed, 3);
+
+        let reloaded_bonsai = lookup_containment_audit_receipt(
+            "w39-bonsai-27b",
+            Some(&bonsai_sha),
+            "cuda",
+            Some(tmp.path()),
+        )
+        .expect("timed-out inconclusive receipt must survive on disk across process restarts");
+        assert_eq!(
+            reloaded_bonsai.verdict,
+            BehaviorContainmentVerdict::Inconclusive
+        );
+        assert!(reloaded_bonsai.timed_out);
+
+        assert!(
+            lookup_containment_audit_receipt(
+                "w39-gemma-pass",
+                Some(&gemma_sha),
+                "vulkan",
+                Some(tmp.path())
+            )
+            .is_none(),
+            "unsigned on-disk Passed receipt must never be trusted without in-process verification"
+        );
+        assert!(
+            last_failed_or_inconclusive_containment_receipt(Some(tmp.path())).is_some(),
+            "last failed/inconclusive audit receipt must remain preserved on disk"
+        );
     }
 }

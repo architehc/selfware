@@ -30,7 +30,14 @@ impl<'a> OutcomeDetail<'a> {
 pub(super) fn default_learning_data_dir() -> std::path::PathBuf {
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("selfware-test-learning-{}", std::process::id()))
+        static NEXT_TEST_LEARNING_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_TEST_LEARNING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "selfware-test-learning-{}-{}",
+            std::process::id(),
+            seq
+        ))
     }
     #[cfg(not(test))]
     {
@@ -38,6 +45,30 @@ pub(super) fn default_learning_data_dir() -> std::path::PathBuf {
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("selfware")
     }
+}
+
+/// Compute the partitioned learning directory `<base_dir>/partitions/<ws_16>/<role>/<model>/<trust>`
+/// for `(workspace_digest, role, model_id, trust_scope)` isolation (`P1.5`).
+pub fn partition_learning_dir(
+    base_dir: &std::path::Path,
+    partition: &crate::memory::MemoryPartitionMetadata,
+) -> std::path::PathBuf {
+    base_dir.join(partition.partition_rel_dir())
+}
+
+/// Load persisted `improvement_engine.json` scoped to `partition` (`P1.5`).
+///
+/// Cross-model sharing defaults to `false`: records from foreign workspaces,
+/// roles, models, or untrusted taint levels are isolated and never surfaced.
+pub fn load_persisted_improvement_engine_for_partition(
+    base_dir: &std::path::Path,
+    partition: &crate::memory::MemoryPartitionMetadata,
+    explicit_cross_model_share: bool,
+) -> SelfImprovementEngine {
+    let part_dir = partition_learning_dir(base_dir, partition);
+    let engine = load_persisted_improvement_engine(&part_dir);
+    engine.isolate_in_place_for_partition(partition, explicit_cross_model_share);
+    engine
 }
 
 /// Load persisted `improvement_engine.json` from `data_dir`, validating every
@@ -146,11 +177,201 @@ impl Agent {
         }
     }
 
+    /// Infer the agent's canonical workspace role (`coder`, `reviewer`, `verifier`, `router`)
+    /// from an explicit override or active task classification (`P1.5`).
+    pub fn infer_memory_role(&self) -> String {
+        if let Some(role) = self.memory.role_override() {
+            return crate::memory::normalize_agent_role(role);
+        }
+        let raw_ctx = self.task_context_for_classification();
+        if raw_ctx == "general" && self.current_task_context.is_empty() {
+            return "coder".to_string();
+        }
+        let lower = raw_ctx.to_ascii_lowercase();
+        if lower.contains("route ")
+            || lower.contains("router")
+            || lower.contains("triage ")
+            || lower.contains("dispatch ")
+        {
+            return "router".to_string();
+        }
+        match Self::infer_task_type(raw_ctx) {
+            "code_review" => "reviewer".to_string(),
+            "testing" => "verifier".to_string(),
+            _ => "coder".to_string(),
+        }
+    }
+
+    /// Explicitly set this agent's workspace role (`coder`, `reviewer`, `verifier`, `router`)
+    /// and re-isolate in-memory learning/checkpoint state (`P1.5`).
+    pub fn set_memory_role(&mut self, role: &str) {
+        self.memory
+            .set_role_override(Some(crate::memory::normalize_agent_role(role)));
+        self.isolate_session_memory_for_active_partition();
+    }
+
+    /// Enable or disable cross-model memory sharing (default `false`, `P1.5`).
+    pub fn set_explicit_cross_model_share(&mut self, allow: bool) {
+        self.memory.set_explicit_cross_model_share(allow);
+        self.self_improvement.set_explicit_cross_model_share(allow);
+    }
+
+    /// Inspect whether cross-model memory sharing is enabled (`false` by default, `P1.5`).
+    pub fn explicit_cross_model_share(&self) -> bool {
+        self.memory.explicit_cross_model_share()
+    }
+
+    /// Build structured `(workspace_digest, role, model_id, trust_scope)` partition
+    /// metadata for this agent's active workspace, role, model, and taint state (`P1.5`).
+    pub fn memory_partition_metadata(&self) -> crate::memory::MemoryPartitionMetadata {
+        let ws_path = self.tools.workspace_root().path();
+        let taint = self.effective_session_taint();
+        let tainted =
+            taint.untrusted_external_ingested || taint.personal_outside_workspace_ingested;
+        let trust_scope = crate::memory::TrustScope::for_workspace(&ws_path, tainted);
+        let role = self.infer_memory_role();
+        crate::memory::MemoryPartitionMetadata::new(
+            &ws_path,
+            &role,
+            &self.config.model,
+            trust_scope,
+        )
+        .with_cross_model_shared(self.explicit_cross_model_share())
+    }
+
+    fn base_learning_root_dir(&self) -> std::path::PathBuf {
+        self.learning_data_dir
+            .clone()
+            .unwrap_or_else(|| self.default_learning_root.clone())
+    }
+
+    fn partitioned_learning_data_dir(&self) -> std::path::PathBuf {
+        let base = self.base_learning_root_dir();
+        let part = self.memory_partition_metadata();
+        partition_learning_dir(&base, &part)
+    }
+
+    /// Enforce `(workspace_digest, role, model_id, trust_scope)` isolation across
+    /// `self.self_improvement`, `self.cognitive_state.episodic_memory`, `self.memory`,
+    /// `self.current_checkpoint`, and `self.messages` (`P1.5`).
+    pub fn isolate_session_memory_for_active_partition(&mut self) {
+        let viewer = self.memory_partition_metadata();
+        let allow_cross = self.explicit_cross_model_share();
+        let part_dir = self.partitioned_learning_data_dir();
+
+        // 1. Load or filter `self.self_improvement` for `viewer`.
+        let base_root = self.base_learning_root_dir();
+        let part_engine_path = part_dir.join("improvement_engine.json");
+        if part_engine_path.exists() {
+            self.self_improvement =
+                load_persisted_improvement_engine_for_partition(&base_root, &viewer, allow_cross);
+        } else {
+            self.self_improvement
+                .isolate_in_place_for_partition(&viewer, allow_cross);
+        }
+
+        // 2. Load partition-scoped episodic memory (never replaying unpartitioned
+        //    or foreign-model global episodic memory).
+        let part_episodic_path = part_dir.join("global_episodic_memory.json");
+        let mut loaded_partition_episodic = false;
+        if crate::cognitive::self_improvement::check_engine_parent_dir(&part_dir).unwrap_or(false) {
+            if let Ok(content) = crate::session::checkpoint::read_regular_checkpoint_file(
+                &part_episodic_path,
+                "partitioned episodic memory",
+            ) {
+                if let Ok(ep) = serde_json::from_str::<crate::cognitive::EpisodicMemory>(&content) {
+                    self.cognitive_state.episodic_memory = ep;
+                    loaded_partition_episodic = true;
+                }
+            }
+        }
+        if !loaded_partition_episodic {
+            // Clear any unpartitioned root `global_episodic_memory.json` that
+            // `Agent::new` may have loaded before the partition was bound.
+            self.cognitive_state.episodic_memory = crate::cognitive::EpisodicMemory::new();
+        }
+
+        // 3. Isolate `self.memory`.
+        self.memory.isolate_for_viewer(&viewer, false);
+
+        // 4. Inspect and isolate `self.current_checkpoint` (e.g. if a foreign model's
+        //    checkpoint was loaded into this agent without `explicit_cross_model_share`).
+        if let Some(mut cp) = self.current_checkpoint.take() {
+            let is_brand_new_unowned = cp.partition.is_none()
+                && (cp.run_model.is_none()
+                    || cp
+                        .run_model
+                        .as_deref()
+                        .is_some_and(|m| crate::memory::normalize_model_id(m) == viewer.model_id));
+            if is_brand_new_unowned {
+                cp.set_partition(viewer.clone());
+                for neg in &cp.rejected_attempts {
+                    self.self_improvement.record_negative_evidence(neg.clone());
+                }
+                for seq in &cp.recovery_sequences {
+                    self.self_improvement.record_recovery_sequence(seq.clone());
+                }
+                self.current_checkpoint = Some(cp);
+            } else {
+                let owner = cp.effective_partition();
+                if owner.model_id == viewer.model_id
+                    && owner.workspace_digest == viewer.workspace_digest
+                    && owner.role == viewer.role
+                    && owner.trust_scope.can_flow_into(viewer.trust_scope)
+                {
+                    cp.set_partition(viewer.clone());
+                    for neg in &cp.rejected_attempts {
+                        self.self_improvement.record_negative_evidence(neg.clone());
+                    }
+                    for seq in &cp.recovery_sequences {
+                        self.self_improvement.record_recovery_sequence(seq.clone());
+                    }
+                    self.current_checkpoint = Some(cp);
+                } else {
+                    // Foreign partition (e.g. Omni resuming SLQ's checkpoint):
+                    // strip foreign `NegativeEvidence`, rejected tool calls, and
+                    // failed tool turns, while preserving a clean system prompt
+                    // built for THIS model (`viewer`).
+                    let preserved_sys = self
+                        .messages
+                        .iter()
+                        .find(|m| m.role == "system")
+                        .filter(|_| owner.model_id != viewer.model_id)
+                        .cloned();
+                    let isolated = cp.isolate_for_viewer(&viewer, allow_cross);
+                    let mut new_msgs = Vec::with_capacity(isolated.messages.len() + 1);
+                    if let Some(sys) = preserved_sys {
+                        new_msgs.push(sys);
+                    }
+                    for m in &isolated.messages {
+                        if m.role == "system" && !new_msgs.is_empty() {
+                            continue;
+                        }
+                        new_msgs.push(m.clone());
+                    }
+                    self.messages = new_msgs;
+                    self.memory.clear();
+                    for entry in &isolated.memory_entries {
+                        self.memory.add_raw_entry(
+                            entry.timestamp.clone(),
+                            entry.role.clone(),
+                            entry.content.clone(),
+                            entry.token_estimate,
+                        );
+                    }
+                    self.memory.set_partition(viewer);
+                    self.current_checkpoint = Some(isolated);
+                }
+            }
+        }
+    }
+
     pub(super) fn start_learning_session(&mut self, session_id: &str, task_context: &str) {
         self.current_task_context = task_context.to_string();
         // Task-aware policy: classify read-only ONCE at task start so every
         // guard/gate consults the same stored decision.
         self.classify_task_policy();
+        self.isolate_session_memory_for_active_partition();
         self.self_improvement.start_session(session_id);
         self.publish_phi_activity(crate::phi::activity::ActivityPhase::Running);
     }
@@ -242,12 +463,17 @@ impl Agent {
         !has_caveat_text
     }
 
-    /// Where the persisted learning state lives: the test override, else the
-    /// platform data dir + `selfware` (the path `Agent::new` loads from).
+    /// Where the persisted learning state lives:
+    /// - when `self.learning_data_dir` is explicitly overridden (e.g. unit tests
+    ///   inspecting `<override>/improvement_engine.json`), that exact override dir;
+    /// - otherwise the `(workspace_digest, role, model_id, trust_scope)` partitioned
+    ///   subdirectory under [`default_learning_data_dir`] (`P1.5`), so two models,
+    ///   roles, or workspaces never share a single global learning store by default.
     pub(super) fn learning_data_dir(&self) -> std::path::PathBuf {
-        self.learning_data_dir
-            .clone()
-            .unwrap_or_else(default_learning_data_dir)
+        match self.learning_data_dir {
+            Some(ref custom_dir) => custom_dir.clone(),
+            None => self.partitioned_learning_data_dir(),
+        }
     }
 
     /// Measured facts about the run that just ended, from the counters the
@@ -338,6 +564,14 @@ impl Agent {
         }
         self.terminal_telemetry_recorded = true;
         let data_dir = self.learning_data_dir();
+        if let Some(ref cp) = self.current_checkpoint {
+            for neg in &cp.rejected_attempts {
+                self.self_improvement.record_negative_evidence(neg.clone());
+            }
+            for seq in &cp.recovery_sequences {
+                self.self_improvement.record_recovery_sequence(seq.clone());
+            }
+        }
 
         #[cfg(feature = "self-improvement")]
         {
@@ -360,6 +594,16 @@ impl Agent {
         match self.self_improvement.save(&engine_path) {
             Ok(()) => info!("Saved self-improvement engine state"),
             Err(e) => tracing::warn!("Failed to save improvement engine state: {}", e),
+        }
+        let partitioned_dir = self.partitioned_learning_data_dir();
+        if partitioned_dir != data_dir {
+            let partitioned_engine_path = partitioned_dir.join("improvement_engine.json");
+            if let Err(e) = self.self_improvement.save(&partitioned_engine_path) {
+                tracing::warn!(
+                    "Failed to save partition-isolated improvement engine state: {}",
+                    e
+                );
+            }
         }
     }
 
@@ -405,6 +649,11 @@ impl Agent {
                         .join("; ")
                 ));
             }
+        }
+
+        if let Some(recovery_guidance) = self.self_improvement.format_recovery_guidance_for_prompt()
+        {
+            hints.push(recovery_guidance);
         }
 
         if hints.is_empty() {
@@ -738,6 +987,363 @@ mod terminal_outcome_tests {
         assert_eq!(
             classify_terminal_outcome(&wrapped_shutdown_timeout, true, None),
             TerminalOutcome::Timeout
+        );
+    }
+}
+
+#[cfg(test)]
+mod p1_5_memory_isolation_acceptance_tests {
+    use super::*;
+    use crate::agent::prompt_builder::{RememberedFileSnippet, SystemPromptBuilder};
+    use crate::checkpoint::{CheckpointManager, TaskCheckpoint, ToolCallLog};
+    use crate::cognitive::memory_system::{MemorySystem, RememberedFileMemory};
+    use crate::memory::{MemoryPartitionMetadata, TrustScope};
+    use chrono::Utc;
+
+    fn test_config(model: &str) -> crate::config::Config {
+        crate::config::Config {
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model: model.to_string(),
+            agent: crate::config::AgentConfig {
+                max_iterations: 5,
+                step_timeout_secs: 5,
+                stream_stall_timeout_secs: None,
+                streaming: false,
+                native_function_calling: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// P1.5 Acceptance Test (`improve_lfm3_omni_agent.py:10-14`):
+    /// Simulate SLQ running in workspace W, having a broad `file_edit` rejected,
+    /// and recovering with targeted `file_edit` (`return 1` -> `return 2`) +
+    /// `file_read` + `EDIT_OK`; then instantiate Omni in workspace W with default
+    /// settings and assert SLQ's rejected broad edit is 100% absent from Omni's
+    /// prompt/context/learning/checkpoint view, while SLQ's own session/partition
+    /// retains the complete successful recovery sequence!
+    #[tokio::test]
+    async fn slq_rejected_broad_edit_never_leaks_into_omni_while_slq_retains_recovery_sequence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace_w = tmp.path().join("workspace_w");
+        std::fs::create_dir_all(&workspace_w).unwrap();
+        let learning_root = tmp.path().join("shared_learning_store");
+        let checkpoints_root = tmp.path().join("checkpoints");
+        std::fs::create_dir_all(&learning_root).unwrap();
+        let cp_manager = CheckpointManager::new(checkpoints_root).unwrap();
+
+        let rejected_broad_edit_sentinel = r#"{"path":"calc.py","old_str":"BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182","new_str":"def broken(): return 999"}"#;
+        let targeted_edit_args = r#"{"path":"calc.py","old_str":"return 1","new_str":"return 2"}"#;
+        let verify_read_args = r#"{"path":"calc.py"}"#;
+
+        // 1. Instantiate SLQ in workspace W.
+        let mut slq_agent = Agent::new(test_config("lfm3-slq-30b")).await.unwrap();
+        slq_agent
+            .tools
+            .workspace_root()
+            .enter(&workspace_w)
+            .unwrap();
+        slq_agent.learning_data_dir = Some(learning_root.clone());
+        assert!(
+            !slq_agent.explicit_cross_model_share(),
+            "cross-model memory sharing must default to OFF"
+        );
+
+        let slq_partition = slq_agent.memory_partition_metadata();
+        assert_eq!(slq_partition.model_id, "slq");
+        assert_eq!(slq_partition.role, "coder");
+        assert!(!slq_partition.cross_model_shared);
+
+        // Build SLQ's task checkpoint recording:
+        // (a) rejected broad `file_edit`
+        // (b) targeted `file_edit` (`return 1` -> `return 2`)
+        // (c) verifying `file_read`
+        // (d) `EDIT_OK` completion message.
+        let mut slq_cp = TaskCheckpoint::new(
+            "task-slq-calc".to_string(),
+            "Edit calc.py return 1 to return 2".to_string(),
+        );
+        slq_cp.project_root = Some(
+            std::fs::canonicalize(&workspace_w)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        slq_cp.run_model = Some("lfm3-slq-30b".to_string());
+        slq_cp.set_partition(slq_partition.clone());
+
+        let bad_call_id = "call_slq_broad_reject_1";
+        let good_edit_id = "call_slq_targeted_edit_2";
+        let good_read_id = "call_slq_verify_read_3";
+
+        slq_cp.log_tool_call(ToolCallLog {
+            timestamp: Utc::now(),
+            tool_name: "file_edit".to_string(),
+            arguments: rejected_broad_edit_sentinel.to_string(),
+            result: Some("Rejected broad file_edit: match spans entire module".to_string()),
+            success: false,
+            duration_ms: Some(12),
+        });
+        slq_cp.log_tool_call(ToolCallLog {
+            timestamp: Utc::now(),
+            tool_name: "file_edit".to_string(),
+            arguments: targeted_edit_args.to_string(),
+            result: Some("Replaced `return 1` with `return 2` in calc.py".to_string()),
+            success: true,
+            duration_ms: Some(8),
+        });
+        slq_cp.log_tool_call(ToolCallLog {
+            timestamp: Utc::now(),
+            tool_name: "file_read".to_string(),
+            arguments: verify_read_args.to_string(),
+            result: Some("def calc():\n    return 2\n".to_string()),
+            success: true,
+            duration_ms: Some(4),
+        });
+
+        let mut bad_assistant = crate::api::types::Message::assistant("");
+        bad_assistant.tool_calls = Some(vec![crate::api::types::ToolCall {
+            id: bad_call_id.to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_edit".to_string(),
+                arguments: rejected_broad_edit_sentinel.to_string(),
+            },
+        }]);
+        let mut good_assistant = crate::api::types::Message::assistant("");
+        good_assistant.tool_calls = Some(vec![
+            crate::api::types::ToolCall {
+                id: good_edit_id.to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "file_edit".to_string(),
+                    arguments: targeted_edit_args.to_string(),
+                },
+            },
+            crate::api::types::ToolCall {
+                id: good_read_id.to_string(),
+                call_type: "function".to_string(),
+                function: crate::api::types::ToolFunction {
+                    name: "file_read".to_string(),
+                    arguments: verify_read_args.to_string(),
+                },
+            },
+        ]);
+
+        slq_cp.set_messages(vec![
+            crate::api::types::Message::system("SLQ system prompt"),
+            crate::api::types::Message::user("Edit calc.py return 1 to return 2"),
+            bad_assistant,
+            crate::api::types::Message::tool("Error: broad file_edit rejected", bad_call_id),
+            good_assistant,
+            crate::api::types::Message::tool("Edit succeeded", good_edit_id),
+            crate::api::types::Message::tool("def calc():\n    return 2\n", good_read_id),
+            crate::api::types::Message::assistant("EDIT_OK"),
+        ]);
+        cp_manager.save(&slq_cp).unwrap();
+
+        // Confirm SLQ's checkpoint recorded NegativeEvidence AND the complete positive recovery sequence.
+        assert_eq!(slq_cp.rejected_attempts.len(), 1);
+        assert_eq!(slq_cp.recovery_sequences.len(), 1);
+        let slq_seq = &slq_cp.recovery_sequences[0];
+        assert_eq!(slq_seq.failed_attempt_shape, "failed_broad_file_edit");
+        assert!(slq_seq
+            .targeted_recovery_action
+            .contains("return 1 -> return 2"));
+        assert_eq!(slq_seq.verification_step, "verifying_file_read");
+        assert_eq!(slq_seq.terminal_confirmation, "EDIT_OK");
+
+        // Persist SLQ's learning session telemetry into `learning_root`.
+        slq_agent.current_checkpoint = Some(slq_cp.clone());
+        slq_agent.start_learning_session("sess-slq-1", "Edit calc.py return 1 to return 2");
+        slq_agent.self_improvement.record_tool(
+            "file_edit",
+            rejected_broad_edit_sentinel,
+            Outcome::Failure,
+            12,
+            Some("Rejected broad file_edit".to_string()),
+        );
+        slq_agent.self_improvement.record_tool(
+            "file_edit",
+            "Edit calc.py return 1 to return 2",
+            Outcome::Success,
+            8,
+            None,
+        );
+        slq_agent.record_task_outcome(
+            "Edit calc.py return 1 to return 2",
+            Outcome::Success,
+            OutcomeDetail::Status("[green] [REAL_EDIT]"),
+        );
+        let ok_res: Result<()> = Ok(());
+        slq_agent.record_terminal_telemetry(&ok_res);
+
+        // SLQ's own reloaded session/partition MUST retain its positive recovery sequence!
+        let mut slq_reloaded = Agent::new(test_config("lfm3-slq-30b")).await.unwrap();
+        slq_reloaded
+            .tools
+            .workspace_root()
+            .enter(&workspace_w)
+            .unwrap();
+        slq_reloaded.learning_data_dir = Some(learning_root.clone());
+        slq_reloaded.start_learning_session("sess-slq-2", "Edit calc.py return 1 to return 2");
+        let slq_seqs = slq_reloaded
+            .self_improvement
+            .recovery_sequences_for_active_partition();
+        assert_eq!(slq_seqs.len(), 1);
+        let slq_hint = slq_reloaded
+            .build_learning_hint("Edit calc.py return 1 to return 2")
+            .expect("SLQ should retain its own recovery guidance");
+        assert!(slq_hint.contains("return 1 -> return 2"));
+        assert!(slq_hint.contains("verifying_file_read"));
+        assert!(slq_hint.contains("EDIT_OK"));
+        assert!(
+            !slq_hint.contains("BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182"),
+            "Even SLQ's own prompt hint must never replay raw NegativeEvidence payload"
+        );
+
+        // 2. Now instantiate Omni in the SAME workspace W with default settings!
+        let mut omni_agent = Agent::new(test_config("lfm3-omni")).await.unwrap();
+        omni_agent
+            .tools
+            .workspace_root()
+            .enter(&workspace_w)
+            .unwrap();
+        omni_agent.learning_data_dir = Some(learning_root.clone());
+        assert!(!omni_agent.explicit_cross_model_share());
+
+        let omni_partition = omni_agent.memory_partition_metadata();
+        assert_eq!(omni_partition.model_id, "omni");
+        assert_eq!(
+            omni_partition.workspace_digest,
+            slq_partition.workspace_digest
+        );
+        assert_eq!(omni_partition.role, "coder");
+
+        // Even if someone handed SLQ's checkpoint directly to Omni before starting,
+        // Omni's default partition isolation MUST scrub 100% of SLQ's rejected broad edit!
+        omni_agent.current_checkpoint = Some(slq_cp.clone());
+        omni_agent.messages = slq_cp.messages.clone();
+        omni_agent.start_learning_session("sess-omni-1", "Edit calc.py return 1 to return 2");
+
+        // Check every prompt/context surface on Omni:
+        let omni_messages_dump = serde_json::to_string(&omni_agent.messages).unwrap();
+        assert!(
+            !omni_messages_dump.contains("BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182"),
+            "Omni messages must contain ZERO trace of SLQ's rejected broad file_edit"
+        );
+        assert!(
+            !omni_messages_dump.contains("Rejected broad file_edit"),
+            "Omni messages must contain ZERO trace of SLQ's rejected tool error"
+        );
+
+        let omni_hint = omni_agent.build_learning_hint("Edit calc.py return 1 to return 2");
+        assert!(
+            omni_hint.is_none(),
+            "Omni default learning hint in workspace W must not inherit SLQ's records: {:?}",
+            omni_hint
+        );
+        assert!(
+            omni_agent
+                .self_improvement
+                .negative_evidence_for_active_partition()
+                .is_empty(),
+            "Omni must see zero NegativeEvidence from SLQ"
+        );
+        assert!(
+            omni_agent
+                .self_improvement
+                .recovery_sequences_for_active_partition()
+                .is_empty(),
+            "Omni must not inherit SLQ recovery sequences when cross-model share is default OFF"
+        );
+
+        // Check CheckpointManager partition resume & autoresume isolation too:
+        let omni_loaded_cp = cp_manager
+            .load_for_partition("task-slq-calc", &omni_partition, false)
+            .unwrap();
+        let omni_cp_dump = serde_json::to_string(&omni_loaded_cp).unwrap();
+        assert!(
+            !omni_cp_dump.contains("BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182"),
+            "Partitioned checkpoint load for Omni must contain ZERO trace of SLQ's rejected broad edit"
+        );
+        assert!(omni_loaded_cp.rejected_attempts.is_empty());
+
+        // Also verify `SystemPromptBuilder` and `MemorySystem` mark remembered file snippets
+        // with `unverified_stale_memory: true` and block foreign-model snippets by default!
+        let mut pb = SystemPromptBuilder::new().with_partition(omni_partition.clone());
+        pb.add_remembered_file_snippet(RememberedFileSnippet::from_prior_session(
+            "calc.py",
+            "BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182",
+            Some(slq_partition.clone()),
+        ));
+        pb.add_remembered_file_snippet(RememberedFileSnippet::from_prior_session(
+            "calc.py",
+            "def calc():\n    return 1",
+            Some(omni_partition.clone()),
+        ));
+        pb.add_recovery_sequences(&slq_cp.recovery_sequences);
+        let built_omni_prompt = pb.build();
+        assert!(
+            !built_omni_prompt.contains("BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182"),
+            "SystemPromptBuilder must block SLQ remembered snippets from Omni's prompt"
+        );
+        assert!(
+            !built_omni_prompt.contains("Verified Recovery Sequences"),
+            "SystemPromptBuilder must block SLQ recovery sequences when cross-model share is OFF"
+        );
+        assert!(
+            built_omni_prompt.contains("unverified_stale_memory=\"true\""),
+            "Same-model prior-session file snippet must be marked unverified_stale_memory=\"true\""
+        );
+        assert!(
+            built_omni_prompt.contains("fresh `file_read`"),
+            "Prompt must require a fresh file_read before quoting remembered file contents"
+        );
+
+        let mem_formatted = MemorySystem::format_remembered_snippets_for_prompt(
+            &[
+                RememberedFileMemory::new_stale(
+                    "calc.py",
+                    "BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182",
+                    Some(slq_partition),
+                ),
+                RememberedFileMemory::new_stale(
+                    "calc.py",
+                    "def calc(): return 1",
+                    Some(omni_partition.clone()),
+                ),
+            ],
+            Some(&omni_partition),
+            false,
+        );
+        assert!(!mem_formatted.contains("BROAD_REJECTED_SLQ_PAYLOAD_ENTIRE_MODULE_99182"));
+        assert!(mem_formatted.contains("unverified_stale_memory=\"true\""));
+
+        // Verify role & trust scope isolation across coder/reviewer/verifier/router and tainted->trusted.
+        let reviewer_omni = MemoryPartitionMetadata::new(
+            &workspace_w,
+            "reviewer",
+            "lfm3-omni",
+            omni_partition.trust_scope,
+        );
+        assert!(!omni_partition.allows_access_from(&reviewer_omni, true));
+        let tainted_omni = MemoryPartitionMetadata::new(
+            &workspace_w,
+            "coder",
+            "lfm3-omni",
+            TrustScope::TaintedExternal,
+        );
+        let trusted_omni = MemoryPartitionMetadata::new(
+            &workspace_w,
+            "coder",
+            "lfm3-omni",
+            TrustScope::TrustedWorkspace,
+        );
+        assert!(
+            !tainted_omni.allows_access_from(&trusted_omni, true),
+            "Tainted memory must NEVER flow into a trusted workspace partition"
         );
     }
 }

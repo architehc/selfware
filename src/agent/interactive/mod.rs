@@ -381,6 +381,19 @@ impl Agent {
                     );
                     println!("Current step: {}", self.loop_control.current_step());
                     println!("Execution mode: {}", mode_str.bright_yellow());
+                    if let Some(snap) = self.latest_prefill_progress_snapshot() {
+                        println!(
+                            "Last prefill: phase={}, elapsed={}ms, prompt=~{} ({} prefix-cached), ttft={}ms, decode={}ms",
+                            snap.prefill_phase,
+                            snap.elapsed_ms,
+                            snap.estimated_prompt_tokens,
+                            snap.prefix_cache_reused_tokens,
+                            snap.first_token_latency_ms
+                                .map(|ms| ms.to_string())
+                                .unwrap_or_else(|| "n/a".to_string()),
+                            snap.decode_elapsed_ms
+                        );
+                    }
                     continue;
                 }
 
@@ -2222,6 +2235,27 @@ impl Agent {
 
     async fn after_task_run(&mut self) {
         let interrupted = self.is_cancelled();
+        if interrupted {
+            // Hard cancellation (`P1.7`): terminate and reap all active PTY session
+            // process trees immediately (`<= 5s`) rather than merely hiding output,
+            // and surface selectable faster `/model` alternatives if cancelled mid-prefill.
+            let terminated_ptys = crate::tools::pty_shell::cancel_all_active_sessions().await;
+            if let Some(snap) = self.latest_prefill_progress_snapshot() {
+                if snap.first_token_latency_ms.is_none() && !snap.selectable_alternatives.is_empty()
+                {
+                    cli_println!(
+                        "   Prefill cancelled after {:.1}s (~{} prompt tokens, {} prefix-cached). Faster alternatives: {}",
+                        snap.elapsed_ms as f64 / 1000.0,
+                        snap.estimated_prompt_tokens,
+                        snap.prefix_cache_reused_tokens,
+                        snap.selectable_alternatives.join(" | ")
+                    );
+                }
+            }
+            if terminated_ptys > 0 {
+                cli_println!("   Terminated {terminated_ptys} active PTY session tree(s).");
+            }
+        }
         self.reset_cancellation();
         if !interrupted {
             self.drain_pending_messages().await;
@@ -2273,6 +2307,9 @@ impl Agent {
             }
 
             let interrupted = self.is_cancelled();
+            if interrupted {
+                let _ = crate::tools::pty_shell::cancel_all_active_sessions().await;
+            }
             self.reset_cancellation();
             if interrupted {
                 break;
@@ -3222,6 +3259,19 @@ impl Agent {
                         active_tokens * 10 / 8 >= self.max_context_tokens
                     );
                     println!("Current step: {}", self.loop_control.current_step());
+                    if let Some(snap) = self.latest_prefill_progress_snapshot() {
+                        println!(
+                            "Last prefill: phase={}, elapsed={}ms, prompt=~{} ({} prefix-cached), ttft={}ms, decode={}ms",
+                            snap.prefill_phase,
+                            snap.elapsed_ms,
+                            snap.estimated_prompt_tokens,
+                            snap.prefix_cache_reused_tokens,
+                            snap.first_token_latency_ms
+                                .map(|ms| ms.to_string())
+                                .unwrap_or_else(|| "n/a".to_string()),
+                            snap.decode_elapsed_ms
+                        );
+                    }
                     continue;
                 }
 

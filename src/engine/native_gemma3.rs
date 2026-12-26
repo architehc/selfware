@@ -35,9 +35,11 @@ use super::compute_backend::{
     metal_single_cb_state_budget_bytes, AmdWeightBacking, ComputeBackendKind,
     ComputeDevicePreference, GpuComputeExecutor, GpuMatvecJob,
 };
+#[cfg(test)]
+use super::gguf_loader::sample_logits_with_scratch;
 use super::gguf_loader::{
-    sample_logits_with_scratch, GgufModelFile, GgufTokenizer, IncrementalTokenState,
-    RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
+    is_non_finite_logits_halt, GgufModelFile, GgufTokenizer, IncrementalTokenState, RopeTableCache,
+    SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
@@ -5778,6 +5780,10 @@ impl NativeGemma3Engine {
                 ));
                 return Ok(());
             }
+            if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                self.scratch.logits.fill(f32::NAN);
+                return Ok(());
+            }
             self.pool.matvec(
                 raw_file,
                 &self.output_weight,
@@ -5790,7 +5796,9 @@ impl NativeGemma3Engine {
         if self.config.final_logit_softcapping > 0.0 {
             let cap = self.config.final_logit_softcapping;
             for l in &mut self.scratch.logits {
-                *l = cap * (*l / cap).tanh();
+                if l.is_finite() {
+                    *l = cap * (*l / cap).tanh();
+                }
             }
         }
         Ok(())
@@ -9134,16 +9142,8 @@ impl NativeGemma3Engine {
                 let gpu_logits = &mut md.logits.as_mut_slice::<f32>()?[..self.config.vocab_size];
                 if let Some(mask) = logit_mask.as_deref_mut() {
                     mask(gpu_logits, prev_tok);
-                    return Ok(sample_logits_with_scratch(
-                        gpu_logits,
-                        opts.temperature,
-                        opts.top_k,
-                        opts.top_p,
-                        rng,
-                        &mut self.scratch.sampling,
-                    ));
                 }
-                return super::gguf_loader::try_sample_logits_with_scratch(
+                let sampled = super::gguf_loader::try_sample_logits_with_scratch(
                     gpu_logits,
                     opts.temperature,
                     opts.top_k,
@@ -9151,21 +9151,20 @@ impl NativeGemma3Engine {
                     rng,
                     &mut self.scratch.sampling,
                 )
-                .map_err(Into::into);
+                .map_err(anyhow::Error::from)?;
+                if is_non_finite_logits_halt(sampled) {
+                    return Err(super::gguf_loader::NonFiniteLogitsError {
+                        vocab_size: gpu_logits.len(),
+                    }
+                    .into());
+                }
+                return Ok(sampled);
             }
         }
         if let Some(mask) = logit_mask.as_deref_mut() {
             mask(&mut self.scratch.logits, prev_tok);
-            return Ok(sample_logits_with_scratch(
-                &self.scratch.logits,
-                opts.temperature,
-                opts.top_k,
-                opts.top_p,
-                rng,
-                &mut self.scratch.sampling,
-            ));
         }
-        super::gguf_loader::try_sample_logits_with_scratch(
+        let sampled = super::gguf_loader::try_sample_logits_with_scratch(
             &self.scratch.logits,
             opts.temperature,
             opts.top_k,
@@ -9173,7 +9172,14 @@ impl NativeGemma3Engine {
             rng,
             &mut self.scratch.sampling,
         )
-        .map_err(Into::into)
+        .map_err(anyhow::Error::from)?;
+        if is_non_finite_logits_halt(sampled) {
+            return Err(super::gguf_loader::NonFiniteLogitsError {
+                vocab_size: self.scratch.logits.len(),
+            }
+            .into());
+        }
+        Ok(sampled)
     }
 
     fn generate_streaming_inner<F>(
@@ -9444,16 +9450,22 @@ impl NativeGemma3Engine {
             tok.is_eog(id) || extra.contains(&id)
         };
 
-        let mut next_tok =
-            match self.sample_active_logits_with_mask(opts, &mut rng, &mut logit_mask, None) {
-                Ok(tok) => tok,
-                Err(err) => {
-                    self.greedy_argmax_only = false;
-                    self.last_greedy_argmax = None;
-                    self.reset_kv();
-                    return Err(err);
-                }
-            };
+        let mut next_tok = match self.sample_active_logits_with_mask(
+            opts,
+            &mut rng,
+            &mut logit_mask,
+            None,
+        ) {
+            Ok(tok) => tok,
+            Err(err) => {
+                self.greedy_argmax_only = false;
+                self.last_greedy_argmax = None;
+                self.reset_kv();
+                return Err(err.context(
+                        "numerical inference fault: non-finite logits (NaN/Inf) encountered at decode step 0",
+                    ));
+            }
+        };
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -9506,7 +9518,9 @@ impl NativeGemma3Engine {
                     self.greedy_argmax_only = false;
                     self.last_greedy_argmax = None;
                     self.reset_kv();
-                    return Err(err);
+                    return Err(err.context(format!(
+                        "numerical inference fault: non-finite logits (NaN/Inf) encountered at decode step {decode_steps}"
+                    )));
                 }
             };
         }
@@ -9816,7 +9830,9 @@ impl NativeCausalModel for NativeGemma3Engine {
             }
             let res = {
                 let mut mask_fn = |logits: &mut [f32], prev: Option<u32>| {
-                    mask.apply_logits(logits, prev);
+                    if logits.iter().any(|v| v.is_finite()) {
+                        mask.apply_logits(logits, prev);
+                    }
                 };
                 self.generate_streaming_inner_cancellable(
                     prompt,
@@ -12814,6 +12830,38 @@ pub(super) mod tests {
         assert!(dense_neg_inf_err
             .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
             .is_some());
+
+        // Mid-stream non-finite logits with an active logit_mask on step 1 must also fail closed
+        // with NonFiniteLogitsError + "decode step 1" (never returning Ok(NON_FINITE_LOGITS_HALT_ID)).
+        let fresh_raw = build_micro_functiongemma_bytes_for_test();
+        let mut healthy = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(fresh_raw).expect("open fresh micro gemma3"),
+            256,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init fresh micro gemma3");
+        let mut inject_step1_nan = |logits: &mut [f32], prev: Option<u32>| {
+            if prev.is_some() {
+                logits.fill(f32::NAN);
+            }
+        };
+        let mid_err = healthy
+            .generate_streaming_inner_cancellable(
+                "hello",
+                &opts,
+                |_p| true,
+                true,
+                Some(&mut inject_step1_nan),
+                None,
+            )
+            .expect_err("mid-stream masked non-finite logits must error in Gemma 3");
+        assert!(mid_err.to_string().contains("decode step 1"), "{mid_err}");
+        assert!(mid_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert_eq!(healthy.cached_prefix_len(), 0);
     }
 
     #[test]

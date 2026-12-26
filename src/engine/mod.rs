@@ -90,6 +90,7 @@ pub mod native_lfm3;
 pub mod native_llama;
 pub mod native_server;
 pub mod onnx_loader;
+pub mod parity_matrix;
 pub mod quant_kernels;
 pub mod quant_repack;
 pub mod runtime_catalog;
@@ -99,9 +100,10 @@ use serde::{Deserialize, Serialize};
 
 pub use compute_backend::{
     device_kernel_capabilities_for_report, probe_all_compute_backends, probe_cpu_simd_backend,
-    probe_device_kernel_capabilities, select_best_backend, AmdWeightBacking, ComputeBackendKind,
-    ComputeBackendReport, ComputeDevicePreference, DeviceKernelCapabilities, GpuComputeExecutor,
-    GpuMatvecJob, KernelIrOp,
+    probe_device_kernel_capabilities, select_best_backend,
+    select_best_backend_with_opt_in_fallback, AmdWeightBacking, BackendAvailability,
+    ComputeBackendKind, ComputeBackendReport, ComputeDevicePreference, DeviceKernelCapabilities,
+    GpuComputeExecutor, GpuMatvecJob, KernelIrOp,
 };
 pub use gguf_loader::{
     align_up, parse_byte_token, GgufArray, GgufModelFile, GgufTensorInfo, GgufTokenizer, GgufValue,
@@ -175,11 +177,12 @@ pub use native_inkling2::{
 pub use native_lfm3::{Lfm3Config, NativeLfm3Engine};
 pub use native_llama::{LlamaConfig, LlamaRopeStyle, NativeLlamaEngine};
 pub use native_server::{
-    format_chat_prompt_for_arch, spawn_native_openai_server,
-    spawn_native_openai_server_with_config, GrammarMaskError, NativeCancellationToken,
-    NativeCausalModel, NativeChatMessage, NativeInferenceError, NativeServerConfig,
-    NativeServerHandle, NativeServerShutdownOutcome, NativeStreamResult, PrefixCacheTelemetry,
-    DEFAULT_PREFIX_CACHE_IDLE_SECS, NATIVE_ENGINE_LABEL, NATIVE_QUEUE_CAPACITY,
+    format_chat_prompt_for_arch, separate_reasoning_and_content, spawn_native_openai_server,
+    spawn_native_openai_server_with_config, EngineInferenceError, GrammarMaskError,
+    NativeCancellationToken, NativeCausalModel, NativeChatMessage, NativeInferenceError,
+    NativeServerConfig, NativeServerHandle, NativeServerShutdownOutcome, NativeStreamResult,
+    PrefixCacheShape, PrefixCacheTelemetry, DEFAULT_PREFIX_CACHE_IDLE_SECS, NATIVE_ENGINE_LABEL,
+    NATIVE_QUEUE_CAPACITY,
 };
 pub use onnx_loader::{
     convert_gemma3_onnx_to_gguf_bytes, convert_gemma3_onnx_to_gguf_bytes_with_embd_quant,
@@ -187,6 +190,16 @@ pub use onnx_loader::{
     parse_gemma3_config_json, parse_hf_tokenizer_json, parse_onnx_graph,
     repack_onnx_q4_block32_to_gguf_q4_0, OnnxEmbeddingQuant, OnnxGemma3Config, OnnxMatMulNBitsNode,
     OnnxTensorInfo, OnnxTokenizerTables, ParsedOnnxGraph,
+};
+pub use parity_matrix::{
+    bind_prompt_utf8, bind_prompt_utf8_bytes, build_backend_parity_matrix_from_probes,
+    build_host_backend_parity_matrix, detect_degenerate_repetition_collapse, is_valid_sha256_hex,
+    sha256_file_hex, sha256_hex, validate_generation_output, BackendParityLane,
+    BackendParityMatrixReport, BackendParityReceipt, BackendParityReceiptInput,
+    GenerationOutputSample, GenerationOutputToolCall, GenerationValidityError,
+    HardwareVerificationStatus, ParityDecodingParams, PrefixCacheState, PromptEncodingError,
+    DEFAULT_PARITY_SMOKE_PROMPT, DEFAULT_PARITY_TOOL_SCHEMA_JSON, DEFAULT_TOKENIZER_TEMPLATE_SPEC,
+    KNOWN_CUDA_DECODE_CORRUPTION_MARKER,
 };
 pub use quant_kernels::{
     apply_prism_hadamard_activation, arm64_sme_svl_bytes, bf16_to_f32, dequantize_kv_rotated_q4_0,

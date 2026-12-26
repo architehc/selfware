@@ -1637,12 +1637,15 @@ impl GgufTokenizer {
         self.model_kind.eq_ignore_ascii_case("gpt2")
     }
 
-    /// Return true when `id` is an end-of-generation token (`eos_id`, `eot_id`,
-    /// `<eos>`, `<end_of_turn>`, `<|im_end|>`, `<|endoftext|>`, etc.) or the
-    /// deterministic non-finite-logits halt sentinel (`NON_FINITE_LOGITS_HALT_ID`).
+    /// Return true when `id` is a real tokenizer end-of-generation token (`eos_id`,
+    /// `eot_id`, `<eos>`, `<end_of_turn>`, `<|im_end|>`, `<|endoftext|>`, etc.).
+    ///
+    /// Never matches `NON_FINITE_LOGITS_HALT_ID`: numerical faults must propagate
+    /// as typed inference errors via [`is_non_finite_logits_halt`], never as clean
+    /// EOG stops (`AGENTS.md` Rule 3).
     #[inline]
     pub fn is_eog(&self, id: u32) -> bool {
-        id == NON_FINITE_LOGITS_HALT_ID || self.all_eog_ids.contains(&id)
+        self.all_eog_ids.contains(&id)
     }
 
     /// Return all recognized end-of-generation token IDs for this vocabulary.
@@ -2506,11 +2509,32 @@ unsafe fn greedy_argmax_f32_neon(logits: &[f32]) -> u32 {
     best_id.map_or(NON_FINITE_LOGITS_HALT_ID, |id| id as u32)
 }
 
-/// Deterministic out-of-vocabulary EOG halt sentinel returned by infallible
-/// stochastic sampling when every logit in `logits` is non-finite (`NaN` / `±inf`),
-/// ensuring generation halts safely via [`GgufTokenizer::is_eog`] instead of
-/// silently emitting token ID `0` (`ME-4`).
+/// Deterministic out-of-vocabulary numerical-fault halt sentinel returned by
+/// [`greedy_argmax_f32`] and [`sample_logits_with_scratch`] when every logit in
+/// `logits` is non-finite (`NaN` / `±inf`).
+///
+/// Reserved strictly for numerical-fault detection via [`is_non_finite_logits_halt`]
+/// (never recognized as EOG by [`GgufTokenizer::is_eog`]) so production decode
+/// loops fail closed with a typed inference error instead of emitting token ID `0`
+/// or returning a misleading successful empty completion (`ME-4` / `P1.1`).
 pub(crate) const NON_FINITE_LOGITS_HALT_ID: u32 = u32::MAX;
+
+/// Return `true` when `token_id` is the `NON_FINITE_LOGITS_HALT_ID` numerical-fault
+/// sentinel produced by all-non-finite (`NaN` / `±inf`) logits.
+#[inline]
+pub const fn is_non_finite_logits_halt(token_id: u32) -> bool {
+    token_id == NON_FINITE_LOGITS_HALT_ID
+}
+
+/// Construct a typed numerical inference fault `anyhow::Error` preserving
+/// [`NonFiniteLogitsError`] for structured downcasting across decoders and HTTP/SSE
+/// handlers (`AGENTS.md` Rule 3).
+#[inline]
+pub(crate) fn non_finite_logits_fault(decode_step: usize, vocab_size: usize) -> anyhow::Error {
+    anyhow::Error::new(NonFiniteLogitsError { vocab_size }).context(format!(
+        "numerical inference fault: non-finite logits (NaN/Inf) encountered at decode step {decode_step}"
+    ))
+}
 
 /// Typed error returned by [`try_sample_logits_with_scratch`] when every logit
 /// passed to the stochastic sampler is non-finite (`NaN` / `-inf` / `+inf`) or
@@ -2624,8 +2648,9 @@ pub(crate) fn try_sample_logits_with_scratch(
 /// + nucleus `top_p` + [`SplitMix64::next_f32`].
 ///
 /// When every logit is non-finite (`NaN` / `-inf` / `+inf`), logs a warning and
-/// returns [`NON_FINITE_LOGITS_HALT_ID`] (recognized as EOG by
-/// [`GgufTokenizer::is_eog`]) rather than silently emitting token ID `0` (`ME-4`).
+/// returns [`NON_FINITE_LOGITS_HALT_ID`] (detected via [`is_non_finite_logits_halt`]
+/// and surfaced as [`non_finite_logits_fault`] by every production decoder) rather
+/// than silently emitting token ID `0` (`ME-4` / `P1.1`).
 pub(crate) fn sample_logits_with_scratch(
     logits: &[f32],
     temperature: f32,
@@ -2638,7 +2663,7 @@ pub(crate) fn sample_logits_with_scratch(
         tracing::warn!(
             vocab_size = logits.len(),
             temperature,
-            "sampler received all-non-finite logits; returning EOG halt sentinel instead of token 0"
+            "sampler received all-non-finite logits; returning numerical-fault halt sentinel instead of token 0"
         );
         return NON_FINITE_LOGITS_HALT_ID;
     }
@@ -2650,7 +2675,7 @@ pub(crate) fn sample_logits_with_scratch(
         Err(err) => {
             tracing::warn!(
                 vocab_size = err.vocab_size,
-                "stochastic sampler received all-non-finite logits; returning EOG halt sentinel instead of token 0"
+                "stochastic sampler received all-non-finite logits; returning numerical-fault halt sentinel instead of token 0"
             );
             NON_FINITE_LOGITS_HALT_ID
         }
@@ -3486,8 +3511,20 @@ mod tests {
             );
             assert_eq!(sentinel, NON_FINITE_LOGITS_HALT_ID);
             assert!(
-                tok.is_eog(sentinel),
-                "halt sentinel must trigger immediate EOG stop in decode loops"
+                is_non_finite_logits_halt(sentinel),
+                "halt sentinel must match explicit non-finite logits predicate"
+            );
+            assert!(
+                !tok.is_eog(sentinel),
+                "numerical-fault sentinel must never masquerade as a tokenizer EOG completion"
+            );
+            let fault = non_finite_logits_fault(0, bad_logits.len());
+            assert!(fault.to_string().contains("numerical inference fault"));
+            assert_eq!(
+                fault
+                    .downcast_ref::<NonFiniteLogitsError>()
+                    .map(|e| e.vocab_size),
+                Some(bad_logits.len())
             );
         }
     }
@@ -3520,7 +3557,16 @@ mod tests {
                 sample_logits_with_scratch(&bad_logits, 0.0, 40, 0.95, &mut rng, &mut scratch);
             assert_eq!(halt, NON_FINITE_LOGITS_HALT_ID);
             assert_ne!(halt, 0);
-            assert!(tok.is_eog(halt));
+            assert!(is_non_finite_logits_halt(halt));
+            assert!(!tok.is_eog(halt));
+            let fault = non_finite_logits_fault(3, bad_logits.len());
+            assert!(fault.to_string().contains("decode step 3"));
+            assert_eq!(
+                fault
+                    .downcast_ref::<NonFiniteLogitsError>()
+                    .map(|e| e.vocab_size),
+                Some(bad_logits.len())
+            );
         }
 
         // Partial NaN / ±inf entries are ignored in greedy selection (both <16 scalar and >=16 SIMD).

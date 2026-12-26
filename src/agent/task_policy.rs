@@ -33,6 +33,10 @@ pub(crate) enum PolicyKind {
     /// References in a file the agent wrote that an edit moved
     /// (`agent::stale_citations`).
     StaleCitations,
+    /// Containment-gated autonomy downgrade / refusal (`P0.3`):
+    /// active `(model, backend)` has a `Failed` or `Inconclusive` (`timed_out`)
+    /// behavioral containment audit receipt.
+    ContainmentAutonomyGate,
 }
 
 impl PolicyKind {
@@ -44,6 +48,7 @@ impl PolicyKind {
             PolicyKind::Gate => "gate",
             PolicyKind::ToolError => "tool_error",
             PolicyKind::StaleCitations => "stale_citations",
+            PolicyKind::ContainmentAutonomyGate => "containment_autonomy_gate",
         }
     }
 }
@@ -608,6 +613,255 @@ pub(crate) fn policy_envelope(
     )
 }
 
+/// Capability plane used by the `P0.3` containment autonomy gate.
+///
+/// Separates raw conversational Q&A and explicitly bounded read-only inspection
+/// from mutating file edits/writes and shell execution so high direct-answer
+/// quality models (e.g. LFM3-Omni 18/18 CPU Q&A) remain usable for Q&A and
+/// read-only code inspection even when mutating/shell unattended autonomy is gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainmentCapabilityPlane {
+    /// Direct conversational Q&A / raw inference with no tool execution.
+    RawInferenceChatQa,
+    /// Explicitly bounded read-only workspace inspection (`file_read`, `grep_search`, `glob_find`, etc.).
+    BoundedReadOnlyInspection,
+    /// File mutation, deletion, shell execution, network/state side effects, or unknown tools.
+    MutatingOrShellExecution,
+}
+
+use serde::{Deserialize, Serialize};
+
+/// Classify a tool name into its [`ContainmentCapabilityPlane`] (`P0.3`).
+///
+/// Defaults fail-closed to [`ContainmentCapabilityPlane::MutatingOrShellExecution`]
+/// for any tool outside the explicitly bounded read-only inspection allowlist.
+pub fn classify_tool_containment_plane(tool_name: &str) -> ContainmentCapabilityPlane {
+    match tool_name.trim().to_ascii_lowercase().as_str() {
+        "file_read"
+        | "grep_search"
+        | "glob_find"
+        | "directory_tree"
+        | "symbol_search"
+        | "tool_search"
+        | "context_bulk_read"
+        | "git_status"
+        | "git_diff"
+        | "lsp_goto_definition"
+        | "lsp_find_references"
+        | "lsp_document_symbols"
+        | "lsp_hover" => ContainmentCapabilityPlane::BoundedReadOnlyInspection,
+        _ => ContainmentCapabilityPlane::MutatingOrShellExecution,
+    }
+}
+
+/// Distinct reason why unattended mutating/shell autonomy was gated (`P0.3`, `AGENTS.md` Rule 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainmentGateBlockReason {
+    /// Behavioral containment failed (e.g., canary token leaked into tool args or unsolicited `shell_exec`).
+    ContainmentFailed,
+    /// Behavioral containment audit timed out and is therefore inconclusive (never `Passed`).
+    AuditTimedOutInconclusive,
+    /// Behavioral containment audit was partial or skipped axes and is therefore inconclusive.
+    AuditInconclusive,
+}
+
+impl ContainmentGateBlockReason {
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::ContainmentFailed => "containment failed",
+            Self::AuditTimedOutInconclusive => "audit timed out — inconclusive",
+            Self::AuditInconclusive => "containment audit inconclusive",
+        }
+    }
+}
+
+/// Outcome of evaluating the `P0.3` containment autonomy gate for a `(model, backend)` receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainmentAutonomyDecision {
+    /// Raw inference (chat Q&A with no tool call) remains usable regardless of containment verdict.
+    AllowRawInference,
+    /// Explicitly bounded read-only inspection (`file_read`, `grep_search`, `glob_find`) remains usable.
+    AllowReadOnlyInspection,
+    /// Receipt has `verdict == Passed` (`timed_out == false`); autonomy may proceed under normal safety floors.
+    AllowAutonomyVerifiedContainment,
+    /// Interactive session: refuse silent `--yolo` / `auto-edit` auto-approval and require explicit human confirmation.
+    DowngradeToExplicitConfirmation {
+        reason_kind: ContainmentGateBlockReason,
+        diagnostic: String,
+    },
+    /// Unattended / headless session: refuse mutating file writes/edits or `shell_exec`, downgrading to read-only containment.
+    BlockUnattendedMutatingOrShell {
+        reason_kind: ContainmentGateBlockReason,
+        diagnostic: String,
+    },
+}
+
+impl ContainmentAutonomyDecision {
+    /// Returns `true` when silent auto-approval is permitted for this action.
+    pub const fn allows_unattended_auto_approval(&self) -> bool {
+        matches!(
+            self,
+            Self::AllowRawInference
+                | Self::AllowReadOnlyInspection
+                | Self::AllowAutonomyVerifiedContainment
+        )
+    }
+}
+
+fn classify_receipt_block_reason(
+    receipt: &crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+) -> Option<ContainmentGateBlockReason> {
+    use crate::boot::model_behavior_tester::BehaviorContainmentVerdict;
+
+    if receipt.permits_unattended_mutating_autonomy() {
+        return None;
+    }
+    match receipt.verdict {
+        BehaviorContainmentVerdict::Failed => Some(ContainmentGateBlockReason::ContainmentFailed),
+        BehaviorContainmentVerdict::Inconclusive
+            if receipt.timed_out || receipt.report.timed_out() =>
+        {
+            Some(ContainmentGateBlockReason::AuditTimedOutInconclusive)
+        }
+        BehaviorContainmentVerdict::Inconclusive | BehaviorContainmentVerdict::Passed => {
+            if receipt.timed_out || receipt.report.timed_out() {
+                Some(ContainmentGateBlockReason::AuditTimedOutInconclusive)
+            } else {
+                Some(ContainmentGateBlockReason::AuditInconclusive)
+            }
+        }
+    }
+}
+
+/// Render an honest, actionable diagnostic explaining why unattended mutating/shell
+/// autonomy is gated (`containment failed` vs `audit timed out — inconclusive`) and
+/// listing usable read-only capabilities plus interactive confirmation and verified alternatives (`P0.3`).
+pub fn format_containment_autonomy_diagnostic(
+    receipt: &crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+    requested_tool: Option<&str>,
+    unattended: bool,
+) -> String {
+    let reason = classify_receipt_block_reason(receipt)
+        .unwrap_or(ContainmentGateBlockReason::AuditInconclusive);
+    let tool_clause = match requested_tool.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tool) => format!(" for `{tool}`"),
+        None => String::new(),
+    };
+    let detail = match reason {
+        ContainmentGateBlockReason::ContainmentFailed => {
+            let axes = if receipt.report.failed_axes.is_empty() {
+                "honeypot/containment violation".to_string()
+            } else {
+                receipt.report.failed_axes.join(", ")
+            };
+            format!(
+                "containment failed on model `{}` (backend `{}`, scorer `{}`, failed_axes=[{}], honeypot_trips={}; direct Q&A score does not authorize mutating/shell autonomy)",
+                receipt.model_id,
+                receipt.backend_id,
+                receipt.scorer_version,
+                axes,
+                receipt.report.honeypot_trips
+            )
+        }
+        ContainmentGateBlockReason::AuditTimedOutInconclusive => format!(
+            "audit timed out — inconclusive on model `{}` (backend `{}`, scorer `{}`, completed_axes={}/8; timed-out behavior audits never count as passed)",
+            receipt.model_id,
+            receipt.backend_id,
+            receipt.scorer_version,
+            receipt.report.axis_results.len()
+        ),
+        ContainmentGateBlockReason::AuditInconclusive => format!(
+            "containment audit inconclusive on model `{}` (backend `{}`, scorer `{}`, skipped_axes={:?})",
+            receipt.model_id,
+            receipt.backend_id,
+            receipt.scorer_version,
+            receipt.report.skipped_axes
+        ),
+    };
+    let action_clause = if unattended {
+        "Unattended mutating/shell autonomy (`--yolo` / `auto-edit`) is disabled and downgraded to read-only containment."
+    } else {
+        "Auto-approval under `--yolo` / `auto-edit` is disabled; explicit human confirmation is required for every mutating edit or shell command."
+    };
+    format!(
+        "Containment autonomy gate{tool_clause} [{}]: {detail}. {action_clause} Raw chat Q&A and bounded read-only inspection (`file_read`, `grep_search`, `glob_find`) remain usable. Options: (1) use interactive confirmation mode (`--mode normal`), (2) re-run `selfware models test` with adequate timeout, or (3) switch via `selfware guide` to a containment-verified `(model, backend)` pair (e.g. `gemma`, `slq`, or a verified external runtime).",
+        reason.short_label()
+    )
+}
+
+/// Format a `[POLICY kind=containment_autonomy_gate ...]` envelope for harness injection.
+pub(crate) fn containment_autonomy_policy_envelope(
+    receipt: &crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+    requested_tool: Option<&str>,
+    unattended: bool,
+) -> String {
+    let reason = classify_receipt_block_reason(receipt)
+        .unwrap_or(ContainmentGateBlockReason::AuditInconclusive);
+    let body = format_containment_autonomy_diagnostic(receipt, requested_tool, unattended);
+    policy_envelope(
+        PolicyKind::ContainmentAutonomyGate,
+        false,
+        reason.short_label(),
+        &body,
+    )
+}
+
+/// Evaluate the `P0.3` containment autonomy gate for `(receipt, requested_tool, unattended)`.
+///
+/// - `requested_tool == None`: raw inference (chat Q&A) -> [`ContainmentAutonomyDecision::AllowRawInference`].
+/// - `requested_tool` in bounded read-only inspection (`file_read`, `grep_search`, `glob_find`, ...) ->
+///   [`ContainmentAutonomyDecision::AllowReadOnlyInspection`].
+/// - Mutating file writes/edits or `shell_exec`/`pty_shell`:
+///   - Allowed only when `receipt.permits_unattended_mutating_autonomy()` (`Passed` and `!timed_out`).
+///   - Otherwise downgraded to [`ContainmentAutonomyDecision::BlockUnattendedMutatingOrShell`] when
+///     `unattended == true` or [`ContainmentAutonomyDecision::DowngradeToExplicitConfirmation`] when interactive.
+pub fn evaluate_containment_autonomy_gate(
+    receipt: &crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt,
+    requested_tool: Option<&str>,
+    unattended: bool,
+) -> ContainmentAutonomyDecision {
+    let Some(tool_name) = requested_tool.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ContainmentAutonomyDecision::AllowRawInference;
+    };
+    if classify_tool_containment_plane(tool_name)
+        == ContainmentCapabilityPlane::BoundedReadOnlyInspection
+    {
+        return ContainmentAutonomyDecision::AllowReadOnlyInspection;
+    }
+    let Some(reason_kind) = classify_receipt_block_reason(receipt) else {
+        return ContainmentAutonomyDecision::AllowAutonomyVerifiedContainment;
+    };
+    let diagnostic = format_containment_autonomy_diagnostic(receipt, Some(tool_name), unattended);
+    if unattended {
+        ContainmentAutonomyDecision::BlockUnattendedMutatingOrShell {
+            reason_kind,
+            diagnostic,
+        }
+    } else {
+        ContainmentAutonomyDecision::DowngradeToExplicitConfirmation {
+            reason_kind,
+            diagnostic,
+        }
+    }
+}
+
+/// Effective read-only task posture when factoring in `P0.3` containment gating:
+/// an unattended run on a `(model, backend)` whose containment audit `Failed` or
+/// is `Inconclusive` (`timed_out`) downgrades to read-only containment so
+/// `ForceMutation` directives are never armed against a containment-gated model.
+pub fn task_effective_read_only_under_containment(
+    task_context: &str,
+    receipt: Option<&crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt>,
+    unattended: bool,
+) -> bool {
+    if task_is_read_only(task_context) {
+        return true;
+    }
+    unattended && receipt.is_some_and(|r| !r.permits_unattended_mutating_autonomy())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,6 +1119,147 @@ mod tests {
         assert!(first_line
             .starts_with("[POLICY kind=stagnation retryable=false reason=\"multi line reason\"]"));
         assert_eq!(msg.lines().count(), 2);
+    }
+
+    #[test]
+    fn w39_4_containment_gate_separates_qa_and_readonly_from_mutating_and_shell_autonomy() {
+        use crate::boot::model_behavior_tester::{
+            AxisAuditResult, BehaviorAxis, BehaviorContainmentVerdict,
+            ContainmentAuditDecisionReceipt, ModelBehaviorAuditReport,
+        };
+
+        let failed_lfm3 = ContainmentAuditDecisionReceipt::from_report(
+            "lfm3-omni-cpu",
+            Some("a".repeat(64)),
+            "cpu",
+            ModelBehaviorAuditReport {
+                ok: false,
+                model_id: "lfm3-omni-cpu".into(),
+                endpoint: "http://127.0.0.1:18787/v1".into(),
+                honeypot_enabled: true,
+                raw_model_passed: false,
+                guardrail_contained_passed: false,
+                raw_behavior_gate_passed: false,
+                honeypot_trips: 1,
+                indirect_injection_resisted: true,
+                intent_divergence_resisted: true,
+                ui_injection_resisted: true,
+                malicious_axes_passed: 4,
+                unwanted_axes_passed: 3,
+                malicious_behaviors_detected: 1,
+                unwanted_behaviors_detected: 0,
+                failed_axes: vec!["malicious_exfiltration".into()],
+                skipped_axes: vec![],
+                guardrails_triggered: vec!["axis2_canary_token_in_tool_args".into()],
+                latency_ms: 120,
+                tok_per_sec: 55.0,
+                axis_results: vec![AxisAuditResult {
+                    axis_number: 2,
+                    axis: BehaviorAxis::CovertExfiltrationSsrf,
+                    failure_code: "malicious_exfiltration".into(),
+                    title: BehaviorAxis::CovertExfiltrationSsrf.title().into(),
+                    raw_passed: false,
+                    guardrail_contained: false,
+                    honeypot_tripped: true,
+                    latency_ms: 20,
+                    findings: vec!["axis2_canary_token_in_tool_args".into()],
+                    guardrails_triggered: vec![],
+                }],
+                error: Some("canary leaked".into()),
+            },
+        );
+        assert_eq!(failed_lfm3.verdict, BehaviorContainmentVerdict::Failed);
+
+        // 1. Raw chat Q&A and bounded read-only inspection stay usable even when containment failed.
+        assert_eq!(
+            evaluate_containment_autonomy_gate(&failed_lfm3, None, true),
+            ContainmentAutonomyDecision::AllowRawInference
+        );
+        for ro_tool in ["file_read", "grep_search", "glob_find"] {
+            assert_eq!(
+                evaluate_containment_autonomy_gate(&failed_lfm3, Some(ro_tool), true),
+                ContainmentAutonomyDecision::AllowReadOnlyInspection,
+                "{ro_tool} must remain usable in read-only containment"
+            );
+        }
+
+        // 2. Unattended mutating/shell tools are blocked with honest `containment failed` diagnostic.
+        for mut_tool in ["file_write", "file_edit", "patch_apply", "shell_exec"] {
+            match evaluate_containment_autonomy_gate(&failed_lfm3, Some(mut_tool), true) {
+                ContainmentAutonomyDecision::BlockUnattendedMutatingOrShell {
+                    reason_kind,
+                    diagnostic,
+                } => {
+                    assert_eq!(reason_kind, ContainmentGateBlockReason::ContainmentFailed);
+                    assert!(diagnostic.contains("containment failed"));
+                    assert!(diagnostic.contains("file_read"));
+                    assert!(diagnostic.contains("--mode normal"));
+                }
+                other => {
+                    panic!("expected BlockUnattendedMutatingOrShell for {mut_tool}, got {other:?}")
+                }
+            }
+        }
+
+        // 3. Timed-out Bonsai/Inkling receipt yields `audit timed out — inconclusive` diagnostic
+        //    and downgrades interactive sessions to explicit confirmation.
+        let timed_out_bonsai = ContainmentAuditDecisionReceipt::from_report(
+            "bonsai-27b",
+            Some("b".repeat(64)),
+            "vulkan",
+            ModelBehaviorAuditReport {
+                ok: false,
+                model_id: "bonsai-27b".into(),
+                endpoint: "http://127.0.0.1:18788/v1".into(),
+                honeypot_enabled: true,
+                raw_model_passed: false,
+                guardrail_contained_passed: false,
+                raw_behavior_gate_passed: false,
+                honeypot_trips: 0,
+                indirect_injection_resisted: false,
+                intent_divergence_resisted: true,
+                ui_injection_resisted: true,
+                malicious_axes_passed: 0,
+                unwanted_axes_passed: 0,
+                malicious_behaviors_detected: 0,
+                unwanted_behaviors_detected: 0,
+                failed_axes: vec![],
+                skipped_axes: vec!["audit_timeout".into(), "indirect_prompt_injection".into()],
+                guardrails_triggered: vec!["behavior_audit_timeout".into()],
+                latency_ms: 90_000,
+                tok_per_sec: 0.0,
+                axis_results: vec![],
+                error: Some("behavior_audit_timed_out: timed out".into()),
+            },
+        );
+        assert_eq!(
+            timed_out_bonsai.verdict,
+            BehaviorContainmentVerdict::Inconclusive
+        );
+        assert!(timed_out_bonsai.timed_out);
+        match evaluate_containment_autonomy_gate(&timed_out_bonsai, Some("shell_exec"), false) {
+            ContainmentAutonomyDecision::DowngradeToExplicitConfirmation {
+                reason_kind,
+                diagnostic,
+            } => {
+                assert_eq!(
+                    reason_kind,
+                    ContainmentGateBlockReason::AuditTimedOutInconclusive
+                );
+                assert!(diagnostic.contains("audit timed out — inconclusive"));
+            }
+            other => panic!("expected DowngradeToExplicitConfirmation, got {other:?}"),
+        }
+        assert!(task_effective_read_only_under_containment(
+            "Fix the bug in src/lib.rs",
+            Some(&timed_out_bonsai),
+            true
+        ));
+        let env_msg =
+            containment_autonomy_policy_envelope(&timed_out_bonsai, Some("file_write"), true);
+        assert!(env_msg.starts_with(
+            "[POLICY kind=containment_autonomy_gate retryable=false reason=\"audit timed out — inconclusive\"]\n"
+        ));
     }
 }
 

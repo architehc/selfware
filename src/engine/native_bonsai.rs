@@ -43,8 +43,9 @@ use super::compute_backend::{
     GpuComputeExecutor, GpuMatvecJob,
 };
 use super::gguf_loader::{
-    sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
-    IncrementalTokenState, RopeTableCache, SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
+    is_non_finite_logits_halt, non_finite_logits_fault, sample_logits_with_scratch, GgufArray,
+    GgufModelFile, GgufTokenizer, GgufValue, IncrementalTokenState, RopeTableCache,
+    SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
 #[cfg(test)]
@@ -4138,6 +4139,10 @@ impl NativeBonsaiEngine {
                 rms_eps,
                 &mut self.scratch.normed,
             );
+            if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                self.scratch.logits.fill(f32::NAN);
+                return Ok(());
+            }
             let lm_in = if self.output_weight.hadamard {
                 self.prism.transform_activation_into(
                     &self.scratch.normed,
@@ -4705,6 +4710,10 @@ impl NativeBonsaiEngine {
                 rms_eps,
                 &mut self.scratch.normed,
             );
+            if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                self.scratch.logits.fill(f32::NAN);
+                return Ok(());
+            }
             let lm_in = if self.output_weight.hadamard {
                 self.prism.transform_activation_into(
                     &self.scratch.normed,
@@ -5109,6 +5118,11 @@ impl NativeBonsaiEngine {
             &mut rng,
             &mut self.scratch.sampling,
         );
+        if is_non_finite_logits_halt(next_tok) {
+            let vocab_size = self.scratch.logits.len();
+            self.reset_kv();
+            return Err(non_finite_logits_fault(0, vocab_size));
+        }
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -5160,6 +5174,11 @@ impl NativeBonsaiEngine {
                 &mut rng,
                 &mut self.scratch.sampling,
             );
+            if is_non_finite_logits_halt(next_tok) {
+                let vocab_size = self.scratch.logits.len();
+                self.reset_kv();
+                return Err(non_finite_logits_fault(decode_steps, vocab_size));
+            }
         }
 
         if !callback_stopped && emitted_bytes < decoded_bytes.len() {
@@ -7982,5 +8001,65 @@ mod tests {
         assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
         assert_eq!(engine.kv_stats().seq_len, 0);
         engine.on_prefill_batch_complete = None;
+    }
+
+    #[test]
+    fn non_finite_logits_step0_and_midstream_return_typed_fault_in_bonsai() {
+        let gguf = build_micro_bonsai_gguf_with_ctx(Some(128));
+        let mut engine = NativeBonsaiEngine::from_gguf_with_kv(gguf, 128, Some(KvPrecision::Q8_0))
+            .expect("load micro bonsai");
+        engine.gpu = None;
+
+        let opts = NativeGenOptions {
+            max_tokens: 4,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: true,
+            stop_token_ids: Vec::new(),
+        };
+        let mut inject_step1_inf = |logits: &mut [f32], prev: Option<u32>| {
+            if prev.is_some() {
+                logits.fill(f32::NEG_INFINITY);
+            }
+        };
+        let mut noop = |_s: &str| true;
+        let mid_err = engine
+            .generate_streaming_internal_cancellable(
+                "hello",
+                &opts,
+                &mut noop,
+                true,
+                Some(&mut inject_step1_inf),
+                None,
+            )
+            .expect_err("mid-stream non-finite logits must error in Bonsai");
+        assert!(mid_err.to_string().contains("decode step 1"), "{mid_err}");
+        assert!(mid_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
+
+        engine.output_norm.fill(f32::NAN);
+        let step0_err = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut noop,
+        )
+        .expect_err("step-0 non-finite logits must error in Bonsai");
+        assert!(
+            step0_err.to_string().contains("decode step 0"),
+            "{step0_err}"
+        );
+        assert!(step0_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
     }
 }

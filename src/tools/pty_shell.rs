@@ -74,6 +74,10 @@ pub struct PtySession {
     /// cleanup (see [`PtySession::kill_process_group`]).
     #[cfg(unix)]
     pgid: Option<u32>,
+    /// Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`)
+    /// guarding the session shell and any descendants it spawns (`P1.7`).
+    #[cfg(not(unix))]
+    session_guard: crate::tools::process_guard::ProcessGroupGuard,
     /// Writer to the child's stdin. On unix this is the trusted supervisor's
     /// script stream: a socket rather than a pipe, because a same-UID command
     /// can reopen a pipe for writing through `/proc/<pid>/fd` and queue its
@@ -439,11 +443,24 @@ impl PtySession {
         // of the group would become unreachable.
         #[cfg(unix)]
         let pgid = child.id();
+        #[cfg(not(unix))]
+        let session_guard = {
+            let mut g = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+            if let Err(err) = g.ensure_containment_or_kill() {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                return Err(anyhow::Error::new(err))
+                    .context("Failed to establish Windows Job Object containment for PTY session");
+            }
+            g
+        };
 
         let mut session = Self {
             child,
             #[cfg(unix)]
             pgid,
+            #[cfg(not(unix))]
+            session_guard,
             stdin,
             stdout: BufReader::new(stdout),
             stderr: BufReader::new(stderr),
@@ -599,6 +616,32 @@ impl PtySession {
             .context("Failed to write command to shell stdin")?;
         self.stdin.flush().await?;
 
+        // RAII drop guard (`P1.7`): if `send_command_unix` is cancelled/dropped
+        // mid-flight (e.g. Ctrl-C via `run_tool_bounded`), immediately SIGKILL the
+        // entire Unix process group (including the supervisor shell, child, and
+        // grandchildren) so no process or TCP listener survives inside `SESSIONS`.
+        struct UnixCommandDropGuard {
+            pgid: Option<u32>,
+            armed: bool,
+        }
+        impl Drop for UnixCommandDropGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Some(pg) = self
+                        .pgid
+                        .and_then(crate::tools::process_guard::valid_child_pgid)
+                    {
+                        use nix::sys::signal::{killpg, Signal};
+                        let _ = killpg(pg, Signal::SIGKILL);
+                    }
+                }
+            }
+        }
+        let mut cancel_guard = UnixCommandDropGuard {
+            pgid: self.pgid,
+            armed: true,
+        };
+
         let timeout = Duration::from_secs(timeout_secs.min(3600));
         let deadline = Instant::now() + timeout;
         let mut stdout_bytes = Vec::with_capacity(MAX_OUTPUT_BYTES.min(8192));
@@ -629,6 +672,7 @@ impl PtySession {
 
         loop {
             if Instant::now() > deadline {
+                cancel_guard.armed = false;
                 return Ok(self
                     .report_timeout(
                         stdout_bytes,
@@ -642,6 +686,7 @@ impl PtySession {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                cancel_guard.armed = false;
                 return Ok(self
                     .report_timeout(
                         stdout_bytes,
@@ -666,6 +711,7 @@ impl PtySession {
                 _ = tokio::time::sleep(remaining) => {
                     // Deadline: terminate the stuck child before reporting, so
                     // the hung process cannot keep running behind the session.
+                    cancel_guard.armed = false;
                     return Ok(self.report_timeout(
                         stdout_bytes,
                         stdout_truncated,
@@ -678,6 +724,7 @@ impl PtySession {
                 res = self.control.read_line(&mut control_line) => {
                     match res {
                         Ok(0) => {
+                            cancel_guard.armed = false;
                             self.terminate_stuck_child().await;
                             bail!("PTY completion channel closed unexpectedly");
                         }
@@ -686,6 +733,7 @@ impl PtySession {
                                 &control_line,
                                 &control_nonce,
                             ) else {
+                                cancel_guard.armed = false;
                                 self.terminate_stuck_child().await;
                                 bail!("PTY completion channel sent an invalid exit status");
                             };
@@ -693,6 +741,7 @@ impl PtySession {
                             break;
                         }
                         Err(error) => {
+                            cancel_guard.armed = false;
                             self.terminate_stuck_child().await;
                             bail!("Error reading PTY completion channel: {error}");
                         }
@@ -701,6 +750,7 @@ impl PtySession {
                 res = self.stdout.read(&mut stdout_chunk) => {
                     match res {
                         Ok(0) => {
+                            cancel_guard.armed = false;
                             self.terminate_stuck_child().await;
                             bail!("PTY shell output closed before command completion");
                         }
@@ -714,6 +764,7 @@ impl PtySession {
                             );
                         }
                         Err(e) => {
+                            cancel_guard.armed = false;
                             self.terminate_stuck_child().await;
                             bail!("Error reading shell output: {}", e);
                         }
@@ -739,10 +790,9 @@ impl PtySession {
                 }
             }
         }
-
         // The control socket and stdout are separate pipes, so the exit status
-        // may be observed just before the final output bytes. Briefly drain
-        // both output streams after completion.
+        // may be observed just before the final output bytes. Keep `cancel_guard`
+        // armed through both bounded post-completion output drains (`P1.3`).
         self.drain_stdout_into(
             &mut stdout_bytes,
             &mut stdout_truncated,
@@ -758,6 +808,9 @@ impl PtySession {
             &mut stderr_total_bytes,
         )
         .await;
+
+        cancel_guard.armed = false;
+        drop(cancel_guard);
 
         let stdout_fmt =
             format_captured_output_meta(&stdout_bytes, stdout_truncated, stdout_total_bytes, None);
@@ -1123,6 +1176,12 @@ impl PtySession {
             .with_context(|| format!("Failed to spawn command shell: {}", self.shell_path))?;
         let mut process_guard =
             crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+        if let Err(err) = process_guard.ensure_containment_or_kill() {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            return Err(anyhow::Error::new(err))
+                .context("Failed to establish Windows Job Object containment for PTY command");
+        }
         let stdout = child
             .stdout
             .take()
@@ -1133,25 +1192,48 @@ impl PtySession {
             .context("Failed to capture command stderr")?;
         let stdout_shared = Arc::new(std::sync::Mutex::new((Vec::new(), false, 0_u64)));
         let stderr_shared = Arc::new(std::sync::Mutex::new((Vec::new(), false, 0_u64)));
-        let mut stdout_task = tokio::spawn(drain_bounded(
+        let stdout_task = tokio::spawn(drain_bounded(
             stdout,
             MAX_OUTPUT_BYTES,
             Arc::clone(&stdout_shared),
         ));
-        let mut stderr_task = tokio::spawn(drain_bounded(
+        let stderr_task = tokio::spawn(drain_bounded(
             stderr,
             MAX_OUTPUT_BYTES,
             Arc::clone(&stderr_shared),
         ));
+
+        // RAII task guard (`P1.7`): if `send_command_nonunix` is cancelled/dropped
+        // mid-flight, both spawned pipe drain tasks are aborted immediately while
+        // `process_guard` drops and invokes `TerminateJobObject` + `CloseHandle`
+        // to tear down the entire Windows Job Object descendant tree.
+        struct DrainTaskAbortGuard<T> {
+            stdout_task: Option<tokio::task::JoinHandle<T>>,
+            stderr_task: Option<tokio::task::JoinHandle<T>>,
+        }
+        impl<T> Drop for DrainTaskAbortGuard<T> {
+            fn drop(&mut self) {
+                if let Some(ref h) = self.stdout_task {
+                    h.abort();
+                }
+                if let Some(ref h) = self.stderr_task {
+                    h.abort();
+                }
+            }
+        }
+        let mut task_guard = DrainTaskAbortGuard {
+            stdout_task: Some(stdout_task),
+            stderr_task: Some(stderr_task),
+        };
+
         let timeout = Duration::from_secs(timeout_secs.min(3600));
         let status = match tokio::time::timeout(timeout, child.wait()).await {
             Ok(result) => result.context("Failed waiting for command shell")?,
             Err(_) => {
-                process_guard.kill();
+                let _ = process_guard.kill_and_wait_bounded(Duration::from_secs(2));
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stdout_task.abort();
-                stderr_task.abort();
+                drop(task_guard);
                 let (so, so_trunc, so_total) = take_shared_drain(&stdout_shared);
                 let (se, se_trunc, se_total) = take_shared_drain(&stderr_shared);
                 let stdout_fmt = format_captured_output_meta(&so, so_trunc, so_total, None);
@@ -1163,34 +1245,79 @@ impl PtySession {
                 ));
             }
         };
-        process_guard.disarm();
 
-        // A background descendant can inherit a pipe after the direct shell
-        // exits. Give final output a short drain window, then stop the readers
-        // rather than letting an inherited handle hang the tool forever,
-        // preserving whatever bytes were already captured and marking truncated.
+        // Keep `process_guard` ARMED across the drain grace windows (`P1.3`, `P1.7`)!
+        // If a backgrounded grandchild outlived the direct shell and still holds
+        // pipes or remains active in the Windows Job Object, terminate the entire
+        // job tree and prevent false clean `exit_code == 0` BEFORE disarming.
+        let mut lingering_descendant = false;
+        let mut so_handle = task_guard.stdout_task.take().expect("stdout_task present");
         let (stdout, stdout_truncated, stdout_total_bytes) =
-            match tokio::time::timeout(Duration::from_millis(100), &mut stdout_task).await {
+            match tokio::time::timeout(Duration::from_millis(100), &mut so_handle).await {
                 Ok(Ok(Ok(res))) => res,
-                Ok(Ok(Err(error))) => return Err(error).context("Failed reading command stdout"),
-                Ok(Err(error)) => return Err(error).context("Command stdout reader failed"),
+                Ok(Ok(Err(error))) => {
+                    process_guard.kill();
+                    return Err(error).context("Failed reading command stdout");
+                }
+                Ok(Err(error)) => {
+                    process_guard.kill();
+                    return Err(error).context("Command stdout reader failed");
+                }
                 Err(_) => {
-                    stdout_task.abort();
-                    let (so, _, so_total) = take_shared_drain(&stdout_shared);
-                    (so, true, so_total)
+                    lingering_descendant = true;
+                    let _ = process_guard.kill_and_wait_bounded(Duration::from_secs(2));
+                    match tokio::time::timeout(
+                        crate::tools::process_guard::DRAIN_AFTER_KILL,
+                        &mut so_handle,
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(res))) => res,
+                        _ => {
+                            so_handle.abort();
+                            let (so, _, so_total) = take_shared_drain(&stdout_shared);
+                            (so, true, so_total)
+                        }
+                    }
                 }
             };
-        let (stderr, stderr_truncated, stderr_total_bytes) =
-            match tokio::time::timeout(Duration::from_millis(100), &mut stderr_task).await {
+        let mut se_handle = task_guard.stderr_task.take().expect("stderr_task present");
+        let (mut stderr, stderr_truncated, mut stderr_total_bytes) =
+            match tokio::time::timeout(Duration::from_millis(100), &mut se_handle).await {
                 Ok(Ok(Ok(res))) => res,
-                Ok(Ok(Err(error))) => return Err(error).context("Failed reading command stderr"),
-                Ok(Err(error)) => return Err(error).context("Command stderr reader failed"),
+                Ok(Ok(Err(error))) => {
+                    process_guard.kill();
+                    return Err(error).context("Failed reading command stderr");
+                }
+                Ok(Err(error)) => {
+                    process_guard.kill();
+                    return Err(error).context("Command stderr reader failed");
+                }
                 Err(_) => {
-                    stderr_task.abort();
-                    let (se, _, se_total) = take_shared_drain(&stderr_shared);
-                    (se, true, se_total)
+                    lingering_descendant = true;
+                    let _ = process_guard.kill_and_wait_bounded(Duration::from_secs(2));
+                    match tokio::time::timeout(
+                        crate::tools::process_guard::DRAIN_AFTER_KILL,
+                        &mut se_handle,
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(res))) => res,
+                        _ => {
+                            se_handle.abort();
+                            let (se, _, se_total) = take_shared_drain(&stderr_shared);
+                            (se, true, se_total)
+                        }
+                    }
                 }
             };
+        let exit_code = finalize_pty_post_drain_guard(
+            &mut process_guard,
+            lingering_descendant,
+            status.code().unwrap_or(-1),
+            &mut stderr,
+            &mut stderr_total_bytes,
+        );
 
         let stdout_fmt =
             format_captured_output_meta(&stdout, stdout_truncated, stdout_total_bytes, None);
@@ -1202,10 +1329,7 @@ impl PtySession {
         );
         self.last_output = build_read_snapshot(&stdout_fmt, &stderr_fmt);
         Ok(CommandOutput::from_formatted(
-            stdout_fmt,
-            stderr_fmt,
-            status.code().unwrap_or(-1),
-            false,
+            stdout_fmt, stderr_fmt, exit_code, false,
         ))
     }
 
@@ -1292,9 +1416,14 @@ impl PtySession {
     fn kill_process_group(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.take() {
-            use nix::sys::signal::{killpg, Signal};
-            use nix::unistd::Pid;
-            let _ = killpg(Pid::from_raw(pgid as i32), Signal::SIGKILL);
+            if let Some(pg) = crate::tools::process_guard::valid_child_pgid(pgid) {
+                use nix::sys::signal::{killpg, Signal};
+                let _ = killpg(pg, Signal::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.session_guard.kill();
         }
     }
 
@@ -1443,22 +1572,14 @@ impl PtySession {
                 self.pgid = None;
                 return false;
             };
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let observed = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if observed == 0 {
-                if unsafe { info.si_pid() } == 0 {
-                    return true;
+            match crate::tools::process_guard::process_has_exited_without_reaping(pid) {
+                Ok(false) => return true,
+                Ok(true) => {
+                    self.kill_process_group();
+                    let _ = self.child.try_wait();
+                    return false;
                 }
-                self.kill_process_group();
-                let _ = self.child.try_wait();
-                return false;
+                Err(_) => {}
             }
 
             // If the non-reaping probe is unavailable, retain the PGID while
@@ -1491,31 +1612,55 @@ impl PtySession {
     #[cfg_attr(not(unix), allow(unused_variables))]
     fn signal_tree(&mut self, force: bool) {
         if !self.is_alive() {
+            #[cfg(not(unix))]
+            if force {
+                self.session_guard.kill();
+            }
             return;
         }
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid.and_then(|p| i32::try_from(p).ok()) {
+        if let Some(pg) = self
+            .pgid
+            .and_then(crate::tools::process_guard::valid_child_pgid)
+        {
             use nix::sys::signal::{killpg, Signal};
-            use nix::unistd::Pid;
             let signal = if force {
                 Signal::SIGKILL
             } else {
                 Signal::SIGTERM
             };
-            if killpg(Pid::from_raw(pgid), signal).is_ok() {
+            if killpg(pg, signal).is_ok() {
                 return;
             }
+        }
+        #[cfg(not(unix))]
+        if force {
+            self.session_guard.kill();
         }
         let _ = self.child.start_kill();
     }
 
-    /// Terminate the session, killing the child process tree.
+    /// Terminate the session, killing the entire child process tree and verifying
+    /// bounded teardown (`<= 5s`, `P1.7`).
     pub async fn close(&mut self) {
-        // Kill the whole process group (shell plus anything it spawned) so no
-        // interactive grandchild survives the session, then reap the shell.
+        #[cfg(unix)]
+        let saved_pgid = self.pgid;
+        // Kill the whole process group / Windows Job Object (shell plus anything
+        // it spawned) so no interactive grandchild or TCP listener survives.
+        #[cfg(not(unix))]
+        let _ = self
+            .session_guard
+            .kill_and_wait_bounded(Duration::from_secs(3));
         self.kill_process_group();
         let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        #[cfg(unix)]
+        if let Some(pgid) = saved_pgid {
+            let _ = crate::tools::process_guard::verify_process_group_empty_bounded(
+                pgid,
+                Duration::from_secs(2),
+            );
+        }
     }
 }
 
@@ -1526,6 +1671,44 @@ impl Drop for PtySession {
     /// shell, leaving grandchildren stranded.
     fn drop(&mut self) {
         self.kill_process_group();
+    }
+}
+
+/// Finalize `ProcessGroupGuard` after direct shell exit and bounded pipe drains (`P1.3`).
+///
+/// Only disarms when pipe drains completed without timeout AND zero active processes
+/// remain in the Windows Job Object; otherwise terminates the entire job/group tree,
+/// appends an explicit diagnostic to `stderr`, and returns `-1` so lingering
+/// descendants never report false clean `exit_code == 0` (`AGENTS.md` Rule 3).
+#[cfg(any(not(unix), test))]
+fn finalize_pty_post_drain_guard(
+    process_guard: &mut crate::tools::process_guard::ProcessGroupGuard,
+    mut lingering_descendant: bool,
+    raw_exit_code: i32,
+    stderr: &mut Vec<u8>,
+    stderr_total_bytes: &mut u64,
+) -> i32 {
+    if !lingering_descendant
+        && process_guard.has_active_job_processes_after_grace(Duration::from_millis(100))
+    {
+        lingering_descendant = true;
+    }
+    if lingering_descendant {
+        let _ = process_guard.kill_and_wait_bounded(Duration::from_secs(2));
+        process_guard.kill();
+        let prev_len = stderr.len();
+        if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+            stderr.push(b'\n');
+        }
+        stderr.extend_from_slice(
+            b"[pty_shell] Command left lingering descendant processes after shell exit; descendant process tree was terminated.\n",
+        );
+        let added = stderr.len().saturating_sub(prev_len) as u64;
+        *stderr_total_bytes = stderr_total_bytes.saturating_add(added);
+        -1
+    } else {
+        process_guard.disarm();
+        raw_exit_code
     }
 }
 
@@ -2564,7 +2747,28 @@ pub(crate) async fn forget_session(id: &str) {
     if let Some(shared) = shared {
         let mut session = shared.lock().await;
         session.close().await;
+        release_session_resource(id);
     }
+}
+
+/// Immediately terminate, reap, and release all active PTY sessions and their
+/// complete descendant process trees (`P1.7` hard cancellation `<= 5s` exit).
+///
+/// Drains the global session table first so subsequent tasks can immediately
+/// start clean sessions without stale slot exhaustion, zombie PTYs, or leaked ports.
+pub async fn cancel_all_active_sessions() -> usize {
+    let drained: Vec<(String, SharedPtySession)> = {
+        let mut map = SESSIONS.write().await;
+        map.drain().collect()
+    };
+    let count = drained.len();
+    for (id, shared) in drained {
+        if let Ok(mut session) = tokio::time::timeout(Duration::from_secs(2), shared.lock()).await {
+            session.close().await;
+        }
+        release_session_resource(&id);
+    }
+    count
 }
 
 // ---------------------------------------------------------------------------
@@ -3019,13 +3223,20 @@ mod persist_failure_tests {
     #[tokio::test]
     async fn start_kills_pty_session_removes_entry_and_returns_error_when_registry_persist_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let ws_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws_dir).expect("create isolated workspace dir");
+        let canon_ws = ws_dir.canonicalize().expect("canonicalize workspace dir");
         let blocker = dir.path().join("not-a-directory");
         std::fs::write(&blocker, b"blocker").expect("write blocker file");
         let failing_registry =
             crate::resources::ResourceRegistry::at_path(blocker.join("resources.json"));
         let local_sessions: RwLock<HashMap<String, SharedPtySession>> = RwLock::new(HashMap::new());
 
-        let tool = PtyShellTool::new();
+        let safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", canon_ws.display())],
+            ..SafetyConfig::default()
+        };
+        let tool = PtyShellTool::with_safety_config(safety);
         let args = PtyArgs {
             action: "start".to_string(),
             session_id: None,
@@ -3037,9 +3248,12 @@ mod persist_failure_tests {
             rows: None,
         };
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            tool.handle_start_with_store_and_registry(args, &local_sessions, &failing_registry),
+        let result = crate::tools::workspace_root::scope(
+            crate::tools::workspace_root::WorkspaceRoot::fixed(canon_ws),
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                tool.handle_start_with_store_and_registry(args, &local_sessions, &failing_registry),
+            ),
         )
         .await
         .expect("persist failure must terminate and reap PTY session promptly");
@@ -3064,17 +3278,29 @@ mod persist_failure_tests {
 
     #[tokio::test]
     async fn container_sandbox_mode_blocks_pty_shell_start_and_send_even_for_existing_session() {
-        let mut pre_sandbox_session =
+        let dir = tempfile::tempdir().expect("tempdir");
+        let canon_ws = dir.path().canonicalize().expect("canonicalize tempdir");
+        let safety = SafetyConfig {
+            allowed_paths: vec![format!("{}/**", canon_ws.display())],
+            ..SafetyConfig::default()
+        };
+        let ws_root = crate::tools::workspace_root::WorkspaceRoot::fixed(canon_ws);
+        let mut pre_sandbox_session = crate::tools::workspace_root::scope(
+            ws_root.clone(),
             crate::tools::shell_exec::scope_test_container_sandbox_enabled(
                 false,
-                PtySession::new(Some("/bin/sh"), SafetyConfig::default()),
-            )
-            .await
-            .expect("host pty session allowed when sandbox is disabled");
+                PtySession::new(Some("/bin/sh"), safety.clone()),
+            ),
+        )
+        .await
+        .expect("host pty session allowed when sandbox is disabled");
 
-        let start_err = match crate::tools::shell_exec::scope_test_container_sandbox_enabled(
-            true,
-            PtySession::new(Some("/bin/sh"), SafetyConfig::default()),
+        let start_err = match crate::tools::workspace_root::scope(
+            ws_root,
+            crate::tools::shell_exec::scope_test_container_sandbox_enabled(
+                true,
+                PtySession::new(Some("/bin/sh"), safety),
+            ),
         )
         .await
         {
@@ -3413,5 +3639,58 @@ mod persist_failure_tests {
         );
 
         session.close().await;
+    }
+
+    #[test]
+    fn pty_post_drain_guard_kills_lingering_descendants_and_prevents_false_clean_exit() {
+        // 1. Clean exit with zero active job processes disarms and preserves exit code 0.
+        let mut clean_guard = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        let mut clean_stderr = Vec::new();
+        let mut clean_total = 0u64;
+        let clean_ec = finalize_pty_post_drain_guard(
+            &mut clean_guard,
+            false,
+            0,
+            &mut clean_stderr,
+            &mut clean_total,
+        );
+        assert_eq!(clean_ec, 0);
+        assert!(clean_stderr.is_empty());
+        assert!(!clean_guard.is_armed());
+
+        // 2. Inherited pipe held open past drain grace forces kill, diagnostic, and exit_code -1.
+        let mut pipe_guard = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        let mut pipe_stderr = b"child stderr".to_vec();
+        let mut pipe_total = pipe_stderr.len() as u64;
+        let pipe_ec = finalize_pty_post_drain_guard(
+            &mut pipe_guard,
+            true,
+            0,
+            &mut pipe_stderr,
+            &mut pipe_total,
+        );
+        assert_eq!(pipe_ec, -1);
+        assert!(!pipe_guard.is_armed());
+        let pipe_msg = String::from_utf8_lossy(&pipe_stderr);
+        assert!(pipe_msg.contains("child stderr"));
+        assert!(pipe_msg.contains("[pty_shell] Command left lingering descendant processes"));
+
+        // 3. Pipes closed cleanly, but Windows Job Object still reports active processes:
+        //    must NOT disarm cleanly; must kill job and report exit_code -1.
+        let mut job_guard = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        job_guard.set_simulated_active_job_processes_for_test(true);
+        let mut job_stderr = Vec::new();
+        let mut job_total = 0u64;
+        let job_ec = finalize_pty_post_drain_guard(
+            &mut job_guard,
+            false,
+            0,
+            &mut job_stderr,
+            &mut job_total,
+        );
+        assert_eq!(job_ec, -1);
+        assert!(!job_guard.is_armed());
+        assert!(String::from_utf8_lossy(&job_stderr)
+            .contains("[pty_shell] Command left lingering descendant processes"));
     }
 }

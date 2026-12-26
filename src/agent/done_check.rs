@@ -476,6 +476,10 @@ pub(crate) struct Ledger {
     /// Set when the done-check prompt or changed-file diff evidence had to be
     /// truncated to fit the context window.
     pub truncated_evidence: Option<String>,
+    /// Set when an explicit surgical-edit contract (`ExplicitEditContract`) was
+    /// violated (e.g. `file_write` substituted for `file_edit`, trailing `\n` dropped,
+    /// or surrounding lines corrupted), preventing `DoneStatus::Verified` (`P0.2`).
+    pub contract_violation: Option<String>,
 }
 
 /// The verdict on one requirement.
@@ -647,6 +651,9 @@ pub(crate) fn verify_claim(
             "{} audit finding(s) still open",
             ledger.open_findings
         ));
+    }
+    if let Some(violation) = &ledger.contract_violation {
+        blockers.push(format!("explicit edit contract violated ({violation})"));
     }
 
     let all_verified = items
@@ -1475,6 +1482,13 @@ impl super::Agent {
             .iter()
             .filter(|f| f.status == super::verification::FindingStatus::Open)
             .count();
+        if let Some(contract) = super::tool_dispatch::ExplicitEditContract::from_task(
+            self.active_task_context_for_classification(),
+        ) {
+            if let Err(mismatch) = self.evaluate_explicit_edit_contract(&contract) {
+                ledger.contract_violation = Some(mismatch.describe());
+            }
+        }
         ledger
     }
 
@@ -1535,6 +1549,9 @@ impl super::Agent {
         }
         if ledger.open_findings > 0 {
             lines.push(format!("open audit findings: {}", ledger.open_findings));
+        }
+        if let Some(violation) = &ledger.contract_violation {
+            lines.push(format!("explicit edit contract violation: {violation}"));
         }
         if let Some(cov) = self.review_coverage() {
             lines.push(cov.line.clone());
@@ -1952,3 +1969,44 @@ impl super::Agent {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/done_check/done_check_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p0_2_contract_blocker_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_edit_contract_violation_blocks_done_status_verified() {
+        let reqs = task_requirements(
+            "Replace return 1 with return 2 in app.py. Do not rewrite the file.",
+            true,
+        );
+        let mut ledger = Ledger {
+            mutation_task: true,
+            contract_violation: Some(
+                "task explicitly requires surgical editing via `file_edit` and forbids `file_write`, but `file_write` was used instead"
+                    .to_string(),
+            ),
+            ..Ledger::default()
+        };
+        ledger
+            .changed
+            .insert("app.py".to_string(), "app.py".to_string());
+        let claim = DoneClaim {
+            done: true,
+            items: vec![ClaimItem {
+                id: "R1".to_string(),
+                met: true,
+                evidence: "app.py".to_string(),
+            }],
+            remaining: Vec::new(),
+            final_answer_ready: true,
+            final_answer: Some("EDIT_OK".to_string()),
+        };
+        let verification = verify_claim(&reqs, &claim, &ledger, &|p| p.to_string());
+        assert_eq!(verification.status, DoneStatus::ClaimedUnverified);
+        assert!(verification
+            .blockers
+            .iter()
+            .any(|b| b.contains("explicit edit contract violated")));
+    }
+}

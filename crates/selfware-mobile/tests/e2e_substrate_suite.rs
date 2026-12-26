@@ -6158,11 +6158,11 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
     // - Any intentional edit to `crates/selfware-mobile/Cargo.toml` requires explicit human
     //   Rule-2 sign-off updating `FROZEN_MOBILE_CARGO_TOML_SHA256` and `FROZEN_R4_BASE_COMMIT`
     //   in the same signed-off change.
-    // AGENTS.md Rule-2 sign-off (Ivo, v0.9.25 release version bump): updated pinned SHA-256 of
-    // `crates/selfware-mobile/Cargo.toml` for `version = "0.9.23"` -> `version = "0.9.25"` while
+    // AGENTS.md Rule-2 sign-off (Ivo, v0.9.26 release version bump): updated pinned SHA-256 of
+    // `crates/selfware-mobile/Cargo.toml` for `version = "0.9.23"` -> `version = "0.9.26"` while
     // verifying against `FROZEN_R4_BASE_COMMIT` (`67259cd20`) that literally no other byte changed.
     const FROZEN_MOBILE_CARGO_TOML_SHA256: &str =
-        "402f85bff2aebc0d1d13ed157032ae830828a3d2e7ecc6758820005e5d0b575f";
+        "43dafa37d30386bff4b20347019d1617e6779663e8098c600b93056fec626561";
     const FROZEN_R4_BASE_COMMIT: &str = "67259cd20";
 
     let mobile_cargo_path = root
@@ -6216,12 +6216,12 @@ fn t4_08_m4_binary_header_symbol_parity_and_r4_clean_cargo_manifests() {
             let base_text =
                 String::from_utf8(base_blob.stdout).expect("base Cargo.toml must be UTF-8");
             let expected_from_base =
-                base_text.replacen("version = \"0.9.23\"", "version = \"0.9.25\"", 1);
+                base_text.replacen("version = \"0.9.23\"", "version = \"0.9.26\"", 1);
             assert_eq!(
                 expected_from_base.as_bytes(),
                 mobile_cargo_bytes.as_slice(),
                 "R4 mobile manifest-freeze guard violation on crates/selfware-mobile/Cargo.toml \
-                 against pinned base commit {FROZEN_R4_BASE_COMMIT}: diff exceeds signed-off 0.9.25 version bump"
+                 against pinned base commit {FROZEN_R4_BASE_COMMIT}: diff exceeds signed-off 0.9.26 version bump"
             );
         }
     }

@@ -830,21 +830,82 @@ impl Agent {
         self.emit_progress(event);
     }
 
-    /// Run a NON-streaming model call with the waiting heartbeat: every
-    /// `LLM_WAIT_TICK` an `llm_waiting phase=awaiting_response` progress event
-    /// is emitted until the response arrives (the phase of a non-streaming
-    /// call is not observable, so none is guessed).
-    pub(super) async fn await_nonstreaming_llm<F, T>(&self, fut: F) -> T
+    /// Return the most recent structured prefill & first-token latency telemetry
+    /// snapshot captured during inference (`P1.7`).
+    pub fn latest_prefill_progress_snapshot(
+        &self,
+    ) -> Option<super::llm_wait::PrefillProgressSnapshot> {
+        self.memory.last_prefill_snapshot()
+    }
+
+    /// Run a NON-streaming model call with the waiting heartbeat and `< 2s`
+    /// (`25ms` poll) hard cancellation (`P1.7`): every `LLM_WAIT_TICK` an
+    /// `llm_waiting phase=awaiting_response` progress event is emitted until
+    /// the response arrives or cancellation aborts the in-flight request future.
+    pub(super) async fn await_nonstreaming_llm<F, T>(&self, fut: F) -> Result<T>
     where
-        F: std::future::Future<Output = T>,
+        F: std::future::Future<Output = Result<T>>,
     {
+        let cancel = self.cancel_token();
+        let started = std::time::Instant::now();
+        let est_prompt = self.estimate_messages_tokens();
+        let initial_snap = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+            std::time::Duration::ZERO,
+            est_prompt,
+            0,
+            &self.config.model,
+        );
+        self.memory.set_last_prefill_snapshot(initial_snap);
+
+        let mut ticker = super::llm_wait::LlmWaitTicker::start();
         // Boxed so the caller's async frame does not grow by the request future.
-        super::llm_wait::await_with_ticks(
+        let outcome = super::llm_wait::await_with_phase_ticks_cancellable(
             Box::pin(fut),
-            super::llm_wait::LlmWaitTicker::start(),
-            |ev| self.emit_progress(ev),
+            &mut ticker,
+            super::llm_wait::LlmWaitPhase::AwaitingResponse,
+            || cancel.load(std::sync::atomic::Ordering::Relaxed) || crate::is_shutdown_requested(),
+            |ev| {
+                let snap = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                    started.elapsed(),
+                    est_prompt,
+                    0,
+                    &self.config.model,
+                );
+                self.memory.set_last_prefill_snapshot(snap);
+                self.emit_progress(ev);
+            },
         )
-        .await
+        .await;
+
+        match outcome {
+            Some(res) => {
+                let mut done_snap = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                    started.elapsed(),
+                    est_prompt,
+                    0,
+                    &self.config.model,
+                );
+                done_snap.update_decode(
+                    started.elapsed(),
+                    Some(started.elapsed()),
+                    0,
+                    super::llm_wait::LlmWaitPhase::AwaitingResponse,
+                );
+                self.memory.set_last_prefill_snapshot(done_snap);
+                res
+            }
+            None => {
+                let mut cancelled_snap = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                    started.elapsed(),
+                    est_prompt,
+                    0,
+                    &self.config.model,
+                );
+                cancelled_snap.prefill_phase = "cancelled".to_string();
+                self.memory.set_last_prefill_snapshot(cancelled_snap);
+                Err(crate::errors::AgentError::for_current_shutdown().into())
+            }
+        }
     }
 
     /// Surface a response that did NOT stream (non-streaming call, fallback
@@ -871,6 +932,10 @@ impl Agent {
         meta_out: Option<&mut crate::api::types::ChatMetadata>,
     ) -> Result<(String, Option<String>, Option<Vec<ToolCall>>)> {
         use std::io::{self, Write};
+
+        if self.is_cancelled() || crate::is_shutdown_requested() {
+            return Err(crate::errors::AgentError::for_current_shutdown().into());
+        }
 
         // --- Cache Integration: Check for cached response before API call ---
         if let Some(cached) = self.check_llm_cache(&messages, &tools, thinking).await? {
@@ -942,23 +1007,49 @@ impl Agent {
         let mut phrase_rotation = tokio::time::Instant::now();
         let _last_bar_update = tokio::time::Instant::now();
 
-        // Acquire concurrency governor permit before sending the streaming request.
+        // Acquire concurrency governor permit before sending the streaming request,
+        // honouring `< 2s` (`25ms` poll) cancellation even while queued on permits.
         // The permit is held for the duration of the streaming response and released on drop.
-        let _stream_permit = self
-            .governor
-            .acquire_stream()
-            .await
-            .map_err(|e| anyhow::anyhow!("concurrency governor error: {}", e))?;
+        let cancel = self.cancel_token();
+        let _stream_permit = {
+            let mut acquire_fut = Box::pin(self.governor.acquire_stream());
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    || crate::is_shutdown_requested()
+                {
+                    if tui_active && tui_spinner_active {
+                        self.emit_event(AgentEvent::SpinnerStop);
+                    } else {
+                        drop(spinner.take());
+                    }
+                    return Err(crate::errors::AgentError::for_current_shutdown().into());
+                }
+                tokio::select! {
+                    biased;
+                    permit_res = &mut acquire_fut => {
+                        break permit_res.map_err(|e| anyhow::anyhow!("concurrency governor error: {}", e))?;
+                    }
+                    _ = tokio::time::sleep(super::llm_wait::CANCEL_POLL_INTERVAL) => {}
+                }
+            }
+        };
 
-        // Waiting heartbeat: a queued/prefilling or long-reasoning call can be
-        // silent for minutes, so every LLM_WAIT_TICK surface elapsed time,
-        // phase, and tokens so far (progress event + spinner text).
+        // Waiting heartbeat + structured `PrefillProgressSnapshot` (`P1.7`):
+        // track elapsed time, prompt/prefix-cache token breakdown, cancel hint,
+        // and selectable faster `/model` alternatives once prefill exceeds threshold.
         let mut wait_ticker = super::llm_wait::LlmWaitTicker::start();
         let request_started = std::time::Instant::now();
+        let mut prefill_snapshot = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+            std::time::Duration::ZERO,
+            prompt_tokens_estimate,
+            0,
+            &self.config.model,
+        );
+        self.memory
+            .set_last_prefill_snapshot(prefill_snapshot.clone());
         const TUI_PREFILL_REFRESH: tokio::time::Duration = tokio::time::Duration::from_secs(1);
         // Boxed: keeps the large request future out of this (already deep)
         // async frame — inlining it overflowed the test-thread stack.
-        let cancel = self.cancel_token();
         let attempts_before = self.client.usage_attempts().len();
         let mut send_fut = Box::pin(self.client.chat_stream_with_meta(messages, tools, thinking));
         let (stream, request_meta) = loop {
@@ -971,9 +1062,17 @@ impl Agent {
                         {
                             return;
                         }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(super::llm_wait::CANCEL_POLL_INTERVAL).await;
                     }
                 } => {
+                    prefill_snapshot = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                        request_started.elapsed(),
+                        prompt_tokens_estimate,
+                        0,
+                        &self.config.model,
+                    );
+                    prefill_snapshot.prefill_phase = "cancelled".to_string();
+                    self.memory.set_last_prefill_snapshot(prefill_snapshot);
                     if tui_active && tui_spinner_active {
                         self.emit_event(AgentEvent::SpinnerStop);
                     } else {
@@ -983,9 +1082,14 @@ impl Agent {
                 }
                 sent = &mut send_fut => break sent?,
                 _ = tokio::time::sleep_until(wait_ticker.next_due()) => {
-                    // Headers not back yet: still queued / prefilling. The
-                    // heartbeat goes out as a progress event; the spinner
-                    // keeps the "Sending prompt" label.
+                    // Headers not back yet: still queued / prefilling.
+                    prefill_snapshot = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                        request_started.elapsed(),
+                        prompt_tokens_estimate,
+                        0,
+                        &self.config.model,
+                    );
+                    self.memory.set_last_prefill_snapshot(prefill_snapshot.clone());
                     let event = wait_ticker.fire(
                         super::llm_wait::LlmWaitPhase::Prefill,
                         0,
@@ -993,10 +1097,27 @@ impl Agent {
                     );
                     self.emit_progress(event);
                 }
-                _ = tokio::time::sleep(TUI_PREFILL_REFRESH), if tui_active && tui_spinner_active => {
-                    self.emit_event(AgentEvent::SpinnerUpdate {
-                        message: prefill_label(Some(request_started.elapsed().as_secs())),
-                    });
+                _ = tokio::time::sleep(TUI_PREFILL_REFRESH), if (tui_active && tui_spinner_active) || spinner.is_some() => {
+                    let elapsed = request_started.elapsed();
+                    prefill_snapshot = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                        elapsed,
+                        prompt_tokens_estimate,
+                        0,
+                        &self.config.model,
+                    );
+                    self.memory.set_last_prefill_snapshot(prefill_snapshot.clone());
+                    if tui_active && tui_spinner_active {
+                        let msg = if elapsed >= super::llm_wait::PREFILL_VISIBLE_HINT_THRESHOLD {
+                            prefill_snapshot.format_visible_status(true)
+                        } else {
+                            prefill_label(Some(elapsed.as_secs()))
+                        };
+                        self.emit_event(AgentEvent::SpinnerUpdate { message: msg });
+                    } else if let Some(s) = spinner.as_ref() {
+                        if elapsed >= super::llm_wait::PREFILL_VISIBLE_HINT_THRESHOLD {
+                            s.set_message(&prefill_snapshot.format_visible_status(false));
+                        }
+                    }
                 }
             }
         };
@@ -1051,28 +1172,38 @@ impl Agent {
         let mut saw_incomplete_usage_chunk = false;
 
         loop {
-            // Use select to check cancellation even when recv is waiting
+            // Use select + `recv_or_tick_cancellable` (`25ms` poll << `2s` ceiling)
+            // so cancellation immediately aborts the streaming loop (`P1.7`).
             let chunk_result = tokio::select! {
                 biased;
-                _ = async {
-                    loop {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed)
-                            || crate::is_shutdown_requested()
-                        {
-                            return;
+                step_opt = super::llm_wait::recv_or_tick_cancellable(
+                    &mut rx,
+                    &wait_ticker,
+                    || cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        || crate::is_shutdown_requested(),
+                ) => {
+                    let Some(step) = step_opt else {
+                        let cached_reused = reported_usage
+                            .prompt_tokens_details
+                            .as_ref()
+                            .and_then(|d| d.cached_tokens)
+                            .unwrap_or(0);
+                        prefill_snapshot.update_decode(
+                            request_started.elapsed(),
+                            first_token_at.map(|t| t.saturating_duration_since(request_started)),
+                            cached_reused,
+                            super::llm_wait::LlmWaitPhase::Prefill,
+                        );
+                        prefill_snapshot.prefill_phase = "cancelled".to_string();
+                        self.memory.set_last_prefill_snapshot(prefill_snapshot);
+                        if tui_active && tui_spinner_active {
+                            self.emit_event(AgentEvent::SpinnerStop);
+                        } else {
+                            drop(spinner.take());
                         }
-                        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-                    }
-                } => {
-                    if tui_active && tui_spinner_active {
-                        self.emit_event(AgentEvent::SpinnerStop);
-                        // tui_spinner_active stays true here — the break exits the loop
-                    } else {
-                        drop(spinner.take());
-                    }
-                    return Err(crate::errors::AgentError::for_current_shutdown().into());
-                }
-                step = super::llm_wait::recv_or_tick(&mut rx, &wait_ticker) => {
+                        drop(rx);
+                        return Err(crate::errors::AgentError::for_current_shutdown().into());
+                    };
                     match step {
                         super::llm_wait::RecvOrTick::Item(Some(r)) => r,
                         super::llm_wait::RecvOrTick::Item(None) => break,
@@ -1108,11 +1239,33 @@ impl Agent {
                     }
                 }
                 _ = tokio::time::sleep(TUI_PREFILL_REFRESH),
-                    if tui_active && tui_spinner_active && !first_byte_seen =>
+                    if ((tui_active && tui_spinner_active) || spinner.is_some()) && !first_byte_seen =>
                 {
-                    self.emit_event(AgentEvent::SpinnerUpdate {
-                        message: prefill_label(Some(request_started.elapsed().as_secs())),
-                    });
+                    let elapsed = request_started.elapsed();
+                    let cached_reused = reported_usage
+                        .prompt_tokens_details
+                        .as_ref()
+                        .and_then(|d| d.cached_tokens)
+                        .unwrap_or(0);
+                    prefill_snapshot = super::llm_wait::PrefillProgressSnapshot::new_prefill(
+                        elapsed,
+                        prompt_tokens_estimate,
+                        cached_reused,
+                        &self.config.model,
+                    );
+                    self.memory.set_last_prefill_snapshot(prefill_snapshot.clone());
+                    if tui_active && tui_spinner_active {
+                        let msg = if elapsed >= super::llm_wait::PREFILL_VISIBLE_HINT_THRESHOLD {
+                            prefill_snapshot.format_visible_status(true)
+                        } else {
+                            prefill_label(Some(elapsed.as_secs()))
+                        };
+                        self.emit_event(AgentEvent::SpinnerUpdate { message: msg });
+                    } else if let Some(s) = spinner.as_ref() {
+                        if elapsed >= super::llm_wait::PREFILL_VISIBLE_HINT_THRESHOLD {
+                            s.set_message(&prefill_snapshot.format_visible_status(false));
+                        }
+                    }
                     continue;
                 }
                 _ = tokio::time::sleep(TUI_PREFILL_REFRESH),
@@ -1163,7 +1316,21 @@ impl Agent {
                         | StreamChunk::ToolCallProgress { .. }
                 )
             {
-                first_token_at = Some(std::time::Instant::now());
+                let ttft_at = std::time::Instant::now();
+                first_token_at = Some(ttft_at);
+                let cached_reused = reported_usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .and_then(|d| d.cached_tokens)
+                    .unwrap_or(0);
+                prefill_snapshot.update_decode(
+                    request_started.elapsed(),
+                    Some(ttft_at.saturating_duration_since(request_started)),
+                    cached_reused,
+                    super::llm_wait::LlmWaitPhase::Streaming,
+                );
+                self.memory
+                    .set_last_prefill_snapshot(prefill_snapshot.clone());
             }
 
             // Runaway-monologue cutoff: checked per chunk, before processing.
@@ -1656,6 +1823,29 @@ impl Agent {
             .unwrap_or(request_meta.elapsed_ms);
         let whole_call_ms =
             time_to_headers_ms.saturating_add(stream_started.elapsed().as_millis() as u64);
+        {
+            let final_cached_reused = reported_usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0);
+            if reported_usage.prompt_tokens > 0 {
+                prefill_snapshot.estimated_prompt_tokens = reported_usage.prompt_tokens;
+            }
+            let final_phase = super::llm_wait::LlmWaitPhase::classify(
+                &content,
+                &reasoning,
+                tool_calls.len() + usize::from(!native_tool_text.is_empty()),
+                false,
+            );
+            prefill_snapshot.update_decode(
+                std::time::Duration::from_millis(whole_call_ms),
+                first_token_at.map(|t| t.saturating_duration_since(request_started)),
+                final_cached_reused,
+                final_phase,
+            );
+            self.memory.set_last_prefill_snapshot(prefill_snapshot);
+        }
         self.client.record_call_shape(
             captured_prompt_tokens.unwrap_or(0) as u64,
             captured_completion_tokens.unwrap_or(0) as u64,

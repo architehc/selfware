@@ -657,6 +657,30 @@ def _resolve_immutable_base_revision(base_model: str) -> Dict[str, Any]:
     return {"base_model": slug, "hf_snapshot_revision": None, "resolved_from_local_cache": False}
 
 
+def _natural_run_sort_key(path: Path) -> Tuple[int, int, str]:
+    m = re.match(r"^unified_v(\d+)_run(\d+)", path.name)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), path.name)
+    m_tail = re.search(r"(\d+)$", path.name)
+    return (0, int(m_tail.group(1)) if m_tail else -1, path.name)
+
+
+def discover_unified_v7_run_dirs(repo_root: Path) -> List[Path]:
+    """Dynamically discover EVERY `models/unified_v<N>_run<M>*` directory (naturally sorted by version, run)."""
+    models_dir = repo_root / "models"
+    if not models_dir.is_dir():
+        return []
+    found = [
+        p
+        for p in models_dir.iterdir()
+        if p.is_dir() and re.fullmatch(r"unified_v\d+_run\d+[a-z0-9_-]*", p.name)
+    ]
+    return sorted(found, key=_natural_run_sort_key)
+
+
+discover_unified_run_dirs = discover_unified_v7_run_dirs
+
+
 def _collect_local_stage_receipts(repo_root: Path, data_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Audit on-disk unified-v7 training/export/evaluation receipts honestly (never fabricating missing stages)."""
     run_candidates = [

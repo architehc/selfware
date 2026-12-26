@@ -67,6 +67,10 @@ pub mod computer_control;
 pub mod long_running;
 pub mod swebench_pro;
 
+pub use crate::errors::{
+    TaskEffectsTelemetry, TaskExecutionStatus, TaskExecutionStatus as HarnessTaskStatus,
+    GIT_BASELINE_PRESENT, GIT_BASELINE_UNAVAILABLE,
+};
 pub use computer_control::{
     BrowserBenchConfig, BrowserBenchReport, BrowserBenchRunner, InteractionRecorder,
     InteractionTrace, RecordedAction, ScreenshotRef, SuccessCriterion, WebAction, WebTask,

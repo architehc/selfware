@@ -387,6 +387,32 @@ pub struct ProjectResult {
     pub outcome_label: String,
 }
 
+impl ProjectResult {
+    /// True when the runner subprocess finished rather than failing to spawn or panicking (`P1.4`).
+    pub fn runner_process_finished(&self) -> bool {
+        !self.outcome_label.starts_with("spawn error:") && self.outcome_label != "task panicked"
+    }
+
+    /// Reconcile project status and timeout checkpoint/outcome labels into a
+    /// disambiguated [`crate::errors::TaskExecutionStatus`] (`P1.4`).
+    pub fn task_status(&self) -> crate::errors::TaskExecutionStatus {
+        use crate::errors::TaskExecutionStatus;
+        if self.outcome_label == "timeout"
+            || self.outcome_label == "task_timed_out"
+            || crate::errors::is_timeout_error_text(&self.outcome_label)
+        {
+            return TaskExecutionStatus::TaskTimedOut;
+        }
+        match self.status {
+            ProjectStatus::Green => TaskExecutionStatus::TaskSucceeded,
+            ProjectStatus::Partial | ProjectStatus::Compiles | ProjectStatus::Wrote => {
+                TaskExecutionStatus::TaskPartial
+            }
+            ProjectStatus::Fail => TaskExecutionStatus::TaskFailed,
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/long_running/project/project_test.rs"]
 mod tests;

@@ -5962,6 +5962,14 @@ impl CudaComputeBackend {
             check_cu((self.ctx.driver.cu_memcpy_htod_v2)(dst, src, byte_len), op)?;
             if let Some(ctx_sync) = self.ctx.driver.cu_ctx_synchronize {
                 check_cu(ctx_sync(), "cuCtxSynchronize(htod)")?;
+            } else {
+                // Synchronize both Stream 0 (legacy default stream) and `self.stream`
+                // so <=64 KiB pageable staging transfers finish before kernel launch.
+                check_cu(
+                    (self.ctx.driver.cu_stream_synchronize)(ptr::null_mut()),
+                    "cuStreamSynchronize(stream0_htod)",
+                )?;
+                self.sync_stream_locked()?;
             }
             Ok(())
         }
@@ -6008,6 +6016,12 @@ impl CudaComputeBackend {
             )?;
             if let Some(ctx_sync) = self.ctx.driver.cu_ctx_synchronize {
                 check_cu(ctx_sync(), "cuCtxSynchronize(memset)")?;
+            } else {
+                check_cu(
+                    (self.ctx.driver.cu_stream_synchronize)(ptr::null_mut()),
+                    "cuStreamSynchronize(stream0_memset)",
+                )?;
+                self.sync_stream_locked()?;
             }
             Ok(())
         }
@@ -7494,6 +7508,11 @@ pub fn verify_cuda_backend_cpu_parity(cuda: &CudaComputeBackend) -> Result<()> {
                 qtype.name()
             );
         }
+        ensure!(
+            gpu_out_t1.iter().any(|&v| v.is_finite() && v.abs() > 1e-6),
+            "CUDA {} B=1 smoke parity produced degenerate all-zero output vector",
+            qtype.name()
+        );
 
         // Multi-token prefill parity (`batch = 5`)
         let mut gpu_out_mt = vec![0.0f32; batch * rows];
@@ -7644,6 +7663,127 @@ pub fn verify_cuda_backend_cpu_parity(cuda: &CudaComputeBackend) -> Result<()> {
     }
 
     Ok(())
+}
+
+static CUDA_ORDINAL_SMOKE_PARITY: std::sync::OnceLock<
+    Mutex<HashMap<usize, std::result::Result<(), String>>>,
+> = std::sync::OnceLock::new();
+
+fn cuda_smoke_parity_cache() -> &'static Mutex<HashMap<usize, std::result::Result<(), String>>> {
+    CUDA_ORDINAL_SMOKE_PARITY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Run and cache [`verify_cuda_backend_cpu_parity`] against an already-initialized
+/// [`CudaComputeBackend`] for `ordinal`.
+pub fn verify_cuda_backend_smoke_parity_cached_with(
+    ordinal: usize,
+    backend: &CudaComputeBackend,
+) -> std::result::Result<(), String> {
+    let cache = cuda_smoke_parity_cache();
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&ordinal)
+        .cloned()
+    {
+        return cached;
+    }
+    let res = verify_cuda_backend_cpu_parity(backend).map_err(|err| err.to_string());
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ordinal, res.clone());
+    res
+}
+
+/// Initialize `ordinal` (if not yet cached) and verify live CPU-vs-CUDA numeric
+/// & Stream-0 DMA smoke parity, caching the verdict per device ordinal.
+pub fn verify_cuda_device_smoke_parity_cached(ordinal: usize) -> std::result::Result<(), String> {
+    let cache = cuda_smoke_parity_cache();
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&ordinal)
+        .cloned()
+    {
+        return cached;
+    }
+    let res = CudaComputeBackend::try_new(ordinal)
+        .and_then(|backend| verify_cuda_backend_cpu_parity(&backend))
+        .map_err(|err| err.to_string());
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ordinal, res.clone());
+    res
+}
+
+/// Deterministically classify CPU-vs-CUDA smoke parity vectors (`cpu_logits`,
+/// `cuda_logits`, and `generated_tokens`) into [`super::compute_backend::BackendAvailability`].
+///
+/// Marks CUDA [`super::compute_backend::BackendAvailability::Degraded`] whenever:
+/// - `generated_tokens` is empty (the Windows 0.9.24 zero-token CUDA failure),
+/// - `cpu_logits` and `cuda_logits` differ in length or are empty,
+/// - any logit is `NaN` or infinite,
+/// - `cuda_logits` collapses to all-zero energy while `cpu_logits` is non-zero, or
+/// - `|cuda_logits[i] - cpu_logits[i]|` exceeds `max_abs_tol.max(|cpu_logits[i]| * 2e-3)`
+///   or greedy argmax diverges beyond tie tolerance.
+pub fn evaluate_cuda_smoke_parity_vectors(
+    cpu_logits: &[f32],
+    cuda_logits: &[f32],
+    generated_tokens: &[u32],
+    max_abs_tol: f32,
+) -> super::compute_backend::BackendAvailability {
+    use super::compute_backend::BackendAvailability;
+
+    if generated_tokens.is_empty() {
+        return BackendAvailability::Degraded {
+            reason: "CUDA smoke generation emitted 0 tokens (ZeroTokenGeneration)".to_string(),
+        };
+    }
+    if cpu_logits.is_empty() || cpu_logits.len() != cuda_logits.len() {
+        return BackendAvailability::Degraded {
+            reason: format!(
+                "CUDA smoke logit vector length mismatch (cpu={}, cuda={})",
+                cpu_logits.len(),
+                cuda_logits.len()
+            ),
+        };
+    }
+    if let Some((idx, &bad)) = cuda_logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return BackendAvailability::Degraded {
+            reason: format!("CUDA smoke logit[{idx}] is non-finite ({bad})"),
+        };
+    }
+    if let Some((idx, &bad)) = cpu_logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return BackendAvailability::Degraded {
+            reason: format!("CPU reference logit[{idx}] is non-finite ({bad})"),
+        };
+    }
+    let cpu_has_energy = cpu_logits.iter().any(|&v| v.abs() > 1e-6);
+    let cuda_has_energy = cuda_logits.iter().any(|&v| v.abs() > 1e-6);
+    if cpu_has_energy && !cuda_has_energy {
+        return BackendAvailability::Degraded {
+            reason: "CUDA smoke logits collapsed to all-zero energy".to_string(),
+        };
+    }
+    let base_tol = if max_abs_tol.is_finite() && max_abs_tol > 0.0 {
+        max_abs_tol
+    } else {
+        1e-3
+    };
+    for (i, (&exp, &got)) in cpu_logits.iter().zip(cuda_logits.iter()).enumerate() {
+        let tol = base_tol.max(exp.abs() * 2e-3);
+        let diff = (got - exp).abs();
+        if diff > tol {
+            return BackendAvailability::Degraded {
+                reason: format!(
+                    "CUDA smoke logit[{i}] diverged from CPU reference (got={got}, cpu={exp}, diff={diff}, tol={tol})"
+                ),
+            };
+        }
+    }
+    BackendAvailability::Ready
 }
 
 // ============================================================================
@@ -8243,5 +8383,40 @@ mod tests {
 
         // Verify `verify_cuda_backend_cpu_parity` symbol is wired and type-checked.
         let _parity_fn: fn(&CudaComputeBackend) -> Result<()> = verify_cuda_backend_cpu_parity;
+    }
+
+    #[test]
+    fn evaluate_cuda_smoke_parity_vectors_marks_zero_tokens_nan_and_divergence_degraded() {
+        use super::super::compute_backend::BackendAvailability;
+
+        let cpu_ref = vec![-1.25f32, 0.5, 4.75, -0.125];
+        let cuda_ok = vec![-1.2502f32, 0.4999, 4.7503, -0.1249];
+        assert_eq!(
+            evaluate_cuda_smoke_parity_vectors(&cpu_ref, &cuda_ok, &[42, 99], 1e-3),
+            BackendAvailability::Ready
+        );
+
+        // 1. Zero tokens -> Degraded
+        let zero_tok = evaluate_cuda_smoke_parity_vectors(&cpu_ref, &cuda_ok, &[], 1e-3);
+        assert!(zero_tok.is_degraded());
+        assert!(zero_tok.reason().unwrap().contains("0 tokens"));
+
+        // 2. NaN logit -> Degraded
+        let cuda_nan = vec![-1.25f32, f32::NAN, 4.75, -0.125];
+        let nan_verdict = evaluate_cuda_smoke_parity_vectors(&cpu_ref, &cuda_nan, &[42], 1e-3);
+        assert!(nan_verdict.is_degraded());
+        assert!(nan_verdict.reason().unwrap().contains("non-finite"));
+
+        // 3. All-zero logit collapse -> Degraded
+        let cuda_zeros = vec![0.0f32; 4];
+        let zero_energy = evaluate_cuda_smoke_parity_vectors(&cpu_ref, &cuda_zeros, &[0], 1e-3);
+        assert!(zero_energy.is_degraded());
+        assert!(zero_energy.reason().unwrap().contains("all-zero"));
+
+        // 4. Numeric divergence (e.g. Stream-0 DMA stale buffer race) -> Degraded
+        let cuda_diverged = vec![-1.25f32, 0.5, 2.10, -0.125];
+        let div_verdict = evaluate_cuda_smoke_parity_vectors(&cpu_ref, &cuda_diverged, &[42], 1e-3);
+        assert!(div_verdict.is_degraded());
+        assert!(div_verdict.reason().unwrap().contains("diverged"));
     }
 }

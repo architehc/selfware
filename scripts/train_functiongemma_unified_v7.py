@@ -2478,7 +2478,9 @@ def prepare_masked_dpo_token_span(
 
 
 def _encode_text_ids(tokenizer: Any, text: str, *, add_special_tokens: bool = True) -> List[int]:
-    if not add_special_tokens:
+    # Never double-prepend `<bos>` when the prompt already begins with an explicit `<bos>` tag.
+    effective_add_special = bool(add_special_tokens) and not text.startswith("<bos>")
+    if not effective_add_special:
         try:
             return [int(x) for x in tokenizer.encode(text, add_special_tokens=False)]
         except TypeError:

@@ -224,6 +224,19 @@ pub fn verify_cuda_backend_cpu_parity(_cuda: &CudaComputeBackend) -> Result<()> 
     bail!("NVIDIA CUDA is unavailable in selfware-mobile")
 }
 
+/// Cached per-ordinal CUDA smoke parity check (always fails closed on mobile).
+pub fn verify_cuda_device_smoke_parity_cached(_ordinal: usize) -> Result<()> {
+    bail!("NVIDIA CUDA is unavailable in selfware-mobile")
+}
+
+/// Cached CUDA backend smoke parity check against an active handle (always fails closed on mobile).
+pub fn verify_cuda_backend_smoke_parity_cached_with(
+    _ordinal: usize,
+    _cuda: &CudaComputeBackend,
+) -> Result<()> {
+    bail!("NVIDIA CUDA is unavailable in selfware-mobile")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

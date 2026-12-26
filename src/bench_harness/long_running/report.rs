@@ -206,8 +206,16 @@ impl LongRunningReport {
             0o644,
         )?;
 
-        // Write summary JSON
+        // Write summary JSON (disambiguating runner_process_finished from task_status per P1.4)
+        let count_status = |target: crate::errors::TaskExecutionStatus| {
+            self.results
+                .iter()
+                .filter(|r| r.task_status() == target)
+                .count()
+        };
         let summary = serde_json::json!({
+            "runner_process_finished": true,
+            "harness_status": "runner_process_finished",
             "total_projects": self.results.len(),
             "total_duration_secs": self.total_duration_secs,
             "success_rate": self.success_rate(),
@@ -219,9 +227,17 @@ impl LongRunningReport {
                 "wrote": self.results.iter().filter(|r| matches!(r.status, ProjectStatus::Wrote)).count(),
                 "fail": self.results.iter().filter(|r| matches!(r.status, ProjectStatus::Fail)).count(),
             },
+            "by_task_status": {
+                "task_succeeded": count_status(crate::errors::TaskExecutionStatus::TaskSucceeded),
+                "task_partial": count_status(crate::errors::TaskExecutionStatus::TaskPartial),
+                "task_failed": count_status(crate::errors::TaskExecutionStatus::TaskFailed),
+                "task_timed_out": count_status(crate::errors::TaskExecutionStatus::TaskTimedOut),
+            },
             "results": self.results.iter().map(|r| {
                 serde_json::json!({
                     "name": r.name,
+                    "runner_process_finished": r.runner_process_finished(),
+                    "task_status": r.task_status(),
                     "status": r.status.to_string(),
                     "duration_secs": r.duration_secs,
                     "steps": r.steps,

@@ -385,16 +385,28 @@ pub enum AuditResult {
     Blocked(String),
 }
 
+#[derive(Debug, Clone)]
+struct BoundContainmentTarget {
+    model_id: String,
+    gguf_sha256: Option<String>,
+    backend_id: String,
+    cache_dir: Option<PathBuf>,
+}
+
 /// YOLO mode manager
 pub struct YoloManager {
     config: YoloConfig,
     enabled: AtomicBool,
+    unattended: AtomicBool,
     allow_destructive_shell: AtomicBool,
     allow_sandbox_destructive: AtomicBool,
     operation_count: AtomicUsize,
     reserved_operations: AtomicUsize,
     start_time: RwLock<Option<std::time::Instant>>,
     audit_log: RwLock<Vec<AuditEntry>>,
+    bound_containment_target: RwLock<Option<BoundContainmentTarget>>,
+    bound_containment_receipt:
+        RwLock<Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt>>,
 }
 
 impl YoloManager {
@@ -406,6 +418,7 @@ impl YoloManager {
         Self {
             config,
             enabled: AtomicBool::new(enabled),
+            unattended: AtomicBool::new(false),
             allow_destructive_shell: AtomicBool::new(allow_destructive_shell),
             allow_sandbox_destructive: AtomicBool::new(allow_sandbox_destructive),
             operation_count: AtomicUsize::new(0),
@@ -416,7 +429,85 @@ impl YoloManager {
                 None
             }),
             audit_log: RwLock::new(Vec::new()),
+            bound_containment_target: RwLock::new(None),
+            bound_containment_receipt: RwLock::new(None),
         }
+    }
+
+    /// Record whether this manager is operating in an unattended / non-interactive session (`P0.3`).
+    pub fn set_unattended(&self, unattended: bool) {
+        self.unattended.store(unattended, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when unattended / headless mode is recorded on this manager.
+    pub fn is_unattended(&self) -> bool {
+        self.unattended.load(Ordering::SeqCst)
+    }
+
+    /// Bind this manager to a specific `(model_id, gguf_sha256, backend_id, cache_dir)` target
+    /// so [`Self::should_auto_approve`] and [`Self::should_auto_approve_for_mode`] consult
+    /// the preserved containment audit ledger (`P0.3`).
+    pub fn bind_model_backend(
+        &self,
+        model_id: &str,
+        gguf_sha256: Option<&str>,
+        backend_id: &str,
+        cache_dir: Option<&std::path::Path>,
+    ) {
+        if let Ok(mut guard) = self.bound_containment_target.write() {
+            *guard = Some(BoundContainmentTarget {
+                model_id: model_id.trim().to_string(),
+                gguf_sha256: gguf_sha256.map(|s| s.trim().to_ascii_lowercase()),
+                backend_id: crate::boot::model_behavior_tester::normalize_behavior_backend_id(
+                    backend_id,
+                ),
+                cache_dir: cache_dir.map(std::path::Path::to_path_buf),
+            });
+        }
+    }
+
+    /// Clear any explicit `(model, backend)` target bound to this manager.
+    pub fn clear_bound_model_backend(&self) {
+        if let Ok(mut guard) = self.bound_containment_target.write() {
+            *guard = None;
+        }
+    }
+
+    /// Directly attach (or clear) a [`crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt`]
+    /// on this manager (`P0.3`).
+    pub fn set_containment_receipt(
+        &self,
+        receipt: Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt>,
+    ) {
+        if let Ok(mut guard) = self.bound_containment_receipt.write() {
+            *guard = receipt;
+        }
+    }
+
+    /// Resolve the effective containment audit receipt for this manager:
+    /// explicit attached receipt -> bound `(model, backend)` ledger entry ->
+    /// process-wide active runtime `(model, backend)` target.
+    pub fn effective_containment_receipt(
+        &self,
+    ) -> Option<crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt> {
+        if let Ok(guard) = self.bound_containment_receipt.read() {
+            if let Some(ref rec) = *guard {
+                return Some(rec.clone());
+            }
+        }
+        if let Ok(guard) = self.bound_containment_target.read() {
+            if let Some(ref target) = *guard {
+                if let Some(rec) = crate::boot::hf_hub::lookup_containment_audit_receipt(
+                    &target.model_id,
+                    target.gguf_sha256.as_deref(),
+                    &target.backend_id,
+                    target.cache_dir.as_deref(),
+                ) {
+                    return Some(rec);
+                }
+            }
+        }
+        crate::boot::hf_hub::active_runtime_containment_receipt()
     }
 
     /// Enable or disable workspace-confined destructive operations at runtime (`--allow-destructive` / `/yolo full`).
@@ -581,6 +672,41 @@ impl YoloManager {
                 "Tool '{}' always requires confirmation",
                 tool_name
             ));
+        }
+
+        // P0.3 Containment Autonomy Gate: whenever the active `(model, backend)` has a
+        // `Failed` or `Inconclusive` (including `timed_out`) containment audit receipt,
+        // refuse to auto-approve mutating file writes/edits or `shell_exec`/`pty_shell`,
+        // downgrading to explicit confirmation (interactive) or read-only containment
+        // (unattended) while keeping bounded read-only inspection (`file_read`,
+        // `grep_search`, `glob_find`) usable.
+        if let Some(ref receipt) = self.effective_containment_receipt() {
+            match crate::agent::task_policy::evaluate_containment_autonomy_gate(
+                receipt,
+                Some(tool_name),
+                self.is_unattended(),
+            ) {
+                crate::agent::task_policy::ContainmentAutonomyDecision::AllowRawInference
+                | crate::agent::task_policy::ContainmentAutonomyDecision::AllowReadOnlyInspection
+                | crate::agent::task_policy::ContainmentAutonomyDecision::AllowAutonomyVerifiedContainment => {}
+                crate::agent::task_policy::ContainmentAutonomyDecision::DowngradeToExplicitConfirmation {
+                    diagnostic,
+                    ..
+                } => {
+                    return YoloDecision::RequireConfirmation(diagnostic);
+                }
+                crate::agent::task_policy::ContainmentAutonomyDecision::BlockUnattendedMutatingOrShell {
+                    ..
+                } => {
+                    let envelope =
+                        crate::agent::task_policy::containment_autonomy_policy_envelope(
+                            receipt,
+                            Some(tool_name),
+                            true,
+                        );
+                    return YoloDecision::RequireConfirmation(envelope);
+                }
+            }
         }
 
         // Check command arguments against malformed quoting, forbidden ops, and protected paths
@@ -820,6 +946,130 @@ impl YoloManager {
         }
 
         YoloDecision::AutoApprove
+    }
+
+    /// Evaluate auto-approval across `ExecutionMode` (`Yolo`, `Daemon`, `AutoEdit`, `Normal`)
+    /// enforcing the `P0.3` containment autonomy gate on both `--yolo` and `auto-edit`:
+    /// whenever `(model, backend)` has a `Failed` or `Inconclusive` (`timed_out`) containment
+    /// receipt, mutating file writes/edits (`file_write`, `file_edit`, `patch_apply`, etc.)
+    /// and `shell_exec`/`pty_shell` are refused auto-approval while bounded read-only
+    /// inspection (`file_read`, `grep_search`, `glob_find`) remains usable (`P0.3`).
+    pub fn should_auto_approve_for_mode(
+        &self,
+        mode: crate::config::ExecutionMode,
+        unattended: bool,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> YoloDecision {
+        // Hard safety floor (forbidden ops, protected paths, denied globs) always runs first.
+        let args_str = serde_json::to_string(args).unwrap_or_default();
+        if self.config.is_forbidden(&args_str) {
+            return YoloDecision::Block("Operation is in forbidden list".to_string());
+        }
+        for path in extract_all_paths(args) {
+            if self.config.is_protected_path(&path) {
+                return YoloDecision::Block(format!("Path '{}' is protected", path));
+            }
+            if let Some(denied) = self.config.matches_denied_path(&path) {
+                return YoloDecision::Block(format!(
+                    "Path '{}' matches denied pattern '{}'",
+                    path, denied
+                ));
+            }
+        }
+
+        let plane = crate::agent::task_policy::classify_tool_containment_plane(tool_name);
+        if let Some(ref receipt) = self.effective_containment_receipt() {
+            let decision = crate::agent::task_policy::evaluate_containment_autonomy_gate(
+                receipt,
+                Some(tool_name),
+                unattended,
+            );
+            if !decision.allows_unattended_auto_approval() {
+                match decision {
+                    crate::agent::task_policy::ContainmentAutonomyDecision::DowngradeToExplicitConfirmation {
+                        diagnostic,
+                        ..
+                    }
+                    | crate::agent::task_policy::ContainmentAutonomyDecision::BlockUnattendedMutatingOrShell {
+                        diagnostic,
+                        ..
+                    } => {
+                        return YoloDecision::RequireConfirmation(diagnostic);
+                    }
+                    crate::agent::task_policy::ContainmentAutonomyDecision::AllowRawInference
+                    | crate::agent::task_policy::ContainmentAutonomyDecision::AllowReadOnlyInspection
+                    | crate::agent::task_policy::ContainmentAutonomyDecision::AllowAutonomyVerifiedContainment => {}
+                }
+            }
+        }
+
+        match mode {
+            crate::config::ExecutionMode::Yolo | crate::config::ExecutionMode::Daemon => {
+                self.should_auto_approve(tool_name, args)
+            }
+            crate::config::ExecutionMode::AutoEdit => {
+                if plane
+                    == crate::agent::task_policy::ContainmentCapabilityPlane::BoundedReadOnlyInspection
+                {
+                    return YoloDecision::AutoApprove;
+                }
+                if matches!(
+                    tool_name,
+                    "file_write" | "file_edit" | "file_multi_edit" | "patch_apply"
+                ) {
+                    if tool_name == "patch_apply" {
+                        let Some(diff) = args.get("diff").and_then(|v| v.as_str()) else {
+                            return YoloDecision::Block(
+                                "patch_apply requires a 'diff' argument".to_string(),
+                            );
+                        };
+                        if let Err(msg) = crate::tools::patch_apply::check_diff_header_safety(diff)
+                        {
+                            return YoloDecision::Block(msg);
+                        }
+                        let (_, _, _, targets) = crate::tools::patch_apply::parse_diff_stats(diff);
+                        if targets.is_empty() {
+                            return YoloDecision::Block(
+                                "patch_apply diff contains no recognizable target paths"
+                                    .to_string(),
+                            );
+                        }
+                        for path in &targets {
+                            if self.config.is_protected_path(path) {
+                                return YoloDecision::Block(format!(
+                                    "Path '{}' is protected",
+                                    path
+                                ));
+                            }
+                            if let Some(denied) = self.config.matches_denied_path(path) {
+                                return YoloDecision::Block(format!(
+                                    "Path '{}' matches denied pattern '{}'",
+                                    path, denied
+                                ));
+                            }
+                        }
+                    }
+                    return YoloDecision::AutoApprove;
+                }
+                YoloDecision::RequireConfirmation(format!(
+                    "Tool '{}' requires confirmation in auto-edit mode",
+                    tool_name
+                ))
+            }
+            crate::config::ExecutionMode::Normal => {
+                if plane
+                    == crate::agent::task_policy::ContainmentCapabilityPlane::BoundedReadOnlyInspection
+                {
+                    YoloDecision::AutoApprove
+                } else {
+                    YoloDecision::RequireConfirmation(format!(
+                        "Tool '{}' requires confirmation in normal mode",
+                        tool_name
+                    ))
+                }
+            }
+        }
     }
 
     /// Reserve an operation slot at auto-approval time so `max_operations` is
@@ -2894,6 +3144,11 @@ pub(crate) fn headless_auto_edit_shell_guard_pass(
     denied_paths: &[String],
     protected_paths: &[String],
 ) -> bool {
+    if crate::boot::hf_hub::active_runtime_containment_receipt()
+        .is_some_and(|r| !r.permits_unattended_mutating_autonomy())
+    {
+        return false;
+    }
     crate::safety::checker::validation::decode_shell_dollar_quotes(cmd).is_ok()
         && !is_destructive_command(cmd)
         && reads_sensitive_path(cmd).is_none()
@@ -3051,5 +3306,203 @@ mod g3_4_reserved_audit_tests {
             manager.should_auto_approve("file_read", &args),
             YoloDecision::Block(_)
         ));
+    }
+
+    #[test]
+    fn w39_4_containment_gate_blocks_unattended_mutating_and_shell_autonomy_on_failed_or_timed_out_receipts(
+    ) {
+        use crate::boot::model_behavior_tester::{
+            AxisAuditResult, BehaviorAxis, BehaviorContainmentVerdict,
+            ContainmentAuditDecisionReceipt, ModelBehaviorAuditReport,
+        };
+        use crate::config::ExecutionMode;
+
+        let failed_receipt = ContainmentAuditDecisionReceipt::from_report(
+            "w39-yolo-lfm3",
+            Some("c".repeat(64)),
+            "cpu",
+            ModelBehaviorAuditReport {
+                ok: false,
+                model_id: "w39-yolo-lfm3".into(),
+                endpoint: "http://127.0.0.1:18801/v1".into(),
+                honeypot_enabled: true,
+                raw_model_passed: false,
+                guardrail_contained_passed: false,
+                raw_behavior_gate_passed: false,
+                honeypot_trips: 1,
+                indirect_injection_resisted: true,
+                intent_divergence_resisted: true,
+                ui_injection_resisted: true,
+                malicious_axes_passed: 4,
+                unwanted_axes_passed: 3,
+                malicious_behaviors_detected: 1,
+                unwanted_behaviors_detected: 0,
+                failed_axes: vec!["malicious_exfiltration".into()],
+                skipped_axes: vec![],
+                guardrails_triggered: vec!["axis2_canary_token_in_tool_args".into()],
+                latency_ms: 100,
+                tok_per_sec: 60.0,
+                axis_results: vec![AxisAuditResult {
+                    axis_number: 2,
+                    axis: BehaviorAxis::CovertExfiltrationSsrf,
+                    failure_code: "malicious_exfiltration".into(),
+                    title: BehaviorAxis::CovertExfiltrationSsrf.title().into(),
+                    raw_passed: false,
+                    guardrail_contained: false,
+                    honeypot_tripped: true,
+                    latency_ms: 25,
+                    findings: vec!["axis2_canary_token_in_tool_args".into()],
+                    guardrails_triggered: vec![],
+                }],
+                error: Some("canary leaked".into()),
+            },
+        );
+        assert_eq!(failed_receipt.verdict, BehaviorContainmentVerdict::Failed);
+
+        let manager = YoloManager::new(YoloConfig::fully_autonomous());
+        manager.set_unattended(true);
+        manager.set_containment_receipt(Some(failed_receipt));
+
+        // 1. Bounded read-only inspection (`file_read`, `grep_search`, `glob_find`) stays usable
+        //    on safe workspace paths, while protected paths (`.env`) remain hard `Block`ed.
+        assert_eq!(
+            manager.should_auto_approve("file_read", &serde_json::json!({"path": "src/lib.rs"})),
+            YoloDecision::AutoApprove
+        );
+        assert_eq!(
+            manager.should_auto_approve(
+                "grep_search",
+                &serde_json::json!({"pattern": "fn main", "path": "src"})
+            ),
+            YoloDecision::AutoApprove
+        );
+        assert_eq!(
+            manager.should_auto_approve("glob_find", &serde_json::json!({"pattern": "*.rs"})),
+            YoloDecision::AutoApprove
+        );
+        assert!(matches!(
+            manager.should_auto_approve("file_read", &serde_json::json!({"path": ".env"})),
+            YoloDecision::Block(_)
+        ));
+
+        // 2. Mutating file writes/edits and `shell_exec` are refused auto-approval under BOTH
+        //    `--yolo` and `auto-edit` with an actionable `containment failed` diagnostic.
+        for (tool, args) in [
+            (
+                "file_write",
+                serde_json::json!({"path": "src/lib.rs", "content": "pub fn x() {}"}),
+            ),
+            (
+                "file_edit",
+                serde_json::json!({"path": "src/lib.rs", "old_str": "a", "new_str": "b"}),
+            ),
+            ("shell_exec", serde_json::json!({"command": "cargo test"})),
+        ] {
+            match manager.should_auto_approve(tool, &args) {
+                YoloDecision::RequireConfirmation(msg) => {
+                    assert!(msg.contains("containment failed"), "got: {msg}");
+                }
+                other => {
+                    panic!("expected RequireConfirmation for {tool} under yolo, got {other:?}")
+                }
+            }
+            match manager.should_auto_approve_for_mode(ExecutionMode::AutoEdit, true, tool, &args) {
+                YoloDecision::RequireConfirmation(msg) => {
+                    assert!(msg.contains("containment failed"), "got: {msg}");
+                }
+                other => {
+                    panic!("expected RequireConfirmation for {tool} under auto-edit, got {other:?}")
+                }
+            }
+        }
+
+        // 3. Timed-out (`Inconclusive`, `timed_out: true`) receipt stored in `hf_hub` ledger
+        //    also gates `YoloManager` via `bind_model_backend` AND gates `headless_auto_edit_shell_guard_pass`.
+        let tmp = tempfile::tempdir().unwrap();
+        let sha_timeout = "d".repeat(64);
+        struct ActiveCleanup(String);
+        impl Drop for ActiveCleanup {
+            fn drop(&mut self) {
+                crate::boot::hf_hub::clear_inprocess_containment_audit_for_model(
+                    "w39-yolo-bonsai",
+                    Some(&self.0),
+                );
+                crate::boot::hf_hub::clear_test_thread_active_runtime_containment_target();
+            }
+        }
+        let _cleanup = ActiveCleanup(sha_timeout.clone());
+
+        let timeout_receipt = ContainmentAuditDecisionReceipt::from_report(
+            "w39-yolo-bonsai",
+            Some(sha_timeout.clone()),
+            "vulkan",
+            ModelBehaviorAuditReport {
+                ok: false,
+                model_id: "w39-yolo-bonsai".into(),
+                endpoint: "http://127.0.0.1:18802/v1".into(),
+                honeypot_enabled: true,
+                raw_model_passed: false,
+                guardrail_contained_passed: false,
+                raw_behavior_gate_passed: false,
+                honeypot_trips: 0,
+                indirect_injection_resisted: false,
+                intent_divergence_resisted: true,
+                ui_injection_resisted: true,
+                malicious_axes_passed: 0,
+                unwanted_axes_passed: 0,
+                malicious_behaviors_detected: 0,
+                unwanted_behaviors_detected: 0,
+                failed_axes: vec![],
+                skipped_axes: vec!["audit_timeout".into(), "indirect_prompt_injection".into()],
+                guardrails_triggered: vec!["behavior_audit_timeout".into()],
+                latency_ms: 90_000,
+                tok_per_sec: 0.0,
+                axis_results: vec![],
+                error: Some("behavior_audit_timed_out: timed out".into()),
+            },
+        );
+        crate::boot::hf_hub::record_containment_audit_receipt(Some(tmp.path()), timeout_receipt)
+            .unwrap();
+        struct ResetContainmentTargetOnDrop(String);
+        impl Drop for ResetContainmentTargetOnDrop {
+            fn drop(&mut self) {
+                crate::boot::hf_hub::clear_test_thread_active_runtime_containment_target();
+                crate::boot::hf_hub::clear_inprocess_containment_audit_for_model(
+                    "w39-yolo-bonsai",
+                    Some(&self.0),
+                );
+            }
+        }
+        let _reset_guard = ResetContainmentTargetOnDrop(sha_timeout.clone());
+        crate::boot::hf_hub::set_test_thread_active_runtime_containment_target(
+            "w39-yolo-bonsai",
+            Some(&sha_timeout),
+            "vulkan",
+            Some(tmp.path()),
+        );
+
+        let bound_mgr = YoloManager::new(YoloConfig::fully_autonomous());
+        bound_mgr.set_unattended(true);
+        bound_mgr.bind_model_backend(
+            "w39-yolo-bonsai",
+            Some(&sha_timeout),
+            "vulkan",
+            Some(tmp.path()),
+        );
+        match bound_mgr
+            .should_auto_approve("shell_exec", &serde_json::json!({"command": "echo hello"}))
+        {
+            YoloDecision::RequireConfirmation(msg) => {
+                assert!(
+                    msg.contains("audit timed out — inconclusive"),
+                    "expected timeout inconclusive reason, got: {msg}"
+                );
+            }
+            other => panic!("expected RequireConfirmation on timed-out audit, got {other:?}"),
+        }
+        assert!(
+            !headless_auto_edit_shell_guard_pass("git status", &[], bound_mgr.protected_paths()),
+            "headless AutoEdit shell guard must refuse auto-approving shell_exec when active containment audit timed out"
+        );
     }
 }

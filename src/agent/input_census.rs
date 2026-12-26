@@ -969,8 +969,51 @@ fn open_exact_gate_output_in_root(
             }
             let rel = normalize_relative_in_root(root, Some(&canon_root), path)
                 .ok_or_else(|| refuse("gate output path escapes root"))?;
-            if !real_path.starts_with(&canon_root) || real_path != canon_root.join(&rel) {
-                return Err(refuse("gate output refuses intermediate symlink or escape"));
+            let expected_target = canon_root.join(&rel);
+            if !real_path.starts_with(&canon_root) || real_path != expected_target {
+                #[cfg(unix)]
+                let verified_hardlink = (|| -> bool {
+                    use std::os::unix::fs::MetadataExt;
+                    let Ok(fd_meta) = file.metadata() else {
+                        return false;
+                    };
+                    if fd_meta.nlink() <= 1 || !fd_meta.is_file() {
+                        return false;
+                    }
+                    // Walk every intermediate ancestor under `canon_root` with `symlink_metadata`
+                    // so macOS APFS `F_GETPATH` returning an alternate hardlink's cached vnode
+                    // parent is accepted ONLY when `expected_target` has zero symlink components
+                    // and shares the exact `(st_dev, st_ino)` opened on `file`.
+                    let mut cur = canon_root.clone();
+                    let comps: Vec<_> = rel.components().collect();
+                    for (idx, comp) in comps.iter().enumerate() {
+                        cur.push(comp.as_os_str());
+                        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                            return false;
+                        };
+                        if meta.file_type().is_symlink() {
+                            return false;
+                        }
+                        let is_last = idx + 1 == comps.len();
+                        if is_last {
+                            if !meta.is_file()
+                                || meta.dev() != fd_meta.dev()
+                                || meta.ino() != fd_meta.ino()
+                            {
+                                return false;
+                            }
+                        } else if !meta.is_dir() {
+                            return false;
+                        }
+                    }
+                    !path_has_private_discovery_component(&expected_target)
+                })();
+                #[cfg(not(unix))]
+                let verified_hardlink = false;
+
+                if !verified_hardlink {
+                    return Err(refuse("gate output refuses intermediate symlink or escape"));
+                }
             }
         } else {
             crate::safety::source_context::verify_broad_discovery_descriptor_matches_path(

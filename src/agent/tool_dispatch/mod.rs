@@ -986,7 +986,117 @@ impl Agent {
             .map(|failed| failed.summary.clone());
     }
 
+    pub(super) fn explicit_read_only_task_policy_error(tool_name: &str) -> String {
+        format!(
+            "[POLICY kind=explicit_read_only_task retryable=false reason=\"task explicitly prohibits mutations\"]\n\
+             Safety policy violation: `{}` is blocked because the current task explicitly prohibits workspace or state mutations (read-only / no-changes contract). Use read-only inspection tools (`file_read`, `grep_search`, `glob_find`, `directory_tree`, `git_status`, `git_diff`) and deliver your findings in prose without modifying any files.",
+            tool_name
+        )
+    }
+
+    /// Fail-closed allowlist for `explicit_mutation_prohibited` tasks (`P1.2`).
+    ///
+    /// Sweeps every mutating tool (`file_write`, `file_edit`, `file_multi_edit`,
+    /// `multi_file_edit`, `file_fim_edit`, `file_delete`, `patch_apply`,
+    /// `git_commit`, `git_checkout`, `git_checkpoint`, `git_push`,
+    /// `process_start`, `container_run`, `container_exec`, `cargo_fmt`,
+    /// mutating `shell_exec`, mutating `pty_shell`, non-readonly `subagent`,
+    /// `page_control`, `container_pull`, package installs, etc.) so even
+    /// `ExecutionMode::AutoEdit` and `ExecutionMode::Yolo` reject mutations
+    /// fail-closed while allowing genuine read-only inspection.
+    pub(super) fn explicit_read_only_task_allows_call(
+        &self,
+        tool_name: &str,
+        args: Option<&Value>,
+    ) -> bool {
+        if crate::tools::context::is_context_tool(tool_name) || tool_name == "tool_search" {
+            return true;
+        }
+        match tool_name {
+            "shell_exec" => {
+                let Some(v) = args else {
+                    return false;
+                };
+                let Some(cmd) = v.get("command").and_then(Value::as_str) else {
+                    return false;
+                };
+                if cmd.trim().is_empty()
+                    || super::shell_call_steers_execution(v)
+                    || tool_call_is_mutating("shell_exec", v)
+                {
+                    return false;
+                }
+                let cwd = super::shell_call_cwd(v);
+                matches!(
+                    self.headless_shell_verdict(cmd, cwd.as_deref(), false),
+                    crate::agent::HeadlessShellVerdict::Allowed
+                        | crate::agent::HeadlessShellVerdict::RecursiveRead(_)
+                )
+            }
+            "pty_shell" => {
+                let Some(v) = args else {
+                    return false;
+                };
+                let action = v.get("action").and_then(Value::as_str).map(str::trim);
+                let has_cmd = v
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                matches!(action, Some("list" | "status" | "read")) && !has_cmd
+            }
+            "subagent" => {
+                let Some(v) = args else {
+                    return false;
+                };
+                if crate::safety::tool_metadata::subagent_call_is_read_only("subagent", v) {
+                    return true;
+                }
+                v.get("action").and_then(Value::as_str).map(str::trim) == Some("spawn")
+                    && v.get("read_only").and_then(Value::as_bool) == Some(true)
+            }
+            "http_request" | "browser_fetch" | "browser_links" => {
+                args.is_some_and(|v| self.headless_network_read_allowed(tool_name, v) == Some(true))
+            }
+            "models_search" => true,
+            // `ToolMetadata::network()` sets `read_only: true`, so explicitly deny
+            // state-mutating network tools (`page_control`, `container_pull`).
+            "page_control" | "container_pull" => false,
+            _ => {
+                if args.is_some_and(|v| tool_call_is_mutating(tool_name, v)) {
+                    return false;
+                }
+                self.tools
+                    .registered_tool_metadata(tool_name)
+                    .or_else(|| crate::safety::tool_metadata::classify_tool_metadata(tool_name))
+                    .is_some_and(|m| {
+                        m.read_only && !m.network_access && !m.destructive && !m.shell_execution
+                    })
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn current_task_tool_policy_violation(&self, tool_name: &str) -> Option<String> {
+        self.current_task_tool_policy_violation_for_call(tool_name, None)
+    }
+
+    pub(super) fn current_task_tool_policy_violation_for_call(
+        &self,
+        tool_name: &str,
+        args_str: Option<&str>,
+    ) -> Option<String> {
+        if self.is_explicit_mutation_prohibited() {
+            let parsed_args = args_str.and_then(|s| serde_json::from_str::<Value>(s).ok());
+            // If arguments were supplied as a non-empty string that failed to parse as JSON,
+            // fail closed for any argument-dependent tool (`parsed_args` is `None`).
+            let malformed_non_empty =
+                args_str.is_some_and(|s| !s.trim().is_empty() && parsed_args.is_none());
+            if malformed_non_empty
+                || !self.explicit_read_only_task_allows_call(tool_name, parsed_args.as_ref())
+            {
+                return Some(Self::explicit_read_only_task_policy_error(tool_name));
+            }
+        }
         if self.read_only_mode {
             let is_read_only = self
                 .tools
@@ -4227,8 +4337,14 @@ impl Agent {
                 }
             }
 
-            if let Some(error_msg) = self.current_task_tool_policy_violation(&name) {
-                let read_only_remediable = self.read_only_mode
+            if let Some(error_msg) =
+                self.current_task_tool_policy_violation_for_call(&name, Some(&args_str))
+            {
+                let is_explicit_ro_block =
+                    error_msg.starts_with("[POLICY kind=explicit_read_only_task");
+                let read_only_remediable = !is_explicit_ro_block
+                    && !self.is_explicit_mutation_prohibited()
+                    && self.read_only_mode
                     && error_msg.contains("read-only mode")
                     && crate::safety::jit_access::is_jit_edit_tool(&name)
                     && parsed_args_opt.as_ref().is_some_and(|v| {
@@ -4245,13 +4361,23 @@ impl Agent {
                     deferred_remediations.push((name, args_str, raw_call_id));
                     continue;
                 }
+                if is_explicit_ro_block {
+                    crate::output::safety_blocked(&error_msg);
+                    if let Some(ref logger) = self.audit_logger {
+                        logger.log_safety_block(&name, &error_msg);
+                    }
+                }
                 self.reject_tool_call_before_execution(
                     &name,
                     &args_str,
                     &call_id,
                     use_native_fc,
                     start_time,
-                    "task_policy",
+                    if is_explicit_ro_block {
+                        "safety"
+                    } else {
+                        "task_policy"
+                    },
                     &error_msg,
                 )
                 .await;
@@ -5182,9 +5308,15 @@ impl Agent {
         let mut remote_lease_guard =
             RemoteLeaseCleanupGuard::new(&self.device_mesh_hub, &self.approval_broker, None);
 
-        if let Some(error_msg) = self.current_task_tool_policy_violation(&name) {
+        if let Some(error_msg) =
+            self.current_task_tool_policy_violation_for_call(&name, Some(&args_str))
+        {
+            let is_explicit_ro_block =
+                error_msg.starts_with("[POLICY kind=explicit_read_only_task");
             let mut remediated_read_only = false;
-            if self.read_only_mode
+            if !is_explicit_ro_block
+                && !self.is_explicit_mutation_prohibited()
+                && self.read_only_mode
                 && error_msg.contains("read-only mode")
                 && crate::safety::jit_access::is_jit_edit_tool(&name)
             {
@@ -5206,13 +5338,23 @@ impl Agent {
                 }
             }
             if !remediated_read_only {
+                if is_explicit_ro_block {
+                    crate::output::safety_blocked(&error_msg);
+                    if let Some(ref logger) = self.audit_logger {
+                        logger.log_safety_block(&name, &error_msg);
+                    }
+                }
                 self.reject_tool_call_before_execution(
                     &name,
                     &args_str,
                     &call_id,
                     use_native_fc,
                     start_time,
-                    "task_policy",
+                    if is_explicit_ro_block {
+                        "safety"
+                    } else {
+                        "task_policy"
+                    },
                     &error_msg,
                 )
                 .await;
@@ -8786,6 +8928,66 @@ impl Agent {
                 120,
             ),
         });
+
+        if self.is_explicit_mutation_prohibited()
+            && !self.explicit_read_only_task_allows_call(name, Some(args))
+        {
+            if let Some(aid) = mesh_approval_id {
+                discard_remote_execution_lease_by_id(
+                    &self.device_mesh_hub,
+                    &self.approval_broker,
+                    aid,
+                );
+            }
+            let err_msg = Self::explicit_read_only_task_policy_error(name);
+            crate::output::safety_blocked(&err_msg);
+            if let Some(ref logger) = self.audit_logger {
+                logger.log_safety_block(name, &err_msg);
+            }
+            let elapsed_ms = start_time.elapsed().as_millis() as u64;
+            let summary =
+                crate::output::semantic_summary(name, args, Some(&err_msg), false, elapsed_ms);
+            self.log_tool_call_with_deferred_session(
+                name,
+                args_str,
+                &err_msg,
+                false,
+                start_time,
+                false,
+                deferred_session_log.as_deref_mut(),
+            );
+            self.cognitive_state
+                .episodic_memory
+                .what_failed(name, &err_msg);
+            if emit_completion_and_learning {
+                self.self_improvement.record_tool(
+                    name,
+                    self.learning_context(),
+                    Outcome::Failure,
+                    elapsed_ms,
+                    Some(err_msg.clone()),
+                );
+                if self.tool_is_dispatchable(name) {
+                    self.record_dispatch_event(
+                        crate::agent::turn_artifacts::DispatchEvent::Executed {
+                            name: name.to_string(),
+                            ok: false,
+                        },
+                    );
+                }
+                self.emit_progress(super::progress::ProgressEvent::ToolCallCompleted {
+                    tool: name.to_string(),
+                    ok: false,
+                    elapsed_ms,
+                });
+            }
+            return Ok((
+                false,
+                err_msg,
+                summary,
+                StructuralToolStage::PreExecutionBlocked,
+            ));
+        }
 
         let written_paths = match self.authoritative_written_paths_for_dispatch(name, args) {
             Ok(paths) => {

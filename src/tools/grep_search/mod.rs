@@ -381,6 +381,7 @@ struct RgBoundedProcessOutput {
 enum RgRunFailure {
     TimedOut(Duration),
     Cancelled,
+    DescendantLingering(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -418,36 +419,20 @@ fn run_rg_bounded_in_process_group(
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
-    let mut attempt = 0u32;
-    let mut child = loop {
-        match cmd.spawn() {
-            Ok(c) => break c,
-            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 10 => {
-                attempt += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => {
-                return Err(RgRunFailure::Other(
-                    anyhow::Error::new(err).context("Failed to spawn ripgrep"),
-                ));
-            }
-        }
-    };
+    let (mut child, mut guard) =
+        crate::tools::process_guard::spawn_std_command_in_job_suspended(cmd).map_err(|err| {
+            RgRunFailure::Other(anyhow::Error::new(err).context("Failed to spawn ripgrep"))
+        })?;
 
     let pgid = child.id();
-    let mut guard = crate::tools::process_guard::ProcessGroupGuard::new(Some(pgid));
     let cap_exceeded = Arc::new(AtomicBool::new(false));
     let shared_bytes_used = Arc::new(Mutex::new(0usize));
     let reaped_lock = Arc::new(Mutex::new(false));
+    let terminator = guard.terminator(Arc::clone(&reaped_lock));
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
@@ -484,8 +469,7 @@ fn run_rg_bounded_in_process_group(
         max_total_output_bytes: usize,
         shared_bytes_used: Arc<Mutex<usize>>,
         cap_exceeded: Arc<AtomicBool>,
-        reaped_lock: Arc<Mutex<bool>>,
-        pgid: u32,
+        terminator: crate::tools::process_guard::ProcessGroupTerminator,
     ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -516,21 +500,7 @@ fn run_rg_bounded_in_process_group(
                             }
                             if hit_cap {
                                 cap_exceeded.store(true, Ordering::Release);
-                                #[cfg(unix)]
-                                {
-                                    let reaped =
-                                        reaped_lock.lock().unwrap_or_else(|e| e.into_inner());
-                                    if !*reaped {
-                                        if let Some(pg) =
-                                            crate::tools::process_guard::valid_child_pgid(pgid)
-                                        {
-                                            use nix::sys::signal::{killpg, Signal};
-                                            let _ = killpg(pg, Signal::SIGKILL);
-                                        }
-                                    }
-                                }
-                                #[cfg(not(unix))]
-                                let _ = (&reaped_lock, pgid);
+                                terminator.terminate();
                                 return Ok(buf);
                             }
                         }
@@ -549,16 +519,14 @@ fn run_rg_bounded_in_process_group(
         max_total_output_bytes,
         Arc::clone(&shared_bytes_used),
         Arc::clone(&cap_exceeded),
-        Arc::clone(&reaped_lock),
-        pgid,
+        terminator.clone(),
     );
     let err_rx = spawn_capped_pipe_reader(
         stderr_pipe,
         max_total_output_bytes,
         Arc::clone(&shared_bytes_used),
         Arc::clone(&cap_exceeded),
-        Arc::clone(&reaped_lock),
-        pgid,
+        terminator,
     );
 
     let deadline = std::time::Instant::now() + timeout;
@@ -620,38 +588,66 @@ fn run_rg_bounded_in_process_group(
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    let pipe_grace = deadline
+    // Keep `guard` ARMED across bounded post-exit stdout/stderr drains (`P1.3`).
+    // Always grant a dedicated post-exit drain grace window (`DRAIN_GRACE`,
+    // independent of `deadline`) so normal reader-thread buffering under heavy
+    // parallel CPU load never collapses to a 0ms `recv_timeout`, while genuine
+    // detached descendants holding inherited pipes open still fail closed.
+    const RG_POST_EXIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
+    let post_exit_drain_deadline = std::time::Instant::now() + RG_POST_EXIT_DRAIN_GRACE;
+    let out_first = out_rx.recv_timeout(RG_POST_EXIT_DRAIN_GRACE);
+    let err_grace = post_exit_drain_deadline
         .saturating_duration_since(std::time::Instant::now())
-        .min(Duration::from_millis(100));
-    let out_first = out_rx.recv_timeout(pipe_grace);
-    let err_grace = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .min(Duration::from_millis(50));
+        .max(Duration::from_millis(250));
     let err_first = err_rx.recv_timeout(err_grace);
+
+    #[cfg(not(unix))]
+    let reaped_non_unix_status = match non_unix_status {
+        Some(st) => Some(st),
+        None => crate::tools::process_guard::wait_std_child_bounded(
+            &mut child,
+            Duration::from_millis(500),
+        )
+        .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+    };
+
+    let was_capped = cap_exceeded.load(Ordering::Acquire);
+    let lingering_pipes = out_first.is_err() || err_first.is_err();
+    let lingering_job = guard.has_active_job_processes_after_grace(Duration::from_millis(100));
+
+    if !was_capped && (lingering_pipes || lingering_job) {
+        let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, true);
+        let _ = guard.kill_and_wait_bounded(Duration::from_millis(500));
+        if out_first.is_err() {
+            let _ = out_rx.recv_timeout(Duration::from_millis(100));
+        }
+        if err_first.is_err() {
+            let _ = err_rx.recv_timeout(Duration::from_millis(100));
+        }
+        return Err(RgRunFailure::DescendantLingering(anyhow::anyhow!(
+            "ripgrep left lingering descendant processes holding pipes or job active after exit; process tree terminated"
+        )));
+    }
 
     #[cfg(unix)]
     let status = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, false)
         .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?;
     #[cfg(not(unix))]
     let status = {
-        guard.disarm();
-        match non_unix_status {
-            Some(st) => Some(st),
-            None => crate::tools::process_guard::wait_std_child_bounded(
-                &mut child,
-                Duration::from_millis(500),
-            )
-            .map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
+        if was_capped {
+            let _ = guard.kill_and_wait_bounded(Duration::from_millis(500));
+        } else {
+            guard.disarm();
         }
+        reaped_non_unix_status
     };
 
-    let was_capped = cap_exceeded.load(Ordering::Acquire);
     let mut stdout = match out_first {
         Ok(res) => res.map_err(|e| RgRunFailure::Other(anyhow::Error::new(e)))?,
         Err(_) => out_rx
             .recv_timeout(Duration::from_millis(200))
             .map_err(|_| {
-                RgRunFailure::Other(anyhow::anyhow!(
+                RgRunFailure::DescendantLingering(anyhow::anyhow!(
                     "ripgrep stdout pipe held open past process-group kill"
                 ))
             })?
@@ -662,7 +658,7 @@ fn run_rg_bounded_in_process_group(
         Err(_) => err_rx
             .recv_timeout(Duration::from_millis(200))
             .map_err(|_| {
-                RgRunFailure::Other(anyhow::anyhow!(
+                RgRunFailure::DescendantLingering(anyhow::anyhow!(
                     "ripgrep stderr pipe held open past process-group kill"
                 ))
             })?
@@ -797,7 +793,7 @@ fn run_ripgrep(
             anyhow::bail!("grep_search timed out after {}s", dur.as_secs())
         }
         Err(RgRunFailure::Cancelled) => anyhow::bail!("grep_search cancelled"),
-        Err(RgRunFailure::Other(err)) => Err(err),
+        Err(RgRunFailure::DescendantLingering(err)) | Err(RgRunFailure::Other(err)) => Err(err),
     }
 }
 
@@ -1757,6 +1753,9 @@ impl Tool for GrepSearch {
                         }
                         Err(RgRunFailure::Cancelled) => {
                             anyhow::bail!("grep_search cancelled");
+                        }
+                        Err(RgRunFailure::DescendantLingering(err)) => {
+                            return Err(err);
                         }
                         Err(RgRunFailure::Other(e)) => {
                             tracing::warn!("ripgrep failed, falling back to built-in grep: {}", e);
@@ -2842,6 +2841,64 @@ mod private_state_walk_tests {
             assert_eq!(dot_builtin.total_matches, 1, "{dot_rel}: {dot_builtin:?}");
             assert!(dot_builtin.walk_errors >= 1, "{dot_rel}: {dot_builtin:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ripgrep_lingering_pipe_descendant_is_killed_and_fails_without_false_clean_success() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let search_dir = dir.path().join("corpus");
+        write(&search_dir.join("a.txt"), "needle_here\n");
+
+        let desc_pid_file = dir.path().join("lingering_desc.pid");
+        let desc_pid_tmp = dir.path().join("lingering_desc.tmp");
+        let script_path = dir.path().join("lingering_pipe_rg.sh");
+        // Child inherits stdout/stderr (keeping pipe open!) while direct rg script exits 0.
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nsleep 60 &\nchild=$!\nprintf '%s\\n' \"$child\" > '{}'\nmv '{}' '{}'\nexit 0\n",
+                desc_pid_tmp.display(),
+                desc_pid_tmp.display(),
+                desc_pid_file.display()
+            ),
+        )
+        .expect("write lingering rg script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        let mut tool = GrepSearch::with_safety_config(permissive_safety());
+        tool.rg_program_override = Some(script_path);
+        tool.timeout_override = Some(Duration::from_secs(10));
+
+        let err = tool
+            .execute(serde_json::json!({
+                "pattern": "needle_here",
+                "path": search_dir.to_str().unwrap()
+            }))
+            .await
+            .expect_err(
+                "lingering descendant holding pipe must fail closed without builtin fallback",
+            );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("lingering descendant"),
+            "expected explicit lingering descendant error, got: {msg}"
+        );
+
+        let desc_pid: u32 = fs::read_to_string(&desc_pid_file)
+            .expect("descendant pid recorded")
+            .trim()
+            .parse()
+            .expect("parse descendant pid");
+        assert!(
+            crate::tools::process_guard::wait_for_pids_exit_bounded(
+                &[desc_pid],
+                Duration::from_secs(3)
+            ),
+            "lingering descendant pid={desc_pid} must be terminated before grep_search returns"
+        );
     }
 }
 

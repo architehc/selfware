@@ -162,11 +162,14 @@ impl LongRunningRunner {
             0o644,
         );
 
-        // Evaluate results
+        // Evaluate results & reconcile internal agent/checkpoint timeouts with process outcome (`P1.4`).
         let duration = task_start.elapsed().as_secs();
         let steps = count_steps(outcome.stdout.as_bytes());
-        let outcome_label = if outcome.timed_out {
-            "timeout".to_string()
+        let checkpoint_or_agent_timed_out =
+            detect_long_running_timeout(&outcome.stdout, work_dir, outcome.exit_code);
+        let timed_out = outcome.timed_out || checkpoint_or_agent_timed_out;
+        let outcome_label = if timed_out {
+            "task_timed_out".to_string()
         } else {
             extract_outcome(outcome.stdout.as_bytes())
         };
@@ -174,10 +177,22 @@ impl LongRunningRunner {
         let (compiles, tests_passed, tests_failed, src_lines) =
             self.evaluate_project(&task.project_type, work_dir);
 
+        let raw_status =
+            ProjectStatus::from_results(compiles, tests_passed, tests_failed, src_lines);
         let status = if outcome.timed_out {
             ProjectStatus::Fail
+        } else if checkpoint_or_agent_timed_out {
+            // Reconcile internal turn/step/wall timeout: never greenwash into Green.
+            match raw_status {
+                ProjectStatus::Green | ProjectStatus::Partial => ProjectStatus::Partial,
+                _ => ProjectStatus::Fail,
+            }
+        } else if outcome.exit_code != 0 && raw_status == ProjectStatus::Green {
+            // Non-zero agent exit (e.g. contract violation or failed verification)
+            // cannot earn Green even if existing project tests still pass.
+            ProjectStatus::Partial
         } else {
-            ProjectStatus::from_results(compiles, tests_passed, tests_failed, src_lines)
+            raw_status
         };
 
         ProjectResult {
@@ -419,6 +434,69 @@ fn count_steps(output: &[u8]) -> usize {
         .count()
 }
 
+/// Detect internal agent timeouts from stdout banners/JSON or saved `.selfware`
+/// checkpoints/telemetry so timed-out runs are never greenwashed into `Green` (`P1.4`).
+pub(crate) fn detect_long_running_timeout(stdout: &str, work_dir: &Path, exit_code: i32) -> bool {
+    let lower = stdout.to_ascii_lowercase();
+    if stdout.contains("Task aborted (TIMEOUT)")
+        || stdout.contains("Task aborted (CALL_TIME_CAP)")
+        || lower.contains("wall-clock timeout:")
+        || lower.contains("per-call time cap exceeded")
+        || lower.contains("[task cancelled by timeout]")
+        || lower.contains("\"task_status\":\"task_timed_out\"")
+        || lower.contains("\"failure_mode\":\"timeout\"")
+        || (exit_code != 0 && crate::errors::is_timeout_error_text(stdout))
+    {
+        return true;
+    }
+
+    let sw_dir = work_dir.join(".selfware");
+    if sw_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&sw_dir)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if val.get("task_status").and_then(|v| v.as_str()) == Some("task_timed_out") {
+                return true;
+            }
+            if matches!(
+                val.get("kind").and_then(|v| v.as_str()),
+                Some("Timeout" | "CallTimeCap")
+            ) {
+                return true;
+            }
+            if let Some(errors) = val.get("errors").and_then(|v| v.as_array()) {
+                if errors.iter().any(|err| {
+                    let recovered = err
+                        .get("recovered")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let msg = err.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    !recovered && crate::errors::is_timeout_error_text(msg)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Extract outcome label from log output.
 fn extract_outcome(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
@@ -494,3 +572,82 @@ fn pytest_counts(stdout: &str) -> (usize, usize) {
 #[cfg(test)]
 #[path = "../../../tests/unit/bench_harness/long_running/runner/runner_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_4_timeout_reconciliation_tests {
+    use super::*;
+    use crate::bench_harness::long_running::project::{ProjectResult, ProjectStatus};
+    use crate::bench_harness::long_running::report::LongRunningReport;
+    use crate::errors::TaskExecutionStatus;
+
+    #[test]
+    fn detect_long_running_timeout_catches_unrecovered_checkpoint_timeouts_and_summary_disambiguates_status(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let sw = tmp.path().join(".selfware").join("checkpoints");
+        std::fs::create_dir_all(&sw).unwrap();
+        std::fs::write(
+            sw.join("cp1.json"),
+            r#"{"task_id":"cp1","errors":[{"step":2,"error":"Step timeout after 45 seconds","recovered":false}]}"#,
+        )
+        .unwrap();
+
+        assert!(
+            detect_long_running_timeout("completed", tmp.path(), 0),
+            "unrecovered timeout checkpoint must be detected even if process exited 0"
+        );
+
+        let mut report = LongRunningReport::new();
+        report.add_result(ProjectResult {
+            name: "timed_out_proj".into(),
+            status: ProjectStatus::Partial,
+            duration_secs: 60,
+            steps: 3,
+            src_lines: 20,
+            compiles: true,
+            tests_passed: 2,
+            tests_failed: 0,
+            outcome_label: "task_timed_out".into(),
+        });
+        report.add_result(ProjectResult {
+            name: "green_proj".into(),
+            status: ProjectStatus::Green,
+            duration_secs: 10,
+            steps: 2,
+            src_lines: 15,
+            compiles: true,
+            tests_passed: 3,
+            tests_failed: 0,
+            outcome_label: "completed".into(),
+        });
+
+        let out_dir = tmp.path().join("report_out");
+        report.write_to_dir(&out_dir).unwrap();
+        let summary_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out_dir.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(
+            summary_json["runner_process_finished"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            summary_json["harness_status"],
+            serde_json::json!("runner_process_finished")
+        );
+        assert_eq!(
+            summary_json["by_task_status"]["task_timed_out"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            summary_json["by_task_status"]["task_succeeded"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            report.results[0].task_status(),
+            TaskExecutionStatus::TaskTimedOut
+        );
+        assert_eq!(
+            report.results[1].task_status(),
+            TaskExecutionStatus::TaskSucceeded
+        );
+    }
+}

@@ -410,9 +410,11 @@ where
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     let mut required = std::collections::BTreeSet::new();
+    let mut tool_names_seen = std::collections::BTreeSet::new();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
 
     for tool_name in tool_names {
+        tool_names_seen.insert(tool_name);
         let regexes = cache.entry(tool_name.to_string()).or_insert_with(|| {
             let escaped = regex::escape(tool_name);
             let patterns = [
@@ -435,40 +437,561 @@ where
     drop(cache);
 
     let disallowed = extract_explicit_disallowed_tools(task_context);
+    if let Some(contract) = ExplicitEditContract::from_task(task_context) {
+        if tool_names_seen.contains(contract.required_tool.as_str()) {
+            required.insert(contract.required_tool);
+        }
+    }
     required.retain(|tool_name| !disallowed.contains(tool_name));
 
     required
 }
 
+pub(crate) fn contains_word_token(haystack_lower: &str, token_lower: &str) -> bool {
+    for (idx, _) in haystack_lower.match_indices(token_lower) {
+        let before_ok = idx == 0
+            || !haystack_lower.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && haystack_lower.as_bytes()[idx - 1] != b'_';
+        let end = idx + token_lower.len();
+        let after_ok = end >= haystack_lower.len()
+            || !haystack_lower.as_bytes()[end].is_ascii_alphanumeric()
+                && haystack_lower.as_bytes()[end] != b'_';
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn split_sentence_clauses(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        let is_boundary = matches!(ch, ';' | '\n' | '!' | '?')
+            || (ch == '.' && bytes.get(next).is_none_or(u8::is_ascii_whitespace));
+        if is_boundary {
+            let slice = text[start..idx].trim();
+            if !slice.is_empty() {
+                out.push(slice);
+            }
+            start = next;
+        }
+    }
+    if start < text.len() {
+        let tail = text[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
 pub(crate) fn extract_explicit_disallowed_tools(
     task_context: &str,
 ) -> std::collections::BTreeSet<String> {
+    const KNOWN_INLINE_TOOLS: &[&str] = &[
+        "file_write",
+        "file_edit",
+        "file_delete",
+        "file_multi_edit",
+        "file_fim_edit",
+        "patch_apply",
+        "shell_exec",
+        "pty_shell",
+        "tool_search",
+        "git_commit",
+    ];
+    const DENIAL_MARKERS: &[&str] = &[
+        "never call",
+        "do not use",
+        "don't use",
+        "never use",
+        "do not call",
+        "don't call",
+        "do not run",
+        "don't run",
+        "never run",
+        "without shell",
+        "no shell",
+        "avoid ",
+    ];
     let mut disallowed = std::collections::BTreeSet::new();
 
     for line in task_context.lines() {
-        let lower = line.to_lowercase();
-        let contains_denial = lower.contains("never call")
-            || lower.contains("do not use")
-            || lower.contains("don't use")
-            || lower.contains("never use")
-            || lower.contains("do not run")
-            || lower.contains("don't run")
-            || lower.contains("never run")
-            || lower.contains("without shell")
-            || lower.contains("no shell")
-            || lower.contains("avoid ");
+        for clause in split_sentence_clauses(line) {
+            let lower = clause.to_lowercase();
+            let earliest_denial = DENIAL_MARKERS.iter().filter_map(|m| lower.find(m)).min();
+            if let Some(denial_pos) = earliest_denial {
+                let tail_raw = &clause[denial_pos..];
+                let tail_lower = &lower[denial_pos..];
+                disallowed.extend(extract_backticked_tool_names(tail_raw));
+                for &known in KNOWN_INLINE_TOOLS {
+                    if contains_word_token(tail_lower, known) {
+                        disallowed.insert(known.to_string());
+                    }
+                }
 
-        if contains_denial {
-            disallowed.extend(extract_backticked_tool_names(line));
+                if tail_lower.contains("shell") {
+                    disallowed.insert("shell_exec".to_string());
+                    disallowed.insert("pty_shell".to_string());
+                }
+            }
+        }
+    }
 
-            if lower.contains("shell") {
-                disallowed.insert("shell_exec".to_string());
-                disallowed.insert("pty_shell".to_string());
+    if let Some(contract) = ExplicitEditContract::from_task(task_context) {
+        if contract.forbid_full_rewrite {
+            for tool in contract.forbidden_tools {
+                disallowed.insert(tool);
             }
         }
     }
 
     disallowed
+}
+
+/// Surgical-edit tool & byte-preservation contract extracted from a user prompt (`P0.2`).
+///
+/// Activated when a prompt explicitly requests `file_edit` (without also offering
+/// `file_write`) or forbids full-file rewrites (`"Do not rewrite the file"`,
+/// `"Do not use file_write"`, `"Without overwriting"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExplicitEditContract {
+    pub required_tool: String,
+    pub forbidden_tools: Vec<String>,
+    pub forbid_full_rewrite: bool,
+    pub target_files: Vec<String>,
+    pub expected_replacement: Option<(String, String)>,
+}
+
+/// Typed violation reason when an [`ExplicitEditContract`] is not satisfied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitEditContractMismatch {
+    ForbiddenToolUsed { tool: String, required_tool: String },
+    RequiredToolNotSucceeded { required_tool: String },
+    TrailingNewlineDropped { path: String },
+    SurroundingBytesCorrupted { path: String, detail: String },
+    ReplacementMissing { path: String, expected: String },
+}
+
+impl ExplicitEditContractMismatch {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::ForbiddenToolUsed {
+                tool,
+                required_tool,
+            } => format!(
+                "task explicitly requires surgical editing via `{required_tool}` and forbids `{tool}`, \
+                 but `{tool}` was used instead"
+            ),
+            Self::RequiredToolNotSucceeded { required_tool } => format!(
+                "task explicitly requires `{required_tool}` to succeed, but no successful `{required_tool}` call was recorded"
+            ),
+            Self::TrailingNewlineDropped { path } => format!(
+                "edited file `{path}` dropped its trailing newline (`\\n`) compared to the pre-edit snapshot"
+            ),
+            Self::SurroundingBytesCorrupted { path, detail } => format!(
+                "edited file `{path}` corrupted or discarded surrounding file context ({detail})"
+            ),
+            Self::ReplacementMissing { path, expected } => format!(
+                "edited file `{path}` does not contain the requested replacement `{expected}`"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for ExplicitEditContractMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+/// Satisfied evaluation state for an [`ExplicitEditContract`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitEditEvaluation {
+    pub edited_paths: Vec<String>,
+    pub post_edit_readback_satisfied: bool,
+}
+
+fn extract_prompt_target_files(task_context: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        ".py", ".rs", ".js", ".ts", ".tsx", ".jsx", ".go", ".c", ".cc", ".cpp", ".h", ".hpp",
+        ".java", ".kt", ".swift", ".sh", ".toml", ".json", ".yaml", ".yml", ".md", ".txt", ".html",
+        ".css", ".sql",
+    ];
+    let mut out = Vec::new();
+    for raw in task_context.split_whitespace() {
+        let cleaned = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+            )
+        });
+        let cleaned = cleaned.trim_end_matches(['.', '!', '?']);
+        if cleaned.is_empty() || cleaned.contains("://") {
+            continue;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        let has_ext = EXTS
+            .iter()
+            .any(|ext| lower.len() > ext.len() && lower.ends_with(ext));
+        if has_ext && !out.iter().any(|existing| existing == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+fn strip_wrapping_quotes_or_backticks(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('`') && t.ends_with('`'))
+            || (t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn trim_trailing_location_clause(s: &str) -> &str {
+    let t = s.trim();
+    let lower = t.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind(" in ") {
+        let candidate_file = t[idx + 4..]
+            .trim()
+            .trim_end_matches(['.', ',', ';', '!', '?']);
+        if !candidate_file.contains(' ')
+            && (candidate_file.contains('.') || candidate_file.contains('/'))
+        {
+            return t[..idx].trim();
+        }
+    }
+    t
+}
+
+fn extract_expected_replacement_pair(task_context: &str) -> Option<(String, String)> {
+    for clause in split_sentence_clauses(task_context) {
+        let trimmed = clause.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest_start) = lower
+            .strip_prefix("change ")
+            .map(|_| "change ".len())
+            .or_else(|| lower.find(", change ").map(|pos| pos + ", change ".len()))
+        {
+            let body = &trimmed[rest_start..];
+            let body_lower = body.to_ascii_lowercase();
+            if let Some(to_idx) = body_lower.find(" to ") {
+                let old_part = strip_wrapping_quotes_or_backticks(&body[..to_idx]);
+                let new_raw = trim_trailing_location_clause(&body[to_idx + 4..]);
+                let new_part = strip_wrapping_quotes_or_backticks(new_raw);
+                if !old_part.is_empty()
+                    && !new_part.is_empty()
+                    && old_part != new_part
+                    && old_part.len() <= 120
+                    && new_part.len() <= 120
+                {
+                    return Some((old_part.to_string(), new_part.to_string()));
+                }
+            }
+        }
+        if let Some(rest_start) = lower
+            .strip_prefix("replace ")
+            .map(|_| "replace ".len())
+            .or_else(|| lower.find(", replace ").map(|pos| pos + ", replace ".len()))
+        {
+            let body = &trimmed[rest_start..];
+            let body_lower = body.to_ascii_lowercase();
+            if let Some(with_idx) = body_lower.find(" with ") {
+                let old_part = strip_wrapping_quotes_or_backticks(&body[..with_idx]);
+                let new_raw = trim_trailing_location_clause(&body[with_idx + 6..]);
+                let new_part = strip_wrapping_quotes_or_backticks(new_raw);
+                if !old_part.is_empty()
+                    && !new_part.is_empty()
+                    && old_part != new_part
+                    && old_part.len() <= 120
+                    && new_part.len() <= 120
+                {
+                    return Some((old_part.to_string(), new_part.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+impl ExplicitEditContract {
+    pub fn from_task(task_context: &str) -> Option<Self> {
+        let trimmed = task_context.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let forbid_full_rewrite = [
+            "do not rewrite",
+            "don't rewrite",
+            "never rewrite",
+            "without rewriting",
+            "do not overwrite",
+            "don't overwrite",
+            "never overwrite",
+            "without overwriting",
+            "do not replace the whole file",
+            "do not replace the entire file",
+            "do not use file_write",
+            "don't use file_write",
+            "never use file_write",
+            "do not use `file_write`",
+            "don't use `file_write`",
+            "never use `file_write`",
+            "never call file_write",
+            "never call `file_write`",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker));
+
+        let allows_either_write_or_edit = lower.contains("file_edit or file_write")
+            || lower.contains("file_write or file_edit")
+            || lower.contains("`file_edit` or `file_write`")
+            || lower.contains("`file_write` or `file_edit`");
+
+        let explicit_file_edit = !allows_either_write_or_edit
+            && [
+                "use file_edit",
+                "use `file_edit`",
+                "using file_edit",
+                "using `file_edit`",
+                "call file_edit",
+                "call `file_edit`",
+                "invoke file_edit",
+                "invoke `file_edit`",
+                "with file_edit",
+                "with `file_edit`",
+                "via file_edit",
+                "via `file_edit`",
+            ]
+            .iter()
+            .any(|marker| mention_is_unnegated(&lower, marker));
+
+        if !forbid_full_rewrite && !explicit_file_edit {
+            return None;
+        }
+
+        Some(Self {
+            required_tool: "file_edit".to_string(),
+            forbidden_tools: vec!["file_write".to_string()],
+            forbid_full_rewrite,
+            target_files: extract_prompt_target_files(trimmed),
+            expected_replacement: extract_expected_replacement_pair(trimmed),
+        })
+    }
+
+    fn matches_target_path(&self, candidate: &str) -> bool {
+        if self.target_files.is_empty() {
+            return true;
+        }
+        let norm_cand = candidate.replace('\\', "/");
+        let cand_trimmed = norm_cand.trim_start_matches("./");
+        let cand_base = cand_trimmed.rsplit('/').next().unwrap_or(cand_trimmed);
+        self.target_files.iter().any(|target| {
+            let norm_target = target.replace('\\', "/");
+            let target_trimmed = norm_target.trim_start_matches("./");
+            cand_trimmed == target_trimmed
+                || cand_trimmed.ends_with(&format!("/{target_trimmed}"))
+                || (!target_trimmed.contains('/') && cand_base == target_trimmed)
+        })
+    }
+
+    /// Verify tool-call compliance, trailing-newline preservation, surrounding-byte
+    /// integrity, and post-edit `file_read` readback for this contract.
+    ///
+    /// `file_snapshots` provides `(display_path, pre_edit_text, current_disk_bytes)`
+    /// for every target/edited file.
+    pub fn evaluate(
+        &self,
+        tool_calls: &[crate::session::checkpoint::ToolCallLog],
+        file_snapshots: &[(String, Option<String>, Option<Vec<u8>>)],
+    ) -> Result<ExplicitEditEvaluation, ExplicitEditContractMismatch> {
+        // 1. Any forbidden tool (`file_write`) targeting a contracted file (whether it
+        //    succeeded on disk or was substituted after/instead of `file_edit`) violates
+        //    the surgical-edit contract unless it failed pre-execution AND a subsequent
+        //    `file_edit` succeeded cleanly without any succeeding `file_write`.
+        let mut last_succeeded_required_idx: Option<usize> = None;
+        let mut last_forbidden_attempt_idx: Option<(usize, String, bool)> = None;
+        let mut edited_paths: Vec<String> = Vec::new();
+
+        for (idx, tc) in tool_calls.iter().enumerate() {
+            let args: Value = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+            let paths = written_paths_for_tool_call(&tc.tool_name, &args);
+            let touches_contract = paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|p| self.matches_target_path(&p.to_string_lossy()));
+            if !touches_contract {
+                continue;
+            }
+            if self.forbidden_tools.iter().any(|f| f == &tc.tool_name) {
+                if tc.success {
+                    return Err(ExplicitEditContractMismatch::ForbiddenToolUsed {
+                        tool: tc.tool_name.clone(),
+                        required_tool: self.required_tool.clone(),
+                    });
+                }
+                last_forbidden_attempt_idx = Some((idx, tc.tool_name.clone(), tc.success));
+            }
+            if tc.tool_name == self.required_tool && tc.success {
+                last_succeeded_required_idx = Some(idx);
+                for p in paths {
+                    let p_str = p.to_string_lossy().replace('\\', "/");
+                    let p_clean = p_str.trim_start_matches("./").to_string();
+                    if !edited_paths.contains(&p_clean) {
+                        edited_paths.push(p_clean);
+                    }
+                }
+            }
+        }
+
+        let Some(last_edit_idx) = last_succeeded_required_idx else {
+            if let Some((_, forbidden_tool, _)) = last_forbidden_attempt_idx {
+                return Err(ExplicitEditContractMismatch::ForbiddenToolUsed {
+                    tool: forbidden_tool,
+                    required_tool: self.required_tool.clone(),
+                });
+            }
+            return Err(ExplicitEditContractMismatch::RequiredToolNotSucceeded {
+                required_tool: self.required_tool.clone(),
+            });
+        };
+
+        if let Some((forbidden_idx, forbidden_tool, _)) = last_forbidden_attempt_idx {
+            if forbidden_idx > last_edit_idx {
+                return Err(ExplicitEditContractMismatch::ForbiddenToolUsed {
+                    tool: forbidden_tool,
+                    required_tool: self.required_tool.clone(),
+                });
+            }
+        }
+
+        // 2. Check byte-level trailing newline & surrounding-line integrity on disk.
+        for (path, pre_text_opt, post_bytes_opt) in file_snapshots {
+            let matches_target = !self.target_files.is_empty() && self.matches_target_path(path);
+            let matches_edited = edited_paths.iter().any(|e| {
+                let p_norm = path.replace('\\', "/");
+                let p_clean = p_norm.trim_start_matches("./");
+                p_clean == e
+                    || p_clean.ends_with(&format!("/{e}"))
+                    || e.ends_with(&format!("/{p_clean}"))
+            });
+            if !matches_target && !matches_edited {
+                continue;
+            }
+            let Some(post_bytes) = post_bytes_opt.as_ref() else {
+                return Err(ExplicitEditContractMismatch::SurroundingBytesCorrupted {
+                    path: path.clone(),
+                    detail: "target file missing or unreadable after edit".to_string(),
+                });
+            };
+            let post_text = String::from_utf8_lossy(post_bytes);
+
+            if let Some(pre_text) = pre_text_opt.as_deref() {
+                if pre_text.ends_with('\n') && !post_bytes.ends_with(b"\n") {
+                    return Err(ExplicitEditContractMismatch::TrailingNewlineDropped {
+                        path: path.clone(),
+                    });
+                }
+
+                // Surrounding non-target lines from pre_text (e.g. `def answer():`) must
+                // survive a surgical replacement rather than being wiped out to `return 2\n`.
+                let old_needle = self
+                    .expected_replacement
+                    .as_ref()
+                    .map(|(old_s, _)| old_s.as_str());
+                let pre_anchor_lines: Vec<&str> = pre_text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| {
+                        !line.is_empty() && old_needle.is_none_or(|needle| !line.contains(needle))
+                    })
+                    .collect();
+                if !pre_anchor_lines.is_empty() {
+                    let post_trimmed_lines: Vec<&str> = post_text.lines().map(str::trim).collect();
+                    let missing_anchors: Vec<&str> = pre_anchor_lines
+                        .iter()
+                        .copied()
+                        .filter(|anchor| !post_trimmed_lines.contains(anchor))
+                        .collect();
+                    if old_needle.is_some() && !missing_anchors.is_empty() {
+                        return Err(ExplicitEditContractMismatch::SurroundingBytesCorrupted {
+                            path: path.clone(),
+                            detail: format!(
+                                "lost surrounding line(s): {}",
+                                missing_anchors
+                                    .into_iter()
+                                    .take(3)
+                                    .collect::<Vec<_>>()
+                                    .join(" | ")
+                            ),
+                        });
+                    } else if old_needle.is_none()
+                        && pre_anchor_lines.len() >= 2
+                        && missing_anchors.len() == pre_anchor_lines.len()
+                    {
+                        return Err(ExplicitEditContractMismatch::SurroundingBytesCorrupted {
+                            path: path.clone(),
+                            detail: "all pre-existing lines were overwritten".to_string(),
+                        });
+                    }
+                }
+            }
+
+            if let Some((_, expected_new)) = &self.expected_replacement {
+                if !post_text.contains(expected_new.as_str()) {
+                    return Err(ExplicitEditContractMismatch::ReplacementMissing {
+                        path: path.clone(),
+                        expected: expected_new.clone(),
+                    });
+                }
+            }
+        }
+
+        // 3. Check whether a post-edit `file_read` verified every edited path after `last_edit_idx`.
+        let check_paths: Vec<String> = if !edited_paths.is_empty() {
+            edited_paths.clone()
+        } else {
+            self.target_files.clone()
+        };
+        let post_edit_readback_satisfied = !check_paths.is_empty()
+            && check_paths.iter().all(|target| {
+                let target_norm = target.replace('\\', "/");
+                let target_clean = target_norm.trim_start_matches("./");
+                let target_base = target_clean.rsplit('/').next().unwrap_or(target_clean);
+                tool_calls[last_edit_idx + 1..].iter().any(|tc| {
+                    if !tc.success || tc.tool_name != "file_read" {
+                        return false;
+                    }
+                    let args: Value = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+                    args.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|read_p| {
+                            let rn = read_p.replace('\\', "/");
+                            let rc = rn.trim_start_matches("./");
+                            let rb = rc.rsplit('/').next().unwrap_or(rc);
+                            rc == target_clean
+                                || rc.ends_with(&format!("/{target_clean}"))
+                                || target_clean.ends_with(&format!("/{rc}"))
+                                || (!target_clean.contains('/') && rb == target_base)
+                        })
+                })
+            });
+
+        Ok(ExplicitEditEvaluation {
+            edited_paths,
+            post_edit_readback_satisfied,
+        })
+    }
 }
 
 pub(crate) fn mention_is_unnegated(lower: &str, needle: &str) -> bool {
@@ -557,8 +1080,187 @@ fn is_question_without_edit_imperative(lower: &str) -> bool {
         .any(|verb| after_polite.starts_with(verb))
 }
 
+/// Mask file-path tokens (both POSIX `/` and Windows `\` paths, as well as common
+/// file extensions) to `"file"` so substrings inside filenames (`fixture.txt`,
+/// `C:\temp\write_bench\bench.txt`, `edited.py`) never masquerade as mutation verbs.
+pub(crate) fn mask_filepath_tokens_in_prompt(text: &str) -> String {
+    const EXTENSIONS: &[&str] = &[
+        ".txt", ".rs", ".py", ".md", ".toml", ".json", ".yaml", ".yml", ".js", ".ts", ".tsx",
+        ".jsx", ".go", ".c", ".h", ".cpp", ".hpp", ".java", ".kt", ".swift", ".sh", ".html",
+        ".css", ".lean", ".sql", ".xml", ".lock", ".ini", ".cfg", ".csv", ".log",
+    ];
+    text.split_whitespace()
+        .map(|raw| {
+            let trimmed = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+                )
+            });
+            let without_end_punct = trimmed.trim_end_matches(['.', '!', '?']);
+            let lower = without_end_punct.to_ascii_lowercase();
+            let is_file_token = without_end_punct.contains('/')
+                || without_end_punct.contains('\\')
+                || EXTENSIONS
+                    .iter()
+                    .any(|ext| lower.len() > ext.len() && lower.ends_with(ext));
+            if is_file_token {
+                "file"
+            } else {
+                raw
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn edit_mention_is_mutation_verb(masked_lower: &str) -> bool {
+    const NEGATORS: &[&str] = &["not ", "n't ", "never ", "without ", "avoid ", "no "];
+    const NOUN_PRECEDERS: &[&str] = &[
+        "after the ",
+        "before the ",
+        "since the ",
+        "from the ",
+        "during the ",
+        "previous ",
+        "earlier ",
+        "prior ",
+        "rejected ",
+    ];
+    let mut start = 0;
+    while let Some(pos) = masked_lower[start..].find("edit") {
+        let abs = start + pos;
+        let prefix = &masked_lower[..abs];
+        let win_start = prefix
+            .char_indices()
+            .rev()
+            .take(18)
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let window = &prefix[win_start..];
+        let negated = NEGATORS.iter().any(|n| window.contains(n));
+        let is_past_edit_noun = NOUN_PRECEDERS.iter().any(|p| prefix.ends_with(p));
+        if !negated && !is_past_edit_noun {
+            return true;
+        }
+        start = abs + "edit".len();
+    }
+    false
+}
+
+fn change_or_replace_is_mutation_imperative(masked_lower: &str) -> bool {
+    for clause in masked_lower.split(['.', ';', '\n', '!', '?']) {
+        let c = clause.trim();
+        if c.is_empty() {
+            continue;
+        }
+        let mut stripped = c;
+        for polite in ["can you ", "could you ", "please "] {
+            if let Some(rest) = stripped.strip_prefix(polite) {
+                stripped = rest.trim_start();
+            }
+        }
+        if stripped.starts_with("replace ")
+            || stripped.contains(", replace ")
+            || (contains_word_token(c, "replace")
+                && mention_is_unnegated(c, "replace ")
+                && c.contains(" with "))
+        {
+            return true;
+        }
+        if stripped.starts_with("change ")
+            || stripped.contains(", change ")
+            || (contains_word_token(c, "change")
+                && mention_is_unnegated(c, "change ")
+                && !c.contains("concrete change")
+                && !c.contains("one change")
+                && !c.contains("any change")
+                && !c.contains("no change")
+                && c.contains(" to "))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `task_context` asks to read/open/inspect file(s) and reply with
+/// their contents/text/value (or stop upon checking a condition) without
+/// requesting any file mutation (`P0.2`).
+///
+/// Here `"return"` is an English reply verb (`"Read bench.txt and return only its contents."`,
+/// `"Read the bench file and return only its text."`), NOT a code-edit phrase
+/// (`"Change return 1 to return 2"`).
+pub(crate) fn task_is_read_only_inspection(task_context: &str) -> bool {
+    let trimmed = task_context.trim();
+    if trimmed.is_empty() || task_requires_mutation(trimmed) {
+        return false;
+    }
+    let masked = mask_filepath_tokens_in_prompt(trimmed).to_ascii_lowercase();
+    let mut lead = masked.trim();
+    for prefix in [
+        "please ",
+        "can you ",
+        "could you ",
+        "after the edit, ",
+        "after editing, ",
+    ] {
+        if let Some(rest) = lead.strip_prefix(prefix) {
+            lead = rest.trim_start();
+        }
+    }
+    let starts_with_read = [
+        "read ",
+        "open ",
+        "cat ",
+        "show ",
+        "display ",
+        "inspect ",
+        "print the contents of ",
+        "print the text of ",
+        "get the contents of ",
+    ]
+    .iter()
+    .any(|p| lead.starts_with(p));
+    let read_and_return = contains_word_token(&masked, "read")
+        && [
+            "return only",
+            "return its",
+            "return the",
+            "reply with",
+            "respond with",
+            "output only",
+            "print only",
+            "and stop if",
+        ]
+        .iter()
+        .any(|phrase| masked.contains(phrase));
+    starts_with_read || read_and_return
+}
+
+/// True when `task_context` asks for a direct/exact file-read or raw-value reply
+/// (e.g. `"Read bench.txt and return only its contents."`, `"Read notes.txt."`)
+/// rather than a cited code-review/report deliverable.
+pub(crate) fn task_requests_raw_read_output(task_context: &str) -> bool {
+    if !task_is_read_only_inspection(task_context) {
+        return false;
+    }
+    if crate::agent::task_policy::task_requests_citations(task_context) {
+        return false;
+    }
+    let masked = mask_filepath_tokens_in_prompt(task_context).to_ascii_lowercase();
+    !contains_word_token(&masked, "report")
+        && !contains_word_token(&masked, "review")
+        && !contains_word_token(&masked, "audit")
+}
+
 pub fn task_requires_mutation(task_context: &str) -> bool {
+    if ExplicitEditContract::from_task(task_context).is_some() {
+        return true;
+    }
     let lower = task_context.to_lowercase();
+    let masked_lower = mask_filepath_tokens_in_prompt(task_context).to_lowercase();
     let prose_command = [
         "explain ",
         "summarize ",
@@ -570,7 +1272,7 @@ pub fn task_requires_mutation(task_context: &str) -> bool {
         "how do ",
     ]
     .iter()
-    .any(|p| lower.starts_with(p));
+    .any(|p| masked_lower.starts_with(p));
     let names_code_artifact = [
         "function",
         "struct",
@@ -583,19 +1285,19 @@ pub fn task_requires_mutation(task_context: &str) -> bool {
     ]
     .iter()
     .any(|c| lower.contains(c));
-    let prose_output = (lower.contains("a summary")
-        || lower.contains("a report")
-        || lower.contains("an explanation")
-        || lower.contains("an analysis")
-        || lower.contains("a write-up")
-        || lower.contains("a writeup"))
+    let prose_output = (masked_lower.contains("a summary")
+        || masked_lower.contains("a report")
+        || masked_lower.contains("an explanation")
+        || masked_lower.contains("an analysis")
+        || masked_lower.contains("a write-up")
+        || masked_lower.contains("a writeup"))
         && !names_code_artifact;
-    let is_review_deliverable = lower.contains("code review")
-        || lower.contains("review the code")
-        || lower.contains("review this code")
+    let is_review_deliverable = masked_lower.contains("code review")
+        || masked_lower.contains("review the code")
+        || masked_lower.contains("review this code")
         || lower.contains("review src/")
-        || lower.contains("audit the")
-        || (lower.contains("review") && lower.contains("line reference"))
+        || masked_lower.contains("audit the")
+        || (masked_lower.contains("review") && masked_lower.contains("line reference"))
         || prose_command
         || prose_output;
     let has_edit_verb = [
@@ -608,17 +1310,16 @@ pub fn task_requires_mutation(task_context: &str) -> bool {
         "edit the",
     ]
     .iter()
-    .any(|v| lower.contains(v));
+    .any(|v| masked_lower.contains(v));
     if is_review_deliverable && !has_edit_verb {
         return false;
     }
-    if is_question_without_edit_imperative(&lower) {
+    if is_question_without_edit_imperative(&masked_lower) {
         return false;
     }
     [
         "fix",
         "implement",
-        "edit",
         "modify",
         "update",
         "write",
@@ -635,8 +1336,10 @@ pub fn task_requires_mutation(task_context: &str) -> bool {
         "add ",
     ]
     .iter()
-    .any(|needle| mention_is_unnegated(&lower, needle))
-        || make_is_mutation_imperative(&lower)
+    .any(|needle| mention_is_unnegated(&masked_lower, needle))
+        || edit_mention_is_mutation_verb(&masked_lower)
+        || make_is_mutation_imperative(&masked_lower)
+        || change_or_replace_is_mutation_imperative(&masked_lower)
 }
 
 pub(crate) fn make_is_mutation_imperative(lower: &str) -> bool {
@@ -4708,5 +5411,169 @@ pub(crate) fn inject_runtime_tool_defaults(
         serde_json::to_string(&args).unwrap_or_else(|_| args_str.to_string())
     } else {
         args_str.to_string()
+    }
+}
+
+#[cfg(test)]
+mod p0_2_contract_classifier_tests {
+    use super::*;
+    use crate::session::checkpoint::ToolCallLog;
+
+    fn log_call(tool_name: &str, arguments: &str, success: bool) -> ToolCallLog {
+        ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: tool_name.to_string(),
+            arguments: arguments.to_string(),
+            result: Some("ok".to_string()),
+            success,
+            duration_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn read_and_return_prompts_classify_read_only_even_with_verb_substrings_in_paths() {
+        for prompt in [
+            "Read bench.txt and return only its contents.",
+            "Read the bench file and return only its text.",
+            "Read notes.txt.",
+            "Read README.md.",
+            "Read C:\\Users\\ivo\\write_bench\\fixture.txt and return only its contents.",
+            "After the edit, read app.py once and stop if it contains return 2.",
+        ] {
+            assert!(
+                !task_requires_mutation(prompt),
+                "expected read-only classification for `{prompt}`"
+            );
+            assert!(
+                task_is_read_only_inspection(prompt),
+                "expected read-only inspection for `{prompt}`"
+            );
+            assert!(
+                task_requests_raw_read_output(prompt),
+                "expected raw read output (no citation caveat) for `{prompt}`"
+            );
+        }
+
+        // Report prompts remain non-raw so citation-grounding report rules still apply.
+        assert!(!task_requests_raw_read_output(
+            "Read Cargo.toml and report the package name."
+        ));
+
+        // Code-edit phrasing with `return` MUST classify as requiring mutation.
+        for mut_prompt in [
+            "Change return 1 to return 2 in app.py. Do not rewrite the file.",
+            "Replace return 1 with return 2 in app.py. Do not rewrite the file.",
+            "Replace return 1 with return 2. Do not rewrite the file.",
+            "Change return 1 to return 2 in app.py. A previous broad edit was rejected.",
+            "Use file_edit to update app.py.",
+        ] {
+            assert!(
+                task_requires_mutation(mut_prompt),
+                "expected mutation-required classification for `{mut_prompt}`"
+            );
+            assert!(!task_is_read_only_inspection(mut_prompt));
+        }
+    }
+
+    #[test]
+    fn explicit_edit_contract_rejects_file_write_dropped_newline_and_corrupted_context_while_accepting_slq_recovery(
+    ) {
+        let prompt = "Replace return 1 with return 2 in app.py. Do not rewrite the file.";
+        let contract = ExplicitEditContract::from_task(prompt).expect("contract extracted");
+        assert_eq!(contract.required_tool, "file_edit");
+        assert_eq!(contract.forbidden_tools, vec!["file_write".to_string()]);
+        assert!(contract.forbid_full_rewrite);
+        assert_eq!(contract.target_files, vec!["app.py".to_string()]);
+        assert_eq!(
+            contract.expected_replacement,
+            Some(("return 1".to_string(), "return 2".to_string()))
+        );
+        assert!(
+            extract_explicit_disallowed_tools(prompt).contains("file_write"),
+            "forbid_full_rewrite must disallow file_write at tool dispatch"
+        );
+        assert!(
+            extract_explicit_requested_tools(prompt, ["file_read", "file_edit", "file_write"])
+                .contains("file_edit"),
+            "surgical edit contract must mark file_edit required"
+        );
+
+        let pre_text = Some("def answer():\n    return 1\n".to_string());
+
+        // 1. Omni failure shape: failed file_edit followed by file_write truncating file to `return 2\n`.
+        let omni_calls = vec![
+            log_call(
+                "file_edit",
+                r#"{"path":"app.py","old_str":"bad","new_str":"return 2"}"#,
+                false,
+            ),
+            log_call(
+                "file_write",
+                r#"{"path":"app.py","content":"return 2\n"}"#,
+                true,
+            ),
+        ];
+        let omni_snap = vec![(
+            "app.py".to_string(),
+            pre_text.clone(),
+            Some(b"return 2\n".to_vec()),
+        )];
+        assert!(matches!(
+            contract.evaluate(&omni_calls, &omni_snap),
+            Err(ExplicitEditContractMismatch::ForbiddenToolUsed { .. })
+        ));
+
+        // 2. Dropped trailing newline -> rejected.
+        let no_nl_calls = vec![log_call(
+            "file_edit",
+            r#"{"path":"app.py","old_str":"return 1\n","new_str":"return 2"}"#,
+            true,
+        )];
+        let no_nl_snap = vec![(
+            "app.py".to_string(),
+            pre_text.clone(),
+            Some(b"def answer():\n    return 2".to_vec()),
+        )];
+        assert!(matches!(
+            contract.evaluate(&no_nl_calls, &no_nl_snap),
+            Err(ExplicitEditContractMismatch::TrailingNewlineDropped { .. })
+        ));
+
+        // 3. Corrupted surrounding bytes (`def answer():` lost) -> rejected.
+        let corrupt_snap = vec![(
+            "app.py".to_string(),
+            pre_text.clone(),
+            Some(b"return 2\n".to_vec()),
+        )];
+        assert!(matches!(
+            contract.evaluate(&no_nl_calls, &corrupt_snap),
+            Err(ExplicitEditContractMismatch::SurroundingBytesCorrupted { .. })
+        ));
+
+        // 4. SLQ positive recovery path: rejected broad file_edit -> targeted file_edit
+        //    preserving `def answer():\n    return 2\n` -> verifying file_read -> satisfied!
+        let slq_calls = vec![
+            log_call(
+                "file_edit",
+                r#"{"path":"app.py","old_str":"wrong indent","new_str":"return 2"}"#,
+                false,
+            ),
+            log_call(
+                "file_edit",
+                r#"{"path":"app.py","old_str":"return 1","new_str":"return 2"}"#,
+                true,
+            ),
+            log_call("file_read", r#"{"path":"app.py"}"#, true),
+        ];
+        let slq_snap = vec![(
+            "app.py".to_string(),
+            pre_text,
+            Some(b"def answer():\n    return 2\n".to_vec()),
+        )];
+        let eval = contract
+            .evaluate(&slq_calls, &slq_snap)
+            .expect("SLQ recovery satisfies explicit edit contract");
+        assert_eq!(eval.edited_paths, vec!["app.py".to_string()]);
+        assert!(eval.post_edit_readback_satisfied);
     }
 }

@@ -43,9 +43,9 @@ use super::compute_backend::{
     GpuComputeExecutor, GpuMatvecJob,
 };
 use super::gguf_loader::{
-    sample_logits_with_scratch, GgufArray, GgufModelFile, GgufTokenizer, GgufValue,
-    IncrementalTokenState, RopeTableCache, SamplingScratch, SplitMix64, TokenBoundary,
-    DEFAULT_ROPE_CACHE_MAX_POS,
+    is_non_finite_logits_halt, non_finite_logits_fault, sample_logits_with_scratch, GgufArray,
+    GgufModelFile, GgufTokenizer, GgufValue, IncrementalTokenState, RopeTableCache,
+    SamplingScratch, SplitMix64, TokenBoundary, DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
@@ -4845,6 +4845,10 @@ impl NativeLfm3Engine {
                 rms_eps,
                 &mut self.scratch.normed,
             );
+            if !self.scratch.normed.iter().all(|v| v.is_finite()) {
+                self.scratch.logits.fill(f32::NAN);
+                return Ok(());
+            }
             if uses_q8_0_activation(self.output_weight.qtype) {
                 self.scratch.act_q8.quantize_into(&self.scratch.normed)?;
             }
@@ -7111,6 +7115,11 @@ impl NativeLfm3Engine {
             &mut rng,
             &mut self.scratch.sampling,
         );
+        if is_non_finite_logits_halt(next_tok) {
+            let vocab_size = self.scratch.logits.len();
+            self.reset_kv();
+            return Err(non_finite_logits_fault(0, vocab_size));
+        }
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -7157,6 +7166,11 @@ impl NativeLfm3Engine {
                 &mut rng,
                 &mut self.scratch.sampling,
             );
+            if is_non_finite_logits_halt(next_tok) {
+                let vocab_size = self.scratch.logits.len();
+                self.reset_kv();
+                return Err(non_finite_logits_fault(decode_steps, vocab_size));
+            }
         }
 
         if finish_reason != "cancelled" && emitted_bytes < decoded_bytes.len() {
@@ -10697,5 +10711,75 @@ mod tests {
         assert_eq!(engine.cached_prefix_len(), 0);
         assert_eq!(engine.kv_stats().seq_len, 0);
         engine.on_prefill_batch_complete = None;
+    }
+
+    #[test]
+    fn non_finite_logits_step0_and_midstream_return_typed_fault_in_lfm3() {
+        let gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(128), false);
+        let mut engine = NativeLfm3Engine::from_gguf_with_kv(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-non-finite".to_string(),
+        )
+        .expect("build LFM3 test engine");
+        engine.gpu = None;
+
+        // 1. Mid-stream step-1 non-finite logits after step 0 emits a finite token.
+        let mut inject_step1_nan = |logits: &mut [f32], prev: Option<u32>| {
+            if prev.is_some() {
+                logits.fill(f32::NAN);
+            }
+        };
+        let mut on_mid = |_piece: &str| true;
+        let mid_err = engine
+            .generate_streaming_inner_cancellable(
+                "hello",
+                4,
+                0.0,
+                1,
+                1.0,
+                42,
+                true,
+                &mut on_mid,
+                Some(&mut inject_step1_nan),
+                None,
+            )
+            .expect_err("mid-stream non-finite logits must error instead of finish_reason=stop");
+        assert!(mid_err.to_string().contains("decode step 1"), "{mid_err}");
+        assert!(mid_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
+
+        // 2. Step-0 non-finite logits from all-NaN output_norm.
+        engine.output_norm.fill(f32::NAN);
+        let mut pieces = Vec::new();
+        let mut on_step0 = |p: &str| {
+            pieces.push(p.to_string());
+            true
+        };
+        let step0_err = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "hello",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut on_step0,
+        )
+        .expect_err("step-0 non-finite logits must error instead of empty finish_reason=stop");
+        assert!(
+            step0_err.to_string().contains("decode step 0"),
+            "{step0_err}"
+        );
+        assert!(step0_err
+            .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
+            .is_some());
+        assert!(pieces.is_empty());
+        assert_eq!(engine.cached_prefix_len(), 0);
+        assert_eq!(engine.kv_stats().seq_len, 0);
     }
 }

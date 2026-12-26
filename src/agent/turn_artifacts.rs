@@ -257,24 +257,243 @@ pub struct EvidenceSnapshot {
     pub citations: Vec<String>,
 }
 
-/// Strip API keys, Authorization headers, and bearer tokens from a request body.
+/// Replace every non-null string or number at or below `value` with `<redacted>`.
+fn redact_all_turn_artifact_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(_) | serde_json::Value::Number(_) => {
+            *value =
+                serde_json::Value::String(crate::config::model::REDACTED_SECRET_MARKER.to_string());
+        }
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(redact_all_turn_artifact_values)
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(redact_all_turn_artifact_values)
+        }
+        _ => {}
+    }
+}
+
+/// Scrub inline secrets from a single string leaf using the non-destructive
+/// model-facing redactor (preserving code/prose line fidelity while replacing
+/// embedded tokens, Bearer credentials, PEM bodies, and `KEY=value` secrets).
+fn scrub_turn_artifact_string_leaf(s: &mut String) {
+    if s == crate::config::model::REDACTED_SECRET_MARKER {
+        return;
+    }
+    let redaction = crate::safety::redact::redact_for_model(
+        s,
+        crate::safety::redact::RedactionContext::Generic,
+    );
+    if redaction.redacted > 0 {
+        *s = redaction.content;
+    }
+}
+
+/// Schema-scope-aware sanitizer for outgoing LLM/MCP request bodies.
+///
+/// Inside [`crate::safety::redact::JsonRedactionScope::JsonSchema`] subtrees
+/// (`tools[].function.parameters`, `tools[].parameters`, `inputSchema`,
+/// `outputSchema`, `response_format.json_schema.schema`, `$defs`, `definitions`,
+/// and heuristically recognized JSON Schema descriptors), structural keywords
+/// (`type`, `properties`, `additionalProperties`, `required`, `items`, `enum`,
+/// `oneOf`, `anyOf`, `allOf`, `not`, `format`, `pattern`, numeric/length bounds)
+/// and schema property names (`env`, `headers`, `api_key`, `token`, `password`,
+/// `access_set`, …) are NEVER replaced with `<redacted>`, while string leaves
+/// (`description`, `default`, `examples`, `const`) still undergo inline secret
+/// pattern scrubbing.
+///
+/// Inside [`crate::safety::redact::JsonRedactionScope::RuntimeValue`] subtrees,
+/// every config-predicate secret key, `env` / `environment` / `headers` map,
+/// `access_set.value`, and JSON-encoded `tool_calls[].function.arguments` secret
+/// continues to be 100% redacted.
+pub fn sanitize_request_body_with_scope(
+    body: &mut serde_json::Value,
+    scope: crate::safety::redact::JsonRedactionScope,
+) {
+    use crate::safety::redact::{
+        child_enters_json_schema_scope, is_json_schema_descriptor,
+        is_json_schema_map_of_subschemas_keyword, is_json_schema_structural_unchanged_keyword,
+        is_map_of_json_schemas, is_sensitive_key, JsonRedactionScope,
+    };
+
+    let effective_scope = match (scope, body.as_object()) {
+        (JsonRedactionScope::RuntimeValue, Some(obj)) if is_json_schema_descriptor(obj) => {
+            JsonRedactionScope::JsonSchema
+        }
+        _ => scope,
+    };
+
+    match effective_scope {
+        JsonRedactionScope::JsonSchema => match body {
+            serde_json::Value::String(s) => scrub_turn_artifact_string_leaf(s),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    sanitize_request_body_with_scope(item, JsonRedactionScope::JsonSchema);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, val) in map.iter_mut() {
+                    if is_json_schema_structural_unchanged_keyword(key) {
+                        continue;
+                    } else if is_json_schema_map_of_subschemas_keyword(key) {
+                        if let serde_json::Value::Object(sub_map) = val {
+                            for (_, sub_schema) in sub_map.iter_mut() {
+                                sanitize_request_body_with_scope(
+                                    sub_schema,
+                                    JsonRedactionScope::JsonSchema,
+                                );
+                            }
+                        } else {
+                            sanitize_request_body_with_scope(val, JsonRedactionScope::JsonSchema);
+                        }
+                    } else if key == "dependencies" {
+                        if let serde_json::Value::Object(dep_map) = val {
+                            for (_, dep_val) in dep_map.iter_mut() {
+                                if dep_val.is_object() {
+                                    sanitize_request_body_with_scope(
+                                        dep_val,
+                                        JsonRedactionScope::JsonSchema,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        sanitize_request_body_with_scope(val, JsonRedactionScope::JsonSchema);
+                    }
+                }
+            }
+            _ => {}
+        },
+        JsonRedactionScope::RuntimeValue => match body {
+            serde_json::Value::String(s) => scrub_turn_artifact_string_leaf(s),
+            serde_json::Value::Array(items) => {
+                crate::safety::redact::redact_json_argv_for_logs(items);
+                for item in items {
+                    sanitize_request_body_with_scope(item, JsonRedactionScope::RuntimeValue);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                let parent_snapshot = map.clone();
+                let parent_is_access_set_fn = map
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("access_set"));
+
+                for (key, val) in map.iter_mut() {
+                    if child_enters_json_schema_scope(&parent_snapshot, key, val) {
+                        sanitize_request_body_with_scope(val, JsonRedactionScope::JsonSchema);
+                        continue;
+                    }
+                    if matches!(key.as_str(), "$defs" | "definitions")
+                        && is_map_of_json_schemas(val)
+                    {
+                        if let serde_json::Value::Object(defs_map) = val {
+                            for (_, sub_schema) in defs_map.iter_mut() {
+                                sanitize_request_body_with_scope(
+                                    sub_schema,
+                                    JsonRedactionScope::JsonSchema,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if key == "arguments" {
+                        match val {
+                            serde_json::Value::String(s) => {
+                                let trimmed = s.trim_start();
+                                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                                    if let Ok(mut parsed) =
+                                        serde_json::from_str::<serde_json::Value>(s)
+                                    {
+                                        let before = parsed.clone();
+                                        if parent_is_access_set_fn {
+                                            if let Some(v_field) = parsed
+                                                .as_object_mut()
+                                                .and_then(|m| m.get_mut("value"))
+                                            {
+                                                redact_all_turn_artifact_values(v_field);
+                                            }
+                                        }
+                                        sanitize_request_body_with_scope(
+                                            &mut parsed,
+                                            JsonRedactionScope::RuntimeValue,
+                                        );
+                                        if parsed != before {
+                                            if let Ok(encoded) = serde_json::to_string(&parsed) {
+                                                *s = encoded;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                                scrub_turn_artifact_string_leaf(s);
+                            }
+                            serde_json::Value::Object(_) => {
+                                if parent_is_access_set_fn {
+                                    if let Some(v_field) =
+                                        val.as_object_mut().and_then(|m| m.get_mut("value"))
+                                    {
+                                        redact_all_turn_artifact_values(v_field);
+                                    }
+                                }
+                                sanitize_request_body_with_scope(
+                                    val,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            }
+                            other => {
+                                sanitize_request_body_with_scope(
+                                    other,
+                                    JsonRedactionScope::RuntimeValue,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                    if crate::config::model::is_secret_key_name(key)
+                        || is_sensitive_key(key)
+                        || crate::config::model::is_secret_map_name(key)
+                        || key.eq_ignore_ascii_case("environment")
+                    {
+                        redact_all_turn_artifact_values(val);
+                    } else if key.eq_ignore_ascii_case("access_set") {
+                        if let serde_json::Value::Object(inner) = val {
+                            for (ik, iv) in inner.iter_mut() {
+                                if ik.eq_ignore_ascii_case("value") {
+                                    redact_all_turn_artifact_values(iv);
+                                } else {
+                                    sanitize_request_body_with_scope(
+                                        iv,
+                                        JsonRedactionScope::RuntimeValue,
+                                    );
+                                }
+                            }
+                        } else {
+                            redact_all_turn_artifact_values(val);
+                        }
+                    } else if key.eq_ignore_ascii_case("endpoint") {
+                        if let serde_json::Value::String(s) = val {
+                            *s = crate::config::redact_endpoint(s);
+                        }
+                    } else {
+                        sanitize_request_body_with_scope(val, JsonRedactionScope::RuntimeValue);
+                    }
+                }
+            }
+            _ => {}
+        },
+    }
+}
+
+/// Strip API keys, Authorization headers, and bearer tokens from a request body
+/// while preserving JSON Schema tool/output definitions intact (`P1.6`).
 /// Mutates in place, walking the entire JSON tree to any depth.
-///
-/// Sanitization is defence-in-depth — the HTTP `Authorization` header never
-/// reaches the request body for our own client (it's set on the reqwest
-/// builder).  But OpenAI-compatible backends, custom `extra_body` shapes, and
-/// future wrappers can and do inline credentials in nested fields like
-/// `extra_body.api_key`, `headers.X-API-KEY`, `auth.bearer_token`.  Walking
-/// recursively keeps the persistent per-turn artifacts under
-/// `<workdir>/.selfware/turns/` from leaking those.
-///
-/// Uses THE config secret predicate (`crate::config::model::redact_config_secrets`):
-/// every value under a secret-named key (`api_key`, `Authorization`,
-/// `*_token`, `passwd`, … case- and `-`/`_`-insensitive) and every value of
-/// an `env` / `headers` map becomes `"<redacted>"`, so artifacts, debug
-/// request logs and config views agree on what a secret is.
 pub fn sanitize_request_body(body: &mut serde_json::Value) {
-    crate::config::model::redact_config_secrets(body);
+    sanitize_request_body_with_scope(
+        body,
+        crate::safety::redact::JsonRedactionScope::RuntimeValue,
+    );
 }
 
 /// Where turn artifacts live, relative to the project-local `.selfware/`.
@@ -418,3 +637,123 @@ pub async fn write_artifact(workdir: &Path, artifact: &TurnArtifact) {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/turn_artifacts/turn_artifacts_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod p1_6_schema_preserving_tests {
+    use super::*;
+    use crate::safety::redact::schema_types_are_replayable;
+    use crate::tools::access::AccessSetTool;
+    use crate::tools::http::HttpRequest;
+    use crate::tools::process::ProcessStart;
+    use crate::tools::shell_exec::ShellExec;
+    use crate::tools::Tool;
+
+    #[test]
+    fn sanitize_request_body_preserves_tool_schemas_byte_for_byte_and_strips_runtime_secrets() {
+        let access_tool = AccessSetTool::new();
+        let tools_arr = serde_json::json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": ShellExec.name(),
+                    "description": ShellExec.description(),
+                    "parameters": ShellExec.schema(),
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": HttpRequest.name(),
+                    "description": HttpRequest.description(),
+                    "parameters": HttpRequest.schema(),
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": ProcessStart.name(),
+                    "description": ProcessStart.description(),
+                    "parameters": ProcessStart.schema(),
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": access_tool.name(),
+                    "description": access_tool.description(),
+                    "parameters": access_tool.schema(),
+                }
+            }
+        ]);
+
+        let mut req = serde_json::json!({
+            "model": "selfware-local",
+            "api_key": "sk-proj-TurnArtifactTopSecretKey1234567890",
+            "tools": tools_arr,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Use Authorization: Bearer sk-live-TurnMsgBearerSecret1234567890"
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "tc_1",
+                            "type": "function",
+                            "function": {
+                                "name": "shell_exec",
+                                "arguments": "{\"command\":\"cargo test\",\"env\":{\"AWS_SECRET_ACCESS_KEY\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}}"
+                            }
+                        },
+                        {
+                            "id": "tc_2",
+                            "type": "function",
+                            "function": {
+                                "name": "http_request",
+                                "arguments": "{\"url\":\"http://127.0.0.1:8000\",\"headers\":{\"Authorization\":\"Bearer sk-live-TurnHdrBearerSecret1234567890\"}}"
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let unredacted_tools_json = serde_json::to_string(&req["tools"]).unwrap();
+        sanitize_request_body(&mut req);
+
+        assert_eq!(
+            req["tools"][0]["function"]["parameters"]["properties"]["env"]["type"],
+            "object"
+        );
+        assert_eq!(
+            req["tools"][0]["function"]["parameters"]["properties"]["env"]["additionalProperties"]
+                ["type"],
+            "string"
+        );
+        assert_eq!(
+            req["tools"][1]["function"]["parameters"]["properties"]["headers"]["type"],
+            "object"
+        );
+        assert_eq!(
+            req["tools"][1]["function"]["parameters"]["properties"]["headers"]
+                ["additionalProperties"]["type"],
+            "string"
+        );
+        assert!(schema_types_are_replayable(&req["tools"]));
+        assert_eq!(
+            serde_json::to_string(&req["tools"]).unwrap(),
+            unredacted_tools_json
+        );
+
+        let dumped = serde_json::to_string(&req).unwrap();
+        for secret in [
+            "sk-proj-TurnArtifactTopSecretKey1234567890",
+            "sk-live-TurnMsgBearerSecret1234567890",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "sk-live-TurnHdrBearerSecret1234567890",
+        ] {
+            assert!(!dumped.contains(secret), "leaked `{secret}` in {dumped}");
+        }
+    }
+}

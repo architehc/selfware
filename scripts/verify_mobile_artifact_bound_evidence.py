@@ -22,10 +22,10 @@ and executed simulator/emulator/device receipts (`formal/MobileSubstrateP0P1Safe
      - Inspects `mobile/ios/SelfwareSubstrate/Package.swift` (`.iOS(.vN)`), reporting the
        exact `Package.swift` major version honestly and enforcing `N >= 17` whenever
        `require_package_swift_ios17=True` (`--require-package-swift-ios17`).
-  3. Release Version Alignment (`0.9.25`):
-     - Verifies `version = "0.9.25"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.25"` in
-       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.25"` in
-       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.25` in `mobile/README.md`.
+  3. Release Version Alignment (`0.9.26`):
+     - Verifies `version = "0.9.26"` in root `Cargo.toml`, `MARKETING_VERSION: "0.9.26"` in
+       `mobile/ios/SelfwareSubstrateApp/project.yml`, `versionName = "0.9.26"` in
+       `mobile/android/SelfwareSubstrate/app/build.gradle.kts`, and `v0.9.26` in `mobile/README.md`.
   4. `MS8` Artifact-Bound Receipt Verification (`verify_receipt_bound_to_artifacts`):
      - Fails closed if any required `.apk`, `androidTest.apk`, `.ipa`, or `.xcframework`
        digest is missing, zero/placeholder, symlinked, empty on disk, or drifted from
@@ -53,7 +53,7 @@ SCHEMA_VERSION = "selfware.mobile_artifact_bound_evidence.v2"
 
 EXPECTED_C99_SYMBOL_COUNT = 150
 EXPECTED_JNI_SYMBOL_COUNT = 115
-EXPECTED_RELEASE_VERSION = "0.9.25"
+EXPECTED_RELEASE_VERSION = "0.9.26"
 MIN_IOS_MAJOR_VERSION = 17
 
 CANONICAL_FOUR_ARTIFACTS: Tuple[str, ...] = (
@@ -664,7 +664,7 @@ def verify_version_alignment(
     *,
     expected_version: str = EXPECTED_RELEASE_VERSION,
 ) -> Dict[str, Any]:
-    """Verify `0.9.25` release version alignment across `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
+    """Verify `0.9.26` release version alignment across `Cargo.toml`, `crates/selfware-mobile/Cargo.toml`, `project.yml`, `build.gradle.kts`, and `mobile/README.md`."""
     cargo_path = repo_root / "Cargo.toml"
     mobile_cargo_path = repo_root / "crates" / "selfware-mobile" / "Cargo.toml"
     web_cargo_path = repo_root / "crates" / "selfware-web" / "Cargo.toml"
@@ -2338,7 +2338,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--check-repo-contracts",
         action="store_true",
-        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.25 version alignment.",
+        help="Verify C99/Rust/JNI/README export parity, iOS 17.0+ targets, and v0.9.26 version alignment.",
     )
     ap.add_argument(
         "--require-package-swift-ios17",

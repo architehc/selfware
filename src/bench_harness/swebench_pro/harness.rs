@@ -415,33 +415,102 @@ pub fn run_selfware(
     // whole group (agent + any git/cargo/tool processes it spawned) is killed.
     // stdout is captured by the shared helper.
     let outcome = run_with_group_timeout(cmd, timeout)?;
+    let parsed_result = (!outcome.timed_out)
+        .then(|| parse_session_result_from_stdout(&outcome.stdout))
+        .flatten();
+    Ok(reconcile_swebench_run_outcome(
+        outcome.exit_code,
+        outcome.timed_out,
+        outcome.wall_secs,
+        &outcome.stdout,
+        parsed_result,
+        &result_dir,
+    ))
+}
 
-    if outcome.timed_out {
-        return Ok(RunOutcome {
-            exit_code: -1,
-            timed_out: true,
-            wall_secs: outcome.wall_secs,
-            parsed_result: None,
-        });
+/// Reconcile subprocess exit, structured [`crate::cli::headless::SessionResult`],
+/// `failure_mode.json`, and `task_telemetry.json` so turn/step/task timeouts are
+/// never greenwashed into `task_succeeded` (`P1.4`).
+pub(crate) fn reconcile_swebench_run_outcome(
+    raw_exit_code: i32,
+    outer_timed_out: bool,
+    raw_wall_secs: f64,
+    stdout: &str,
+    parsed_result: Option<crate::cli::headless::SessionResult>,
+    result_dir: &Path,
+) -> RunOutcome {
+    use crate::errors::TaskExecutionStatus;
+
+    let task_telemetry: Option<crate::errors::TaskEffectsTelemetry> =
+        std::fs::read_to_string(result_dir.join("task_telemetry.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+
+    let fm_timed_out = std::fs::read_to_string(result_dir.join("failure_mode.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("kind").and_then(|k| k.as_str()).map(str::to_string))
+        .is_some_and(|k| matches!(k.as_str(), "Timeout" | "CallTimeCap"));
+
+    let session_timed_out = parsed_result.as_ref().is_some_and(|r| {
+        r.partial.is_some()
+            || r.failure_mode
+                .as_deref()
+                .is_some_and(|fm| matches!(fm, "TIMEOUT" | "CALL_TIME_CAP"))
+            || crate::errors::is_timeout_error_text(&r.stop_reason)
+    });
+
+    let telemetry_timed_out = task_telemetry
+        .as_ref()
+        .is_some_and(|t| t.task_status == TaskExecutionStatus::TaskTimedOut);
+
+    let exit_code = if outer_timed_out {
+        -1
+    } else if let Some(ref r) = parsed_result {
+        r.exit_status
+    } else {
+        raw_exit_code
+    };
+
+    let stdout_timed_out = exit_code != 0 && crate::errors::is_timeout_error_text(stdout);
+    let timed_out = outer_timed_out
+        || fm_timed_out
+        || session_timed_out
+        || telemetry_timed_out
+        || stdout_timed_out;
+
+    let wall_secs = if outer_timed_out {
+        raw_wall_secs
+    } else if let Some(ref r) = parsed_result {
+        r.duration_ms as f64 / 1000.0
+    } else {
+        raw_wall_secs
+    };
+
+    let task_status = if timed_out {
+        TaskExecutionStatus::TaskTimedOut
+    } else if let Some(ref t) = task_telemetry {
+        t.task_status
+    } else if exit_code == 0 {
+        TaskExecutionStatus::TaskSucceeded
+    } else if parsed_result
+        .as_ref()
+        .is_some_and(|r| r.patch_bytes > 0 || r.files_changed > 0)
+    {
+        TaskExecutionStatus::TaskPartial
+    } else {
+        TaskExecutionStatus::TaskFailed
+    };
+
+    RunOutcome {
+        exit_code,
+        timed_out,
+        wall_secs,
+        parsed_result,
+        runner_process_finished: true,
+        task_status,
+        task_telemetry,
     }
-
-    // Try to parse structured output from stdout.
-    if let Some(result) = parse_session_result_from_stdout(&outcome.stdout) {
-        return Ok(RunOutcome {
-            exit_code: result.exit_status,
-            timed_out: false,
-            wall_secs: result.duration_ms as f64 / 1000.0,
-            parsed_result: Some(result),
-        });
-    }
-
-    // Fall back to the raw exit code if JSON parsing fails.
-    Ok(RunOutcome {
-        exit_code: outcome.exit_code,
-        timed_out: false,
-        wall_secs: outcome.wall_secs,
-        parsed_result: None,
-    })
 }
 
 fn toml_string(value: &str) -> String {
@@ -484,6 +553,12 @@ pub struct RunOutcome {
     /// Parsed `SessionResult` when `--output-format json` was used and parsing
     /// succeeded.  `None` when the agent ran in text mode or JSON parsing failed.
     pub parsed_result: Option<crate::cli::headless::SessionResult>,
+    /// True once the `selfware` runner subprocess finished or was reaped (`P1.4`).
+    pub runner_process_finished: bool,
+    /// Reconciled task outcome (`task_succeeded | task_partial | task_failed | task_timed_out`).
+    pub task_status: crate::errors::TaskExecutionStatus,
+    /// Structured filesystem vs Git telemetry emitted by the agent into `SELFWARE_RESULT_DIR`.
+    pub task_telemetry: Option<crate::errors::TaskEffectsTelemetry>,
 }
 
 /// Capture `git diff` from `workdir`, including newly added files and excluding
@@ -783,5 +858,25 @@ mod symlink_safety_tests {
         )
         .expect_err("remote endpoint must fail closed in --offline mode");
         assert!(run_err.to_string().contains("offline_egress_blocked"));
+    }
+
+    #[test]
+    fn p1_4_reconcile_swebench_run_outcome_never_greenwashes_timeout_checkpoints_or_failure_mode() {
+        use crate::errors::TaskExecutionStatus;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("failure_mode.json"),
+            r#"{"kind":"Timeout","evidence":"wall-clock timeout","advice":"increase wall time"}"#,
+        )
+        .unwrap();
+
+        // Even if the subprocess returned exit_code 0, a recorded Timeout failure_mode
+        // or timed-out telemetry checkpoint MUST reconcile to `timed_out == true` and
+        // `TaskExecutionStatus::TaskTimedOut`, never `TaskSucceeded`.
+        let reconciled = reconcile_swebench_run_outcome(0, false, 12.0, "", None, tmp.path());
+        assert!(reconciled.runner_process_finished);
+        assert!(reconciled.timed_out);
+        assert_eq!(reconciled.task_status, TaskExecutionStatus::TaskTimedOut);
     }
 }

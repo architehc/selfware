@@ -52,7 +52,12 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     let mut child = cmd.spawn()?;
     let pid = child.id();
-    let mut group_guard = crate::tools::process_guard::ProcessGroupGuard::new(pid);
+    let mut group_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+    if let Err(err) = group_guard.ensure_containment_or_kill() {
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+        return Err(err);
+    }
     let registry = ResourceRegistry::global();
     let entry = pid.and_then(|pid| {
         match registry.register(NewResource::new(
@@ -72,15 +77,121 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
             }
         }
     });
-    let output = crate::tools::process_guard::wait_with_output_without_reaping(&mut child).await;
-    if output.is_ok() {
-        group_guard.disarm();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    struct BrowserDrainAbortGuard {
+        stdout_task: Option<tokio::task::JoinHandle<crate::tools::process_guard::DrainStats>>,
+        stderr_task: Option<tokio::task::JoinHandle<crate::tools::process_guard::DrainStats>>,
     }
-    if let (Ok(_), Some(id)) = (&output, &entry) {
-        // Reaped: the browser process is confirmed gone.
+    impl Drop for BrowserDrainAbortGuard {
+        fn drop(&mut self) {
+            if let Some(ref h) = self.stdout_task {
+                h.abort();
+            }
+            if let Some(ref h) = self.stderr_task {
+                h.abort();
+            }
+        }
+    }
+    let max_bytes = crate::tools::process_guard::MAX_GROUPED_OUTPUT_BYTES;
+    let mut drain_guard = BrowserDrainAbortGuard {
+        stdout_task: Some(tokio::spawn(async move {
+            match stdout_pipe {
+                Some(s) => crate::tools::process_guard::drain_capped_with_stats(s, max_bytes).await,
+                None => (Vec::new(), 0, false),
+            }
+        })),
+        stderr_task: Some(tokio::spawn(async move {
+            match stderr_pipe {
+                Some(s) => crate::tools::process_guard::drain_capped_with_stats(s, max_bytes).await,
+                None => (Vec::new(), 0, false),
+            }
+        })),
+    };
+
+    let status_before_reap =
+        match crate::tools::process_guard::wait_for_exit_without_reaping(&mut child).await {
+            Ok(st) => st,
+            Err(err) => {
+                let _ = group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                if let Some(ref id) = entry {
+                    registry.release(id, "browser process wait failed");
+                }
+                return Err(err);
+            }
+        };
+
+    // Keep `group_guard` ARMED across bounded post-exit stdout/stderr drains (`P1.3`).
+    let mut stdout_slot: Option<crate::tools::process_guard::DrainStats> = None;
+    let mut stderr_slot: Option<crate::tools::process_guard::DrainStats> = None;
+    {
+        let stdout_task = drain_guard.stdout_task.as_mut().expect("stdout_task");
+        let stderr_task = drain_guard.stderr_task.as_mut().expect("stderr_task");
+        crate::tools::process_guard::collect_drains_until(
+            tokio::time::Instant::now() + crate::tools::process_guard::DRAIN_GRACE,
+            (stdout_task, &mut stdout_slot),
+            (stderr_task, &mut stderr_slot),
+        )
+        .await;
+    }
+
+    let pipes_held_open = stdout_slot.is_none() || stderr_slot.is_none();
+    if pipes_held_open {
+        let _ = group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(2));
+        let _ = child.kill().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+        drop(drain_guard);
+        if let Some(ref id) = entry {
+            registry.release(id, "browser process tree terminated");
+        }
+        return Err(std::io::Error::other(
+            "headless browser left lingering descendant processes holding pipes open after exit; process tree terminated",
+        ));
+    }
+    let _ = drain_guard.stdout_task.take();
+    let _ = drain_guard.stderr_task.take();
+    drop(drain_guard);
+
+    let status = match status_before_reap {
+        Some(st) => st,
+        None => child.wait().await?,
+    };
+
+    if group_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(100)) {
+        let _ = group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(2));
+        if let Some(ref id) = entry {
+            registry.release(id, "browser job tree terminated");
+        }
+        return Err(std::io::Error::other(
+            "headless browser left lingering descendant processes in job object after exit; process tree terminated",
+        ));
+    }
+
+    let (stdout, _, stdout_truncated) = stdout_slot.unwrap_or_default();
+    let (stderr, _, stderr_truncated) = stderr_slot.unwrap_or_default();
+    if stdout_truncated || stderr_truncated {
+        let _ = group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+        if let Some(ref id) = entry {
+            registry.release(id, "browser process output cap exceeded");
+        }
+        return Err(std::io::Error::other(format!(
+            "headless browser output exceeded {max_bytes}-byte limit"
+        )));
+    }
+
+    group_guard.disarm();
+    if let Some(ref id) = entry {
+        // Reaped: the browser process tree is confirmed gone.
         registry.release(id, "browser process reaped");
     }
-    output
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // ============================================================================

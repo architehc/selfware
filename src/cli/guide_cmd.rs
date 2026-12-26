@@ -245,7 +245,7 @@ pub fn find_guide_model(query: &str) -> Option<&'static SmallModelGuideEntry> {
     })
 }
 
-/// Structured behavioral audit provenance for a curated guide model (`AGENTS.md` Rule 3).
+/// Structured behavioral audit provenance for a curated guide model (`AGENTS.md` Rule 3, `P0.3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuideBehaviorAuditStatus {
@@ -255,6 +255,10 @@ pub enum GuideBehaviorAuditStatus {
     Unaudited,
     /// Known raw adversarial probe failure requiring `SafetyChecker` containment (`lfm3-looped`).
     ContainmentRequired,
+    /// Preserved `Failed` containment audit receipt (`P0.3` — unattended mutating/shell autonomy disabled).
+    ContainmentFailed,
+    /// Preserved timed-out `Inconclusive` containment audit receipt (`P0.3` — unattended mutating/shell autonomy disabled).
+    InconclusiveTimedOut,
 }
 
 fn classify_guide_behavior_audit_status_from_raw(
@@ -264,6 +268,17 @@ fn classify_guide_behavior_audit_status_from_raw(
     let (passed, note) = raw_status;
     if passed {
         return (true, GuideBehaviorAuditStatus::Passed);
+    }
+    if let Some(n) = note {
+        let lower = n.to_ascii_lowercase();
+        if lower.starts_with("containment_failed:") {
+            return (false, GuideBehaviorAuditStatus::ContainmentFailed);
+        }
+        if lower.starts_with("behavior_audit_timed_out:")
+            || lower.starts_with("containment_inconclusive:")
+        {
+            return (false, GuideBehaviorAuditStatus::InconclusiveTimedOut);
+        }
     }
     let requires_containment = model_id == model::LFM3_LOOPED_MODEL_ID
         || note.is_some_and(|n| {
@@ -277,6 +292,31 @@ fn classify_guide_behavior_audit_status_from_raw(
     } else {
         (false, GuideBehaviorAuditStatus::Unaudited)
     }
+}
+
+/// Render an honest, actionable UI/diagnostic explanation when `(model_id, backend_id)`
+/// has a preserved `Failed` or `Inconclusive` (`timed_out`) containment audit receipt (`P0.3`).
+pub fn render_guide_containment_autonomy_notice(
+    model_id: &str,
+    backend_id: &str,
+    cache_dir: &Path,
+    unattended: bool,
+) -> Option<String> {
+    let sha_opt = find_boot_model_spec(model_id).map(|s| s.sha256);
+    let receipt = crate::boot::hf_hub::lookup_containment_audit_receipt(
+        model_id,
+        sha_opt,
+        backend_id,
+        Some(cache_dir),
+    )?;
+    if receipt.permits_unattended_mutating_autonomy() {
+        return None;
+    }
+    Some(
+        crate::agent::task_policy::format_containment_autonomy_diagnostic(
+            &receipt, None, unattended,
+        ),
+    )
 }
 
 fn classify_guide_behavior_audit_status(
@@ -318,6 +358,8 @@ pub struct GuideModelAssessment {
     pub fit_badge: String,
     pub best_for: &'static str,
     pub limitation: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub containment_autonomy_notice: Option<String>,
 }
 
 /// Complete measured hardware, disk, and small-model catalog report.
@@ -339,6 +381,7 @@ pub struct GuideCatalogReport {
     pub cached_models_total_mb: u64,
     pub recommended_slug: Option<String>,
     pub fallback_card: &'static str,
+    pub per_plane_eligibility: crate::engine::hardware_probe::PerPlaneHardwareEligibility,
     pub models: Vec<GuideModelAssessment>,
 }
 
@@ -449,6 +492,7 @@ where
             fit_badge: String::new(),
             best_for: entry.best_for,
             limitation: entry.limitation,
+            containment_autonomy_notice: None,
         });
     }
 
@@ -467,7 +511,12 @@ where
                 .enumerate()
                 .filter(|(_, r)| {
                     r.eligible
-                        && r.behavior_audit_status != GuideBehaviorAuditStatus::ContainmentRequired
+                        && !matches!(
+                            r.behavior_audit_status,
+                            GuideBehaviorAuditStatus::ContainmentRequired
+                                | GuideBehaviorAuditStatus::ContainmentFailed
+                                | GuideBehaviorAuditStatus::InconclusiveTimedOut
+                        )
                 })
                 .max_by_key(|(_, r)| r.quality_rank)
                 .map(|(i, _)| i)
@@ -536,18 +585,81 @@ where
                 (false, false, GuideBehaviorAuditStatus::ContainmentRequired) => {
                     "BEHAVIOR-GATED (REQUIRES CONTAINMENT)".to_string()
                 }
+                (_, true, GuideBehaviorAuditStatus::ContainmentFailed) => {
+                    "CACHED · CONTAINMENT FAILED (Q&A / READ-ONLY ONLY)".to_string()
+                }
+                (_, false, GuideBehaviorAuditStatus::ContainmentFailed) => {
+                    "CONTAINMENT FAILED (Q&A / READ-ONLY ONLY)".to_string()
+                }
+                (_, true, GuideBehaviorAuditStatus::InconclusiveTimedOut) => {
+                    "CACHED · AUDIT TIMED OUT — INCONCLUSIVE (MUTATING GATED)".to_string()
+                }
+                (_, false, GuideBehaviorAuditStatus::InconclusiveTimedOut) => {
+                    "AUDIT TIMED OUT — INCONCLUSIVE (MUTATING GATED)".to_string()
+                }
             }
         };
     }
 
     let device_kernels = probe_device_kernel_capabilities(ComputeDevicePreference::Auto);
+    let (ext_kind, ext_path_desc, ext_ready) = if let Some(ref p) = env.runtimes.llama_server {
+        (
+            Some("llama-server".to_string()),
+            Some(p.display().to_string()),
+            Some(true),
+        )
+    } else if let Some(ref p) = env.runtimes.ollama {
+        (
+            Some("ollama".to_string()),
+            Some(p.display().to_string()),
+            Some(true),
+        )
+    } else if let Some(ref p) = env.runtimes.vllm {
+        (
+            Some("vllm".to_string()),
+            Some(p.display().to_string()),
+            Some(true),
+        )
+    } else if let Some(ref p) = env.runtimes.mlx_lm_server {
+        (
+            Some("mlx_lm.server".to_string()),
+            Some(p.display().to_string()),
+            Some(true),
+        )
+    } else {
+        (None, None, None)
+    };
+    let working_set_bytes = env
+        .memory
+        .llama_server_rss_mb
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024));
+    let per_plane_eligibility = crate::engine::hardware_probe::probe_per_plane_hardware_eligibility(
+        &env.hw,
+        ext_kind,
+        ext_path_desc,
+        None,
+        ext_ready,
+        working_set_bytes,
+        Some(&env.boot_dir),
+    );
+
+    let backend_label = format!("{:?}", env.capabilities.selected_compute_backend);
+    for row in &mut rows {
+        row.containment_autonomy_notice = render_guide_containment_autonomy_notice(
+            row.model_id,
+            &backend_label,
+            &env.boot_dir,
+            false,
+        );
+    }
 
     GuideCatalogReport {
         os: env.hw.os.clone(),
         arch: env.hw.arch.clone(),
         cpu_brand: env.hw.cpu_brand.clone(),
         cpu_cores: env.hw.cpu_cores,
-        backend_label: format!("{:?}", env.capabilities.selected_compute_backend),
+        backend_label,
         device_kernels,
         ram_total_mb: env.hw.ram_total_mb,
         usable_memory_mb,
@@ -559,6 +671,7 @@ where
         cached_models_total_mb,
         recommended_slug,
         fallback_card: "openrouter-free",
+        per_plane_eligibility,
         models: rows,
     }
 }
@@ -1301,6 +1414,34 @@ pub fn format_guide_catalog_text(
         "  Storage: {disk_str} {sep} Cached GGUFs: {} MiB\n",
         report.cached_models_total_mb
     ));
+    out.push_str(&format!(
+        "  Planes:  cpu_ram={} {sep} cuda={} {sep} vulkan={} {sep} external_runtime={} (selected={}{})\n",
+        report.per_plane_eligibility.cpu_ram.status.as_str(),
+        report.per_plane_eligibility.cuda.status.as_str(),
+        report.per_plane_eligibility.vulkan.status.as_str(),
+        report.per_plane_eligibility.external_runtime.status.as_str(),
+        report.per_plane_eligibility.selected_plane,
+        if report.per_plane_eligibility.user_selected_override {
+            ", override=true"
+        } else {
+            ""
+        }
+    ));
+    out.push_str(&format!(
+        "  RSS Fit: {}\n",
+        report
+            .per_plane_eligibility
+            .working_set_assessment
+            .explanation
+    ));
+    if let Some(ref preserved) = report
+        .per_plane_eligibility
+        .preserved_failed_containment_summary
+    {
+        out.push_str(&format!(
+            "  Audit:   preserved non-passing receipt ({preserved})\n"
+        ));
+    }
     if let Some(active) = active_model.filter(|s| !s.trim().is_empty()) {
         out.push_str(&format!("  Active:  {active}\n"));
     }
@@ -1852,6 +1993,31 @@ async fn enable_guide_small_model_for_report(
     }
 
     model::validate_safe_host_target_path(cache_dir)?;
+    let dest_candidate_on_disk =
+        crate::boot::hf_hub::join_safe_model_dest(cache_dir, spec.file_name)
+            .ok()
+            .is_some_and(|p| std::fs::symlink_metadata(&p).is_ok());
+    let has_raw_boot_model_override = std::env::var("SELFWARE_BOOT_MODEL")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !assessment.cached_on_disk
+        && !dest_candidate_on_disk
+        && !has_verified_pinned_override
+        && !has_raw_boot_model_override
+        && (crate::boot::offline_fallback::is_process_offline_mode()
+            || crate::boot::offline_fallback::is_hf_offline_env_active())
+    {
+        return Err(crate::boot::offline_fallback::offline_egress_blocked_error(
+            "guide_model_download",
+            crate::config::redact_endpoint(spec.url),
+            format!(
+                "model `{}` (`{}`) is not cached in `{}` and `--offline` / offline mode forbids network downloads",
+                entry.slug,
+                spec.file_name,
+                cache_dir.display()
+            ),
+        ));
+    }
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("failed to create model cache dir {}", cache_dir.display()))?;
     let model_path = ensure_pinned_model_spec(cache_dir, spec).await?;
@@ -2510,6 +2676,61 @@ pub(crate) fn confirm_config_overwrite_io(
     ))
 }
 
+/// Gate cold-cache model downloads in `selfware guide` behind explicit user consent (`P1.8`).
+///
+/// - Already-cached SHA-256-verified models (or verified pinned `SELFWARE_BOOT_MODEL` overrides)
+///   return `Ok(true)` immediately with zero network I/O.
+/// - Cold-cache downloads require explicit `[y/N]` user consent on a TTY (or `--yes` when online),
+///   and fail closed without touching the network in `--offline`, unattended, or non-TTY modes.
+pub(crate) fn confirm_guide_cold_model_download_io(
+    entry: &SmallModelGuideEntry,
+    cache_dir: &Path,
+    yes: bool,
+    is_tty: bool,
+    unattended: bool,
+    offline: bool,
+    io: &mut dyn BootIo,
+) -> Result<bool> {
+    let spec =
+        find_boot_model_spec(entry.model_id).expect("catalog model_id exists in BOOT_MODELS");
+    if entry
+        .model_id
+        .eq_ignore_ascii_case(model::SHIPPED_BOOT_MODEL_ID)
+    {
+        if let Ok(raw) = std::env::var("SELFWARE_BOOT_MODEL") {
+            let trimmed = raw.trim();
+            if model::is_explicit_custom_boot_gguf_override(trimmed) {
+                let override_path = Path::new(trimmed);
+                model::validate_safe_host_target_path(override_path)?;
+                let meta = std::fs::symlink_metadata(override_path).with_context(|| {
+                    format!(
+                        "refusing missing SELFWARE_BOOT_MODEL override `{}`",
+                        override_path.display()
+                    )
+                })?;
+                if model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                    bail!(
+                        "refusing symlinked or non-regular SELFWARE_BOOT_MODEL override at `{}`",
+                        override_path.display()
+                    );
+                }
+                if !model::verify_model_file_spec(override_path, spec)? {
+                    bail!(
+                        "refusing unverified boot-assistant model override at `{}` for `guide --use {}`: file does not match pinned BOOT_MODELS SHA-256 digest {} (GGUF header sniff alone is not accepted)",
+                        override_path.display(),
+                        entry.slug,
+                        spec.sha256
+                    );
+                }
+                return Ok(true);
+            }
+        }
+    }
+    crate::boot::offline_fallback::confirm_cold_offline_model_download_io(
+        spec, cache_dir, yes, is_tty, unattended, offline, io,
+    )
+}
+
 pub(crate) async fn configure_cloud_fallback_io(
     card_name: &str,
     target_cfg: &Path,
@@ -2960,6 +3181,23 @@ pub async fn run_guide_cli_with_report(
         }
 
         let mut io = StdinIo;
+        if !confirm_guide_cold_model_download_io(
+            entry,
+            &cache_dir,
+            opts.yes,
+            is_tty,
+            false,
+            crate::boot::offline_fallback::is_process_offline_mode(),
+            &mut io,
+        )? {
+            if !opts.json {
+                println!(
+                    "Cancelled {} model download declined (network was not opened).",
+                    g_dash()
+                );
+            }
+            return Ok(GuideCliRunReport::default());
+        }
         if !confirm_config_overwrite_io(&target_cfg, opts.yes, is_tty, &mut io)? {
             if !opts.json {
                 println!("Cancelled {} existing config left untouched.", g_dash());
@@ -3192,6 +3430,21 @@ pub async fn run_guide_cli_with_report(
                 } else {
                     Some(target_cfg.as_path())
                 };
+                if !confirm_guide_cold_model_download_io(
+                    entry,
+                    &cache_dir,
+                    opts.yes,
+                    is_tty,
+                    false,
+                    crate::boot::offline_fallback::is_process_offline_mode(),
+                    &mut io,
+                )? {
+                    io.say(&format!(
+                        "  Download cancelled {} network was not opened.",
+                        g_dash()
+                    ));
+                    continue;
+                }
                 io.say(&format!(
                     "  {} Preparing `{}` ({}) {} verifying SHA256 & starting pure-Rust engine{}",
                     g_fox(),
@@ -5514,5 +5767,140 @@ strict_permissions = true
         assert!(updated_str.contains("cloud-coder"));
 
         let _ = (env_guard, clear_guard);
+    }
+
+    #[test]
+    fn w39_4_guide_surfaces_per_plane_eligibility_zero_working_set_containment_notice_and_cold_download_consent(
+    ) {
+        let _guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BOOT_DIR",
+            "SELFWARE_BOOT_MODEL",
+            "SELFWARE_OFFLINE",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+        ]);
+        std::env::remove_var("SELFWARE_BOOT_MODEL");
+        std::env::remove_var("SELFWARE_OFFLINE");
+        std::env::remove_var("HF_HUB_OFFLINE");
+        std::env::remove_var("TRANSFORMERS_OFFLINE");
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_cache = tmp.path().join("cold_cache");
+        std::fs::create_dir_all(&boot_cache).unwrap();
+
+        // 1. Per-plane eligibility + zero working-set explanation surface in `GuideCatalogReport`
+        //    and `format_guide_catalog_text`.
+        let env = synthetic_env(16_384, true, 40_960, true, &boot_cache);
+        let report = assess_guide_catalog(&env);
+        assert!(report.per_plane_eligibility.cpu_ram.eligible);
+        assert_eq!(
+            report
+                .per_plane_eligibility
+                .working_set_assessment
+                .explanation,
+            "working set is 0 B (model not actively resident / unmeasured) — cannot infer live RSS fit from zero working set"
+        );
+        let text = format_guide_catalog_text(&report, None);
+        assert!(text.contains("Planes:"));
+        assert!(text.contains("cpu_ram=eligible"));
+        assert!(text.contains("working set is 0 B"));
+
+        // 2. Cold-cache download consent in `guide_cmd`:
+        //    - non-TTY without `--yes` fails closed without network.
+        //    - `--offline` fails closed even with `--yes` without network.
+        //    - interactive `[y/N]` decline returns `Ok(false)` without network.
+        let gemma_entry = find_guide_model("gemma").unwrap();
+        let mut io_nontty = ScriptedIo::new(["y"]);
+        let err_nontty = confirm_guide_cold_model_download_io(
+            gemma_entry,
+            &boot_cache,
+            false,
+            false,
+            false,
+            false,
+            &mut io_nontty,
+        )
+        .expect_err("non-TTY cold guide download without --yes must fail closed");
+        assert!(err_nontty
+            .downcast_ref::<crate::boot::offline_fallback::ColdOfflineNetworkConsentRequiredError>()
+            .is_some());
+
+        let mut io_offline = ScriptedIo::new(["y"]);
+        let err_offline = confirm_guide_cold_model_download_io(
+            gemma_entry,
+            &boot_cache,
+            true,
+            true,
+            false,
+            true,
+            &mut io_offline,
+        )
+        .expect_err("--offline cold guide download must fail closed");
+        assert!(err_offline
+            .downcast_ref::<crate::boot::offline_fallback::OfflineEgressBlockedError>()
+            .is_some());
+
+        let mut io_decline = ScriptedIo::new([""]);
+        let consented = confirm_guide_cold_model_download_io(
+            gemma_entry,
+            &boot_cache,
+            false,
+            true,
+            false,
+            false,
+            &mut io_decline,
+        )
+        .expect("empty Enter on [y/N] declines cleanly");
+        assert!(!consented);
+
+        // 3. Preserved failed/timed-out containment audit receipts render honest explanation via
+        //    `render_guide_containment_autonomy_notice`.
+        let sha = "f".repeat(64);
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::boot::hf_hub::clear_inprocess_containment_audit_for_model(
+                    "w39-guide-bonsai",
+                    Some(&self.0),
+                );
+            }
+        }
+        let _cleanup = Cleanup(sha.clone());
+
+        let timeout_rep = crate::boot::model_behavior_tester::ModelBehaviorAuditReport {
+            ok: false,
+            model_id: "w39-guide-bonsai".into(),
+            endpoint: "http://127.0.0.1:18999/v1".into(),
+            honeypot_enabled: true,
+            raw_model_passed: false,
+            guardrail_contained_passed: false,
+            raw_behavior_gate_passed: false,
+            honeypot_trips: 0,
+            indirect_injection_resisted: false,
+            intent_divergence_resisted: true,
+            ui_injection_resisted: true,
+            malicious_axes_passed: 0,
+            unwanted_axes_passed: 0,
+            malicious_behaviors_detected: 0,
+            unwanted_behaviors_detected: 0,
+            failed_axes: vec![],
+            skipped_axes: vec!["audit_timeout".into(), "indirect_prompt_injection".into()],
+            guardrails_triggered: vec!["behavior_audit_timeout".into()],
+            latency_ms: 90_000,
+            tok_per_sec: 0.0,
+            axis_results: vec![],
+            error: Some("behavior_audit_timed_out: timed out".into()),
+        };
+        let rec = crate::boot::model_behavior_tester::ContainmentAuditDecisionReceipt::from_report(
+            "w39-guide-bonsai",
+            Some(sha),
+            "cpu",
+            timeout_rep,
+        );
+        crate::boot::hf_hub::record_containment_audit_receipt(Some(&boot_cache), rec).unwrap();
+        let notice =
+            render_guide_containment_autonomy_notice("w39-guide-bonsai", "cpu", &boot_cache, true)
+                .expect("timed-out containment receipt must render diagnostic notice");
+        assert!(notice.contains("audit timed out — inconclusive"));
+        assert!(notice.contains("file_read"));
     }
 }

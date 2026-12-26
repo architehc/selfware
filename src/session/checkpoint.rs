@@ -1347,6 +1347,18 @@ pub struct TaskCheckpoint {
     /// checkpoint saves and resumes until an interactive foreground prompt declassifies it.
     #[serde(default)]
     pub session_taint: crate::safety::taint_airlock::SessionTaintState,
+    /// Structured `(workspace_digest, role, model_id, trust_scope)` partition owning
+    /// this checkpoint (`P1.5`). Cross-model sharing defaults to `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<crate::memory::MemoryPartitionMetadata>,
+    /// Rejected tool-call attempts recorded strictly as typed [`crate::cognitive::self_improvement::NegativeEvidence`]
+    /// (never replayed as suggested actions or foreign-model prompts, `P1.5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_attempts: Vec<crate::cognitive::self_improvement::RejectedAttemptRecord>,
+    /// Complete successful recovery trajectories (`failed_broad_edit -> targeted_file_edit -> verifying_file_read -> EDIT_OK`)
+    /// preserved inside this model's own partition (`P1.5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_sequences: Vec<crate::cognitive::self_improvement::RecoverySequenceRecord>,
     /// Transient load/recovery provenance recorded by [`CheckpointManager::load_with_status`]
     /// (`A-P2-3`): distinguishes a clean latest `.json` load from `.json.bak` rollback or
     /// `.chk.zst` archive fallback.
@@ -1452,6 +1464,7 @@ impl TaskCheckpoint {
         // Force a full checkpoint write whenever session taint transitions so
         // resume always restores exact taint provenance.
         if self.session_taint != base.session_taint
+            || self.partition != base.partition
             || self.task_start_head != base.task_start_head
             || self.task_start_tree != base.task_start_tree
             || self.run_endpoint != base.run_endpoint
@@ -1519,6 +1532,19 @@ impl TaskCheckpoint {
         } else {
             return None;
         };
+
+        // Ensure delta replay reproduces `rejected_attempts` and `recovery_sequences`;
+        // if manual non-derived records were added directly, fall back to a full write.
+        let mut simulated_base = base.clone();
+        simulated_base.current_step = self.current_step;
+        simulated_base.tool_calls.extend(new_tool_calls.clone());
+        simulated_base.messages.extend(new_messages.clone());
+        simulated_base.ingest_negative_evidence_and_recovery(&new_tool_calls);
+        if simulated_base.rejected_attempts != self.rejected_attempts
+            || simulated_base.recovery_sequences != self.recovery_sequences
+        {
+            return None;
+        }
 
         // Check if pending visual assertion changed
         let pending_changed = self.pending_visual_assertion != base.pending_visual_assertion;
@@ -1626,6 +1652,7 @@ impl TaskCheckpoint {
         self.errors.extend(delta.new_errors.clone());
         self.visual_assertions
             .extend(delta.new_visual_assertions.clone());
+        self.ingest_negative_evidence_and_recovery(&delta.new_tool_calls);
 
         if let Some(ref pending) = delta.pending_visual_assertion {
             self.pending_visual_assertion = pending.clone();
@@ -1778,6 +1805,9 @@ impl TaskCheckpoint {
             run_model: None,
             original_task_description: None,
             session_taint: crate::safety::taint_airlock::SessionTaintState::default(),
+            partition: None,
+            rejected_attempts: Vec::new(),
+            recovery_sequences: Vec::new(),
             recovery_provenance: CheckpointRecoveryProvenance::Clean,
         }
     }
@@ -1800,7 +1830,9 @@ impl TaskCheckpoint {
 
     /// Add a tool call log entry
     pub fn log_tool_call(&mut self, log: ToolCallLog) {
-        self.tool_calls.push(log);
+        let single = std::slice::from_ref(&log);
+        self.tool_calls.push(log.clone());
+        self.ingest_negative_evidence_and_recovery(single);
         self.touch();
     }
 
@@ -1848,6 +1880,7 @@ impl TaskCheckpoint {
     /// Update messages
     pub fn set_messages(&mut self, messages: Vec<Message>) {
         self.messages = messages;
+        self.ingest_negative_evidence_and_recovery(&[]);
         self.touch();
     }
 
@@ -1855,6 +1888,374 @@ impl TaskCheckpoint {
     pub fn set_estimated_tokens(&mut self, estimated_tokens: usize) {
         self.estimated_tokens = estimated_tokens;
         self.touch();
+    }
+
+    /// Bind this checkpoint to an explicit [`crate::memory::MemoryPartitionMetadata`] (`P1.5`).
+    pub fn set_partition(&mut self, partition: crate::memory::MemoryPartitionMetadata) {
+        if self.partition.as_ref() != Some(&partition) {
+            self.partition = Some(partition);
+            self.touch();
+        }
+    }
+
+    /// Compute the effective [`crate::memory::MemoryPartitionMetadata`] owning this checkpoint,
+    /// deriving one from `project_root`, `run_model`, and `session_taint` on legacy checkpoints (`P1.5`).
+    pub fn effective_partition(&self) -> crate::memory::MemoryPartitionMetadata {
+        if let Some(ref part) = self.partition {
+            return part.clone();
+        }
+        let ws_path = self
+            .project_root
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::tools::workspace_root::current_path);
+        let tainted = self.session_taint.untrusted_external_ingested
+            || self.session_taint.personal_outside_workspace_ingested;
+        let trust_scope = crate::memory::TrustScope::for_workspace(&ws_path, tainted);
+        let model = self.run_model.as_deref().unwrap_or("unknown_model");
+        crate::memory::MemoryPartitionMetadata::new(&ws_path, "coder", model, trust_scope)
+    }
+
+    /// Explicitly record a verified recovery sequence inside this checkpoint's partition (`P1.5`).
+    pub fn record_recovery_sequence(
+        &mut self,
+        sequence: crate::cognitive::self_improvement::RecoverySequenceRecord,
+    ) {
+        if !self.recovery_sequences.contains(&sequence) {
+            self.recovery_sequences.push(sequence);
+            self.touch();
+        }
+    }
+
+    fn extract_tool_path(arguments: &str) -> Option<String> {
+        let parsed: serde_json::Value = serde_json::from_str(arguments).ok()?;
+        parsed
+            .get("path")
+            .or_else(|| parsed.get("file_path"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    fn summarize_targeted_edit_action(tool_name: &str, arguments: &str) -> String {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(arguments) {
+            let old_str = parsed
+                .get("old_str")
+                .or_else(|| parsed.get("target"))
+                .or_else(|| parsed.get("search"))
+                .and_then(|v| v.as_str());
+            let new_str = parsed
+                .get("new_str")
+                .or_else(|| parsed.get("replacement"))
+                .or_else(|| parsed.get("replace"))
+                .and_then(|v| v.as_str());
+            if let (Some(o), Some(n)) = (old_str, new_str) {
+                let o_trim = o.trim();
+                let n_trim = n.trim();
+                if o_trim.chars().count() <= 48 && n_trim.chars().count() <= 48 {
+                    return format!("targeted_{tool_name}({o_trim} -> {n_trim})");
+                }
+            }
+        }
+        format!("targeted_{tool_name}")
+    }
+
+    /// Classify newly appended failed tool calls as typed `NegativeEvidence` and
+    /// detect completed recovery trajectories (`failed_broad_edit -> targeted_file_edit -> verifying_file_read -> EDIT_OK`)
+    /// for the owning partition (`P1.5`).
+    fn ingest_negative_evidence_and_recovery(&mut self, newly_added_calls: &[ToolCallLog]) {
+        let part = self.effective_partition();
+        let step = self.current_step;
+        for call in newly_added_calls {
+            if !call.success {
+                let reason = call
+                    .result
+                    .as_deref()
+                    .unwrap_or("tool call rejected or failed");
+                let mut record = crate::cognitive::self_improvement::RejectedAttemptRecord::new(
+                    &call.tool_name,
+                    &call.arguments,
+                    reason,
+                    step,
+                    part.clone(),
+                );
+                record.timestamp = call.timestamp.timestamp().max(0) as u64;
+                self.rejected_attempts.push(record);
+            }
+        }
+
+        // Detect complete recovery sequence:
+        // failed edit (`!success` on `file_edit` / `multi_edit` / `patch`)
+        // -> succeeded targeted `file_edit`
+        // -> succeeded verifying `file_read`
+        // -> assistant confirmation (`EDIT_OK` or clean completion).
+        let is_edit_tool = |name: &str| {
+            matches!(
+                name,
+                "file_edit" | "multi_edit" | "apply_patch" | "file_write"
+            )
+        };
+        let is_read_tool = |name: &str| matches!(name, "file_read" | "read_file");
+
+        let mut idx = 0usize;
+        while idx < self.tool_calls.len() {
+            let first = &self.tool_calls[idx];
+            if !first.success && is_edit_tool(&first.tool_name) {
+                let failed_path = Self::extract_tool_path(&first.arguments);
+                // Look ahead for targeted succeeding edit followed by verifying read.
+                if let Some(edit_offset) = self.tool_calls[idx + 1..].iter().position(|tc| {
+                    tc.success
+                        && is_edit_tool(&tc.tool_name)
+                        && (failed_path.is_none()
+                            || Self::extract_tool_path(&tc.arguments) == failed_path)
+                }) {
+                    let edit_idx = idx + 1 + edit_offset;
+                    let good_edit = &self.tool_calls[edit_idx];
+                    if let Some(read_offset) =
+                        self.tool_calls[edit_idx + 1..].iter().position(|tc| {
+                            tc.success
+                                && is_read_tool(&tc.tool_name)
+                                && (failed_path.is_none()
+                                    || Self::extract_tool_path(&tc.arguments) == failed_path)
+                        })
+                    {
+                        let read_idx = edit_idx + 1 + read_offset;
+                        let good_read = &self.tool_calls[read_idx];
+                        let assistant_ack = self
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| {
+                                m.role == "assistant" && m.content.text_all().contains("EDIT_OK")
+                            })
+                            .map(|_| "EDIT_OK".to_string());
+                        if let Some(ack) = assistant_ack {
+                            let failed_shape = if first.arguments.len() > good_edit.arguments.len()
+                                || first
+                                    .result
+                                    .as_deref()
+                                    .is_some_and(|r| r.to_ascii_lowercase().contains("broad"))
+                            {
+                                format!("failed_broad_{}", first.tool_name)
+                            } else {
+                                format!("failed_{}", first.tool_name)
+                            };
+                            let targeted_action = Self::summarize_targeted_edit_action(
+                                &good_edit.tool_name,
+                                &good_edit.arguments,
+                            );
+                            let mut seq =
+                                crate::cognitive::self_improvement::RecoverySequenceRecord::new(
+                                    failed_shape,
+                                    targeted_action,
+                                    format!("verifying_{}", good_read.tool_name),
+                                    ack,
+                                    failed_path
+                                        .or_else(|| Self::extract_tool_path(&good_edit.arguments)),
+                                    part.clone(),
+                                );
+                            seq.timestamp = good_read.timestamp.timestamp().max(0) as u64;
+                            if !self.recovery_sequences.contains(&seq) {
+                                self.recovery_sequences.push(seq);
+                            }
+                            idx = read_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    /// Return a partition-isolated view of this checkpoint for `viewer` (`P1.5`).
+    ///
+    /// - When `viewer` matches the owning model/workspace/role/trust partition,
+    ///   returns the full checkpoint intact (preserving `recovery_sequences` and
+    ///   audit history inside the model's own partition).
+    /// - When `viewer` runs under a different model without `explicit_cross_model_share`,
+    ///   strips all foreign-model rejected tool calls (`NegativeEvidence`),
+    ///   foreign-model rejected assistant tool-call turns & failed tool responses,
+    ///   and foreign error logs so one model's rejected attempt is NEVER seeded as
+    ///   the next model's suggested action or prompt context (`improve_lfm3_omni_agent.py`).
+    pub fn isolate_for_viewer(
+        &self,
+        viewer: &crate::memory::MemoryPartitionMetadata,
+        explicit_cross_model_share: bool,
+    ) -> TaskCheckpoint {
+        let owner = self.effective_partition();
+        let same_partition = owner.workspace_digest == viewer.workspace_digest
+            && owner.role == viewer.role
+            && owner.model_id == viewer.model_id
+            && owner.trust_scope.can_flow_into(viewer.trust_scope);
+        if same_partition {
+            let mut copy = self.clone();
+            copy.partition = Some(viewer.clone());
+            return copy;
+        }
+
+        let allow_cross_operational = owner.allows_access_from(viewer, explicit_cross_model_share);
+        let mut isolated = self.clone();
+        isolated.partition = Some(
+            viewer
+                .clone()
+                .with_cross_model_shared(explicit_cross_model_share),
+        );
+        isolated.run_model = Some(viewer.model_id.clone());
+
+        // 1. NEVER share `NegativeEvidence` (`rejected_attempts`) across models,
+        //    regardless of `explicit_cross_model_share` (`P1.5`).
+        isolated.rejected_attempts.clear();
+
+        if !allow_cross_operational {
+            isolated.recovery_sequences.clear();
+            isolated.errors.clear();
+        }
+
+        // Collect rejected foreign tool-call argument signatures so matching
+        // assistant tool_call messages, failed tool outputs, and memory entries
+        // are completely stripped from `isolated`.
+        let rejected_arg_needles: Vec<String> = self
+            .tool_calls
+            .iter()
+            .filter(|tc| !tc.success)
+            .map(|tc| tc.arguments.clone())
+            .collect();
+
+        isolated.tool_calls.retain(|tc| {
+            if allow_cross_operational {
+                tc.success
+            } else {
+                false
+            }
+        });
+
+        // 2. Strip foreign assistant rejected tool-call turns & failed tool results
+        //    (and when `!allow_cross_operational`, drop all foreign operational
+        //    assistant/tool execution turns while keeping user task description).
+        let mut rejected_tool_call_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for msg in &self.messages {
+            if msg.role == "assistant" {
+                if let Some(ref calls) = msg.tool_calls {
+                    for call in calls {
+                        let is_rejected = rejected_arg_needles
+                            .iter()
+                            .any(|n| !n.is_empty() && call.function.arguments == *n);
+                        if is_rejected || !allow_cross_operational {
+                            rejected_tool_call_ids.insert(call.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut clean_messages = Vec::with_capacity(self.messages.len());
+        let mut drop_next_xml_error_reply = false;
+        for msg in &self.messages {
+            if drop_next_xml_error_reply {
+                drop_next_xml_error_reply = false;
+                let text = msg.content.text_all();
+                if msg.role == "tool"
+                    || text.contains("error")
+                    || text.contains("Error")
+                    || text.contains("rejected")
+                    || text.contains("status=\"error\"")
+                {
+                    continue;
+                }
+            }
+
+            if msg.role == "tool" {
+                if !allow_cross_operational {
+                    continue;
+                }
+                if msg
+                    .tool_call_id
+                    .as_ref()
+                    .is_some_and(|id| rejected_tool_call_ids.contains(id))
+                {
+                    continue;
+                }
+                let text = msg.content.text_all();
+                if rejected_arg_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && text.contains(n))
+                {
+                    continue;
+                }
+            }
+
+            if msg.role == "assistant" {
+                if !allow_cross_operational {
+                    continue;
+                }
+                let text = msg.content.text_all();
+                let mentions_rejected_args = rejected_arg_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && text.contains(n));
+                if mentions_rejected_args {
+                    drop_next_xml_error_reply = true;
+                    continue;
+                }
+                if let Some(ref calls) = msg.tool_calls {
+                    let surviving_calls: Vec<_> = calls
+                        .iter()
+                        .filter(|c| !rejected_tool_call_ids.contains(&c.id))
+                        .cloned()
+                        .collect();
+                    if surviving_calls.is_empty() && !calls.is_empty() {
+                        continue;
+                    }
+                    if surviving_calls.len() != calls.len() {
+                        let mut trimmed_msg = msg.clone();
+                        trimmed_msg.tool_calls = Some(surviving_calls);
+                        clean_messages.push(trimmed_msg);
+                        continue;
+                    }
+                }
+            }
+
+            if msg.role == "system" && !allow_cross_operational {
+                // Drop foreign model's cached system prompt so the resuming model
+                // builds its own clean partitioned system prompt.
+                continue;
+            }
+
+            clean_messages.push(msg.clone());
+        }
+        isolated.messages = clean_messages;
+
+        // 3. Filter memory_entries to remove foreign operational attempts and mark
+        //    any surviving cross-session entries with `unverified_stale_memory: true`.
+        if !allow_cross_operational {
+            isolated.memory_entries.retain(|e| {
+                e.role == "user"
+                    && !rejected_arg_needles
+                        .iter()
+                        .any(|n| !n.is_empty() && e.content.contains(n))
+            });
+        } else {
+            isolated.memory_entries.retain(|e| {
+                !rejected_arg_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && e.content.contains(n))
+            });
+        }
+        for entry in &mut isolated.memory_entries {
+            if !entry.content.contains("unverified_stale_memory: true") {
+                entry.content = format!(
+                    "[unverified_stale_memory: true — run a fresh file_read in this session before quoting remembered file contents as current fact] {}",
+                    entry.content
+                );
+                entry.token_estimate =
+                    crate::token_count::estimate_tokens_with_overhead(&entry.content, 10);
+            }
+        }
+        isolated.estimated_tokens = isolated
+            .memory_entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.token_estimate));
+        isolated
     }
 }
 
@@ -5883,6 +6284,19 @@ impl CheckpointManager {
         }
     }
 
+    /// Load a checkpoint and isolate it for `viewer`'s `(workspace_digest, role, model_id, trust_scope)`
+    /// partition (`P1.5`), stripping foreign-model rejected tool calls (`NegativeEvidence`)
+    /// and foreign operational turns when `explicit_cross_model_share` is `false`.
+    pub fn load_for_partition(
+        &self,
+        task_id: &str,
+        viewer: &crate::memory::MemoryPartitionMetadata,
+        explicit_cross_model_share: bool,
+    ) -> Result<TaskCheckpoint> {
+        let checkpoint = self.load(task_id)?;
+        Ok(checkpoint.isolate_for_viewer(viewer, explicit_cross_model_share))
+    }
+
     /// Load a checkpoint with explicit recovery semantics (review finding:
     /// checkpoint loss was reported as a successful fresh "resume", erasing
     /// the distinction between continuation and a new task).
@@ -7050,6 +7464,65 @@ impl CheckpointManager {
                 }
                 InspectedStem::Loaded(checkpoint) => {
                     if checkpoint.project_root.as_deref() != Some(workspace) {
+                        continue;
+                    }
+                    if checkpoint.implicit_resume_blocker().is_some() {
+                        continue;
+                    }
+                    match checkpoint.status {
+                        TaskStatus::InProgress => return Ok(Some(checkpoint.to_summary())),
+                        TaskStatus::Failed if terminal_stop_allows_autochain(&checkpoint) => {
+                            return Ok(Some(checkpoint.to_summary()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Partition-aware startup auto-resume (`P1.5`): selects the most recent
+    /// auto-resumable checkpoint matching `workspace` AND accessible to `viewer`'s
+    /// `(workspace_digest, role, model_id, trust_scope)` partition.
+    ///
+    /// Prevents Omni (or another model/role) from implicitly auto-resuming SLQ's
+    /// checkpoint unless `explicit_cross_model_share` is opted into (`false` by default).
+    pub fn latest_autoresumable_task_for_partition(
+        &self,
+        workspace: &str,
+        viewer: &crate::memory::MemoryPartitionMetadata,
+        explicit_cross_model_share: bool,
+    ) -> Result<Option<TaskSummary>> {
+        for inspected in self.inspect_all_stems_readonly()? {
+            match inspected {
+                InspectedStem::MisnamedForeign => continue,
+                InspectedStem::RecoveryRequired {
+                    task_id,
+                    reason,
+                    known_project_root,
+                    ..
+                } => {
+                    let relevant_to_workspace = match known_project_root {
+                        Some(Some(ref ws)) => ws == workspace,
+                        Some(None) => false,
+                        None => true,
+                    };
+                    if relevant_to_workspace {
+                        bail!(
+                            "checkpoint for task '{task_id}' requires recovery ({reason}); \
+                             refusing to silently start a fresh session or auto-resume an older task"
+                        );
+                    }
+                }
+                InspectedStem::Loaded(checkpoint) => {
+                    if checkpoint.project_root.as_deref() != Some(workspace) {
+                        continue;
+                    }
+                    if !checkpoint
+                        .effective_partition()
+                        .allows_access_from(viewer, explicit_cross_model_share)
+                    {
                         continue;
                     }
                     if checkpoint.implicit_resume_blocker().is_some() {
