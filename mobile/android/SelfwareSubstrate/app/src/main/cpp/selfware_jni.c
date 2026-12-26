@@ -3359,9 +3359,15 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProbeRuntimeLibrarie
             }
         }
 
-        if (h && !already && strcmp(kLibs[i], "libselfware_mobile.so") != 0 && strcmp(kLibs[i], "libvulkan.so") != 0) {
-            dlclose(h);
-        }
+        /*
+         * Do NOT call dlclose() on probed Android system/HAL/driver libraries
+         * (e.g. libneuralnetworks.so, libvulkan.so, libOpenCL*.so, libQnn*.so,
+         * libedgetpu_dba.so). Vendor HAL/NNAPI initialization spawns process-lifetime
+         * HwBinder / driver worker threads (observed on physical Pixel 7 Android 13
+         * google-edgetpu 2.0 + google-armnn) that crash with SIGSEGV (SEGV_MAPERR)
+         * if their shared object is unmapped while active. Keep handles resident.
+         */
+        (void)already;
     }
 
     append_snprintf_checked(

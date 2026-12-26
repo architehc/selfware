@@ -237,20 +237,26 @@ class MultimodalVisualValidationInstrumentedTest {
             }
         }
 
-        // Compact 360dp: Cards 1 and 2 stack vertically (Card 2 top >= Card 1 bottom)
+        // Compact 360dp: Cards 1 and 2 stack vertically (read both in the SAME scroll frame —
+        // calling performScrollTo() between reads shifts root Y coordinates!)
         composeRule.waitForIdle()
-        val compactCard1 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_LIVE_PROGRESS).performScrollTo().getUnclippedBoundsInRoot()
-        val compactCard2 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_NOTIFICATION_TRIAGE).performScrollTo().getUnclippedBoundsInRoot()
+        composeRule.onNodeWithTag(MultimodalStudioTags.CARD_LIVE_PROGRESS).performScrollTo()
+        composeRule.waitForIdle()
+        val compactCard1 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_LIVE_PROGRESS).getUnclippedBoundsInRoot()
+        val compactCard2 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_NOTIFICATION_TRIAGE).getUnclippedBoundsInRoot()
         assertTrue(
             "Compact 360dp expected 1-column vertical stack: card1=$compactCard1 card2=$compactCard2",
-            compactCard2.top >= compactCard1.bottom - 1.dp
+            compactCard2.top >= compactCard1.bottom - 1.dp &&
+                kotlin.math.abs((compactCard1.left - compactCard2.left).value) <= 2f
         )
 
-        // Tablet 840dp: Cards 1 and 2 sit side-by-side in 2-column Bento grid (Card 2 left >= Card 1 right)
+        // Tablet 840dp: Cards 1 and 2 sit side-by-side in 2-column Bento grid (same scroll frame)
         composeRule.runOnIdle { bucket = MultimodalViewportBucket.TABLET_840 }
         composeRule.waitForIdle()
-        val tabletCard1 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_LIVE_PROGRESS).performScrollTo().getUnclippedBoundsInRoot()
-        val tabletCard2 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_NOTIFICATION_TRIAGE).performScrollTo().getUnclippedBoundsInRoot()
+        composeRule.onNodeWithTag(MultimodalStudioTags.CARD_LIVE_PROGRESS).performScrollTo()
+        composeRule.waitForIdle()
+        val tabletCard1 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_LIVE_PROGRESS).getUnclippedBoundsInRoot()
+        val tabletCard2 = composeRule.onNodeWithTag(MultimodalStudioTags.CARD_NOTIFICATION_TRIAGE).getUnclippedBoundsInRoot()
         assertTrue(
             "Tablet 840dp expected 2-column Bento side-by-side layout: card1=$tabletCard1 card2=$tabletCard2",
             tabletCard2.left >= tabletCard1.right - 1.dp
