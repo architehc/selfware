@@ -16,6 +16,79 @@ use std::hash::{Hash, Hasher};
 /// Marker that separates static (cacheable) from dynamic content
 pub const PROMPT_DYNAMIC_BOUNDARY: &str = "__PROMPT_DYNAMIC_BOUNDARY__";
 
+/// Crisp output-format rule added to `<selfware_focus_overlay>` whenever the user
+/// prompt explicitly demands exact, verbatim, or raw output with no wrapper.
+pub const EXACT_RAW_OUTPUT_CONTRACT_RULE: &str = "OUTPUT CONTRACT: The user requested exact/raw output with no wrapper. Output ONLY the exact raw text/value — NO markdown code fences (```), NO JSON wrapper, and NO introductory or trailing prose.";
+
+/// Returns `true` when `task` explicitly asks for exact, verbatim, or raw output
+/// (`"exact contents"`, `"and nothing else"`, `"Return only"`, `"with no prefix"`,
+/// `"no explanation"`, `"Reply with exactly"`, etc.).
+pub fn task_requests_exact_raw_output(task: &str) -> bool {
+    let collapsed = task
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if collapsed.is_empty() {
+        return false;
+    }
+    const EXACT_OUTPUT_PHRASES: &[&str] = &[
+        "exact contents",
+        "exact content",
+        "verbatim contents",
+        "verbatim content",
+        "and nothing else",
+        ", nothing else",
+        "nothing else.",
+        "return only",
+        "output only",
+        "print only",
+        "reply only with",
+        "respond only with",
+        "with no prefix",
+        "without prefix",
+        "without a prefix",
+        "without any prefix",
+        "no explanation",
+        "without explanation",
+        "without any explanation",
+        "reply with exactly",
+        "respond with exactly",
+        "answer with exactly",
+    ];
+    EXACT_OUTPUT_PHRASES
+        .iter()
+        .any(|phrase| collapsed.contains(phrase))
+}
+
+/// Returns `Some(`[`EXACT_RAW_OUTPUT_CONTRACT_RULE`]`)` when `task` explicitly asks
+/// for exact/verbatim/raw output with no wrapper.
+pub fn exact_raw_output_contract_overlay(task: &str) -> Option<&'static str> {
+    task_requests_exact_raw_output(task).then_some(EXACT_RAW_OUTPUT_CONTRACT_RULE)
+}
+
+/// Build the read-only `## TASK FOCUS` block stamped inside `<selfware_focus_overlay>`.
+///
+/// Verified read-only tasks get no `MANDATORY WORKFLOW` mutation/build mandates;
+/// when `task` explicitly demands exact/verbatim/raw output, appends
+/// [`EXACT_RAW_OUTPUT_CONTRACT_RULE`] so models do not wrap exact answers in
+/// markdown fences, JSON objects, or explanatory prose.
+pub fn build_readonly_task_focus_block(
+    task: &str,
+    file_hint: &str,
+    explicit_tool_guidance: &str,
+) -> String {
+    let output_contract = exact_raw_output_contract_overlay(task);
+    if file_hint.is_empty() && explicit_tool_guidance.is_empty() && output_contract.is_none() {
+        return String::new();
+    }
+    let contract_block = match output_contract {
+        Some(rule) => format!("\n\n{rule}"),
+        None => String::new(),
+    };
+    format!("\n\n## TASK FOCUS\n{file_hint}{explicit_tool_guidance}{contract_block}")
+}
+
 /// Prior-session remembered file snippet injected into prompt context (`P1.5`).
 ///
 /// Carries `unverified_stale_memory: true` by default so the prompt explicitly
@@ -383,3 +456,52 @@ impl SystemPromptBuilder {
 #[cfg(test)]
 #[path = "../../tests/unit/agent/prompt_builder/prompt_builder_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod exact_output_contract_tests {
+    use super::*;
+
+    #[test]
+    fn detects_exact_raw_output_prompts_and_injects_output_contract() {
+        for prompt in [
+            "Use file_read to read deep-read-only-fixture.txt, then return its exact contents and nothing else.",
+            "Use file_read to read README.txt. Return only the value of PROJECT_STATUS, with no prefix and no explanation.",
+            "Reply with exactly READY_OK",
+            "Read version.txt and output only the version string without explanation.",
+        ] {
+            assert!(
+                task_requests_exact_raw_output(prompt),
+                "expected exact raw output detection for: {prompt}"
+            );
+            let block = build_readonly_task_focus_block(
+                prompt,
+                "\nThe user mentioned these files: README.txt. Start with those.",
+                "",
+            );
+            assert!(
+                block.contains(EXACT_RAW_OUTPUT_CONTRACT_RULE),
+                "focus block missing OUTPUT CONTRACT for `{prompt}`: {block}"
+            );
+            assert!(!block.contains("MANDATORY WORKFLOW"), "{block}");
+        }
+    }
+
+    #[test]
+    fn omits_exact_raw_output_contract_for_general_prose_or_code_edits() {
+        for prompt in [
+            "Summarize what this repository does and explain the architecture.",
+            "Change return 1 to return 2 in app.py. Do not rewrite the file.",
+            "Review src/lib.rs for concurrency bugs.",
+        ] {
+            assert!(
+                !task_requests_exact_raw_output(prompt),
+                "unexpected exact raw output detection for: {prompt}"
+            );
+            assert_eq!(exact_raw_output_contract_overlay(prompt), None);
+        }
+        assert_eq!(
+            build_readonly_task_focus_block("Summarize the project", "", ""),
+            ""
+        );
+    }
+}

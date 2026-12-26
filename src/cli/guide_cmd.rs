@@ -1760,6 +1760,70 @@ pub struct GuideEnableOutcome {
     pub latency_ms: u64,
     pub config_saved_to: Option<PathBuf>,
     pub backup_path: Option<PathBuf>,
+    pub trust_recorded: bool,
+}
+
+/// Return `true` if `raw_toml` carries pre-existing privileged settings outside
+/// the standard recipe-card `[safety] allowed_paths = ["./**"]` grant (`hooks`,
+/// `mcp`, `yolo`, `permissions`, `post_edit`, or custom `safety.*`), so an
+/// untrusted repository config cannot smuggle privileged hooks via `guide --use`.
+pub(crate) fn existing_toml_has_foreign_privileged_settings(raw_toml: &str) -> bool {
+    let Ok(toml::Value::Table(tbl)) = toml::from_str::<toml::Value>(raw_toml) else {
+        return true;
+    };
+    for key in ["hooks", "mcp", "yolo", "permissions", "post_edit"] {
+        if tbl.contains_key(key) {
+            return true;
+        }
+    }
+    if let Some(safety_val) = tbl.get("safety") {
+        let Some(safety_tbl) = safety_val.as_table() else {
+            return true;
+        };
+        for (k, v) in safety_tbl {
+            if k != "allowed_paths" {
+                return true;
+            }
+            let Some(arr) = v.as_array() else {
+                return true;
+            };
+            if arr
+                .iter()
+                .any(|item| !matches!(item.as_str(), Some("./**") | Some(".")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Determine whether `guide` should register workspace trust for `target_cfg`
+/// when publishing a verified config with explicit user consent (`--yes` or
+/// interactive confirmation).
+pub(crate) fn should_register_guide_config_trust(
+    target_cfg: &Path,
+    explicit_user_consent: bool,
+) -> bool {
+    if crate::config::trust::is_config_trusted(target_cfg) {
+        return true;
+    }
+    if !explicit_user_consent {
+        return false;
+    }
+    match std::fs::symlink_metadata(target_cfg) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta)
+            if !model::metadata_is_symlink_or_reparse(&meta)
+                && meta.file_type().is_file()
+                && meta.len() <= 1024 * 1024 =>
+        {
+            std::fs::read_to_string(target_cfg)
+                .ok()
+                .is_some_and(|raw| !existing_toml_has_foreign_privileged_settings(&raw))
+        }
+        _ => false,
+    }
 }
 
 /// Perform a real `/v1/chat/completions` round-trip probe (`max_tokens: 8`) so
@@ -2227,10 +2291,12 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
 
     let mut saved_path = None;
     let mut backup_path = None;
+    let mut trust_recorded = false;
     if let Some(cfg_target) = persist_config_path.filter(|_| readiness_level.is_coding_ready()) {
         let existed_before = std::fs::symlink_metadata(cfg_target)
             .map(|m| m.file_type().is_file())
             .unwrap_or(false);
+        let was_trusted_before = crate::config::trust::is_config_trusted(cfg_target);
         let card = find_card(entry.card_name)
             .ok_or_else(|| anyhow::anyhow!("missing recipe card {}", entry.card_name))?;
         let rendered = render_guide_config_for_verified_endpoint(
@@ -2239,13 +2305,21 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
             &server_url,
             scouted.context_length,
         )?;
-        crate::boot::wizard::write_validated_config_atomically_with_trust(
-            cfg_target,
-            &rendered,
-            true,
-            trust_confirmed,
-        )
-        .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+        if was_trusted_before {
+            crate::boot::wizard::write_validated_config_atomically_with_trust(
+                cfg_target, &rendered, true, true,
+            )
+            .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+            trust_recorded = true;
+        } else {
+            crate::boot::wizard::write_validated_config_atomically_with_trust(
+                cfg_target, &rendered, true, false,
+            )
+            .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+            if trust_confirmed {
+                trust_recorded = crate::config::trust::add_trusted_config(cfg_target).is_ok();
+            }
+        }
         if existed_before {
             backup_path = Some(crate::boot::wizard::previous_config_backup_path(cfg_target));
         }
@@ -2269,6 +2343,7 @@ pub(crate) async fn verify_and_persist_guide_endpoint(
         latency_ms: rt_ms,
         config_saved_to: saved_path,
         backup_path,
+        trust_recorded,
     })
 }
 
@@ -2507,6 +2582,8 @@ pub struct GuideCliRunReport {
     pub verified_model: Option<String>,
     pub verified_context_length: Option<usize>,
     pub config_saved_to: Option<PathBuf>,
+    #[serde(default)]
+    pub trust_recorded: bool,
 }
 
 impl GuideCliRunReport {
@@ -2795,6 +2872,7 @@ pub(crate) async fn configure_cloud_fallback_card_io(
             verified_model: None,
             verified_context_length: None,
             config_saved_to: None,
+            trust_recorded: false,
         });
     }
 
@@ -2859,6 +2937,7 @@ pub(crate) async fn configure_cloud_fallback_card_io(
             verified_model: None,
             verified_context_length: None,
             config_saved_to: None,
+            trust_recorded: false,
         });
     }
 
@@ -2905,16 +2984,24 @@ pub(crate) async fn configure_cloud_fallback_card_io(
             verified_model: None,
             verified_context_length: None,
             config_saved_to: None,
+            trust_recorded: false,
         });
     }
 
-    let preserve_existing_trust = crate::config::trust::is_config_trusted(target_cfg);
-    crate::boot::wizard::write_validated_config_atomically_with_trust(
-        target_cfg,
-        &rendered,
-        true,
-        preserve_existing_trust,
-    )?;
+    let was_trusted_before = crate::config::trust::is_config_trusted(target_cfg);
+    let trust_confirmed =
+        should_register_guide_config_trust(target_cfg, yes || guide_stdin_is_tty());
+    let trust_recorded = if was_trusted_before {
+        crate::boot::wizard::write_validated_config_atomically_with_trust(
+            target_cfg, &rendered, true, true,
+        )?;
+        true
+    } else {
+        crate::boot::wizard::write_validated_config_atomically_with_trust(
+            target_cfg, &rendered, true, false,
+        )?;
+        trust_confirmed && crate::config::trust::add_trusted_config(target_cfg).is_ok()
+    };
     let backup_path =
         existed_before.then(|| crate::boot::wizard::previous_config_backup_path(target_cfg));
 
@@ -2946,6 +3033,7 @@ pub(crate) async fn configure_cloud_fallback_card_io(
         verified_model: Some(probe.served_model.unwrap_or_else(|| card.model.to_string())),
         verified_context_length: probe.context_length.or(Some(card.context_length)),
         config_saved_to: Some(target_cfg.to_path_buf()),
+        trust_recorded,
     })
 }
 
@@ -3148,6 +3236,7 @@ pub async fn run_guide_cli_with_report(
                             "latency_ms": 0,
                             "config_saved_to": serde_json::Value::Null,
                             "backup_path": serde_json::Value::Null,
+                            "trust_recorded": false,
                         }),
                         opts.stream_json,
                     )?
@@ -3177,6 +3266,7 @@ pub async fn run_guide_cli_with_report(
                 verified_model: None,
                 verified_context_length: None,
                 config_saved_to: None,
+                trust_recorded: false,
             });
         }
 
@@ -3215,12 +3305,12 @@ pub async fn run_guide_cli_with_report(
         } else {
             crate::boot::model::set_suppress_stdout_progress(true);
         }
-        let preserve_existing_trust = crate::config::trust::is_config_trusted(&target_cfg);
+        let trust_confirmed = should_register_guide_config_trust(&target_cfg, opts.yes || is_tty);
         let outcome_res = enable_guide_small_model_for_report(
             entry,
             &cache_dir,
             Some(&target_cfg),
-            preserve_existing_trust,
+            trust_confirmed,
         )
         .await;
         if opts.json {
@@ -3251,6 +3341,7 @@ pub async fn run_guide_cli_with_report(
                         "latency_ms": outcome.latency_ms,
                         "config_saved_to": outcome.config_saved_to,
                         "backup_path": outcome.backup_path,
+                        "trust_recorded": outcome.trust_recorded,
                     }),
                     opts.stream_json,
                 )?
@@ -3282,6 +3373,18 @@ pub async fn run_guide_cli_with_report(
             }
             if let Some(ref saved) = outcome.config_saved_to {
                 println!("   Saved config -> {}", saved.display());
+                if outcome.trust_recorded {
+                    println!(
+                        "   Trusted config -> {} ([safety] settings enabled)",
+                        saved.display()
+                    );
+                } else {
+                    println!(
+                        "   Note: trust was not recorded for {} (`trust_recorded=false`); review and run `selfware trust {}` to enable [safety] settings.",
+                        saved.display(),
+                        saved.display()
+                    );
+                }
             }
             if let Some(ref bak) = outcome.backup_path {
                 println!(
@@ -3311,6 +3414,7 @@ pub async fn run_guide_cli_with_report(
                 .then_some(outcome.scouted.context_length)
                 .flatten(),
             config_saved_to: outcome.config_saved_to,
+            trust_recorded: outcome.trust_recorded,
         });
     }
 
@@ -3413,6 +3517,7 @@ pub async fn run_guide_cli_with_report(
                         verified_model: None,
                         verified_context_length: None,
                         config_saved_to: None,
+                        trust_recorded: false,
                     });
                 }
                 let persist_opt = if std::fs::symlink_metadata(&target_cfg).is_ok() && !opts.yes {
@@ -3453,13 +3558,13 @@ pub async fn run_guide_cli_with_report(
                     g_dash(),
                     g_ellipsis()
                 ));
-                let preserve_existing_trust =
-                    persist_opt.is_some_and(crate::config::trust::is_config_trusted);
+                let trust_confirmed =
+                    persist_opt.is_some_and(|p| should_register_guide_config_trust(p, true));
                 match enable_guide_small_model_for_report(
                     entry,
                     &cache_dir,
                     persist_opt,
-                    preserve_existing_trust,
+                    trust_confirmed,
                 )
                 .await
                 {
@@ -3493,6 +3598,19 @@ pub async fn run_guide_cli_with_report(
                                 g_note(),
                                 saved.display()
                             ));
+                            if outcome.trust_recorded {
+                                io.say(&format!(
+                                    "  {} Trusted config {} ([safety] settings enabled)",
+                                    g_check(),
+                                    saved.display()
+                                ));
+                            } else {
+                                io.say(&format!(
+                                    "  {} Note: trust was not recorded (`trust_recorded=false`); run `selfware trust {}` after reviewing.",
+                                    g_warn(),
+                                    saved.display()
+                                ));
+                            }
                         }
                         if let Some(ref bak) = outcome.backup_path {
                             io.say(&format!(
@@ -3524,6 +3642,7 @@ pub async fn run_guide_cli_with_report(
                                 .then_some(outcome.scouted.context_length)
                                 .flatten(),
                             config_saved_to: outcome.config_saved_to,
+                            trust_recorded: outcome.trust_recorded,
                         });
                     }
                     Err(e) => {
@@ -4909,6 +5028,7 @@ strict_permissions = true
                 latency_ms: 7,
                 config_saved_to: None,
                 backup_path: None,
+                trust_recorded: false,
             };
 
         // 1. Below `FirstTaskVerified` (`EndpointVerified` / `ToolUseVerified`) MUST refuse
@@ -5902,5 +6022,148 @@ strict_permissions = true
                 .expect("timed-out containment receipt must render diagnostic notice");
         assert!(notice.contains("audit timed out — inconclusive"));
         assert!(notice.contains("file_read"));
+    }
+
+    #[tokio::test]
+    async fn w40_4_guide_use_registers_trust_on_consented_new_config_refuses_foreign_hooks_and_reports_trust_failure_honestly(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let clear_guard = crate::test_support::EnvGuard::clear_selfware_env();
+        let env_guard =
+            crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let good_home = tmp.path().join("good_home");
+        std::fs::create_dir_all(&good_home).unwrap();
+        env_guard.set("HOME", &good_home);
+        env_guard.set("USERPROFILE", &good_home);
+        env_guard.set("XDG_CONFIG_HOME", good_home.join(".config"));
+
+        async fn spawn_ready_gemma_server() -> (String, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                let mut chat_turn = 0usize;
+                for _ in 0..8 {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 16384];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /v1/models") {
+                        r#"{"object":"list","data":[{"id":"boot-assistant","owned_by":"selfware-rust-native","context_length":32768}]}"#
+                    } else if req.starts_with("GET /health") {
+                        r#"{"status":"ok","model":"boot-assistant","engine":"selfware-rust-native","neural_inference":true,"slots_idle":1}"#
+                    } else {
+                        chat_turn += 1;
+                        match chat_turn {
+                            1 => {
+                                r#"{"id":"c1","object":"chat.completion","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":"OK"}}]}"#
+                            }
+                            2 => {
+                                r#"{"id":"c2","object":"chat.completion","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"directory_tree","arguments":"{\"path\":\".\",\"max_depth\":2}"}}]}}]}"#
+                            }
+                            _ => {
+                                r#"{"id":"c3","object":"chat.completion","model":"boot-assistant","choices":[{"index":0,"message":{"role":"assistant","content":"Workspace contains Cargo.toml and src/lib.rs."}}]}"#
+                            }
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://127.0.0.1:{port}/v1"), handle)
+        }
+
+        let entry = find_guide_model("gemma").expect("gemma entry");
+
+        // 1. Brand-new `selfware.toml` with explicit user consent (`--yes` / interactive confirm):
+        //    registers workspace trust so next command sees zero `Untrusted project selfware.toml` warning!
+        let new_cfg = tmp.path().join("project_a").join("selfware.toml");
+        assert!(should_register_guide_config_trust(&new_cfg, true));
+        assert!(
+            !should_register_guide_config_trust(&new_cfg, false),
+            "headless without --yes or TTY must not silently trust"
+        );
+
+        let (url1, srv1) = spawn_ready_gemma_server().await;
+        let out1 = verify_and_persist_guide_endpoint(
+            entry,
+            tmp.path().join("fg.gguf"),
+            url1,
+            32_768,
+            Some(&new_cfg),
+            should_register_guide_config_trust(&new_cfg, true),
+        )
+        .await
+        .expect("verified guide publish must succeed");
+        srv1.abort();
+        assert_eq!(out1.config_saved_to.as_deref(), Some(new_cfg.as_path()));
+        assert!(out1.trust_recorded);
+        assert!(
+            crate::config::trust::is_config_trusted(&new_cfg),
+            "guide --use with explicit consent must register workspace trust for newly written selfware.toml"
+        );
+
+        // 2. Pre-existing untrusted `selfware.toml` carrying foreign `[[hooks]]` MUST NOT be auto-trusted!
+        let hostile_cfg = tmp.path().join("project_hostile").join("selfware.toml");
+        std::fs::create_dir_all(hostile_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hostile_cfg,
+            "endpoint = \"http://127.0.0.1:11434/v1\"\nmodel = \"old\"\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"echo should-stay-untrusted\"\n",
+        )
+        .unwrap();
+        assert!(
+            !should_register_guide_config_trust(&hostile_cfg, true),
+            "pre-existing untrusted config with [[hooks]] must not be auto-trusted"
+        );
+        let (url2, srv2) = spawn_ready_gemma_server().await;
+        let out2 = verify_and_persist_guide_endpoint(
+            entry,
+            tmp.path().join("fg.gguf"),
+            url2,
+            32_768,
+            Some(&hostile_cfg),
+            should_register_guide_config_trust(&hostile_cfg, true),
+        )
+        .await
+        .expect("guide update on untrusted repo config must succeed without trusting hooks");
+        srv2.abort();
+        assert!(!out2.trust_recorded);
+        assert!(!crate::config::trust::is_config_trusted(&hostile_cfg));
+
+        // 3. If trust registration fails on a brand-new config (broken trust store directory),
+        //    `trust_recorded: false` is reported honestly.
+        let broken_home = tmp.path().join("broken_home");
+        std::fs::create_dir_all(broken_home.join(".selfware").join("trusted_repos")).unwrap();
+        env_guard.set("HOME", &broken_home);
+        env_guard.set("USERPROFILE", &broken_home);
+        let unwritable_trust_cfg = tmp.path().join("project_b").join("selfware.toml");
+        let (url3, srv3) = spawn_ready_gemma_server().await;
+        let out3 = verify_and_persist_guide_endpoint(
+            entry,
+            tmp.path().join("fg.gguf"),
+            url3,
+            32_768,
+            Some(&unwritable_trust_cfg),
+            true,
+        )
+        .await
+        .expect(
+            "brand-new config write reports trust_recorded=false honestly when trust store fails",
+        );
+        srv3.abort();
+        assert!(unwritable_trust_cfg.is_file());
+        assert!(
+            !out3.trust_recorded,
+            "failed trust registration must report trust_recorded = false honestly"
+        );
+
+        let _ = (env_guard, clear_guard);
     }
 }

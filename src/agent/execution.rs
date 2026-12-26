@@ -2415,6 +2415,77 @@ impl Agent {
         let clean_final = super::recovery::strip_think_blocks(&content)
             .trim()
             .to_string();
+        // Forced tool-free finalization turn on a read-only task: when a 270M
+        // fallback tool-router still emits empty output, a refusal/disclaimer
+        // ("I cannot assist..."), or a raw tool-call echo after `tools = None`,
+        // extract the literal grounded answer from verified `file_read` payloads
+        // if unambiguously requested (never fabricating anything not literally read).
+        if suppress_tools_this_turn && self.is_read_only_task_exempt() {
+            let active_task = self.active_readonly_task_text();
+            let normalized_probe = self.normalize_readonly_final_answer_if_applicable(&clean_final);
+            let grounded_target = self.try_extract_grounded_readonly_fallback_answer(&active_task);
+            let unusable =
+                super::task_runner::is_readonly_fallback_refusal_or_tool_echo(&normalized_probe)
+                    || (self.is_reflex_or_offline_fallback_active()
+                        && grounded_target
+                            .as_ref()
+                            .is_some_and(|expected| &normalized_probe != expected));
+            if unusable {
+                if let Some(grounded) = grounded_target {
+                    self.attribute_blocking_failures_boxed().await;
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
+                    self.last_assistant_response = grounded.clone();
+                    let gate = self.check_completion_gate_boxed().await;
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
+                    if gate.is_none() {
+                        if let Some(message) =
+                            self.check_stop_hooks_before_completion_boxed(true).await
+                        {
+                            if self.is_cancelled() {
+                                return Err(AgentError::for_current_shutdown().into());
+                            }
+                            self.refine_turn_artifact(
+                                &artifact_ctx,
+                                super::turn_artifacts::AgentDecision::Refused {
+                                    reason: format!("Stop hook failed: {message}"),
+                                },
+                            )
+                            .await;
+                            return Ok(false);
+                        }
+                        if self.is_cancelled() {
+                            return Err(AgentError::for_current_shutdown().into());
+                        }
+                        info!("Finalizing read-only tool-free turn via deterministic grounded file_read extraction");
+                        self.sync_normalized_last_assistant_message(&grounded);
+                        output::final_answer(&grounded);
+                        self.record_final_answer(&artifact_ctx, &grounded).await;
+                        self.last_assistant_response = grounded;
+                        return Ok(true);
+                    }
+                } else if !clean_final.is_empty()
+                    && super::task_runner::is_readonly_fallback_refusal_or_tool_echo(&clean_final)
+                {
+                    // Open-ended read-only task where tools were deliberately suppressed:
+                    // do not fall into `detect_and_correct_malformed_tools` (which asks for
+                    // formatted tool calls); keep tools disabled and ask for plain text.
+                    self.force_tool_free_answer_next_turn = true;
+                    self.messages.push(crate::api::types::Message::user(
+                        "<selfware_system_directive>\n\
+                         Tools are disabled for this finalization turn because the required files \
+                         are already in context. Do NOT emit tool calls or capability disclaimers — \
+                         answer the user's request directly in plain text from the read results above.\n\
+                         </selfware_system_directive>"
+                            .to_string(),
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
         // A response whose only call was rejected (e.g. a malformed native
         // call with empty content) delivered a call: not an empty response.
         if clean_final.is_empty() && tool_calls.is_empty() && parse_rejections.is_empty() {
@@ -2654,13 +2725,17 @@ impl Agent {
         // (for a mutation task: edits made + verification passed) and the model
         // returns a substantial, non-confused tool-less answer, accept it now.
         if !truncated_by_length {
-            let clean = super::recovery::strip_think_blocks(content)
+            let raw_clean = super::recovery::strip_think_blocks(content)
                 .trim()
                 .to_string();
-            if clean.len() >= 40
-                && !super::verification::is_confused_response(content)
-                && !super::verification::is_incomplete_action_response(content)
+            let clean = self.normalize_readonly_final_answer_if_applicable(&raw_clean);
+            if (raw_clean.len() >= 40 || clean != raw_clean)
+                && !clean.is_empty()
+                && !super::verification::is_confused_response(&clean)
+                && !super::verification::is_incomplete_action_response(&clean)
             {
+                let prev_resp = self.last_assistant_response.clone();
+                self.last_assistant_response = clean.clone();
                 let gate = self.check_completion_gate_boxed().await;
                 if self.is_cancelled() {
                     return Err(AgentError::for_current_shutdown().into());
@@ -2685,11 +2760,13 @@ impl Agent {
                         return Err(AgentError::for_current_shutdown().into());
                     }
                     info!("Completion gate satisfied — accepting substantial final answer");
+                    self.sync_normalized_last_assistant_message(&clean);
                     output::final_answer(&clean);
                     self.record_final_answer(artifact_ctx, &clean).await;
                     self.last_assistant_response = clean;
                     return Ok(Some(true));
                 }
+                self.last_assistant_response = prev_resp;
             }
         }
 
@@ -2699,13 +2776,17 @@ impl Agent {
         // ("let me check ...") without answering, force-finalize after a few such
         // turns rather than spinning to MAX_ITERATIONS.
         if !self.current_task_requires_mutation() {
-            let clean = super::recovery::strip_think_blocks(content)
+            let raw_clean = super::recovery::strip_think_blocks(content)
                 .trim()
                 .to_string();
-            let looks_final = clean.len() >= 40
-                && !super::verification::is_incomplete_action_response(content)
-                && !super::verification::is_confused_response(content);
+            let clean = self.normalize_readonly_final_answer_if_applicable(&raw_clean);
+            let looks_final = (raw_clean.len() >= 40 || clean != raw_clean)
+                && !clean.is_empty()
+                && !super::verification::is_incomplete_action_response(&clean)
+                && !super::verification::is_confused_response(&clean);
             if looks_final && !truncated_by_length {
+                let prev_resp = self.last_assistant_response.clone();
+                self.last_assistant_response = clean.clone();
                 let gate = self.check_completion_gate_boxed().await;
                 if self.is_cancelled() {
                     return Err(AgentError::for_current_shutdown().into());
@@ -2730,21 +2811,29 @@ impl Agent {
                         return Err(AgentError::for_current_shutdown().into());
                     }
                     info!("Read-only task: accepting substantial final answer");
+                    self.sync_normalized_last_assistant_message(&clean);
                     output::final_answer(&clean);
                     self.record_final_answer(artifact_ctx, &clean).await;
                     self.last_assistant_response = clean;
                     return Ok(Some(true));
                 }
+                self.last_assistant_response = prev_resp;
             }
-            if clean.len() >= 40 && !truncated_by_length {
+            if (raw_clean.len() >= 40 || clean != raw_clean)
+                && !clean.is_empty()
+                && !truncated_by_length
+            {
                 self.last_assistant_response = clean.clone();
                 self.readonly_best_answer = clean;
             }
             self.readonly_no_tool_streak += 1;
             if self.readonly_no_tool_streak >= 6
                 && !truncated_by_length
-                && self.readonly_best_answer.len() >= 40
+                && !self.readonly_best_answer.is_empty()
             {
+                let normalized_best =
+                    self.normalize_readonly_final_answer_if_applicable(&self.readonly_best_answer);
+                self.readonly_best_answer = normalized_best;
                 self.last_assistant_response = self.readonly_best_answer.clone();
                 let rejection = self.check_completion_gate_boxed().await;
                 if self.is_cancelled() {
@@ -2784,6 +2873,7 @@ impl Agent {
                         self.readonly_no_tool_streak
                     );
                     let best = self.readonly_best_answer.clone();
+                    self.sync_normalized_last_assistant_message(&best);
                     output::final_answer(&best);
                     self.record_final_answer(artifact_ctx, &best).await;
                     return Ok(Some(true));
@@ -2957,9 +3047,11 @@ impl Agent {
                         "Accepting repeated completion after {} identical responses (gate passed)",
                         self.consecutive_no_action_prompts
                     );
-                    let clean = super::recovery::strip_think_blocks(&content)
+                    let raw_clean = super::recovery::strip_think_blocks(&content)
                         .trim()
                         .to_string();
+                    let clean = self.normalize_readonly_final_answer_if_applicable(&raw_clean);
+                    self.sync_normalized_last_assistant_message(&clean);
                     output::final_answer(&clean);
                     self.record_final_answer(artifact_ctx, &clean).await;
                     self.last_assistant_response = clean;
@@ -2997,6 +3089,37 @@ impl Agent {
                     .to_string(),
             ));
             return Ok(false);
+        }
+
+        if self.is_reflex_or_offline_fallback_active()
+            && self.is_read_only_task_exempt()
+            && super::task_runner::is_readonly_fallback_refusal_or_tool_echo(&content)
+        {
+            let active_task = self.active_readonly_task_text();
+            if let Some(grounded) = self.try_extract_grounded_readonly_fallback_answer(&active_task)
+            {
+                self.last_assistant_response = grounded.clone();
+                let gate = self.check_completion_gate_boxed().await;
+                if self.is_cancelled() {
+                    return Err(AgentError::for_current_shutdown().into());
+                }
+                if gate.is_none()
+                    && self
+                        .check_stop_hooks_before_completion_boxed(true)
+                        .await
+                        .is_none()
+                {
+                    if self.is_cancelled() {
+                        return Err(AgentError::for_current_shutdown().into());
+                    }
+                    info!("Finalizing 270M fallback refusal via deterministic grounded file_read extraction");
+                    self.sync_normalized_last_assistant_message(&grounded);
+                    output::final_answer(&grounded);
+                    self.record_final_answer(artifact_ctx, &grounded).await;
+                    self.last_assistant_response = grounded;
+                    return Ok(true);
+                }
+            }
         }
 
         if super::verification::is_capability_disclaimer_response(&content) {
@@ -3096,6 +3219,18 @@ impl Agent {
             return Ok(false);
         }
 
+        // Normalize read-only exact-output wrappers before running the completion
+        // gate so gate checks evaluate the unwrapped candidate answer.
+        let pre_gate_clean = super::recovery::strip_think_blocks(&content)
+            .trim()
+            .to_string();
+        let normalized_pre_gate =
+            self.normalize_readonly_final_answer_if_applicable(&pre_gate_clean);
+        if normalized_pre_gate != pre_gate_clean {
+            content = normalized_pre_gate.clone();
+            self.last_assistant_response = normalized_pre_gate;
+        }
+
         // Check completion gate before accepting task as done
         let gate_verdict = self.check_completion_gate_boxed().await;
         if self.is_cancelled() {
@@ -3188,6 +3323,9 @@ impl Agent {
                  reasoning block closed — the text below may be reasoning, not a finished \
                  answer.]\n\n{clean_content}"
             );
+        } else {
+            clean_content = self.normalize_readonly_final_answer_if_applicable(&clean_content);
+            self.sync_normalized_last_assistant_message(&clean_content);
         }
         output::final_answer(&clean_content);
         self.record_final_answer(artifact_ctx, &clean_content).await;

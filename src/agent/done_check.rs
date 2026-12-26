@@ -1830,6 +1830,7 @@ impl super::Agent {
         let answer = super::recovery::strip_think_blocks(&answer)
             .trim()
             .to_string();
+        let answer = self.normalize_readonly_final_answer_if_applicable(&answer);
         self.messages
             .push(crate::api::types::Message::assistant(answer.clone()));
         self.last_assistant_response = answer.clone();

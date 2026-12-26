@@ -2655,15 +2655,15 @@ impl FunctionGemmaGrammarVocab {
 
         for idx in 0..vocab_size {
             let tid = idx as u32;
-            let is_eog = tokenizer.is_eog(tid);
-            if is_eog {
-                eog_ids.push(tid);
-            }
             let raw_piece = tokenizer.tokens.get(idx).map(String::as_str).unwrap_or("");
             let is_fg_wire_special = matches!(
                 raw_piece,
                 "<start_function_call>" | "<end_function_call>" | "<escape>"
             );
+            let is_eog = !is_fg_wire_special && tokenizer.is_eog(tid);
+            if is_eog {
+                eog_ids.push(tid);
+            }
             let ttype = tokenizer
                 .token_types
                 .get(idx)
@@ -3132,6 +3132,7 @@ struct FgCallGrammarState {
     last_was_space: bool,
     recent_lower: [u8; FG_RECENT_TAIL_CAP],
     recent_len: u8,
+    call_count: usize,
 }
 
 impl FgCallGrammarState {
@@ -3148,6 +3149,7 @@ impl FgCallGrammarState {
             last_was_space: false,
             recent_lower: [0u8; FG_RECENT_TAIL_CAP],
             recent_len: 0,
+            call_count: 0,
         }
     }
 
@@ -3411,6 +3413,7 @@ impl FgCallGrammarState {
                 let next_pos = pos + 1;
                 if (next_pos as usize) == FG_END_TAG.len() {
                     self.recent_len = 0;
+                    self.call_count = self.call_count.saturating_add(1);
                     self.phase = FgPhase::AfterCallEnd;
                 } else {
                     self.phase = FgPhase::InEndTag { pos: next_pos };
@@ -4119,6 +4122,12 @@ impl FunctionGemmaCallGrammarMask {
             self.allow_multiple_calls = allow;
         }
         self
+    }
+
+    /// Number of completed `<start_function_call>...<end_function_call>` blocks observed so far.
+    #[inline]
+    pub fn call_count(&self) -> usize {
+        self.state.call_count
     }
 
     /// Reset parser state and telemetry counters for a fresh generation.

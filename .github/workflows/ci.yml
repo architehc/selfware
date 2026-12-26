@@ -194,7 +194,7 @@ jobs:
     name: Build release ${{ matrix.os }}
     needs: [lint, test]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:

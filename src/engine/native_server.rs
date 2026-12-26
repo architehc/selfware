@@ -1346,6 +1346,14 @@ fn is_inkling2_arch(arch: &str) -> bool {
     )
 }
 
+/// Returns `true` when `arch` identifies a Qwen3 / Qwen3.5 / Ternary-Bonsai model family.
+fn is_qwen3_or_bonsai_arch(arch: &str) -> bool {
+    matches!(
+        arch.trim().to_ascii_lowercase().as_str(),
+        "qwen3" | "qwen35" | "qwen3_5" | "qwen3.5" | "bonsai"
+    )
+}
+
 /// Format a chat conversation and optional OpenAI `tools` specification into a
 /// prompt string for the given model architecture.
 ///
@@ -2766,6 +2774,7 @@ struct InferenceJob {
     fast_chip_active: bool,
     allowed_chips: Option<Vec<String>>,
     enable_thinking: Option<bool>,
+    reasoning_effort: Option<f32>,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -2905,6 +2914,458 @@ fn resolve_fast_chip_spec(
     })
 }
 
+/// Maximum number of `<start_function_declaration>` tool schemas injected into a
+/// FunctionGemma-270M router prompt under `tool_choice: "auto"` / `"required"`.
+///
+/// FunctionGemma-270M maintains high accuracy on `<= 8` tool declarations, whereas
+/// 26+ tool schemas (~4.5k declaration tokens) overwhelm its 270M attention budget.
+pub const FUNCTIONGEMMA_MAX_RANKED_TOOLS: usize = 8;
+
+/// Returns `true` when `model` is a FunctionGemma router model (either carrying
+/// FunctionGemma wire delimiter vocabulary tokens `<start_function_call>` /
+/// `<end_function_call>` / `<escape>`, `"functiongemma"` architecture, or a
+/// FunctionGemma model identifier).
+fn is_functiongemma_router_model(
+    model: &dyn NativeCausalModel,
+    fg_vocab: Option<&Arc<FunctionGemmaGrammarVocab>>,
+) -> bool {
+    if !is_gemma3_arch(model.architecture()) {
+        return false;
+    }
+    if model
+        .architecture()
+        .trim()
+        .eq_ignore_ascii_case("functiongemma")
+    {
+        return true;
+    }
+    let id_lower = model.model_id().to_ascii_lowercase();
+    if id_lower.contains("functiongemma")
+        || id_lower.contains("function_gemma")
+        || id_lower.contains("function-gemma")
+    {
+        return true;
+    }
+    fg_vocab.is_some()
+}
+
+fn is_tool_ranking_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "the"
+            | "a"
+            | "an"
+            | "and"
+            | "or"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "at"
+            | "for"
+            | "with"
+            | "by"
+            | "from"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "please"
+            | "can"
+            | "could"
+            | "would"
+            | "should"
+            | "will"
+            | "you"
+            | "your"
+            | "me"
+            | "my"
+            | "we"
+            | "our"
+            | "use"
+            | "using"
+            | "used"
+            | "tool"
+            | "tools"
+            | "function"
+            | "functions"
+            | "call"
+            | "calls"
+            | "return"
+            | "returns"
+            | "only"
+            | "once"
+            | "twice"
+            | "both"
+            | "what"
+            | "which"
+            | "how"
+            | "when"
+            | "where"
+            | "who"
+            | "into"
+            | "about"
+            | "all"
+            | "any"
+            | "some"
+    )
+}
+
+fn stem_lexical_token(tok: &str) -> String {
+    if tok.len() <= 3 {
+        return tok.to_string();
+    }
+    if let Some(base) = tok.strip_suffix("ies") {
+        if base.len() >= 2 {
+            return format!("{base}y");
+        }
+    }
+    for suffix in ["ing", "tion", "ment", "ated", "ed", "es", "s"] {
+        if let Some(base) = tok.strip_suffix(suffix) {
+            if base.len() >= 3 {
+                // Collapse doubled trailing consonant after `-ing` / `-ed` (e.g. `running` -> `run`).
+                let bytes = base.as_bytes();
+                if matches!(suffix, "ing" | "ed")
+                    && bytes.len() >= 4
+                    && bytes[bytes.len() - 1] == bytes[bytes.len() - 2]
+                    && !matches!(bytes[bytes.len() - 1], b'l' | b's' | b'z' | b'f')
+                {
+                    return base[..base.len() - 1].to_string();
+                }
+                return base.to_string();
+            }
+        }
+    }
+    tok.to_string()
+}
+
+fn split_identifier_subtokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+        let next = chars.get(i + 1).copied();
+        let camel_boundary = ch.is_ascii_uppercase()
+            && prev.is_some_and(|p| {
+                p.is_ascii_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()))
+            });
+        if camel_boundary && cur.len() >= 2 {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if cur.len() >= 2 {
+        out.push(cur);
+    }
+    out
+}
+
+fn domain_synonym_expansions(tok: &str) -> &'static [&'static str] {
+    match tok {
+        "folder" | "folders" | "dir" | "dirs" | "directory" | "directories" => {
+            &["directory", "dir", "list", "path"]
+        }
+        "terminal" | "bash" | "sh" | "zsh" | "cli" | "cmd" | "shell" => {
+            &["shell", "command", "exec", "bash", "run"]
+        }
+        "find" | "grep" | "rg" | "regex" | "pattern" => &["search", "grep", "find", "pattern"],
+        "modify" | "patch" | "replace" | "change" => &["edit", "update", "patch", "replace"],
+        "save" | "create" => &["write", "create"],
+        "rm" | "remove" => &["delete", "remove"],
+        "forecast" | "temperature" | "temp" | "celsius" | "fahrenheit" | "climate" => {
+            &["weather", "temperature", "location", "unit"]
+        }
+        "repo" | "repository" | "branch" | "commit" | "commits" => {
+            &["git", "repository", "commit", "status", "diff"]
+        }
+        "url" | "http" | "https" | "webpage" | "website" | "browse" => {
+            &["http", "fetch", "web", "url", "request"]
+        }
+        "math" | "calculate" | "compute" | "multiply" | "sum" => {
+            &["calculate", "calculator", "math", "expression"]
+        }
+        _ => &[],
+    }
+}
+
+fn accumulate_weighted_terms(
+    dst: &mut HashMap<String, f64>,
+    text: &str,
+    base_weight: f64,
+    include_synonyms: bool,
+) {
+    for tok in split_identifier_subtokens(text) {
+        if is_tool_ranking_stopword(&tok) {
+            continue;
+        }
+        *dst.entry(tok.clone()).or_insert(0.0) += base_weight;
+        let stemmed = stem_lexical_token(&tok);
+        if stemmed != tok && !is_tool_ranking_stopword(&stemmed) {
+            *dst.entry(stemmed).or_insert(0.0) += base_weight * 0.85;
+        }
+        if include_synonyms {
+            for &syn in domain_synonym_expansions(&tok) {
+                if syn != tok {
+                    *dst.entry(syn.to_string()).or_insert(0.0) += base_weight * 0.45;
+                }
+            }
+        }
+    }
+}
+
+fn collect_schema_terms_recursive(schema: &Value, tf_map: &mut HashMap<String, f64>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+        accumulate_weighted_terms(tf_map, desc, 1.25, false);
+    }
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
+        for ev in enum_vals {
+            if let Some(s) = ev.as_str() {
+                accumulate_weighted_terms(tf_map, s, 2.5, false);
+            }
+        }
+    }
+    if let Some(req_vals) = obj.get("required").and_then(Value::as_array) {
+        for rv in req_vals {
+            if let Some(s) = rv.as_str() {
+                accumulate_weighted_terms(tf_map, s, 1.0, false);
+            }
+        }
+    }
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for (prop_name, prop_schema) in props {
+            accumulate_weighted_terms(tf_map, prop_name, 2.5, false);
+            collect_schema_terms_recursive(prop_schema, tf_map, depth + 1);
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        collect_schema_terms_recursive(items, tf_map, depth + 1);
+    }
+    for composite in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get(composite).and_then(Value::as_array) {
+            for sub in arr {
+                collect_schema_terms_recursive(sub, tf_map, depth + 1);
+            }
+        }
+    }
+}
+
+/// Rank OpenAI `tools` declarations against the latest user message(s) using
+/// BM25-style field-weighted lexical relevance (tool identifier, parameter names /
+/// enum literals, and descriptions) with deterministic tie-breaking preserving
+/// original declaration order, returning at most `max_tools` tools.
+///
+/// Leaves `tools` 100% untouched whenever `max_tools == 0` or the supplied tool
+/// count is `<= max_tools`.
+pub fn prerank_functiongemma_tools(
+    tools: &Value,
+    messages: &[NativeChatMessage],
+    max_tools: usize,
+) -> Value {
+    let Some(arr) = tools.as_array() else {
+        return tools.clone();
+    };
+    let tool_objs: Vec<&Value> = arr.iter().filter(|v| v.is_object()).collect();
+    if max_tools == 0 || tool_objs.len() <= max_tools {
+        return tools.clone();
+    }
+
+    let mut query_weights: HashMap<String, f64> = HashMap::new();
+    let mut latest_user_lower = String::new();
+    let mut user_seen = 0usize;
+    let mut tool_seen = 0usize;
+
+    for msg in messages.iter().rev() {
+        let role = msg.role.trim().to_ascii_lowercase();
+        if role == "user" {
+            let weight = match user_seen {
+                0 => {
+                    latest_user_lower = msg.content.to_ascii_lowercase();
+                    3.0
+                }
+                1 => 1.0,
+                2 => 0.5,
+                _ => 0.0,
+            };
+            if weight > 0.0 {
+                accumulate_weighted_terms(&mut query_weights, &msg.content, weight, true);
+                // Path-like substrings (`Cargo.toml`, `src/main.rs`, `./foo.py`) strongly hint file operations.
+                if msg.content.contains('/')
+                    || msg.content.contains(".rs")
+                    || msg.content.contains(".toml")
+                    || msg.content.contains(".json")
+                    || msg.content.contains(".py")
+                    || msg.content.contains(".md")
+                {
+                    *query_weights.entry("file".to_string()).or_insert(0.0) += weight * 0.6;
+                    *query_weights.entry("path".to_string()).or_insert(0.0) += weight * 0.6;
+                }
+            }
+            user_seen += 1;
+            if user_seen >= 3 && tool_seen >= 2 {
+                break;
+            }
+        } else if role == "tool" && tool_seen < 2 {
+            if let Some(ref name) = msg.name {
+                accumulate_weighted_terms(&mut query_weights, name, 0.75, false);
+            }
+            tool_seen += 1;
+        }
+    }
+
+    if query_weights.is_empty() {
+        if let Some(last) = messages.last() {
+            latest_user_lower = last.content.to_ascii_lowercase();
+            accumulate_weighted_terms(&mut query_weights, &last.content, 3.0, true);
+        }
+    }
+
+    if query_weights.is_empty() && latest_user_lower.trim().is_empty() {
+        return Value::Array(tool_objs.into_iter().take(max_tools).cloned().collect());
+    }
+
+    struct ToolLexicalDoc {
+        raw_name_lower: String,
+        tf_map: HashMap<String, f64>,
+        doc_len: f64,
+    }
+
+    let mut docs: Vec<ToolLexicalDoc> = Vec::with_capacity(tool_objs.len());
+    let mut df_map: HashMap<String, usize> = HashMap::new();
+
+    for &tool in &tool_objs {
+        let func = tool.get("function").unwrap_or(tool);
+        let raw_name = func
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let raw_name_lower = raw_name.to_ascii_lowercase();
+        let description = func
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let mut tf_map = HashMap::new();
+        accumulate_weighted_terms(&mut tf_map, raw_name, 4.0, false);
+        accumulate_weighted_terms(&mut tf_map, description, 1.5, false);
+        if let Some(params) = func.get("parameters") {
+            collect_schema_terms_recursive(params, &mut tf_map, 0);
+        }
+
+        let doc_len = tf_map.values().copied().sum::<f64>().max(1.0);
+        for term in tf_map.keys() {
+            *df_map.entry(term.clone()).or_insert(0) += 1;
+        }
+        docs.push(ToolLexicalDoc {
+            raw_name_lower,
+            tf_map,
+            doc_len,
+        });
+    }
+
+    let n_docs = docs.len() as f64;
+    let avgdl = (docs.iter().map(|d| d.doc_len).sum::<f64>() / n_docs).max(1.0);
+    const BM25_K1: f64 = 1.2;
+    const BM25_B: f64 = 0.5;
+
+    let mut scored: Vec<(usize, f64)> = docs
+        .iter()
+        .enumerate()
+        .map(|(idx, doc)| {
+            let mut score = 0.0f64;
+            if !doc.raw_name_lower.is_empty() && !latest_user_lower.is_empty() {
+                if latest_user_lower.contains(&doc.raw_name_lower) {
+                    score += 50.0;
+                } else if doc.raw_name_lower.contains('_') {
+                    let spaced = doc.raw_name_lower.replace('_', " ");
+                    if spaced.len() >= 4 && latest_user_lower.contains(&spaced) {
+                        score += 15.0;
+                    }
+                }
+            }
+
+            for (q_term, &q_weight) in &query_weights {
+                if let Some(&tf) = doc.tf_map.get(q_term) {
+                    let df = df_map.get(q_term).copied().unwrap_or(1) as f64;
+                    let idf = (1.0 + ((n_docs - df + 0.5) / (df + 0.5)).max(0.0)).ln();
+                    let denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.doc_len / avgdl));
+                    score += q_weight * idf * (tf * (BM25_K1 + 1.0)) / denom;
+                } else if q_term.len() >= 4 {
+                    let has_prefix_overlap = doc.tf_map.keys().any(|d_term| {
+                        d_term.len() >= 4
+                            && (d_term.starts_with(q_term.as_str())
+                                || q_term.starts_with(d_term.as_str()))
+                    });
+                    if has_prefix_overlap {
+                        score += 0.35 * q_weight;
+                    }
+                }
+            }
+            (idx, score)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let selected: Vec<Value> = scored
+        .into_iter()
+        .take(max_tools)
+        .map(|(idx, _)| tool_objs[idx].clone())
+        .collect();
+    Value::Array(selected)
+}
+
+fn parse_reasoning_effort_value(val: &Value) -> Option<f32> {
+    match val {
+        Value::Number(num) => num
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(0.0, 0.99)),
+        Value::String(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "none" | "off" | "disable" | "disabled" | "minimal" | "zero" => Some(0.0),
+                "low" => Some(0.2),
+                "medium" | "med" => Some(0.5),
+                "high" => Some(0.9),
+                "xhigh" | "max" => Some(0.99),
+                _ => trimmed
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 0.99)),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Format the prompt for `job`, applying [`NativeToolChoice`] rules:
 /// - [`NativeToolChoice::None`]: omits `tools` from prompt formatting.
 /// - [`NativeToolChoice::Required`] / [`NativeToolChoice::Function`] on `gemma3`:
@@ -2918,9 +3379,12 @@ fn format_model_prompt_for_job(
     messages: &[NativeChatMessage],
     tools: Option<&Value>,
     enable_thinking: Option<bool>,
+    reasoning_effort: Option<f32>,
+    max_tokens: usize,
 ) -> String {
+    let arch = model.architecture();
     if matches!(
-        model.architecture().trim().to_ascii_lowercase().as_str(),
+        arch.trim().to_ascii_lowercase().as_str(),
         "lfm3" | "lfm2" | "lfm"
     ) && extract_gguf_tokenizer(model).is_some_and(tokenizer_has_lfm3_xml_think_tokens)
     {
@@ -2931,30 +3395,60 @@ fn format_model_prompt_for_job(
         };
         return format_lfm3_xml_tools_prompt_with_suffix(messages, tools, suffix);
     }
-    model.format_chat_prompt(messages, tools)
+    if is_inkling2_arch(arch) {
+        return super::native_inkling2::format_inkling2_chat_prompt_for_request(
+            messages,
+            tools,
+            enable_thinking,
+            reasoning_effort,
+            max_tokens,
+        );
+    }
+    let mut prompt = model.format_chat_prompt(messages, tools);
+    if is_qwen3_or_bonsai_arch(arch) {
+        let suppress_thinking = enable_thinking == Some(false)
+            || reasoning_effort == Some(0.0)
+            || (enable_thinking.is_none()
+                && reasoning_effort.is_none()
+                && max_tokens <= super::native_bonsai::BONSAI_SHORT_BUDGET_MAX_TOKENS);
+        if suppress_thinking && prompt.ends_with("<|im_start|>assistant\n") {
+            prompt.push_str(super::native_bonsai::BONSAI_CLOSED_EMPTY_THINK_SUFFIX);
+        }
+    }
+    prompt
 }
 
 fn build_prompt_for_job(
     model: &dyn NativeCausalModel,
     job: &InferenceJob,
+    effective_tools: Option<&Value>,
 ) -> (String, Option<String>) {
     match &job.tool_choice {
         NativeToolChoice::None => (
-            format_model_prompt_for_job(model, &job.messages, None, job.enable_thinking),
+            format_model_prompt_for_job(
+                model,
+                &job.messages,
+                None,
+                job.enable_thinking,
+                job.reasoning_effort,
+                job.max_tokens,
+            ),
             None,
         ),
         NativeToolChoice::Auto => (
             format_model_prompt_for_job(
                 model,
                 &job.messages,
-                job.tools.as_ref(),
+                effective_tools,
                 job.enable_thinking,
+                job.reasoning_effort,
+                job.max_tokens,
             ),
             None,
         ),
         NativeToolChoice::Required => {
-            if is_gemma3_arch(model.architecture()) && has_non_empty_tools(job.tools.as_ref()) {
-                let mut prompt = model.format_chat_prompt(&job.messages, job.tools.as_ref());
+            if is_gemma3_arch(model.architecture()) && has_non_empty_tools(effective_tools) {
+                let mut prompt = model.format_chat_prompt(&job.messages, effective_tools);
                 let prefix = "<start_function_call>call:".to_string();
                 prompt.push_str(&prefix);
                 (prompt, Some(prefix))
@@ -2968,16 +3462,18 @@ fn build_prompt_for_job(
                     format_model_prompt_for_job(
                         model,
                         &messages,
-                        job.tools.as_ref(),
+                        effective_tools,
                         job.enable_thinking,
+                        job.reasoning_effort,
+                        job.max_tokens,
                     ),
                     None,
                 )
             }
         }
         NativeToolChoice::Function(fn_name) => {
-            if is_gemma3_arch(model.architecture()) && has_non_empty_tools(job.tools.as_ref()) {
-                let mut prompt = model.format_chat_prompt(&job.messages, job.tools.as_ref());
+            if is_gemma3_arch(model.architecture()) && has_non_empty_tools(effective_tools) {
+                let mut prompt = model.format_chat_prompt(&job.messages, effective_tools);
                 let prefix = format!("<start_function_call>call:{fn_name}{{");
                 prompt.push_str(&prefix);
                 (prompt, Some(prefix))
@@ -2993,8 +3489,10 @@ fn build_prompt_for_job(
                     format_model_prompt_for_job(
                         model,
                         &messages,
-                        job.tools.as_ref(),
+                        effective_tools,
                         job.enable_thinking,
+                        job.reasoning_effort,
+                        job.max_tokens,
                     ),
                     None,
                 )
@@ -3026,6 +3524,32 @@ fn apply_envelope_completion(
     }
 }
 
+fn resolve_effective_job_tools<'a>(
+    model: &dyn NativeCausalModel,
+    job: &'a InferenceJob,
+    fg_vocab: Option<&Arc<FunctionGemmaGrammarVocab>>,
+) -> std::borrow::Cow<'a, Option<Value>> {
+    if job.raw_prompt.is_none()
+        && matches!(
+            job.tool_choice,
+            NativeToolChoice::Auto | NativeToolChoice::Required
+        )
+        && is_functiongemma_router_model(model, fg_vocab)
+    {
+        if let Some(ref tools_val) = job.tools {
+            if collect_tool_items(Some(tools_val)).len() > FUNCTIONGEMMA_MAX_RANKED_TOOLS {
+                let ranked = prerank_functiongemma_tools(
+                    tools_val,
+                    &job.messages,
+                    FUNCTIONGEMMA_MAX_RANKED_TOOLS,
+                );
+                return std::borrow::Cow::Owned(Some(ranked));
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(&job.tools)
+}
+
 fn prepare_job_prompt_and_mask(
     model: &dyn NativeCausalModel,
     job: &InferenceJob,
@@ -3036,6 +3560,7 @@ fn prepare_job_prompt_and_mask(
         PromptEnvelopeMode,
         Option<FunctionGemmaCallGrammarMask>,
         usize,
+        Option<String>,
     ),
     NativeInferenceError,
 > {
@@ -3045,11 +3570,12 @@ fn prepare_job_prompt_and_mask(
             PromptEnvelopeMode::None,
             None,
             job.max_tokens,
+            None,
         ));
     }
 
     if matches!(job.tool_choice, NativeToolChoice::None) {
-        let (prompt, _) = build_prompt_for_job(model, job);
+        let (prompt, _) = build_prompt_for_job(model, job, None);
         let mask = fg_vocab
             .filter(|_| is_gemma3_arch(model.architecture()))
             .map(|vocab| {
@@ -3059,12 +3585,16 @@ fn prepare_job_prompt_and_mask(
                     NativeToolChoice::None,
                 )
             });
-        return Ok((prompt, PromptEnvelopeMode::None, mask, job.max_tokens));
+        return Ok((prompt, PromptEnvelopeMode::None, mask, job.max_tokens, None));
     }
+
+    let effective_tools_cow = resolve_effective_job_tools(model, job, fg_vocab);
+    let effective_tools = effective_tools_cow.as_ref().as_ref();
+    let effective_tools_sha = canonical_tools_sha256(effective_tools);
 
     if job.fast_chip_active {
         let clamped_max = job.max_tokens.clamp(1, FAST_CHIP_MAX_TOKENS);
-        let tools_present = has_non_empty_tools(job.tools.as_ref());
+        let tools_present = has_non_empty_tools(effective_tools);
         let has_explicit_chips = job
             .allowed_chips
             .as_ref()
@@ -3080,14 +3610,14 @@ fn prepare_job_prompt_and_mask(
             };
             if let Some(plan) = resolve_fast_chip_spec(
                 model.architecture(),
-                job.tools.as_ref(),
+                effective_tools,
                 &job.tool_choice,
                 job.allowed_chips.as_deref(),
             ) {
                 let (prompt, prefix) = format_fast_chip_preseeded_prompt(
                     model.architecture(),
                     &job.messages,
-                    job.tools.as_ref(),
+                    effective_tools,
                     &plan.tool_name,
                     &plan.arg_key,
                 );
@@ -3113,10 +3643,11 @@ fn prepare_job_prompt_and_mask(
                     PromptEnvelopeMode::FastChipPreseeded(prefix),
                     Some(mask),
                     eff_max,
+                    effective_tools_sha,
                 ));
             }
 
-            let (prompt, primed) = build_prompt_for_job(model, job);
+            let (prompt, primed) = build_prompt_for_job(model, job, effective_tools);
             let explicit_chips = job
                 .allowed_chips
                 .as_deref()
@@ -3131,10 +3662,10 @@ fn prepare_job_prompt_and_mask(
             } else {
                 let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
                     Arc::clone(vocab),
-                    job.tools.as_ref(),
+                    effective_tools,
                     job.tool_choice.clone(),
                 )
-                .with_allow_multiple_calls(job.parallel_tool_calls.unwrap_or(false));
+                .with_allow_multiple_calls(job.parallel_tool_calls.unwrap_or(true));
                 if let Some(ref pfx) = primed {
                     let _ = m.advance_bytes(pfx.as_bytes());
                 }
@@ -3147,10 +3678,10 @@ fn prepare_job_prompt_and_mask(
             let mode = primed
                 .map(PromptEnvelopeMode::PrimedPrefix)
                 .unwrap_or(PromptEnvelopeMode::None);
-            return Ok((prompt, mode, mask, eff_max));
+            return Ok((prompt, mode, mask, eff_max, effective_tools_sha));
         }
 
-        let (prompt, primed) = build_prompt_for_job(model, job);
+        let (prompt, primed) = build_prompt_for_job(model, job, effective_tools);
         let mask = fg_vocab
             .filter(|_| is_gemma3_arch(model.architecture()))
             .map(|vocab| {
@@ -3163,21 +3694,21 @@ fn prepare_job_prompt_and_mask(
         let mode = primed
             .map(PromptEnvelopeMode::PrimedPrefix)
             .unwrap_or(PromptEnvelopeMode::None);
-        return Ok((prompt, mode, mask, clamped_max));
+        return Ok((prompt, mode, mask, clamped_max, effective_tools_sha));
     }
 
-    let (prompt, primed) = build_prompt_for_job(model, job);
+    let (prompt, primed) = build_prompt_for_job(model, job, effective_tools);
     let mask = fg_vocab.and_then(|vocab| {
         if is_gemma3_arch(model.architecture()) {
             if !matches!(job.tool_choice, NativeToolChoice::None)
-                && has_non_empty_tools(job.tools.as_ref())
+                && has_non_empty_tools(effective_tools)
             {
                 let mut m = FunctionGemmaCallGrammarMask::from_tools_json(
                     Arc::clone(vocab),
-                    job.tools.as_ref(),
+                    effective_tools,
                     job.tool_choice.clone(),
                 )
-                .with_allow_multiple_calls(job.parallel_tool_calls.unwrap_or(false));
+                .with_allow_multiple_calls(job.parallel_tool_calls.unwrap_or(true));
                 if let Some(ref pfx) = primed {
                     let _ = m.advance_bytes(pfx.as_bytes());
                 }
@@ -3196,7 +3727,7 @@ fn prepare_job_prompt_and_mask(
     let mode = primed
         .map(PromptEnvelopeMode::PrimedPrefix)
         .unwrap_or(PromptEnvelopeMode::None);
-    Ok((prompt, mode, mask, job.max_tokens))
+    Ok((prompt, mode, mask, job.max_tokens, effective_tools_sha))
 }
 
 fn extract_gguf_tokenizer(
@@ -4022,7 +4553,7 @@ fn run_inference_worker(
             continue;
         }
 
-        let (prompt, envelope_mode, grammar_mask, effective_max_tokens) =
+        let (prompt, envelope_mode, grammar_mask, effective_max_tokens, cur_tools_sha) =
             match prepare_job_prompt_and_mask(model.as_ref(), &job, fg_vocab.as_ref()) {
                 Ok(prepared) => prepared,
                 Err(err) => {
@@ -4054,7 +4585,6 @@ fn run_inference_worker(
                 }
             };
         let preopened_think = prompt_preopens_think(&prompt);
-        let cur_tools_sha = canonical_tools_sha256(job.tools.as_ref());
         let (cur_prompt_tokens, cur_prompt_words) = if prefix_cache_active {
             match extract_gguf_tokenizer(model.as_ref()) {
                 Some(tok) => (Some(tok.encode(&prompt)), Vec::new()),
@@ -4515,6 +5045,8 @@ struct ChatCompletionRequest {
     allowed_chips: Option<Vec<String>>,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<Value>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
@@ -5177,6 +5709,7 @@ fn contains_tool_call_marker(text: &str) -> bool {
         || text.contains("<end_function_call>")
         || text.contains("<tool_call>")
         || text.contains("<|content_invoke_tool_json|>")
+        || text.contains("<|content_xml|>")
         || text.contains("<tool>")
         || text.contains("<function=")
         || text.contains("<|tool_call_begin|>")
@@ -5345,6 +5878,7 @@ fn strip_inkling2_outer_framing(text: &str) -> String {
     const FRAMING_TOKENS: &[&str] = &[
         "<|message_model|>",
         "<|content_text|>",
+        "<|content_xml|>",
         "<|end_message|>",
         "<|content_model_end_sampling|>",
         "<|endoftext|>",
@@ -5534,7 +6068,8 @@ pub fn separate_reasoning_and_content(
         let next_tool = rest
             .find("<|content_invoke_tool_json|>")
             .map(|p| (p, 0usize));
-        let earliest = [next_end_msg, next_text, next_tool]
+        let next_xml = rest.find("<|content_xml|>").map(|p| (p, 0usize));
+        let earliest = [next_end_msg, next_text, next_tool, next_xml]
             .into_iter()
             .flatten()
             .min_by_key(|(pos, _)| *pos);
@@ -5627,6 +6162,232 @@ pub fn separate_reasoning_and_content(
     (text, reasoning_content)
 }
 
+fn extract_balanced_json_delim(text: &str, open_byte: u8, close_byte: u8) -> Option<(&str, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.first().copied() != Some(open_byte) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        } else if b == open_byte {
+            depth += 1;
+        } else if b == close_byte {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                let end = idx + 1;
+                return Some((&text[..end], end));
+            }
+        }
+    }
+    None
+}
+
+fn extract_inkling2_name_and_args(
+    val: &Value,
+    prefix_name: Option<&str>,
+) -> Option<(String, Value)> {
+    let obj = val.as_object()?;
+    let explicit_name = obj
+        .get("name")
+        .or_else(|| obj.get("tool"))
+        .or_else(|| obj.get("function"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = explicit_name.or(prefix_name)?.to_string();
+
+    if let Some(raw_args) = obj
+        .get("args")
+        .or_else(|| obj.get("arguments"))
+        .or_else(|| obj.get("parameters"))
+    {
+        if raw_args.is_object() {
+            return Some((name, raw_args.clone()));
+        }
+        if let Some(s) = raw_args.as_str() {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                if parsed.is_object() {
+                    return Some((name, parsed));
+                }
+            }
+        }
+        return None;
+    }
+
+    if prefix_name.is_some() && explicit_name.is_none() {
+        return Some((name, Value::Object(obj.clone())));
+    }
+    if explicit_name.is_some() && obj.len() == 1 {
+        return Some((name, Value::Object(Default::default())));
+    }
+    None
+}
+
+/// Normalize Inkling-2 `<|content_invoke_tool_json|>` and `<|content_xml|>` tool
+/// invocations outside markdown code blocks into canonical
+/// `<|content_invoke_tool_json|>{"name":"...","args":{...}}` (or unwrapped XML
+/// `<tool_call>` / `<function=...>` / `<tool>`) before calling [`parse_tool_calls`].
+///
+/// Handles upstream Inkling-2-Mini variants such as:
+/// - `<|content_invoke_tool_json|>get_current_weather{"name":"get_current_weather","args":{...}}`
+/// - `<|content_invoke_tool_json|>get_current_weather{"location":"Paris, France"}`
+/// - `<|content_invoke_tool_json|>{"name":"...","parameters":{...}}`
+/// - `<|content_invoke_tool_json|>[{...}, {...}]`
+/// - `<|content_xml|><tool_call>...</tool_call>` / `<|content_xml|>fn_name{...}`
+fn normalize_inkling2_tool_invocations(text: &str) -> std::borrow::Cow<'_, str> {
+    const JSON_MARKER: &str = "<|content_invoke_tool_json|>";
+    const XML_MARKER: &str = "<|content_xml|>";
+    if !text.contains(JSON_MARKER) && !text.contains(XML_MARKER) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut cursor = 0usize;
+    let mut modified = false;
+
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_json = find_tag_outside_markdown_code(rest, JSON_MARKER).map(|p| (p, JSON_MARKER));
+        let next_xml = find_tag_outside_markdown_code(rest, XML_MARKER).map(|p| (p, XML_MARKER));
+        let Some((rel_pos, marker)) = [next_json, next_xml]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(pos, _)| *pos)
+        else {
+            break;
+        };
+
+        let marker_abs = cursor + rel_pos;
+        let after_marker_abs = marker_abs + marker.len();
+        let after_marker = &text[after_marker_abs..];
+        let ws_len = after_marker.len() - after_marker.trim_start().len();
+        let body_start = after_marker_abs + ws_len;
+        let body = &text[body_start..];
+
+        // 1. XML tool wrapper immediately after `<|content_invoke_tool_json|>` or `<|content_xml|>`.
+        if body.starts_with("<tool_call>")
+            || body.starts_with("<function=")
+            || body.starts_with("<tool>")
+        {
+            out.push_str(&text[cursor..marker_abs]);
+            cursor = body_start;
+            modified = true;
+            continue;
+        }
+
+        // 2. JSON array of tool invocations: `<|content_invoke_tool_json|>[{...}, ...]`
+        if body.starts_with('[') {
+            if let Some((arr_str, arr_end)) = extract_balanced_json_delim(body, b'[', b']') {
+                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(arr_str) {
+                    let converted: Option<Vec<(String, Value)>> = items
+                        .iter()
+                        .map(|item| extract_inkling2_name_and_args(item, None))
+                        .collect();
+                    if let Some(calls) = converted.filter(|c| !c.is_empty()) {
+                        out.push_str(&text[cursor..marker_abs]);
+                        for (name, args) in calls {
+                            out.push_str(JSON_MARKER);
+                            out.push_str(&json!({ "name": name, "args": args }).to_string());
+                        }
+                        cursor = body_start + arr_end;
+                        modified = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. Optional leading tool identifier `tool_name` followed by `{...}` JSON payload.
+        let (prefix_name, json_rel_offset): (Option<&str>, usize) = if body.starts_with('{') {
+            (None, 0)
+        } else if body
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let name_len = body
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            let cand = &body[..name_len];
+            let after_name = &body[name_len..];
+            let ws1 = after_name.len() - after_name.trim_start().len();
+            let mut off = name_len + ws1;
+            if body[off..].starts_with(':') {
+                off += 1;
+                let after_colon = &body[off..];
+                off += after_colon.len() - after_colon.trim_start().len();
+            }
+            if body[off..].starts_with('{') {
+                (Some(cand), off)
+            } else {
+                (None, usize::MAX)
+            }
+        } else {
+            (None, usize::MAX)
+        };
+
+        if json_rel_offset != usize::MAX {
+            let json_slice = &body[json_rel_offset..];
+            if let Some((json_str, json_len)) = extract_balanced_json_delim(json_slice, b'{', b'}')
+            {
+                if let Ok(parsed_val) = serde_json::from_str::<Value>(json_str) {
+                    let already_canonical = marker == JSON_MARKER
+                        && prefix_name.is_none()
+                        && parsed_val.as_object().is_some_and(|obj| {
+                            obj.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty())
+                                && (obj.get("args").is_some_and(Value::is_object)
+                                    || obj.get("arguments").is_some_and(Value::is_object))
+                        });
+                    if !already_canonical {
+                        if let Some((name, args)) =
+                            extract_inkling2_name_and_args(&parsed_val, prefix_name)
+                        {
+                            out.push_str(&text[cursor..marker_abs]);
+                            out.push_str(JSON_MARKER);
+                            out.push_str(&json!({ "name": name, "args": args }).to_string());
+                            cursor = body_start + json_rel_offset + json_len;
+                            modified = true;
+                            continue;
+                        }
+                    } else {
+                        let span_end = body_start + json_rel_offset + json_len;
+                        out.push_str(&text[cursor..span_end]);
+                        cursor = span_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push_str(&text[cursor..after_marker_abs]);
+        cursor = after_marker_abs;
+    }
+
+    if !modified {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        out.push_str(&text[cursor..]);
+        std::borrow::Cow::Owned(out)
+    }
+}
+
 fn extract_openai_tool_calls_with_reasoning(
     raw_text: &str,
     tools_supplied: bool,
@@ -5642,7 +6403,8 @@ fn extract_openai_tool_calls_with_reasoning(
         );
     }
 
-    let parsed = parse_tool_calls(&cleaned);
+    let normalized = normalize_inkling2_tool_invocations(&cleaned);
+    let parsed = parse_tool_calls(&normalized);
     if parsed.tool_calls.is_empty() {
         return (
             strip_inkling2_outer_framing(&cleaned),
@@ -5678,12 +6440,13 @@ fn extract_openai_tool_calls(
 ) -> (String, Option<Vec<OpenAiToolCall>>) {
     let cleaned = strip_lfm3_latent_and_empty_think(raw_text);
     if !tools_supplied && !contains_tool_call_marker(&cleaned) {
-        return (cleaned, None);
+        return (strip_inkling2_outer_framing(&cleaned), None);
     }
 
-    let parsed = parse_tool_calls(&cleaned);
+    let normalized = normalize_inkling2_tool_invocations(&cleaned);
+    let parsed = parse_tool_calls(&normalized);
     if parsed.tool_calls.is_empty() {
-        return (cleaned, None);
+        return (strip_inkling2_outer_framing(&cleaned), None);
     }
 
     let calls = parsed
@@ -5702,7 +6465,7 @@ fn extract_openai_tool_calls(
         .collect();
 
     (
-        strip_lfm3_latent_and_empty_think(&parsed.text_content),
+        strip_inkling2_outer_framing(&strip_lfm3_latent_and_empty_think(&parsed.text_content)),
         Some(calls),
     )
 }
@@ -5946,6 +6709,17 @@ async fn chat_completions_handler(
             .and_then(|kw| kw.get("enable_thinking"))
             .and_then(Value::as_bool)
     });
+    let reasoning_effort = req
+        .reasoning_effort
+        .as_ref()
+        .and_then(parse_reasoning_effort_value)
+        .or_else(|| {
+            req.chat_template_kwargs.as_ref().and_then(|kw| {
+                kw.get("reasoning_effort")
+                    .or_else(|| kw.get("thinking_effort"))
+                    .and_then(parse_reasoning_effort_value)
+            })
+        });
     let stream_requested = req.stream.unwrap_or(false);
     let request_timeout = resolve_request_timeout(req.timeout_ms);
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
@@ -5965,6 +6739,7 @@ async fn chat_completions_handler(
             fast_chip_active,
             allowed_chips: effective_allowed_chips,
             enable_thinking,
+            reasoning_effort,
             max_tokens,
             temperature,
             top_k,
@@ -6027,6 +6802,7 @@ async fn chat_completions_handler(
         fast_chip_active,
         allowed_chips: effective_allowed_chips,
         enable_thinking,
+        reasoning_effort,
         max_tokens,
         temperature,
         top_k,
@@ -6234,6 +7010,7 @@ async fn completions_handler(
             fast_chip_active: false,
             allowed_chips: None,
             enable_thinking: None,
+            reasoning_effort: None,
             max_tokens,
             temperature,
             top_k,
@@ -6291,6 +7068,7 @@ async fn completions_handler(
         fast_chip_active: false,
         allowed_chips: None,
         enable_thinking: None,
+        reasoning_effort: None,
         max_tokens,
         temperature,
         top_k,
@@ -6515,6 +7293,7 @@ const SSE_LT_TOOL_OPENERS: &[&str] = &[
     "<end_function_call>",
     "<tool_call>",
     "<|content_invoke_tool_json|>",
+    "<|content_xml|>",
     "<tool>",
     "<function=",
     "<|tool_call_begin|>",
@@ -7029,6 +7808,7 @@ impl SseReasoningKind {
                 ("<|end_message|>", true),
                 ("<|content_text|>", true),
                 ("<|content_invoke_tool_json|>", false),
+                ("<|content_xml|>", false),
             ],
             Self::GemmaChannelThought => &[("<channel|>", true)],
             Self::GemmaPipeThought => &[("</|thought|>", true), ("<|end_thought|>", true)],
@@ -7115,9 +7895,13 @@ fn strip_sse_inkling_non_tool_framing(
     at_eof: bool,
     stripped_any: &mut bool,
 ) {
-    // Strip outer Inkling-2 prose framing tokens before `<|content_invoke_tool_json|>`
+    // Strip outer Inkling-2 prose framing tokens before `<|content_invoke_tool_json|>` / `<|content_xml|>`
     // without touching `<|end_message|>` belonging to `<|content_invoke_tool_json|>...<|end_message|>`.
-    let tool_pos = buf[..*limit].find("<|content_invoke_tool_json|>");
+    let tool_pos = buf[..*limit]
+        .find("<|content_invoke_tool_json|>")
+        .into_iter()
+        .chain(buf[..*limit].find("<|content_xml|>"))
+        .min();
     let active_end = tool_pos.unwrap_or(*limit);
     let mut changed = false;
     let mut cleaned = buf[..active_end].to_string();
@@ -9019,15 +9803,15 @@ impl FunctionGemmaGrammarVocab {
 
         for idx in 0..vocab_size {
             let tid = idx as u32;
-            let is_eog = tokenizer.is_eog(tid);
-            if is_eog {
-                eog_ids.push(tid);
-            }
             let raw_piece = tokenizer.tokens.get(idx).map(String::as_str).unwrap_or("");
             let is_fg_wire_special = matches!(
                 raw_piece,
                 "<start_function_call>" | "<end_function_call>" | "<escape>"
             );
+            let is_eog = !is_fg_wire_special && tokenizer.is_eog(tid);
+            if is_eog {
+                eog_ids.push(tid);
+            }
             let ttype = tokenizer
                 .token_types
                 .get(idx)
@@ -20471,5 +21255,1149 @@ mod tests {
         assert!(resets.load(Ordering::Acquire) >= 7);
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w40_inkling2_control_tokens_effort_and_tool_invocations_unary_and_sse() {
+        struct ScriptedInklingModel {
+            turn_outputs: Mutex<VecDeque<(Vec<String>, &'static str)>>,
+            captured_prompts: Arc<Mutex<Vec<String>>>,
+        }
+        impl NativeCausalModel for ScriptedInklingModel {
+            fn model_id(&self) -> &str {
+                "Inkling-2-Mini-GSQ-RCO-Q2_K_XL"
+            }
+            fn architecture(&self) -> &str {
+                "inkling2_loop"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                32_768
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(64, 4096)
+            }
+            fn reset_kv(&mut self) {}
+            fn format_chat_prompt(
+                &self,
+                messages: &[NativeChatMessage],
+                tools: Option<&Value>,
+            ) -> String {
+                super::super::native_inkling2::format_inkling2_chat_prompt(messages, tools)
+            }
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                self.captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push(prompt.to_string());
+                let (pieces, finish_reason) = self
+                    .turn_outputs
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| (vec![], "stop"));
+                let mut text = String::new();
+                let mut token_ids = Vec::new();
+                for (i, p) in pieces.iter().enumerate() {
+                    text.push_str(p);
+                    token_ids.push(100 + i as u32);
+                    if !on_piece(p) {
+                        break;
+                    }
+                }
+                Ok(NativeStreamResult {
+                    text,
+                    token_ids,
+                    prompt_tokens: prompt.split_whitespace().count().max(1),
+                    prefill_ms: 1.0,
+                    decode_ms: 2.0,
+                    prompt_tps: 1000.0,
+                    decode_tps: 200.0,
+                    finish_reason: finish_reason.to_string(),
+                    kv_stats: sample_kv_stats(64, 4096),
+                })
+            }
+        }
+
+        let weather_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_current_weather",
+                "description": "Get the current weather in a given location",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["location"]
+                }
+            }
+        }]);
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let model = ScriptedInklingModel {
+            turn_outputs: Mutex::new(VecDeque::from([
+                // 1. Short budget (`max_tokens: 32`) -> effort 0 + exact `"OK"`
+                (
+                    vec![
+                        "<|content_thought|>The user asks to reply with exactly OK.".to_string(),
+                        "<|content_text|>OK".to_string(),
+                    ],
+                    "stop",
+                ),
+                // 2. Math (`max_tokens: 64`) -> effort 0 + exact `"391"`
+                (
+                    vec![
+                        "<|content_thought|>The user wants only the number. Compute 17*23 = 17*20 + 17*3 = 340 + 51 = 391. Return only number.".to_string(),
+                        "<|content_text|>391".to_string(),
+                    ],
+                    "stop",
+                ),
+                // 3. Weather tool call with `name{"name":...,"args":{...}}` prefix (unary)
+                (
+                    vec![
+                        "<|content_thought|>The user asks for weather... Let's call.".to_string(),
+                        "<|content_invoke_tool_json|>get_current_weather{\"name\":\"get_current_weather\",\"args\":{\"location\":\"Paris, France\",\"unit\":\"celsius\"}}".to_string(),
+                    ],
+                    "stop",
+                ),
+                // 4. Weather tool call with `name{"name":...,"args":{...}}` split across SSE chunks
+                (
+                    vec![
+                        "<|message_".to_string(),
+                        "model|><|content_thought|>Check Paris weather.".to_string(),
+                        "<|content_invoke_tool_".to_string(),
+                        "json|>get_current_weather{\"name\":\"get_current_weather\",\"args\":{\"location\":\"Paris, France\",\"unit\":\"celsius\"}}<|end_message|>".to_string(),
+                    ],
+                    "stop",
+                ),
+                // 5. Unclosed `<|content_thought|>` hitting `max_tokens: 32` (`finish_reason: "length"`) -> never leaks into `content`!
+                (
+                    vec![
+                        "<|content_thought|>The user asks to reply with exactly OK. Need final exactly \"OK\".".to_string(),
+                    ],
+                    "length",
+                ),
+                // 6. Default `max_tokens: 512` with `enable_thinking: false` -> effort 0
+                (vec!["<|content_text|>OK".to_string()], "stop"),
+                // 7. Default `max_tokens: 512` without `enable_thinking` -> effort 0.9
+                (vec!["<|content_text|>OK".to_string()], "stop"),
+            ])),
+            captured_prompts: Arc::clone(&captured),
+        };
+
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn inkling2 w40 server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+
+        // Case 1: exact `"OK"` with `max_tokens: 32` -> `Thinking effort level: 0`
+        let r1: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                "max_tokens": 32,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["choices"][0]["message"]["content"], "OK");
+        assert_eq!(
+            r1["choices"][0]["message"]["reasoning_content"],
+            "The user asks to reply with exactly OK."
+        );
+
+        // Case 2: exact `"391"` with `max_tokens: 64` -> `Thinking effort level: 0`
+        let r2: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Calculate 17 * 23. Return only the number."}],
+                "max_tokens": 64,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["choices"][0]["message"]["content"], "391");
+        assert!(r2["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .unwrap()
+            .contains("340 + 51 = 391"));
+
+        // Case 3: Unary weather tool call (`get_current_weather{"name":...,"args":{...}}`)
+        let r3: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "What is the weather in Paris, France in celsius?"}],
+                "tools": weather_tools,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r3["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(r3["choices"][0]["message"]["content"], "");
+        assert_eq!(
+            r3["choices"][0]["message"]["reasoning_content"],
+            "The user asks for weather... Let's call."
+        );
+        let tc3 = &r3["choices"][0]["message"]["tool_calls"];
+        assert_eq!(tc3.as_array().unwrap().len(), 1);
+        assert_eq!(tc3[0]["function"]["name"], "get_current_weather");
+        let args3: Value =
+            serde_json::from_str(tc3[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            args3,
+            json!({"location": "Paris, France", "unit": "celsius"})
+        );
+
+        // Case 4: SSE streaming weather tool call split across control-token boundaries
+        let r4_raw = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "What is the weather in Paris, France in celsius?"}],
+                "tools": weather_tools,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(r4_raw.contains("[DONE]"), "{r4_raw}");
+        let mut sse_content = String::new();
+        let mut sse_reasoning = String::new();
+        let mut sse_tools: Vec<Value> = Vec::new();
+        for (_ev, data) in parse_sse_frames(&r4_raw) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(&data).unwrap();
+            let delta = &chunk["choices"][0]["delta"];
+            if let Some(c) = delta["content"].as_str() {
+                sse_content.push_str(c);
+            }
+            if let Some(rc) = delta["reasoning_content"].as_str() {
+                sse_reasoning.push_str(rc);
+            }
+            if let Some(arr) = delta["tool_calls"].as_array() {
+                sse_tools.extend(arr.iter().cloned());
+            }
+        }
+        assert_eq!(sse_content, "");
+        assert_eq!(sse_reasoning, "Check Paris weather.");
+        assert_eq!(sse_tools.len(), 1);
+        assert_eq!(sse_tools[0]["function"]["name"], "get_current_weather");
+        let sse_args: Value =
+            serde_json::from_str(sse_tools[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            sse_args,
+            json!({"location": "Paris, France", "unit": "celsius"})
+        );
+
+        // Case 5: Unclosed `<|content_thought|>` hitting `max_tokens: 32` -> `content == ""`, `reasoning_content` populated
+        let r5_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                "max_tokens": 32,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r5_resp.status(), reqwest::StatusCode::OK);
+        let r5: Value = r5_resp.json().await.unwrap();
+        assert_eq!(r5["choices"][0]["finish_reason"], "length");
+        assert_eq!(r5["choices"][0]["message"]["content"], "");
+        assert!(r5["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .unwrap()
+            .contains("Need final exactly"));
+
+        // Case 6 & 7: `enable_thinking: false` vs default 512 tokens
+        let _ = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 512,
+                "enable_thinking": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        let _ = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "max_tokens": 512
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let prompts = captured.lock().unwrap().clone();
+        assert!(prompts[0].contains("Thinking effort level: 0<|end_message|>"));
+        assert!(prompts[1].contains("Thinking effort level: 0<|end_message|>"));
+        assert!(prompts[5].contains("Thinking effort level: 0<|end_message|>"));
+        assert!(prompts[6].contains("Thinking effort level: 0.9<|end_message|>"));
+
+        // Verify additional Inkling tool invocation variants (`name{direct_args}`, `parameters`, `<|content_xml|>`).
+        for variant in [
+            "<|content_invoke_tool_json|>get_current_weather{\"location\":\"Paris, France\",\"unit\":\"celsius\"}",
+            "<|content_invoke_tool_json|>{\"name\":\"get_current_weather\",\"parameters\":{\"location\":\"Paris, France\",\"unit\":\"celsius\"}}",
+            "<|content_xml|><tool_call>{\"name\":\"get_current_weather\",\"args\":{\"location\":\"Paris, France\",\"unit\":\"celsius\"}}</tool_call>",
+        ] {
+            let (prose, reason, calls) =
+                extract_openai_tool_calls_with_reasoning(variant, true, false);
+            assert_eq!(prose, "", "variant={variant}");
+            assert_eq!(reason, None, "variant={variant}");
+            let calls = calls.expect("expected extracted tool call");
+            assert_eq!(calls.len(), 1, "variant={variant}");
+            assert_eq!(calls[0].function.name, "get_current_weather");
+            let parsed_args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+            assert_eq!(
+                parsed_args,
+                json!({"location": "Paris, France", "unit": "celsius"})
+            );
+        }
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w40_bonsai_qwen35_short_budget_closes_think_and_distinguishes_length_from_zero_tokens()
+    {
+        struct ScriptedBonsaiModel {
+            turn_outputs: Mutex<VecDeque<(Vec<String>, &'static str)>>,
+            captured_prompts: Arc<Mutex<Vec<String>>>,
+        }
+        impl NativeCausalModel for ScriptedBonsaiModel {
+            fn model_id(&self) -> &str {
+                "Ternary-Bonsai-2.5-27B"
+            }
+            fn architecture(&self) -> &str {
+                "qwen35"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                32_768
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(64, 4096)
+            }
+            fn reset_kv(&mut self) {}
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                self.captured_prompts
+                    .lock()
+                    .unwrap()
+                    .push(prompt.to_string());
+                let (pieces, finish_reason) = self
+                    .turn_outputs
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| (vec![], "stop"));
+                let mut text = String::new();
+                let mut token_ids = Vec::new();
+                for (i, p) in pieces.iter().enumerate() {
+                    text.push_str(p);
+                    token_ids.push(200 + i as u32);
+                    if !on_piece(p) {
+                        break;
+                    }
+                }
+                Ok(NativeStreamResult {
+                    text,
+                    token_ids,
+                    prompt_tokens: prompt.split_whitespace().count().max(1),
+                    prefill_ms: 1.5,
+                    decode_ms: 3.0,
+                    prompt_tps: 1000.0,
+                    decode_tps: 150.0,
+                    finish_reason: finish_reason.to_string(),
+                    kv_stats: sample_kv_stats(64, 4096),
+                })
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let model = ScriptedBonsaiModel {
+            turn_outputs: Mutex::new(VecDeque::from([
+                // 1. Short budget `max_tokens: 64` -> prompt prefills `<think>\n\n</think>\n\n`, direct `"391"`
+                (vec!["391".to_string()], "stop"),
+                // 2. Explicit `enable_thinking: false` with `max_tokens: 512` -> also prefills `<think>\n\n</think>\n\n`
+                (vec!["OK".to_string()], "stop"),
+                // 3. Large budget `max_tokens: 256` hitting `length` inside unclosed `<think>` (`predicted_n > 0`) -> HTTP 200 `length`, NOT HTTP 500 `zero_token_generation`!
+                (
+                    vec![
+                        "<think>\n".to_string(),
+                        "Let's compute 17 * 23 step by step...".to_string(),
+                    ],
+                    "length",
+                ),
+                // 4. True 0-token generation (`predicted_n == 0`) -> MUST still fail with HTTP 500 `zero_token_generation`!
+                (vec![], "stop"),
+            ])),
+            captured_prompts: Arc::clone(&captured),
+        };
+
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn bonsai w40 server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+
+        // 1. Short-budget math (`max_tokens: 64`)
+        let r1_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Calculate 17 * 23. Return only the number."}],
+                "max_tokens": 64,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1_resp.status(), reqwest::StatusCode::OK);
+        let r1: Value = r1_resp.json().await.unwrap();
+        assert_eq!(r1["choices"][0]["message"]["content"], "391");
+        assert_eq!(r1["choices"][0]["finish_reason"], "stop");
+
+        // 2. Explicit `enable_thinking: false` (`max_tokens: 512`)
+        let r2_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Reply OK."}],
+                "max_tokens": 512,
+                "enable_thinking": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2_resp.status(), reqwest::StatusCode::OK);
+
+        // 3. Long-budget (`max_tokens: 256`) hitting `finish_reason: "length"` inside `<think>` (`predicted_n == 2 > 0`)
+        let r3_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Deep analysis"}],
+                "max_tokens": 256
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r3_resp.status(),
+            reqwest::StatusCode::OK,
+            "non-zero token reasoning hitting max_tokens must not return HTTP 500 zero_token_generation"
+        );
+        let r3: Value = r3_resp.json().await.unwrap();
+        assert_eq!(r3["choices"][0]["finish_reason"], "length");
+        assert_eq!(r3["usage"]["completion_tokens"], 2);
+        assert_eq!(r3["choices"][0]["message"]["content"], "");
+        assert_eq!(
+            r3["choices"][0]["message"]["reasoning_content"],
+            "Let's compute 17 * 23 step by step..."
+        );
+
+        // 4. True 0-token generation (`predicted_n == 0`) -> HTTP 500 `zero_token_generation`
+        let r4_resp = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Empty"}],
+                "max_tokens": 256
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4_resp.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        let r4_err: Value = r4_resp.json().await.unwrap();
+        assert_eq!(r4_err["error"]["type"], "zero_token_generation");
+
+        let prompts = captured.lock().unwrap().clone();
+        assert!(
+            prompts[0].ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "max_tokens=64 prompt must close empty think: {}",
+            prompts[0]
+        );
+        assert!(
+            prompts[1].ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "enable_thinking=false prompt must close empty think: {}",
+            prompts[1]
+        );
+        assert!(
+            prompts[2].ends_with("<|im_start|>assistant\n"),
+            "max_tokens=256 default prompt must allow thinking: {}",
+            prompts[2]
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w40_functiongemma_parallel_tool_calls_paris_and_london_in_unary_and_sse() {
+        let mut pieces: Vec<Vec<u8>> = vec![
+            b"<eos>".to_vec(),
+            b"<end_of_turn>".to_vec(),
+            b"<start_function_call>".to_vec(),
+            b"<end_function_call>".to_vec(),
+            b"<escape>".to_vec(),
+            b"call:".to_vec(),
+            b"get_current_weather".to_vec(),
+            b"location".to_vec(),
+            b"unit".to_vec(),
+            b"Paris, France".to_vec(),
+            b"London, UK".to_vec(),
+            b"celsius".to_vec(),
+        ];
+        for b in 32u8..=126u8 {
+            pieces.push(vec![b]);
+        }
+        let vocab = Arc::new(FunctionGemmaGrammarVocab::from_pieces(
+            pieces.clone(),
+            vec![0, 1],
+            Vec::new(),
+        ));
+        let tok_id = |s: &str| -> u32 {
+            pieces
+                .iter()
+                .position(|p| p.as_slice() == s.as_bytes())
+                .unwrap_or_else(|| panic!("missing piece `{s}`")) as u32
+        };
+        let two_call_seq = vec![
+            tok_id("<start_function_call>"),
+            tok_id("call:"),
+            tok_id("get_current_weather"),
+            tok_id("{"),
+            tok_id("location"),
+            tok_id(":"),
+            tok_id("<escape>"),
+            tok_id("Paris, France"),
+            tok_id("<escape>"),
+            tok_id(","),
+            tok_id("unit"),
+            tok_id(":"),
+            tok_id("<escape>"),
+            tok_id("celsius"),
+            tok_id("<escape>"),
+            tok_id("}"),
+            tok_id("<end_function_call>"),
+            tok_id("<start_function_call>"),
+            tok_id("call:"),
+            tok_id("get_current_weather"),
+            tok_id("{"),
+            tok_id("location"),
+            tok_id(":"),
+            tok_id("<escape>"),
+            tok_id("London, UK"),
+            tok_id("<escape>"),
+            tok_id(","),
+            tok_id("unit"),
+            tok_id(":"),
+            tok_id("<escape>"),
+            tok_id("celsius"),
+            tok_id("<escape>"),
+            tok_id("}"),
+            tok_id("<end_function_call>"),
+            tok_id("<end_of_turn>"),
+        ];
+
+        struct ParallelFgModel {
+            vocab: Arc<FunctionGemmaGrammarVocab>,
+            pieces: Vec<Vec<u8>>,
+            scripted: Vec<u32>,
+        }
+        impl NativeCausalModel for ParallelFgModel {
+            fn model_id(&self) -> &str {
+                "Selfware-FunctionGemma-270M-Boot-RLVR-v6.1"
+            }
+            fn architecture(&self) -> &str {
+                "gemma3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                8192
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(32, 8192)
+            }
+            fn reset_kv(&mut self) {}
+            fn functiongemma_grammar_vocab(&self) -> Option<Arc<FunctionGemmaGrammarVocab>> {
+                Some(Arc::clone(&self.vocab))
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                _on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                anyhow::bail!("must dispatch through grammar-masked generation")
+            }
+            fn generate_streaming_cancellable(
+                &mut self,
+                prompt: &str,
+                max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                _reuse_prefix: bool,
+                _cancel: &AtomicBool,
+                mut grammar_mask: Option<&mut FunctionGemmaCallGrammarMask>,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<(NativeStreamResult, usize)> {
+                let vocab_len = self.pieces.len();
+                let mut logits = vec![0.0f32; vocab_len];
+                let mut prev_tok: Option<u32> = None;
+                let mut text = String::new();
+                let mut token_ids = Vec::new();
+                let eot_id = 1u32;
+
+                for &candidate in self.scripted.iter().take(max_tokens) {
+                    logits.fill(1.0);
+                    if let Some(mask) = grammar_mask.as_deref_mut() {
+                        mask.apply_logits(&mut logits, prev_tok);
+                    }
+                    let chosen = if logits[candidate as usize].is_finite() {
+                        candidate
+                    } else if logits[eot_id as usize].is_finite() {
+                        eot_id
+                    } else {
+                        logits
+                            .iter()
+                            .position(|v| v.is_finite())
+                            .expect("at least one finite logit") as u32
+                    };
+                    if chosen == 0 || chosen == eot_id {
+                        break;
+                    }
+                    token_ids.push(chosen);
+                    prev_tok = Some(chosen);
+                    let piece_str = std::str::from_utf8(&self.pieces[chosen as usize]).unwrap();
+                    text.push_str(piece_str);
+                    if !on_piece(piece_str) {
+                        break;
+                    }
+                }
+                Ok((
+                    NativeStreamResult {
+                        text,
+                        token_ids,
+                        prompt_tokens: prompt.split_whitespace().count().max(1),
+                        prefill_ms: 1.0,
+                        decode_ms: 1.0,
+                        prompt_tps: 1000.0,
+                        decode_tps: 500.0,
+                        finish_reason: "stop".to_string(),
+                        kv_stats: sample_kv_stats(32, 8192),
+                    },
+                    0,
+                ))
+            }
+        }
+
+        let model = ParallelFgModel {
+            vocab,
+            pieces,
+            scripted: two_call_seq,
+        };
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn parallel FunctionGemma server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+        let weather_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_current_weather",
+                "description": "Get current weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "location": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}
+                    },
+                    "required": ["location", "unit"]
+                }
+            }
+        }]);
+        let prompt_msg = "Use get_current_weather twice: once for Paris, France in celsius and once for London, UK in celsius. Return both tool calls.";
+
+        // 1. Default (`parallel_tool_calls` omitted -> true) unary request returns BOTH Paris and London!
+        let u_body: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": prompt_msg}],
+                "tools": weather_tools,
+                "tool_choice": "auto",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(u_body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(u_body["choices"][0]["message"]["content"], "");
+        let u_calls = u_body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls array");
+        assert_eq!(
+            u_calls.len(),
+            2,
+            "expected both Paris and London tool calls: {u_body}"
+        );
+        assert_eq!(u_calls[0]["function"]["name"], "get_current_weather");
+        assert_eq!(u_calls[1]["function"]["name"], "get_current_weather");
+        let a0: Value =
+            serde_json::from_str(u_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let a1: Value =
+            serde_json::from_str(u_calls[1]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(a0, json!({"location": "Paris, France", "unit": "celsius"}));
+        assert_eq!(a1, json!({"location": "London, UK", "unit": "celsius"}));
+
+        // 2. SSE streaming (`tool_choice: "auto"`) also emits BOTH Paris and London in `delta.tool_calls`!
+        let sse_raw = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": prompt_msg}],
+                "tools": weather_tools,
+                "tool_choice": "auto",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(sse_raw.contains("[DONE]"), "{sse_raw}");
+        let mut sse_calls: Vec<Value> = Vec::new();
+        for (_ev, data) in parse_sse_frames(&sse_raw) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(&data).unwrap();
+            if let Some(arr) = chunk["choices"][0]["delta"]["tool_calls"].as_array() {
+                sse_calls.extend(arr.iter().cloned());
+            }
+        }
+        assert_eq!(
+            sse_calls.len(),
+            2,
+            "SSE must emit both tool calls: {sse_raw}"
+        );
+        assert_eq!(sse_calls[0]["index"], 0);
+        assert_eq!(sse_calls[1]["index"], 1);
+        let sa0: Value =
+            serde_json::from_str(sse_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let sa1: Value =
+            serde_json::from_str(sse_calls[1]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(sa0, json!({"location": "Paris, France", "unit": "celsius"}));
+        assert_eq!(sa1, json!({"location": "London, UK", "unit": "celsius"}));
+
+        // 3. Explicit `parallel_tool_calls: false` still restricts to 1 tool call (`Paris, France` only).
+        let single_body: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": prompt_msg}],
+                "tools": weather_tools,
+                "tool_choice": "auto",
+                "parallel_tool_calls": false,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let single_calls = single_body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .unwrap();
+        assert_eq!(single_calls.len(), 1);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w40_functiongemma_26_tool_preranking_selects_top_8_and_preserves_8_or_named_choice() {
+        let specs: [(&str, &str, &[(&str, &str)]); 26] = [
+            (
+                "calendar_list_events",
+                "List calendar meetings for a date range",
+                &[("start_date", "string"), ("end_date", "string")],
+            ),
+            (
+                "calendar_create_event",
+                "Schedule a new meeting on calendar",
+                &[("title", "string"), ("time", "string")],
+            ),
+            (
+                "send_email_message",
+                "Send an email to recipients via SMTP",
+                &[("recipient", "string"), ("subject", "string")],
+            ),
+            (
+                "slack_post_channel",
+                "Post a chat notification to a Slack channel",
+                &[("channel", "string"), ("text", "string")],
+            ),
+            (
+                "jira_create_ticket",
+                "Create an issue ticket in Jira project",
+                &[("project_key", "string"), ("summary", "string")],
+            ),
+            (
+                "jira_transition_issue",
+                "Move Jira issue status to in-progress or done",
+                &[("issue_id", "string"), ("status", "string")],
+            ),
+            (
+                "s3_upload_artifact",
+                "Upload binary object to S3 bucket",
+                &[("bucket", "string"), ("key", "string")],
+            ),
+            (
+                "s3_list_objects",
+                "List objects under an S3 prefix",
+                &[("bucket", "string"), ("prefix", "string")],
+            ),
+            (
+                "k8s_get_pods",
+                "List Kubernetes pods in namespace",
+                &[("namespace", "string")],
+            ),
+            (
+                "k8s_rollout_restart",
+                "Restart a Kubernetes deployment rollout",
+                &[("deployment", "string")],
+            ),
+            (
+                "docker_list_containers",
+                "List running Docker containers",
+                &[("all", "boolean")],
+            ),
+            (
+                "docker_inspect_image",
+                "Inspect Docker image layers and tags",
+                &[("image", "string")],
+            ),
+            (
+                "redis_flush_prefix",
+                "Delete cached Redis keys matching prefix",
+                &[("key_prefix", "string")],
+            ),
+            (
+                "file_read",
+                "Read the contents of a workspace source file",
+                &[("path", "string")],
+            ),
+            (
+                "file_write",
+                "Write or overwrite a file on disk",
+                &[("path", "string"), ("content", "string")],
+            ),
+            (
+                "file_edit",
+                "Replace target substring inside an existing file",
+                &[
+                    ("path", "string"),
+                    ("old_str", "string"),
+                    ("new_str", "string"),
+                ],
+            ),
+            (
+                "grep_search",
+                "Search workspace files with a regular expression pattern",
+                &[("pattern", "string"), ("path", "string")],
+            ),
+            (
+                "shell_exec",
+                "Execute a shell command in the terminal",
+                &[("command", "string")],
+            ),
+            (
+                "get_current_weather",
+                "Get the current weather and temperature for a city",
+                &[("location", "string"), ("unit", "string")],
+            ),
+            (
+                "convert_currency",
+                "Convert monetary amount between ISO currencies",
+                &[
+                    ("amount", "number"),
+                    ("from_currency", "string"),
+                    ("to_currency", "string"),
+                ],
+            ),
+            (
+                "stock_quote_lookup",
+                "Fetch latest equity ticker price",
+                &[("ticker", "string")],
+            ),
+            (
+                "git_status",
+                "Show working tree status of the git repository",
+                &[("repo_path", "string")],
+            ),
+            (
+                "git_diff",
+                "Show unstaged and staged git diff changes",
+                &[("repo_path", "string"), ("staged", "boolean")],
+            ),
+            (
+                "git_commit",
+                "Record staged changes in a git commit",
+                &[("message", "string")],
+            ),
+            (
+                "sql_database_query",
+                "Execute a read-only SQL SELECT query against Postgres",
+                &[("sql", "string")],
+            ),
+            (
+                "tool_26_obscure_telemetry",
+                "Collect specialized internal hardware telemetry counters",
+                &[("probe_id", "string")],
+            ),
+        ];
+
+        let tools_26 = Value::Array(
+            specs
+                .iter()
+                .map(|(name, desc, params)| {
+                    let mut props = serde_json::Map::new();
+                    for (k, ty) in *params {
+                        if *k == "unit" {
+                            props.insert(
+                                (*k).to_string(),
+                                json!({"type": ty, "enum": ["celsius", "fahrenheit"]}),
+                            );
+                        } else {
+                            props.insert((*k).to_string(), json!({"type": ty}));
+                        }
+                    }
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "description": desc,
+                            "parameters": {
+                                "type": "object",
+                                "properties": props,
+                            }
+                        }
+                    })
+                })
+                .collect(),
+        );
+        let tools_8 = Value::Array(tools_26.as_array().unwrap()[..8].to_vec());
+
+        // 1. Direct unit verification of `prerank_functiongemma_tools` including deterministic tie-breaking.
+        let unranked_8 = prerank_functiongemma_tools(
+            &tools_8,
+            &[NativeChatMessage::new("user", "Schedule a meeting")],
+            FUNCTIONGEMMA_MAX_RANKED_TOOLS,
+        );
+        assert_eq!(unranked_8, tools_8, "<= 8 tools must remain 100% untouched");
+
+        let tie_ranked = prerank_functiongemma_tools(
+            &tools_26,
+            &[NativeChatMessage::new(
+                "user",
+                "zzzz_nonexistent_token_qqqq",
+            )],
+            FUNCTIONGEMMA_MAX_RANKED_TOOLS,
+        );
+        let tie_names = collect_declared_tool_names(Some(&tie_ranked));
+        assert_eq!(
+            tie_names,
+            specs[..8]
+                .iter()
+                .map(|(n, _, _)| (*n).to_string())
+                .collect::<Vec<_>>(),
+            "zero-overlap ties must preserve exact original declaration order"
+        );
+
+        // 2. End-to-end FunctionGemma server test with 26 tools under `auto`, `required`, and named `function`.
+        let mut fg_model = MockNativeModel::new(vec![
+            "<start_function_call>call:get_current_weather{location:<escape>Paris, France<escape>,unit:<escape>celsius<escape>}<end_function_call>",
+        ]);
+        fg_model.model_id = "Selfware-FunctionGemma-270M-Boot-RLVR-v6.1".to_string();
+        fg_model.architecture = "gemma3".to_string();
+        let fg_last_prompt = Arc::clone(&fg_model.last_prompt);
+        let fg_handle = spawn_native_openai_server(Box::new(fg_model), "127.0.0.1", 0)
+            .await
+            .expect("spawn fg 26-tool server");
+        let client = test_http_client();
+        let fg_url = format!("{}/chat/completions", fg_handle.base_url());
+
+        let resp_auto: Value = client
+            .post(&fg_url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "What is the current weather in Paris, France in celsius?"}],
+                "tools": tools_26,
+                "tool_choice": "auto",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp_auto["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            resp_auto["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "get_current_weather"
+        );
+        let auto_prompt = fg_last_prompt.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            auto_prompt.matches("<start_function_declaration>").count(),
+            8,
+            "26-tool FunctionGemma auto prompt must be pre-ranked down to top-8 declarations"
+        );
+        assert!(
+            auto_prompt.contains("declaration:get_current_weather{"),
+            "top-8 declarations must include get_current_weather: {auto_prompt}"
+        );
+
+        // Verify multi-domain queries (`git_diff`, `sql_database_query`, `file_read` + `shell_exec`) all hit top-8!
+        for (query, expected_decls) in [
+            (
+                "Show the unstaged git diff for this repository",
+                vec!["declaration:git_diff{"],
+            ),
+            (
+                "Run a SQL SELECT query against Postgres database",
+                vec!["declaration:sql_database_query{"],
+            ),
+            (
+                "Read Cargo.toml and run cargo test in the terminal",
+                vec!["declaration:file_read{", "declaration:shell_exec{"],
+            ),
+        ] {
+            let ranked = prerank_functiongemma_tools(
+                &tools_26,
+                &[NativeChatMessage::new("user", query)],
+                FUNCTIONGEMMA_MAX_RANKED_TOOLS,
+            );
+            let prompt =
+                format_gemma3_prompt(&[NativeChatMessage::new("user", query)], Some(&ranked));
+            assert_eq!(prompt.matches("<start_function_declaration>").count(), 8);
+            for decl in expected_decls {
+                assert!(
+                    prompt.contains(decl),
+                    "query `{query}` missed expected declaration `{decl}` in `{prompt}`"
+                );
+            }
+        }
+
+        fg_handle.shutdown().await;
+
+        // Named `tool_choice` (`{"type":"function","function":{"name":"tool_26_obscure_telemetry"}}`)
+        // on 26 tools MUST NOT prune away the named tool even if user message has 0 lexical overlap!
+        let mut fg_named =
+            MockNativeModel::new(vec!["probe_id:<escape>gpu0<escape>}<end_function_call>"]);
+        fg_named.model_id = "Selfware-FunctionGemma-270M-Boot-RLVR-v6.1".to_string();
+        fg_named.architecture = "gemma3".to_string();
+        let fg_named_prompt = Arc::clone(&fg_named.last_prompt);
+        let fg_named_handle = spawn_native_openai_server(Box::new(fg_named), "127.0.0.1", 0)
+            .await
+            .unwrap();
+        let named_resp = client
+            .post(format!("{}/chat/completions", fg_named_handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Check Paris weather"}],
+                "tools": tools_26,
+                "tool_choice": {"type": "function", "function": {"name": "tool_26_obscure_telemetry"}},
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(named_resp.status(), reqwest::StatusCode::OK);
+        let named_body: Value = named_resp.json().await.unwrap();
+        assert_eq!(
+            named_body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "tool_26_obscure_telemetry"
+        );
+        let captured_named_prompt = fg_named_prompt.lock().unwrap().clone().unwrap();
+        assert!(captured_named_prompt.contains("declaration:tool_26_obscure_telemetry{"));
+        assert_eq!(
+            captured_named_prompt
+                .matches("<start_function_declaration>")
+                .count(),
+            26
+        );
+        fg_named_handle.shutdown().await;
+
+        // Non-FunctionGemma models (e.g. Bonsai `qwen35`) keep all 26 tools untouched under `auto`.
+        let mut bonsai_26 = MockNativeModel::new(vec!["All good."]);
+        bonsai_26.model_id = "Ternary-Bonsai-2.5-27B".to_string();
+        bonsai_26.architecture = "qwen35".to_string();
+        let bonsai_26_prompt = Arc::clone(&bonsai_26.last_prompt);
+        let bonsai_26_handle = spawn_native_openai_server(Box::new(bonsai_26), "127.0.0.1", 0)
+            .await
+            .unwrap();
+        let _ = client
+            .post(format!("{}/chat/completions", bonsai_26_handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Check Paris weather"}],
+                "tools": tools_26,
+                "tool_choice": "auto",
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        let captured_bonsai_26 = bonsai_26_prompt.lock().unwrap().clone().unwrap();
+        assert!(captured_bonsai_26.contains("\"tool_26_obscure_telemetry\""));
+        assert!(captured_bonsai_26.contains("\"calendar_list_events\""));
+        bonsai_26_handle.shutdown().await;
     }
 }

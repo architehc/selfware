@@ -145,6 +145,84 @@ fn resolve_config_path(
     None
 }
 
+/// Decide whether `selfware init --config <path>` should bootstrap from
+/// `Config::default()` because `<path>` does not exist yet on disk (while its
+/// parent directory exists or can be created and `<path>` itself is not a
+/// directory or symlink/broken symlink).
+///
+/// If `<path>` ALREADY exists as a regular file, returns `Ok(false)` so
+/// `Config::load_async_explicit_cli_path` loads and validates it (failing
+/// closed on malformed TOML).
+pub(crate) fn can_bootstrap_missing_init_config_path(
+    cli: &Cli,
+    resolved_path: &str,
+) -> anyhow::Result<bool> {
+    if !matches!(cli.command, Some(Commands::Init(_))) || cli.validate_config {
+        return Ok(false);
+    }
+    let target = std::path::Path::new(resolved_path);
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if crate::boot::model::metadata_is_symlink_or_reparse(&meta) {
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    format!(
+                        "Refusing symlinked `--config` target '{}' for `selfware init`.",
+                        target.display()
+                    ),
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                    format!(
+                        "Refusing non-regular `--config` target '{}' (is a directory or special file) for `selfware init`.",
+                        target.display()
+                    ),
+                )));
+            }
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::boot::model::validate_safe_host_target_path(target).map_err(|err| {
+                anyhow::Error::new(crate::errors::SelfwareError::Config(format!("{err:#}")))
+            })?;
+            for ancestor in target.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(anc_meta) => {
+                        if !anc_meta.file_type().is_dir() {
+                            return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                                format!(
+                                    "Cannot create config '{}' because ancestor '{}' is not a directory.",
+                                    target.display(),
+                                    ancestor.display()
+                                ),
+                            )));
+                        }
+                        break;
+                    }
+                    Err(ae) if ae.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(ae) => {
+                        return Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+                            format!(
+                                "Cannot inspect parent directory '{}' for '{}': {}",
+                                ancestor.display(),
+                                target.display(),
+                                ae
+                            ),
+                        )));
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Err(e) => Err(anyhow::Error::new(crate::errors::SelfwareError::Config(
+            format!("Cannot inspect config path '{}': {}", target.display(), e),
+        ))),
+    }
+}
+
 /// Load the config for `run()`, recording operator-explicit provenance when
 /// the path came from an explicit `--config`/`-c` flag.
 ///
@@ -163,6 +241,9 @@ async fn load_async_config_with_provenance(
         let path = config_path
             .as_deref()
             .expect("an explicit --config path is always resolved to a concrete path");
+        if can_bootstrap_missing_init_config_path(cli, path)? {
+            return Ok(Config::default());
+        }
         crate::config::Config::load_async_explicit_cli_path(path).await
     } else {
         crate::config::Config::load_async_with_cli_endpoint(
@@ -5042,7 +5123,23 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             let current = loaded
                 .as_ref()
                 .map_err(|_| config_error.as_deref().unwrap());
-            let (checks, ok) = crate::boot::check::run_boot_check_with_config(current).await;
+            let (mut checks, _raw_ok) =
+                crate::boot::check::run_boot_check_with_config(current).await;
+            let native_engine_active = match loaded.as_ref().ok() {
+                Some(cfg) => {
+                    crate::boot::wizard::is_local_native_rust_endpoint_reachable(&cfg.endpoint)
+                        .await
+                }
+                None => {
+                    crate::boot::model::active_boot_server_kind()
+                        == Some(crate::engine::EngineKind::InProcessRust)
+                }
+            };
+            let ok = crate::boot::wizard::reconcile_boot_checks_for_native_engine_and_profile(
+                &mut checks,
+                loaded.as_ref().ok(),
+                native_engine_active,
+            );
             let offline_blocked = checks.iter().any(|c| {
                 c.status == crate::boot::check::BootCheckStatus::Fail
                     && c.detail
@@ -6374,6 +6471,13 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         );
     }
 
+    let command_config_path =
+        if matches!(cli.command, Some(Commands::Init(_))) && cli.config.is_none() {
+            None
+        } else {
+            config_path
+        };
+
     // Default to Chat if no subcommand specified (or after `guide --launch-chat` handoff)
     let command = match cli.command {
         Some(Commands::Guide {
@@ -6391,7 +6495,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         exec_mode,
         cli.resume_session,
         cli.output_format,
-        config_path,
+        command_config_path,
         json_stdout_emitted,
     )
     .await
@@ -11820,8 +11924,13 @@ async fn handle_command_inner(
                 )
                 .await?;
             } else {
+                let init_target = config_path.clone().map(std::path::PathBuf::from);
                 let launch_guide = tokio::task::spawn_blocking(move || {
-                    init_wizard::run_init_wizard_or_guide(template, scaffold)
+                    init_wizard::run_init_wizard_or_guide_for_path(
+                        template,
+                        scaffold,
+                        init_target.as_deref(),
+                    )
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("Task panicked: {}", e))??;
@@ -15586,5 +15695,130 @@ mod rollback_and_probe_tests {
         assert_eq!(parsed["filesystem_mutations_observed"], 2);
 
         server.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod w40_4_init_config_bootstrap_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn init_with_nonexistent_config_bootstraps_cleanly_while_corrupt_or_dir_or_symlink_fails_closed(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Nonexistent `--config <nested/new_selfware.toml>` for `Commands::Init` bootstraps `Config::default()`
+        //    instead of exiting 2 in pre-dispatch `Config::load`!
+        let new_cfg = dir.path().join("nested_dir").join("new_selfware.toml");
+        let new_cfg_str = new_cfg.to_string_lossy().to_string();
+        let cli_init_new = Cli::try_parse_from([
+            "selfware",
+            "init",
+            "--config",
+            &new_cfg_str,
+            "--template",
+            "minimal",
+        ])
+        .expect("parse init --config <new>");
+        assert!(
+            can_bootstrap_missing_init_config_path(&cli_init_new, &new_cfg_str)
+                .expect("nonexistent init --config path must allow bootstrap")
+        );
+        let bootstrapped = load_async_config_with_provenance(
+            &cli_init_new,
+            &Some(new_cfg_str.clone()),
+        )
+        .await
+        .expect(
+            "pre-dispatch load_async_config_with_provenance must succeed for new init --config",
+        );
+        assert!(bootstrapped.loaded_config_path().is_none());
+
+        // 2. Non-`init` command with nonexistent `--config` MUST still fail closed (`EXIT_CONFIG_ERROR = 2`).
+        let cli_status_missing =
+            Cli::try_parse_from(["selfware", "--config", &new_cfg_str, "status"])
+                .expect("parse status --config <missing>");
+        assert!(
+            !can_bootstrap_missing_init_config_path(&cli_status_missing, &new_cfg_str).unwrap()
+        );
+        let missing_err =
+            load_async_config_with_provenance(&cli_status_missing, &Some(new_cfg_str.clone()))
+                .await
+                .expect_err("non-init command with missing --config must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&missing_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        // 3. Existing malformed/corrupt TOML passed to `init --config` MUST fail closed (`EXIT_CONFIG_ERROR = 2`).
+        let corrupt_cfg = dir.path().join("corrupt_selfware.toml");
+        std::fs::write(&corrupt_cfg, "endpoint = [\n").unwrap();
+        let corrupt_str = corrupt_cfg.to_string_lossy().to_string();
+        let cli_init_corrupt = Cli::try_parse_from([
+            "selfware",
+            "init",
+            "--config",
+            &corrupt_str,
+            "--template",
+            "minimal",
+        ])
+        .unwrap();
+        assert!(
+            !can_bootstrap_missing_init_config_path(&cli_init_corrupt, &corrupt_str).unwrap(),
+            "existing file must go through Config::load validation"
+        );
+        let corrupt_err = load_async_config_with_provenance(&cli_init_corrupt, &Some(corrupt_str))
+            .await
+            .expect_err("existing malformed TOML must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&corrupt_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        // 4. Directory or broken symlink passed to `init --config` MUST fail closed (`EXIT_CONFIG_ERROR = 2`).
+        let dir_target = dir.path().join("is_a_directory");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let dir_target_str = dir_target.to_string_lossy().to_string();
+        let cli_init_dir = Cli::try_parse_from([
+            "selfware",
+            "init",
+            "--config",
+            &dir_target_str,
+            "--template",
+            "minimal",
+        ])
+        .unwrap();
+        let dir_err = load_async_config_with_provenance(&cli_init_dir, &Some(dir_target_str))
+            .await
+            .expect_err("directory --config target must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&dir_err),
+            crate::errors::EXIT_CONFIG_ERROR
+        );
+
+        #[cfg(unix)]
+        {
+            let broken_link = dir.path().join("broken_symlink.toml");
+            std::os::unix::fs::symlink(dir.path().join("dangling_target.toml"), &broken_link)
+                .unwrap();
+            let broken_str = broken_link.to_string_lossy().to_string();
+            let cli_init_link = Cli::try_parse_from([
+                "selfware",
+                "init",
+                "--config",
+                &broken_str,
+                "--template",
+                "minimal",
+            ])
+            .unwrap();
+            let link_err = load_async_config_with_provenance(&cli_init_link, &Some(broken_str))
+                .await
+                .expect_err("broken symlink --config target must fail closed");
+            assert_eq!(
+                crate::errors::get_exit_code(&link_err),
+                crate::errors::EXIT_CONFIG_ERROR
+            );
+        }
     }
 }

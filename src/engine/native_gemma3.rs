@@ -9447,7 +9447,7 @@ impl NativeGemma3Engine {
         }
 
         let is_stop_token = |id: u32, tok: &GgufTokenizer, extra: &[u32]| -> bool {
-            tok.is_eog(id) || extra.contains(&id)
+            (!is_fg_wire_special_token(tok, id) && tok.is_eog(id)) || extra.contains(&id)
         };
 
         let mut next_tok = match self.sample_active_logits_with_mask(
@@ -9481,8 +9481,8 @@ impl NativeGemma3Engine {
                 break;
             }
             generated_ids.push(next_tok);
-            let include_special = opts.include_special_tokens
-                || (logit_mask.is_some() && is_fg_wire_special_token(&self.tokenizer, next_tok));
+            let include_special =
+                opts.include_special_tokens || is_fg_wire_special_token(&self.tokenizer, next_tok);
             self.tokenizer
                 .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, &mut on_token) {
@@ -10129,6 +10129,13 @@ pub(super) mod tests {
     }
 
     fn build_micro_functiongemma_bytes_with_ctx(context_length: Option<u32>) -> Vec<u8> {
+        build_micro_functiongemma_bytes_with_ctx_and_eot(context_length, None)
+    }
+
+    fn build_micro_functiongemma_bytes_with_ctx_and_eot(
+        context_length: Option<u32>,
+        eot_token_id: Option<u32>,
+    ) -> Vec<u8> {
         const ALIGN: usize = 32;
         let n_layers = 2usize;
         let n_embd = 64usize;
@@ -10220,6 +10227,10 @@ pub(super) mod tests {
         kv_count += 1;
         push_kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 1);
         kv_count += 1;
+        if let Some(eot_id) = eot_token_id {
+            push_kv_u32(&mut kv_buf, "tokenizer.ggml.eot_token_id", eot_id);
+            kv_count += 1;
+        }
         push_kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
         kv_count += 1;
 
@@ -12955,5 +12966,133 @@ pub(super) mod tests {
                 || format!("{ram_err:#}").contains("insufficient RAM"),
             "unexpected tight-RAM error: {ram_err:#}"
         );
+    }
+
+    #[test]
+    fn functiongemma_parallel_back_to_back_tool_calls_do_not_stop_at_first_end_function_call() {
+        // Even if a converted GGUF erroneously placed `<end_function_call>` (id 5) as `eot_token_id`,
+        // `NativeGemma3Engine` and `FunctionGemmaGrammarVocab` MUST NOT halt at `<end_function_call>`
+        // — generation must continue across back-to-back tool calls until `<end_of_turn>`!
+        let raw_model = build_micro_functiongemma_bytes_with_ctx_and_eot(Some(512), Some(5));
+        let mut engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::from_bytes(raw_model).expect("open micro functiongemma"),
+            256,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            DEFAULT_METAL_MIN_BATCH_OPS,
+        )
+        .expect("init micro functiongemma");
+
+        let find_id = |tok_str: &str| -> u32 {
+            engine
+                .tokenizer()
+                .tokens
+                .iter()
+                .position(|s| s == tok_str)
+                .unwrap_or_else(|| panic!("missing token `{tok_str}` in micro FunctionGemma"))
+                as u32
+        };
+
+        let start_call = find_id("<start_function_call>");
+        let end_call = find_id("<end_function_call>");
+        let esc = find_id("<escape>");
+        let eot = find_id("<end_of_turn>");
+        let call_pfx = find_id("call:");
+        let ping = find_id("ping");
+        let query = find_id("query");
+        let lbrace = find_id("{");
+        let rbrace = find_id("}");
+        let colon = find_id(":");
+        let tok_a = find_id("a");
+        let tok_b = find_id("b");
+        assert!(
+            engine.tokenizer().is_eog(end_call),
+            "synthetic GGUF override placed <end_function_call> in tokenizer.eog_ids()"
+        );
+
+        let scripted = [
+            // Call 1
+            start_call, call_pfx, ping, lbrace, query, colon, esc, tok_a, esc, rbrace, end_call,
+            // Call 2 immediately back-to-back in the same turn
+            start_call, call_pfx, ping, lbrace, query, colon, esc, tok_b, esc, rbrace, end_call,
+            // Turn terminator
+            eot,
+        ];
+
+        let vocab = engine
+            .functiongemma_grammar_vocab()
+            .expect("FunctionGemma grammar vocab");
+        assert!(
+            !vocab.eog_ids().contains(&end_call),
+            "<end_function_call> must never be classified as EOG in FunctionGemmaGrammarVocab"
+        );
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "Ping endpoint",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"]
+                }
+            }
+        }]);
+        let mut grammar_mask = FunctionGemmaCallGrammarMask::from_tools_json(
+            vocab,
+            Some(&tools),
+            super::super::native_server::NativeToolChoice::Auto,
+        );
+
+        let mut step_idx = 0usize;
+        let mut mask_and_script = |logits: &mut [f32], prev: Option<u32>| {
+            grammar_mask.apply_logits(logits, prev);
+            let target = scripted[step_idx.min(scripted.len() - 1)] as usize;
+            assert!(
+                logits[target].is_finite(),
+                "grammar mask prematurely blocked token id {target} at step {step_idx}"
+            );
+            for (i, slot) in logits.iter_mut().enumerate() {
+                if i == target {
+                    *slot = 100.0;
+                } else if slot.is_finite() {
+                    *slot = -50.0;
+                }
+            }
+            step_idx += 1;
+        };
+
+        let opts = NativeGenOptions {
+            max_tokens: 48,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut streamed = String::new();
+        let (res, finish_reason, _) = engine
+            .generate_streaming_inner_cancellable(
+                "<bos><start_of_turn>user\nping twice<end_of_turn>\n<start_of_turn>model\n",
+                &opts,
+                |piece| {
+                    streamed.push_str(piece);
+                    true
+                },
+                false,
+                Some(&mut mask_and_script),
+                None,
+            )
+            .expect("generate two back-to-back FunctionGemma calls");
+
+        assert_eq!(finish_reason, "stop");
+        assert_eq!(grammar_mask.call_count(), 2);
+        let expected = concat!(
+            "<start_function_call>call:ping{query:<escape>a<escape>}<end_function_call>",
+            "<start_function_call>call:ping{query:<escape>b<escape>}<end_function_call>",
+        );
+        assert_eq!(res.text, expected);
+        assert_eq!(streamed, expected);
     }
 }

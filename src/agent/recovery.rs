@@ -640,6 +640,77 @@ impl Agent {
                 .to_string();
         }
 
+        // Surgical edit recovery for `file_edit` / `file_multi_edit`.
+        // Telling the model "You MUST try a DIFFERENT tool" sabotages tasks that
+        // mandate `file_edit` (pushing models to `file_write` full-file rewrites
+        // or useless `file_read` loops). Checked before generic substring
+        // heuristics so target paths like `package.json` or `src/endpoint.rs`
+        // do not misclassify edit errors as JSON-argument or endpoint failures.
+        if matches!(tool_name, "file_edit" | "file_multi_edit") {
+            if (error_lower.contains("old_str matches") && error_lower.contains("% of"))
+                || (error_lower.contains("file_edit rejected")
+                    && error_lower.contains("old_str matches"))
+            {
+                return format!(
+                    "Retry {tool_name} with a MUCH SMALLER old_str/new_str targeting only the \
+                     specific line(s) that change (plus at most 1 unique context line) — do NOT \
+                     pass or rewrite the whole file unless replacing the entire file was requested."
+                );
+            }
+            if error_lower.contains("old_str not found")
+                || error_lower.contains("editstringnotfound")
+            {
+                return format!(
+                    "old_str did not match the file verbatim. Read the target lines (using the \
+                     file content in context or file_read with a narrow line_range) and retry \
+                     {tool_name} with an exact, narrower old_str copied verbatim from the file \
+                     (preserving exact indentation/whitespace and omitting line-number prefixes) \
+                     — do NOT rewrite the whole file for a targeted edit."
+                );
+            }
+            if error_lower.contains("expected exactly 1")
+                || (error_lower.contains("old_str matches") && error_lower.contains("times"))
+                || error_lower.contains("editstringmultiple")
+            {
+                return format!(
+                    "old_str matched multiple locations in the file. Read the target lines around \
+                     the intended edit site and retry {tool_name} with 1-2 unique surrounding \
+                     context lines in old_str/new_str so old_str matches uniquely — do NOT rewrite \
+                     the whole file."
+                );
+            }
+            if error_lower.contains("changed on disk since you last read it") {
+                return format!(
+                    "The file changed since your last read. Call file_read on the target lines to \
+                     refresh the exact text, then retry {tool_name} with an exact narrower \
+                     old_str/new_str."
+                );
+            }
+            if error_lower.contains("no-op edit")
+                || error_lower.contains("old_str and new_str are identical")
+                || error_lower.contains("duplicate insertion rejected")
+            {
+                return format!(
+                    "Your {tool_name} call produced no new change (new_str matched old_str or the \
+                     replacement is already present). Read the target lines with file_read to \
+                     confirm whether the edit is already applied; if a change is still needed, \
+                     retry {tool_name} with distinct, narrow old_str and new_str."
+                );
+            }
+            if error_lower.contains("syntax validation failed")
+                || error_lower.contains("line-number prefix")
+                || error_lower.contains("elision marker")
+                || error_lower.contains("edits overlap")
+            {
+                return format!(
+                    "Fix the reported issue in old_str/new_str (use literal file text without \
+                     line-number prefixes or elision markers, keep delimiters/syntax valid, and \
+                     avoid overlapping edits) and retry {tool_name} — do NOT switch to an \
+                     unrelated tool."
+                );
+            }
+        }
+
         // Command / subprocess timeouts — tool-specific, NOT LLM infrastructure issues
         if matches!(
             tool_name,
@@ -1351,6 +1422,70 @@ pub(super) fn repetition_signature(name: &str, args_str: &str, revision: usize) 
     args_hash.hash(&mut hasher);
     revision.hash(&mut hasher);
     (name.to_string(), hasher.finish())
+}
+
+#[cfg(test)]
+mod file_edit_recovery_tests {
+    use crate::agent::Agent;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn file_edit_broad_match_hint_instructs_smaller_file_edit_not_different_tool() {
+        let agent = Agent::new(Config::default()).await.unwrap();
+        let err = "file_edit rejected: old_str matches 96% of calculator.py. Keep using file_edit with a narrower old_str and new_str.";
+        let hint = agent.build_error_recovery_hint("file_edit", err);
+        assert!(
+            hint.contains("Retry file_edit with a MUCH SMALLER old_str/new_str"),
+            "unexpected hint: {hint}"
+        );
+        assert!(
+            hint.contains("do NOT pass or rewrite the whole file") && !hint.contains("file_write"),
+            "must warn against whole-file rewrite without priming file_write token: {hint}"
+        );
+        assert!(
+            !hint.contains("MUST try a DIFFERENT tool"),
+            "must never tell model to abandon file_edit: {hint}"
+        );
+
+        // Even when the path ends with `.json` or contains `endpoint`, broad-match
+        // guidance must still fire instead of generic JSON/endpoint heuristics.
+        let json_path_err =
+            "file_edit rejected: old_str matches 92% of src/endpoint_config.json. Keep using file_edit.";
+        let json_hint = agent.build_error_recovery_hint("file_edit", json_path_err);
+        assert!(
+            json_hint.contains("Retry file_edit with a MUCH SMALLER old_str/new_str"),
+            "json/endpoint path must not hijack file_edit recovery: {json_hint}"
+        );
+    }
+
+    #[tokio::test]
+    async fn file_edit_mismatch_and_multiple_match_hints_guide_narrow_retry() {
+        let agent = Agent::new(Config::default()).await.unwrap();
+
+        let not_found_hint =
+            agent.build_error_recovery_hint("file_edit", "old_str not found in calculator.py");
+        assert!(
+            not_found_hint.contains("retry file_edit")
+                && not_found_hint.contains("exact, narrower old_str"),
+            "unexpected mismatch hint: {not_found_hint}"
+        );
+        assert!(
+            !not_found_hint.contains("MUST try a DIFFERENT tool"),
+            "{not_found_hint}"
+        );
+
+        let multi_hint = agent
+            .build_error_recovery_hint("file_edit", "old_str matches 3 times, expected exactly 1");
+        assert!(
+            multi_hint.contains("retry file_edit")
+                && multi_hint.contains("1-2 unique surrounding context lines"),
+            "unexpected multiple-match hint: {multi_hint}"
+        );
+        assert!(
+            !multi_hint.contains("MUST try a DIFFERENT tool"),
+            "{multi_hint}"
+        );
+    }
 }
 
 #[cfg(test)]

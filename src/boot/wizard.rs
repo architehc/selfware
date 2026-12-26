@@ -2940,6 +2940,178 @@ fn peek_toml_file_offline_mode(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Candidate rejected during `boot --auto` live readiness fallback evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SkippedBootAutoCandidate {
+    pub card_name: String,
+    pub model: String,
+    pub readiness_level: String,
+    pub reason: String,
+}
+
+/// Ordered already-cached local fallback tiers evaluated by `selfware boot --auto`
+/// when a higher hardware-fit candidate fails live readiness / tool-use verification.
+pub const CACHED_AUTO_FALLBACK_CARDS: &[(&str, &str)] = &[
+    (
+        crate::boot::model::INKLING_2_MINI_MODEL_ID,
+        "local-inkling-2-mini",
+    ),
+    (crate::boot::model::BONSAI_27B_MODEL_ID, "local-bonsai-27b"),
+    (
+        crate::boot::model::LFM3_LOOPED_MODEL_ID,
+        "local-lfm3-omni-looped-128k",
+    ),
+    ("lfm3-1.7b-gsq-slq", "local-lfm3-slq"),
+    ("lfm3-1.7b-gsq-1gb", "local-lfm3-64k"),
+    (crate::boot::model::SHIPPED_BOOT_MODEL_ID, "local-bundled"),
+];
+
+/// Return `true` when `model_id` identifies the bounded Tier-1 setup/tool-routing
+/// profile (`boot-assistant` / `functiongemma*` 270M), whose primary contract is
+/// verified setup/tool routing rather than unattended multi-file coding.
+pub fn is_bounded_setup_router_model(model_id: &str) -> bool {
+    crate::boot::model::is_functiongemma_router_alias(model_id)
+        || crate::boot::model::find_boot_model_spec(model_id)
+            .is_some_and(|s| s.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID)
+}
+
+/// Probe whether `endpoint` is actively served by Selfware's pure-Rust native
+/// inference engine (`selfware-rust-native`, rejecting `StubHarness`).
+pub(crate) async fn is_local_native_rust_endpoint_reachable(endpoint: &str) -> bool {
+    if crate::boot::model::active_boot_server_kind()
+        == Some(crate::engine::EngineKind::InProcessRust)
+    {
+        return true;
+    }
+    let trimmed = endpoint.trim();
+    if !crate::config::is_local_endpoint(trimmed)
+        && !crate::boot::offline_fallback::is_offline_loopback_url(trimmed)
+    {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_millis(800))
+        .build()
+    else {
+        return false;
+    };
+    let mut health_url = parsed.clone();
+    health_url.set_path("/health");
+    health_url.set_query(None);
+    health_url.set_fragment(None);
+    if let Ok(resp) = client.get(health_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if !crate::boot::model::is_stub_json_value(&val)
+                    && val.get("engine").and_then(|v| v.as_str()) == Some("selfware-rust-native")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let models_url = format!("{}/models", trimmed.trim_end_matches('/'));
+    if let Ok(resp) = client.get(&models_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if !crate::boot::model::is_stub_json_value(&val)
+                    && val
+                        .get("data")
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|row| {
+                                row.get("owned_by").and_then(|o| o.as_str())
+                                    == Some("selfware-rust-native")
+                            })
+                        })
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Reconcile `selfware boot --check` rows when the built-in pure-Rust native
+/// inference engine (`selfware-rust-native`) is active/available without an
+/// external `llama-server` binary, and align bounded setup/router profile
+/// (`functiongemma` / `boot-assistant`) readiness expectations with `guide --use gemma`.
+pub(crate) fn reconcile_boot_checks_for_native_engine_and_profile(
+    checks: &mut [crate::boot::check::BootCheck],
+    config: Option<&crate::config::Config>,
+    native_engine_active: bool,
+) -> bool {
+    let force_external_llama = crate::boot::model::should_prefer_external_llama_server()
+        || std::env::var("SELFWARE_FORCE_LLAMA_DOWNLOAD")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+
+    let native_note = if native_engine_active {
+        "optional external llama-server not installed (built-in selfware-rust-native engine active)"
+    } else {
+        "optional external llama-server not installed (built-in selfware-rust-native engine available)"
+    };
+
+    let mut external_llama_reconciled = false;
+    if !force_external_llama {
+        for check in checks.iter_mut() {
+            if check.name == "llama-server"
+                && check.status == crate::boot::check::BootCheckStatus::Fail
+                && !check.detail.starts_with("LLAMA_SERVER override ")
+            {
+                check.status = crate::boot::check::BootCheckStatus::Skip;
+                check.detail = native_note.to_string();
+                external_llama_reconciled = true;
+            }
+        }
+    }
+
+    if external_llama_reconciled {
+        for check in checks.iter_mut() {
+            if check.name == "canned round-trip"
+                && check.status == crate::boot::check::BootCheckStatus::Skip
+                && check.detail == "no llama-server"
+            {
+                check.detail = native_note.to_string();
+            }
+        }
+    }
+
+    if config.is_some_and(|cfg| is_bounded_setup_router_model(&cfg.model)) {
+        for check in checks.iter_mut() {
+            if check.name == "current config llm-doctor" {
+                if check.status == crate::boot::check::BootCheckStatus::Pass
+                    && check.detail == "no failures"
+                {
+                    check.detail = "no failures (bounded setup/tool-routing profile verified; coding_ready=false is informational for Tier-1 setup assistant)".to_string();
+                } else if check.status == crate::boot::check::BootCheckStatus::Fail
+                    && check.detail.contains("tool_use_verified")
+                    && check.detail.contains("coding_ready=false")
+                    && !check.detail.contains("StubHarness")
+                {
+                    check.status = crate::boot::check::BootCheckStatus::Pass;
+                    check.detail = "no failures (bounded setup/tool-routing profile verified at tool_use_verified; coding_ready=false is informational for Tier-1 setup assistant)".to_string();
+                }
+            }
+        }
+    }
+
+    checks
+        .iter()
+        .all(|c| c.status != crate::boot::check::BootCheckStatus::Fail)
+}
+
 /// Structured report returned by [`run_boot_auto_with_report`] for `--json` / `--output-format` CLI callers.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BootAutoReport {
@@ -2954,6 +3126,8 @@ pub struct BootAutoReport {
     pub shadowed: bool,
     pub shadowed_by: Vec<String>,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_candidates: Vec<SkippedBootAutoCandidate>,
 }
 
 struct SuppressModelStdoutGuard {
@@ -3319,6 +3493,7 @@ pub(crate) async fn run_boot_auto_for_plan(
                 "TOML structurally verified and written for simulated hardware profile `{}` (coding_ready=false; start local server or run `selfware guide` to verify live readiness)",
                 plan.card.name
             ),
+            skipped_candidates: Vec::new(),
         });
     }
 
@@ -3328,107 +3503,360 @@ pub(crate) async fn run_boot_auto_for_plan(
         started_fg_server = false;
     }
 
-    let mut started_selected_server = false;
-    let probe_outcome = if crate::boot::model::is_boot_server_endpoint(plan.card.endpoint) {
-        let selected_spec = crate::boot::model::find_boot_model_spec(&resolved_model);
-        let preflight_ok = selected_spec.and_then(|spec| {
-            let p = boot_dir.join(spec.file_name);
-            let meta = std::fs::symlink_metadata(&p).ok()?;
-            if crate::boot::model::metadata_is_symlink_or_reparse(&meta)
-                || !meta.is_file()
-                || meta.len() != spec.size_bytes
-                || !crate::boot::model::verify_catalog_model_file_cached(&p, spec)
-            {
-                return None;
-            }
-            crate::engine::inspect_gguf_file(&p)
-                .ok()
-                .map(|pf| (spec, pf))
-        });
-        let healthy_port =
-            crate::boot::model::find_healthy_boot_server_port(Some(&resolved_model)).await;
-
-        if let Some(port) = healthy_port {
-            let live_url = format!("http://127.0.0.1:{port}/v1");
-            Some(
-                verify_coding_readiness_evidence_in_workspace_with_offline(
-                    &live_url,
-                    &resolved_model,
-                    None,
-                    Some(cwd),
-                    std::time::Duration::from_secs(15),
+    run_boot_auto_live_verification_and_emit(
+        env,
+        boot_dir,
+        plan,
+        explicit_cfg,
+        cwd,
+        offline_active,
+        suppress_stdout,
+        started_fg_server,
+        |cand_model, cand_ctx| {
+            let boot_dir = boot_dir.to_path_buf();
+            let cwd = cwd.to_path_buf();
+            async move {
+                probe_cached_local_boot_candidate(
+                    &boot_dir,
+                    &cand_model,
+                    cand_ctx,
+                    &cwd,
                     offline_active,
+                    suppress_stdout,
                 )
-                .await,
+                .await
+            }
+        },
+    )
+    .await
+}
+
+fn verify_cached_boot_model_preflight(
+    boot_dir: &Path,
+    spec: &'static crate::boot::model::BootModelSpec,
+) -> Option<(
+    &'static crate::boot::model::BootModelSpec,
+    crate::engine::GgufPreflight,
+)> {
+    let candidate_path = {
+        let p = boot_dir.join(spec.file_name);
+        let in_boot_dir = std::fs::symlink_metadata(&p).ok().is_some_and(|meta| {
+            !crate::boot::model::metadata_is_symlink_or_reparse(&meta)
+                && meta.is_file()
+                && meta.len() == spec.size_bytes
+                && crate::boot::model::verify_catalog_model_file_cached(&p, spec)
+        });
+        if in_boot_dir {
+            Some(p)
+        } else if spec.id == crate::boot::model::SHIPPED_BOOT_MODEL_ID {
+            crate::boot::model::find_bundled_model()
+                .filter(|bp| crate::boot::model::verify_model_file_spec(bp, spec).unwrap_or(false))
+        } else {
+            None
+        }
+    }?;
+    crate::engine::inspect_gguf_file(&candidate_path)
+        .ok()
+        .map(|pf| (spec, pf))
+}
+
+async fn probe_cached_local_boot_candidate(
+    boot_dir: &Path,
+    resolved_model: &str,
+    resolved_ctx: usize,
+    cwd: &Path,
+    offline_active: bool,
+    suppress_stdout: bool,
+) -> Option<ReadinessVerificationOutcome> {
+    let selected_spec = crate::boot::model::find_boot_model_spec(resolved_model);
+    let preflight_ok =
+        selected_spec.and_then(|spec| verify_cached_boot_model_preflight(boot_dir, spec));
+    let healthy_port =
+        crate::boot::model::find_healthy_boot_server_port(Some(resolved_model)).await;
+
+    if let Some(port) = healthy_port {
+        let live_url = format!("http://127.0.0.1:{port}/v1");
+        Some(
+            verify_coding_readiness_evidence_in_workspace_with_offline(
+                &live_url,
+                resolved_model,
+                None,
+                Some(cwd),
+                std::time::Duration::from_secs(15),
+                offline_active,
             )
-        } else if let Some((spec, pf)) = preflight_ok {
-            auto_say!(
+            .await,
+        )
+    } else if let Some((spec, pf)) = preflight_ok {
+        if !suppress_stdout {
+            println!(
                 "  Cached GGUF preflight verified (`{}`, arch `{}`, {:.1} MiB) — starting local server for live coding-readiness verification...",
                 spec.file_name,
                 pf.architecture,
                 spec.size_bytes as f64 / (1024.0 * 1024.0)
             );
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(25),
-                crate::boot::model::ensure_background_boot_server_for_model_with_context(
-                    Some(&resolved_model),
-                    Some(resolved_ctx),
+        }
+        let outcome = match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                Some(resolved_model),
+                Some(resolved_ctx),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(live_url)) => {
+                let res = verify_coding_readiness_evidence_in_workspace_with_offline(
+                    &live_url,
+                    resolved_model,
+                    None,
+                    Some(cwd),
+                    std::time::Duration::from_secs(15),
+                    offline_active,
+                )
+                .await;
+                crate::boot::model::shutdown_native_boot_server_async().await;
+                crate::boot::model::shutdown_background_boot_server();
+                res
+            }
+            Ok(Err(err)) => ReadinessVerificationOutcome {
+                level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
+                served_model: None,
+                context_length: None,
+                endpoint_verified: false,
+                tool_use_verified: false,
+                first_task_verified: false,
+                stub_rejected: false,
+                latency_ms: 0,
+                detail: format!(
+                    "failed to start cached local server for `{}`: {err:#}",
+                    resolved_model
                 ),
-            )
-            .await
-            {
-                Ok(Ok(live_url)) => {
-                    started_selected_server = true;
-                    Some(
-                        verify_coding_readiness_evidence_in_workspace_with_offline(
-                            &live_url,
-                            &resolved_model,
-                            None,
-                            Some(cwd),
-                            std::time::Duration::from_secs(15),
-                            offline_active,
-                        )
-                        .await,
-                    )
+                stage_notes: vec![format!("Local server startup failed: {err:#}")],
+            },
+            Err(_) => ReadinessVerificationOutcome {
+                level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
+                served_model: None,
+                context_length: None,
+                endpoint_verified: false,
+                tool_use_verified: false,
+                first_task_verified: false,
+                stub_rejected: false,
+                latency_ms: 25_000,
+                detail: format!(
+                    "timed out starting cached local server for `{}`",
+                    resolved_model
+                ),
+                stage_notes: vec!["Local server startup timed out after 25s.".to_string()],
+            },
+        };
+        Some(outcome)
+    } else {
+        if !suppress_stdout {
+            println!(
+                "  Weights for `{}` are not yet cached on disk and no verified boot server for `{}` is running; skipping uncached download.",
+                resolved_model, resolved_model
+            );
+        }
+        None
+    }
+}
+
+fn candidate_passes_auto_readiness_gate(
+    model_id: &str,
+    outcome: &ReadinessVerificationOutcome,
+) -> bool {
+    if outcome.stub_rejected {
+        return false;
+    }
+    if outcome.level.is_coding_ready() {
+        return true;
+    }
+    is_bounded_setup_router_model(model_id)
+        && outcome.tool_use_verified
+        && outcome.level == crate::boot::state_machine::ReadinessEvidenceLevel::ToolUseVerified
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_boot_auto_live_verification_and_emit<P, Fut>(
+    env: &crate::boot::chat::BootChatEnvironment,
+    _boot_dir: &Path,
+    mut plan: WizardPlan,
+    explicit_cfg: Option<PathBuf>,
+    cwd: &Path,
+    offline_active: bool,
+    suppress_stdout: bool,
+    started_fg_server: bool,
+    mut local_prober: P,
+) -> Result<BootAutoReport>
+where
+    P: FnMut(String, usize) -> Fut,
+    Fut: std::future::Future<Output = Option<ReadinessVerificationOutcome>>,
+{
+    macro_rules! auto_say {
+        () => {
+            if !suppress_stdout {
+                println!();
+            }
+        };
+        ($($arg:tt)*) => {
+            if !suppress_stdout {
+                println!($($arg)*);
+            }
+        };
+    }
+
+    let mut resolved_model = plan
+        .model_override
+        .clone()
+        .unwrap_or_else(|| plan.card.model.to_string());
+    let mut resolved_ctx = plan.context_override.unwrap_or(plan.card.context_length);
+    let mut skipped_candidates: Vec<SkippedBootAutoCandidate> = Vec::new();
+    let mut any_live_probed = false;
+
+    let mut probe_outcome = if crate::boot::model::is_boot_server_endpoint(plan.card.endpoint) {
+        let primary_out = local_prober(resolved_model.clone(), resolved_ctx).await;
+        if primary_out.is_some() {
+            any_live_probed = true;
+        }
+        let primary_passed = primary_out
+            .as_ref()
+            .is_some_and(|o| candidate_passes_auto_readiness_gate(&resolved_model, o));
+
+        if !primary_passed && plan.model_override.is_none() {
+            let primary_spec_id = crate::boot::model::find_boot_model_spec(&resolved_model)
+                .map(|s| s.id)
+                .unwrap_or(resolved_model.as_str());
+            let start_after_idx =
+                CACHED_AUTO_FALLBACK_CARDS
+                    .iter()
+                    .position(|(spec_id, card_name)| {
+                        *spec_id == primary_spec_id || *card_name == plan.card.name
+                    });
+            let fallback_slice = match start_after_idx {
+                Some(idx) => &CACHED_AUTO_FALLBACK_CARDS[idx + 1..],
+                None => CACHED_AUTO_FALLBACK_CARDS,
+            };
+
+            let ram_measured = env.memory.measured || env.hw.ram_available_measured;
+            let mut selected_fallback: Option<(WizardPlan, ReadinessVerificationOutcome)> = None;
+            let mut recorded_primary_skip = false;
+
+            if let Some(ref failed_primary) = primary_out {
+                let lvl = if failed_primary.stub_rejected {
+                    crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured.as_str()
+                } else {
+                    failed_primary.level.as_str()
+                };
+                auto_say!(
+                    "  Skipping top candidate `{}` (`{}`): stopped at `{}` — {}",
+                    plan.card.name,
+                    resolved_model,
+                    lvl,
+                    failed_primary.detail
+                );
+                skipped_candidates.push(SkippedBootAutoCandidate {
+                    card_name: plan.card.name.to_string(),
+                    model: resolved_model.clone(),
+                    readiness_level: lvl.to_string(),
+                    reason: failed_primary.detail.clone(),
+                });
+                recorded_primary_skip = true;
+            }
+
+            for &(cand_spec_id, cand_card_name) in fallback_slice {
+                if cand_spec_id == primary_spec_id || cand_card_name == plan.card.name {
+                    continue;
                 }
-                Ok(Err(err)) => Some(ReadinessVerificationOutcome {
-                    level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
-                    served_model: None,
-                    context_length: None,
-                    endpoint_verified: false,
-                    tool_use_verified: false,
-                    first_task_verified: false,
-                    stub_rejected: false,
-                    latency_ms: 0,
-                    detail: format!(
-                        "failed to start cached local server for `{}`: {err:#}",
-                        resolved_model
-                    ),
-                    stage_notes: vec![format!("Local server startup failed: {err:#}")],
-                }),
-                Err(_) => Some(ReadinessVerificationOutcome {
-                    level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
-                    served_model: None,
-                    context_length: None,
-                    endpoint_verified: false,
-                    tool_use_verified: false,
-                    first_task_verified: false,
-                    stub_rejected: false,
-                    latency_ms: 25_000,
-                    detail: format!(
-                        "timed out starting cached local server for `{}`",
-                        resolved_model
-                    ),
-                    stage_notes: vec!["Local server startup timed out after 25s.".to_string()],
-                }),
+                let Some(cand_card) = find_card(cand_card_name) else {
+                    continue;
+                };
+                let fits_hw = ram_measured
+                    && env
+                        .tiers
+                        .iter()
+                        .find(|t| t.spec.id == cand_spec_id)
+                        .map(|t| t.hardware_fits)
+                        .unwrap_or_else(|| {
+                            env.hw
+                                .can_fit_cohort_model(cand_spec_id, cand_card.context_length)
+                        });
+                if !fits_hw {
+                    continue;
+                }
+                let cand_plan = WizardPlan {
+                    card: cand_card,
+                    model_override: None,
+                    context_override: None,
+                    api_key: None,
+                    config_path: plan.config_path.clone(),
+                };
+                if prevalidate_wizard_plan_without_writing(&cand_plan).is_err() {
+                    continue;
+                }
+                if started_fg_server && cand_spec_id != crate::boot::model::SHIPPED_BOOT_MODEL_ID {
+                    crate::boot::model::shutdown_native_boot_server_async().await;
+                    crate::boot::model::shutdown_background_boot_server();
+                }
+                let Some(cand_out) =
+                    local_prober(cand_card.model.to_string(), cand_card.context_length).await
+                else {
+                    continue;
+                };
+                any_live_probed = true;
+                if !recorded_primary_skip {
+                    skipped_candidates.push(SkippedBootAutoCandidate {
+                        card_name: plan.card.name.to_string(),
+                        model: resolved_model.clone(),
+                        readiness_level:
+                            crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured
+                                .as_str()
+                                .to_string(),
+                        reason: "weights not cached on disk (skipped uncached download)"
+                            .to_string(),
+                    });
+                    recorded_primary_skip = true;
+                }
+                if candidate_passes_auto_readiness_gate(cand_card.model, &cand_out) {
+                    auto_say!(
+                        "  Fallback candidate `{}` (`{}`) passed live readiness (`{}`).",
+                        cand_card.name,
+                        cand_card.model,
+                        cand_out.level.as_str()
+                    );
+                    selected_fallback = Some((cand_plan, cand_out));
+                    break;
+                }
+                let cand_lvl = if cand_out.stub_rejected {
+                    crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured.as_str()
+                } else {
+                    cand_out.level.as_str()
+                };
+                auto_say!(
+                    "  Skipping fallback candidate `{}` (`{}`): stopped at `{}` — {}",
+                    cand_card.name,
+                    cand_card.model,
+                    cand_lvl,
+                    cand_out.detail
+                );
+                skipped_candidates.push(SkippedBootAutoCandidate {
+                    card_name: cand_card.name.to_string(),
+                    model: cand_card.model.to_string(),
+                    readiness_level: cand_lvl.to_string(),
+                    reason: cand_out.detail.clone(),
+                });
+            }
+
+            if let Some((fb_plan, fb_out)) = selected_fallback {
+                resolved_model = fb_plan.card.model.to_string();
+                resolved_ctx = fb_plan.card.context_length;
+                plan = fb_plan;
+                Some(fb_out)
+            } else {
+                primary_out
             }
         } else {
-            auto_say!(
-                "  Weights for `{}` are not yet cached on disk and no verified boot server for `{}` is running; skipping unrelated listener probes.",
-                resolved_model,
-                resolved_model
-            );
-            None
+            primary_out
         }
     } else {
         let existing_cfg = std::fs::symlink_metadata(&plan.config_path)
@@ -3455,6 +3883,7 @@ pub(crate) async fn run_boot_auto_for_plan(
             || crate::config::is_local_endpoint(plan.card.endpoint)
             || crate::config::is_keyless_endpoint(plan.card.endpoint)
         {
+            any_live_probed = true;
             Some(
                 verify_coding_readiness_evidence_in_workspace_with_offline(
                     plan.card.endpoint,
@@ -3471,10 +3900,25 @@ pub(crate) async fn run_boot_auto_for_plan(
         }
     };
 
-    if started_fg_server || started_selected_server {
+    if started_fg_server {
         crate::boot::model::shutdown_native_boot_server_async().await;
         crate::boot::model::shutdown_background_boot_server();
     }
+
+    let skipped_summary = if skipped_candidates.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = skipped_candidates
+            .iter()
+            .map(|s| {
+                format!(
+                    "`{}` (`{}`: {} — {})",
+                    s.card_name, s.model, s.readiness_level, s.reason
+                )
+            })
+            .collect();
+        format!("skipped candidates: {}", parts.join("; "))
+    };
 
     if let Some(ref outcome) = probe_outcome {
         if outcome.stub_rejected {
@@ -3482,59 +3926,79 @@ pub(crate) async fn run_boot_auto_for_plan(
                 "  Readiness: Unconfigured (`unconfigured`, coding_ready=false; config not written) — {}",
                 outcome.detail
             );
+            let mut detail_msg = format!(
+                "boot --auto rejected non-neural StubHarness listener on `{}` (configuration left unchanged): {}",
+                plan.card.endpoint, outcome.detail
+            );
+            if !skipped_summary.is_empty() {
+                detail_msg.push_str(" [");
+                detail_msg.push_str(&skipped_summary);
+                detail_msg.push(']');
+            }
             return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
                 readiness_level: crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured
                     .as_str()
                     .to_string(),
                 shadowed: false,
                 live_endpoint_failure: true,
-                detail: format!(
-                    "boot --auto rejected non-neural StubHarness listener on `{}` (configuration left unchanged): {}",
-                    plan.card.endpoint, outcome.detail
-                ),
+                detail: detail_msg,
             }));
         }
     }
 
+    let candidate_ready = probe_outcome
+        .as_ref()
+        .is_some_and(|o| candidate_passes_auto_readiness_gate(&resolved_model, o));
     let coding_ready = probe_outcome
         .as_ref()
         .is_some_and(|o| o.level.is_coding_ready());
 
-    if !coding_ready && (probe_outcome.is_some() || explicit_cfg.is_none()) {
+    if !candidate_ready && (any_live_probed || probe_outcome.is_some() || explicit_cfg.is_none()) {
         let failed_level = match probe_outcome.as_ref().map(|o| o.level) {
             Some(crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified)
             | None => crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
             Some(level) => level,
         };
-        let reason = probe_outcome
+        let base_reason = probe_outcome
             .as_ref()
             .map(|o| o.detail.as_str())
             .unwrap_or(
                 "local model weights not yet cached on disk; run `selfware guide --use <slug> --yes` to download & verify",
             );
+        let full_reason = if skipped_summary.is_empty() {
+            base_reason.to_string()
+        } else {
+            format!("{base_reason} ({skipped_summary})")
+        };
         auto_say!(
             "  Readiness: `{}` (coding_ready=false; config not written) — {}",
             failed_level.as_str(),
-            reason
+            full_reason
         );
         return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
             readiness_level: failed_level.as_str().to_string(),
             shadowed: false,
-            live_endpoint_failure: probe_outcome.is_some(),
+            live_endpoint_failure: any_live_probed || probe_outcome.is_some(),
             detail: format!(
                 "boot --auto finished at `{}` (coding_ready=false; `{}` left unchanged): {}",
                 failed_level.as_str(),
                 plan.config_path.display(),
-                reason
+                full_reason
             ),
         }));
     }
 
     let effective_level = if coding_ready {
         crate::boot::state_machine::ReadinessEvidenceLevel::FirstTaskVerified
+    } else if candidate_ready {
+        probe_outcome
+            .as_ref()
+            .map(|o| o.level)
+            .unwrap_or(crate::boot::state_machine::ReadinessEvidenceLevel::ToolUseVerified)
     } else {
         crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified
     };
+    let _ = &mut probe_outcome;
 
     let existed_before = std::fs::symlink_metadata(&plan.config_path).is_ok();
     let written = emit_config(&plan)?;
@@ -3547,6 +4011,9 @@ pub(crate) async fn run_boot_auto_for_plan(
         resolved_model,
         resolved_ctx
     );
+    if !skipped_summary.is_empty() {
+        auto_say!("  Fallback provenance: {skipped_summary}");
+    }
     auto_say!("  Validated & wrote config to {}", written.display());
     if existed_before {
         auto_say!(
@@ -3589,7 +4056,11 @@ pub(crate) async fn run_boot_auto_for_plan(
             coding_ready,
             probe_detail
         );
-        probe_detail.to_string()
+        if skipped_summary.is_empty() {
+            probe_detail.to_string()
+        } else {
+            format!("{probe_detail} ({skipped_summary})")
+        }
     };
 
     auto_say!(
@@ -3608,6 +4079,7 @@ pub(crate) async fn run_boot_auto_for_plan(
         shadowed: false,
         shadowed_by: Vec::new(),
         detail: report_detail,
+        skipped_candidates,
     })
 }
 
@@ -5043,6 +5515,287 @@ context_length = 32768
         let updated_cfg: crate::config::Config =
             toml::from_str(&std::fs::read_to_string(&existing_global).unwrap()).unwrap();
         assert_eq!(updated_cfg.model, "coder-model");
+
+        let _ = (env_guard, clear_guard);
+    }
+
+    #[tokio::test]
+    async fn w40_4_boot_check_reconciles_missing_external_llama_server_for_native_engine_and_router_profile(
+    ) {
+        use crate::boot::check::{BootCheck, BootCheckStatus};
+
+        let env_guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_USE_LLAMA_SERVER",
+            "SELFWARE_FORCE_LLAMA_DOWNLOAD",
+        ]);
+        env_guard.remove("SELFWARE_USE_LLAMA_SERVER");
+        env_guard.remove("SELFWARE_FORCE_LLAMA_DOWNLOAD");
+
+        // 1. Live mock `selfware-rust-native` `/health` endpoint is detected accurately (and rejects StubHarness).
+        let native_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let native_addr = native_listener.local_addr().unwrap();
+        let native_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = native_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"status":"ok","engine":"selfware-rust-native","neural_inference":true,"model":"boot-assistant"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ep = format!("http://{native_addr}/v1");
+        assert!(is_local_native_rust_endpoint_reachable(&ep).await);
+        native_srv.abort();
+
+        // 2. Missing external `llama-server` with native FunctionGemma config written by `guide --use gemma`
+        //    becomes `[SKIP]` (active native engine) and bounded `tool_use_verified` (`coding_ready=false`)
+        //    is reported honestly as passing informational readiness (`ok == true`).
+        let fg_cfg = crate::config::Config {
+            endpoint: "http://127.0.0.1:8787/v1".to_string(),
+            model: crate::boot::model::SHIPPED_BOOT_MODEL_ID.to_string(),
+            ..crate::config::Config::default()
+        };
+        let mut checks = vec![
+            BootCheck::pass(
+                "boot model file",
+                "functiongemma-270m-it-UD-Q6_K_XL.gguf (sha256 ok)",
+            ),
+            BootCheck::fail("llama-server", crate::boot::model::LLAMA_INSTALL_HINT),
+            BootCheck::skip("canned round-trip", "no llama-server"),
+            BootCheck::fail(
+                "current config llm-doctor",
+                "stopped at `tool_use_verified` (coding_ready=false)",
+            ),
+        ];
+        let ok =
+            reconcile_boot_checks_for_native_engine_and_profile(&mut checks, Some(&fg_cfg), true);
+        assert!(
+            ok,
+            "native FunctionGemma boot --check must pass: {checks:?}"
+        );
+        assert_eq!(checks[1].status, BootCheckStatus::Skip);
+        assert!(checks[1]
+            .detail
+            .contains("built-in selfware-rust-native engine active"));
+        assert!(checks[2]
+            .detail
+            .contains("built-in selfware-rust-native engine active"));
+        assert_eq!(checks[3].status, BootCheckStatus::Pass);
+        assert!(checks[3]
+            .detail
+            .contains("coding_ready=false is informational"));
+
+        // 3. Explicit broken `LLAMA_SERVER` override or `SELFWARE_USE_LLAMA_SERVER=1` must STILL fail closed!
+        let mut bad_override_checks = vec![BootCheck::fail(
+            "llama-server",
+            "LLAMA_SERVER override `/missing/llama-server` is missing, symlinked, or lacks verified pinned runtime digest",
+        )];
+        assert!(!reconcile_boot_checks_for_native_engine_and_profile(
+            &mut bad_override_checks,
+            Some(&fg_cfg),
+            true,
+        ));
+        assert_eq!(bad_override_checks[0].status, BootCheckStatus::Fail);
+
+        env_guard.set("SELFWARE_USE_LLAMA_SERVER", "1");
+        let mut forced_ext_checks = vec![BootCheck::fail(
+            "llama-server",
+            crate::boot::model::LLAMA_INSTALL_HINT,
+        )];
+        assert!(!reconcile_boot_checks_for_native_engine_and_profile(
+            &mut forced_ext_checks,
+            Some(&fg_cfg),
+            false,
+        ));
+        assert_eq!(forced_ext_checks[0].status, BootCheckStatus::Fail);
+    }
+
+    #[tokio::test]
+    async fn w40_4_boot_auto_falls_back_from_unready_inkling_to_highest_cached_ready_tier_and_fails_closed_if_none_ready(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let clear_guard = crate::test_support::EnvGuard::clear_selfware_env();
+        let env_guard =
+            crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE", "XDG_CONFIG_HOME"]);
+        env_guard.set("HOME", tmp.path());
+        env_guard.set("USERPROFILE", tmp.path());
+        env_guard.set("XDG_CONFIG_HOME", tmp.path().join(".config"));
+
+        let boot_dir = tmp.path().join("boot_cache");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        let cwd = tmp.path().join("workspace");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut hw = crate::engine::hardware_probe::HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"AMD Ryzen 9 9950X","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":52000,"ram_available_measured":true,"disk_available_mb":102400,"gpus":[{"vendor":"Nvidia","name":"NVIDIA GeForce RTX 5090","vram_total_mb":32768,"vram_free_mb":30000,"vram_free_measured":true,"unified_memory":false,"arch_tag":"sm_120"}]}"#,
+        )
+        .unwrap();
+        hw.simulated = false;
+        let mem = crate::boot::model::BootMemorySnapshot {
+            selfware_rss_mb: 64,
+            llama_server_pid: None,
+            llama_server_rss_mb: None,
+            llama_server_ctx: None,
+            combined_rss_mb: 64,
+            system_available_mb: 52_000,
+            system_total_mb: 65_536,
+            measured: true,
+        };
+        let boot_env = crate::boot::chat::build_boot_chat_environment_from_parts(
+            hw,
+            mem,
+            102_400,
+            true,
+            &boot_dir,
+            crate::boot::chat::InstalledLocalRuntimes::default(),
+        );
+        assert_eq!(
+            select_best_verified_card_for_environment(&boot_env).name,
+            "local-inkling-2-mini"
+        );
+
+        // Case 1: Inkling is cached on disk and fails Stage 2 tool-use round-trip (`EndpointVerified`);
+        // Bonsai & LFM3-Omni-Looped & SLQ are NOT cached (`None` — must NOT download!);
+        // `lfm3-1.7b-gsq-64k` IS cached and passes `FirstTaskVerified` -> selected and published!
+        let cfg_out = tmp.path().join("rtx5090_auto.toml");
+        let probed_order = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probed_bg = std::sync::Arc::clone(&probed_order);
+        let plan = build_auto_wizard_plan(&boot_env, Some(cfg_out.clone()));
+
+        let report = run_boot_auto_live_verification_and_emit(
+            &boot_env,
+            &boot_dir,
+            plan,
+            Some(cfg_out.clone()),
+            &cwd,
+            true,
+            true,
+            false,
+            move |cand_model, cand_ctx| {
+                let probed_bg = std::sync::Arc::clone(&probed_bg);
+                async move {
+                    probed_bg.lock().unwrap().push(cand_model.clone());
+                    match cand_model.as_str() {
+                        crate::boot::model::INKLING_2_MINI_MODEL_ID => {
+                            Some(ReadinessVerificationOutcome {
+                                level: ReadinessEvidenceLevel::EndpointVerified,
+                                served_model: Some(cand_model),
+                                context_length: Some(cand_ctx),
+                                endpoint_verified: true,
+                                tool_use_verified: false,
+                                first_task_verified: false,
+                                stub_rejected: false,
+                                latency_ms: 420,
+                                detail: "tool-use round-trip did not emit a valid tool call"
+                                    .to_string(),
+                                stage_notes: vec![
+                                    "Stage 2 tool probe did not emit a tool call.".to_string()
+                                ],
+                            })
+                        }
+                        "lfm3-1.7b-gsq-64k" => Some(ReadinessVerificationOutcome {
+                            level: ReadinessEvidenceLevel::FirstTaskVerified,
+                            served_model: Some("lfm3-1.7b-gsq-1gb".to_string()),
+                            context_length: Some(cand_ctx),
+                            endpoint_verified: true,
+                            tool_use_verified: true,
+                            first_task_verified: true,
+                            stub_rejected: false,
+                            latency_ms: 95,
+                            detail: "Stage 3 real read-only ToolRegistry workspace summary verified with grounded output.".to_string(),
+                            stage_notes: Vec::new(),
+                        }),
+                        // Uncached models return None (zero downloads!)
+                        _ => None,
+                    }
+                }
+            },
+        )
+        .await
+        .expect("boot --auto must fall back from unready Inkling to cached ready LFM3");
+
+        assert!(report.ok);
+        assert!(report.coding_ready);
+        assert_eq!(report.card_name, "local-lfm3-64k");
+        assert_eq!(report.model, "lfm3-1.7b-gsq-64k");
+        assert_eq!(report.readiness_level, "first_task_verified");
+        assert_eq!(report.skipped_candidates.len(), 1);
+        assert_eq!(
+            report.skipped_candidates[0].card_name,
+            "local-inkling-2-mini"
+        );
+        assert!(report.skipped_candidates[0]
+            .reason
+            .contains("did not emit a valid tool call"));
+        assert!(report.detail.contains("local-inkling-2-mini"));
+        let saved_cfg: crate::config::Config =
+            toml::from_str(&std::fs::read_to_string(&cfg_out).unwrap()).unwrap();
+        assert_eq!(saved_cfg.model, "lfm3-1.7b-gsq-64k");
+
+        let seen = probed_order.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                crate::boot::model::INKLING_2_MINI_MODEL_ID.to_string(),
+                crate::boot::model::BONSAI_27B_MODEL_ID.to_string(),
+                crate::boot::model::LFM3_LOOPED_MODEL_ID.to_string(),
+                "lfm3-1.7b-gsq-slq".to_string(),
+                "lfm3-1.7b-gsq-64k".to_string(),
+            ],
+            "fallback must check priority order and stop as soon as highest cached ready tier passes"
+        );
+
+        // Case 2: All cached candidates fail readiness -> fails closed with exit 4 (EXIT_API_ERROR) and writes NO config!
+        let fail_cfg = tmp.path().join("all_unready_auto.toml");
+        let fail_plan = build_auto_wizard_plan(&boot_env, Some(fail_cfg.clone()));
+        let err = run_boot_auto_live_verification_and_emit(
+            &boot_env,
+            &boot_dir,
+            fail_plan,
+            Some(fail_cfg.clone()),
+            &cwd,
+            true,
+            true,
+            false,
+            move |cand_model, cand_ctx| async move {
+                match cand_model.as_str() {
+                    crate::boot::model::INKLING_2_MINI_MODEL_ID
+                    | crate::boot::model::LFM3_LOOPED_MODEL_ID => {
+                        Some(ReadinessVerificationOutcome {
+                            level: ReadinessEvidenceLevel::EndpointVerified,
+                            served_model: Some(cand_model),
+                            context_length: Some(cand_ctx),
+                            endpoint_verified: true,
+                            tool_use_verified: false,
+                            first_task_verified: false,
+                            stub_rejected: false,
+                            latency_ms: 100,
+                            detail: "tool-use round-trip did not emit a valid tool call"
+                                .to_string(),
+                            stage_notes: Vec::new(),
+                        })
+                    }
+                    _ => None,
+                }
+            },
+        )
+        .await
+        .expect_err("when no cached candidate passes readiness, boot --auto must fail closed");
+        assert_eq!(
+            crate::errors::get_exit_code(&err),
+            crate::errors::EXIT_API_ERROR
+        );
+        assert!(
+            !fail_cfg.exists(),
+            "failed boot --auto fallback must write no config"
+        );
+        assert!(format!("{err:#}").contains("local-lfm3-omni-looped-128k"));
 
         let _ = (env_guard, clear_guard);
     }

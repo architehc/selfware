@@ -1615,6 +1615,53 @@ fn sanitize_inkling2_assistant_boundaries(text: &str) -> std::borrow::Cow<'_, st
     sanitize_inkling2_with_table(text, TABLE)
 }
 
+/// Maximum completion token budget (`max_tokens <= 128`) below or at which
+/// `Inkling-2` defaults `reasoning_effort` to `0.0` (`Thinking effort level: 0`)
+/// when neither `enable_thinking: true` nor an explicit `reasoning_effort` was requested,
+/// preventing short-budget completions from exhausting their entire token budget inside
+/// `<|content_thought|>` before reaching `<|content_text|>`.
+pub const INKLING2_SHORT_BUDGET_MAX_TOKENS: usize = 128;
+
+/// Resolve the effective `Inkling-2` numeric `reasoning_effort` in `[0.0, 0.99]`
+/// for a chat completion request.
+///
+/// - When `enable_thinking == Some(false)`, returns `0.0` (`Thinking effort level: 0`).
+/// - Otherwise, when `explicit_reasoning_effort` is provided and finite, clamps it to `[0.0, 0.99]`.
+/// - Otherwise, when `enable_thinking != Some(true)` and `max_tokens <= 128`, returns `0.0`.
+/// - Otherwise defaults to `0.9`.
+#[inline]
+pub fn resolve_inkling2_reasoning_effort(
+    enable_thinking: Option<bool>,
+    explicit_reasoning_effort: Option<f32>,
+    max_tokens: usize,
+) -> f32 {
+    if enable_thinking == Some(false) {
+        return 0.0;
+    }
+    if let Some(effort) = explicit_reasoning_effort.filter(|v| v.is_finite()) {
+        return effort.clamp(0.0, 0.99);
+    }
+    if enable_thinking != Some(true) && max_tokens <= INKLING2_SHORT_BUDGET_MAX_TOKENS {
+        return 0.0;
+    }
+    0.9
+}
+
+/// Format a conversation and optional OpenAI `tools` specification for
+/// `Inkling-2` accounting for `enable_thinking`, optional `reasoning_effort`,
+/// and `max_tokens`.
+pub fn format_inkling2_chat_prompt_for_request(
+    messages: &[NativeChatMessage],
+    tools: Option<&Value>,
+    enable_thinking: Option<bool>,
+    explicit_reasoning_effort: Option<f32>,
+    max_tokens: usize,
+) -> String {
+    let effort =
+        resolve_inkling2_reasoning_effort(enable_thinking, explicit_reasoning_effort, max_tokens);
+    format_inkling2_chat_prompt_with_effort(messages, tools, effort)
+}
+
 /// Format a conversation and optional OpenAI `tools` specification using the
 /// exact `Inkling-2` control-token template from `tokenizer.chat_template`
 /// (defaulting to `reasoning_effort = 0.9`).
@@ -1718,10 +1765,14 @@ pub fn format_inkling2_chat_prompt_with_effort(
             _ => "<|message_user|>",
         };
         out.push_str(role_tok);
-        out.push_str("<|content_text|>");
         if matches!(role.as_str(), "assistant" | "model") {
-            out.push_str(&sanitize_inkling2_assistant_boundaries(&msg.content));
+            let sanitized = sanitize_inkling2_assistant_boundaries(&msg.content);
+            if !sanitized.starts_with("<|content_invoke_tool_json|>") {
+                out.push_str("<|content_text|>");
+            }
+            out.push_str(&sanitized);
         } else {
+            out.push_str("<|content_text|>");
             out.push_str(&sanitize_inkling2_delimiters(&msg.content));
         }
         out.push_str("<|end_message|>");
@@ -3359,7 +3410,12 @@ impl NativeInkling2Engine {
         }
 
         let is_stop_token = |id: u32, tok: &GgufTokenizer, extra: &[u32]| -> bool {
-            tok.is_eog(id) || extra.contains(&id)
+            tok.is_eog(id)
+                || extra.contains(&id)
+                || tok
+                    .tokens
+                    .get(id as usize)
+                    .is_some_and(|s| s == "<|content_model_end_sampling|>")
         };
 
         if let Some(mask) = logit_mask.as_deref_mut() {
@@ -3393,11 +3449,10 @@ impl NativeInkling2Engine {
                 break;
             }
             generated_ids.push(next_tok);
-            self.tokenizer.decode_token_bytes(
-                next_tok,
-                opts.include_special_tokens,
-                &mut decoded_bytes,
-            );
+            let include_special = opts.include_special_tokens
+                || is_inkling2_wire_special_token(&self.tokenizer, next_tok);
+            self.tokenizer
+                .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
                 callback_stopped = true;
                 break;
@@ -6463,6 +6518,21 @@ fn inkling2_flash_attention_head(
         out_head.fill(0.0);
     }
     Ok(())
+}
+
+#[inline]
+fn is_inkling2_wire_special_token(tok: &GgufTokenizer, id: u32) -> bool {
+    tok.tokens.get(id as usize).is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "<|message_model|>"
+                | "<|content_thought|>"
+                | "<|content_text|>"
+                | "<|content_invoke_tool_json|>"
+                | "<|content_xml|>"
+                | "<|end_message|>"
+        )
+    })
 }
 
 impl NativeCausalModel for NativeInkling2Engine {
@@ -9805,5 +9875,150 @@ mod tests {
             .is_some());
         assert!(step0_pieces.is_empty());
         assert_eq!(engine.cached_prefix_len(), 0);
+    }
+
+    #[test]
+    fn inkling2_preserves_control_delimiters_during_decode_and_resolves_short_budget_effort() {
+        // 1. Short-budget (`max_tokens <= 128`) and `enable_thinking == Some(false)` effort resolution.
+        assert_eq!(
+            resolve_inkling2_reasoning_effort(Some(false), None, 512),
+            0.0
+        );
+        assert_eq!(
+            resolve_inkling2_reasoning_effort(Some(false), Some(0.9), 512),
+            0.0
+        );
+        assert_eq!(resolve_inkling2_reasoning_effort(None, None, 32), 0.0);
+        assert_eq!(resolve_inkling2_reasoning_effort(None, None, 64), 0.0);
+        assert_eq!(resolve_inkling2_reasoning_effort(None, None, 128), 0.0);
+        assert_eq!(resolve_inkling2_reasoning_effort(None, None, 129), 0.9);
+        assert_eq!(resolve_inkling2_reasoning_effort(None, None, 512), 0.9);
+        assert_eq!(resolve_inkling2_reasoning_effort(None, Some(0.5), 64), 0.5);
+        assert_eq!(resolve_inkling2_reasoning_effort(Some(true), None, 64), 0.9);
+
+        let msgs = vec![NativeChatMessage::new("user", "Reply with exactly OK.")];
+        let short_prompt = format_inkling2_chat_prompt_for_request(&msgs, None, None, None, 32);
+        assert!(
+            short_prompt.contains("Thinking effort level: 0<|end_message|>"),
+            "short-budget Inkling prompt must emit effort 0: {short_prompt}"
+        );
+        let disabled_prompt =
+            format_inkling2_chat_prompt_for_request(&msgs, None, Some(false), None, 512);
+        assert!(
+            disabled_prompt.contains("Thinking effort level: 0<|end_message|>"),
+            "enable_thinking=false Inkling prompt must emit effort 0: {disabled_prompt}"
+        );
+        let default_prompt = format_inkling2_chat_prompt_for_request(&msgs, None, None, None, 512);
+        assert!(
+            default_prompt.contains("Thinking effort level: 0.9<|end_message|>"),
+            "normal-budget Inkling prompt must default to effort 0.9: {default_prompt}"
+        );
+
+        // Historical tool-call assistant turn does not emit a redundant `<|content_text|>` prefix.
+        let hist_msgs = vec![
+            NativeChatMessage::new("user", "Weather in Paris?"),
+            NativeChatMessage::new(
+                "assistant",
+                "<|content_invoke_tool_json|>{\"name\":\"get_current_weather\",\"args\":{\"location\":\"Paris\"}}",
+            ),
+            NativeChatMessage::new("tool", "{\"temp\":18}"),
+        ];
+        let hist_prompt = format_inkling2_chat_prompt(&hist_msgs, None);
+        assert!(
+            hist_prompt.contains(
+                "<|message_model|><|content_invoke_tool_json|>{\"name\":\"get_current_weather\""
+            ),
+            "historical assistant tool call should open directly with <|content_invoke_tool_json|>: {hist_prompt}"
+        );
+
+        // 2. Real `NativeInkling2Engine` decode loop with `include_special_tokens: false`
+        //    MUST preserve `<|message_model|>`, `<|content_thought|>`, `<|content_text|>`,
+        //    `<|content_invoke_tool_json|>`, `<|end_message|>` and stop on `<|content_model_end_sampling|>`.
+        let spec = default_micro_spec();
+        let gguf = GgufModelFile::from_bytes(build_micro_inkling2_gguf_with_ctx(&spec, Some(128)))
+            .unwrap();
+        let mut engine = NativeInkling2Engine::from_gguf_with_kv(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-inkling2-wire-delims".to_string(),
+        )
+        .expect("load micro inkling2");
+        engine.gpu = None;
+
+        // Assign Inkling-2 thought/tool control tokens inside unpadded control slots (257, 259, 260).
+        let thought_id = 257u32;
+        engine.tokenizer.tokens[thought_id as usize] = "<|content_thought|>".to_string();
+        engine.tokenizer.token_types[thought_id as usize] = TOKEN_TYPE_CONTROL;
+        let invoke_id = 259u32;
+        engine.tokenizer.tokens[invoke_id as usize] = "<|content_invoke_tool_json|>".to_string();
+        engine.tokenizer.token_types[invoke_id as usize] = TOKEN_TYPE_CONTROL;
+        let xml_id = 260u32;
+        engine.tokenizer.tokens[xml_id as usize] = "<|content_xml|>".to_string();
+        engine.tokenizer.token_types[xml_id as usize] = TOKEN_TYPE_CONTROL;
+        assert!((xml_id as usize) < engine.scratch.logits.len());
+
+        let msg_model_id = 258u32;
+        let content_text_id = 261u32;
+        let end_msg_id = 262u32;
+        let end_sampling_id = 263u32;
+        let o_id = b'O' as u32;
+        let k_id = b'K' as u32;
+
+        let scripted = [
+            msg_model_id,
+            thought_id,
+            o_id,
+            end_msg_id,
+            msg_model_id,
+            content_text_id,
+            o_id,
+            k_id,
+            end_msg_id,
+            end_sampling_id,
+        ];
+        let mut step_cursor = 0usize;
+        let mut force_seq = |logits: &mut [f32], _prev: Option<u32>| {
+            logits.fill(-1e9);
+            let target = scripted[step_cursor.min(scripted.len() - 1)] as usize;
+            logits[target] = 100.0;
+            step_cursor += 1;
+        };
+        let opts = NativeGenOptions {
+            max_tokens: 32,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut streamed = String::new();
+        let mut on_piece = |p: &str| {
+            streamed.push_str(p);
+            true
+        };
+        let (res, cancelled, _) = engine
+            .generate_streaming_internal_cancellable(
+                "Hi",
+                &opts,
+                false,
+                &mut on_piece,
+                Some(&mut force_seq),
+                None,
+            )
+            .expect("decode scripted Inkling sequence");
+        assert!(!cancelled);
+        assert_eq!(res.finish_reason, "stop");
+        assert_eq!(
+            res.text,
+            "<|message_model|><|content_thought|>O<|end_message|><|message_model|><|content_text|>OK<|end_message|>"
+        );
+        assert_eq!(streamed, res.text);
+        assert!(!res.text.contains("<|content_model_end_sampling|>"));
+
+        // Verify `<|content_invoke_tool_json|>` and `<|content_xml|>` are also preserved as wire tokens.
+        assert!(is_inkling2_wire_special_token(&engine.tokenizer, invoke_id));
+        assert!(is_inkling2_wire_special_token(&engine.tokenizer, xml_id));
     }
 }

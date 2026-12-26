@@ -707,8 +707,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.28"' in k8s_text
-        assert 'image: ghcr.io/architehc/selfware:v0.9.28' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.29"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.29' in k8s_text
         assert "imagePullPolicy: IfNotPresent" in k8s_text
         assert "allowPrivilegeEscalation: false" in k8s_text
         assert "readOnlyRootFilesystem: true" in k8s_text
@@ -2672,6 +2672,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 repo: str = "architehc/selfware",
                 run_id: str = "424242",
                 allow_wait: bool = False,
+                extra_env=None,
             ) -> subprocess.CompletedProcess:
                 checks_f.write_text(
                     "\n".join(json.dumps(c) for c in check_runs) + ("\n" if check_runs else ""),
@@ -2684,7 +2685,11 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 cmd = [sys.executable, str(verifier_py), str(checks_f), str(statuses_f), repo, run_id]
                 if allow_wait:
                     cmd.append("--allow-wait")
-                return subprocess.run(cmd, capture_output=True, text=True, check=False)
+                env = os.environ.copy()
+                env.pop("SUPERSEDED_RELEASE_RUN_IDS", None)
+                if extra_env:
+                    env.update(extra_env)
+                return subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
 
             good_test = {
                 "name": "Test ubuntu-24.04 / default",
@@ -2859,6 +2864,49 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 1,
             )
 
+            # Scheduled non-hermetic live-endpoint cron and verified superseded release.yml run IDs
+            # do not poison workflow_dispatch release re-runs, while prefix collisions still fail closed.
+            scheduled_live_fail = {
+                "id": 998,
+                "name": "Live endpoint (deepseek-v4.1-flash)",
+                "status": "completed",
+                "conclusion": "failure",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/51942418459/job/1",
+                "app": {"slug": "github-actions"},
+            }
+            old_release_self_fail = {
+                "id": 997,
+                "name": "Pre-sign CI & locked test gate",
+                "status": "completed",
+                "conclusion": "failure",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/51934102306/job/7",
+                "app": {"slug": "github-actions"},
+            }
+            self.assertEqual(
+                run_gate([same_release_job, old_release_self_fail] + full_ci_checks, []).returncode,
+                1,
+            )
+            self.assertEqual(
+                run_gate(
+                    [same_release_job, scheduled_live_fail, old_release_self_fail] + full_ci_checks,
+                    [],
+                    extra_env={"SUPERSEDED_RELEASE_RUN_IDS": "51934102306"},
+                ).returncode,
+                0,
+            )
+            spoofed_superseded = dict(
+                old_release_self_fail,
+                details_url="https://github.com/architehc/selfware/actions/runs/519341023060/job/7",
+            )
+            self.assertEqual(
+                run_gate(
+                    [same_release_job, spoofed_superseded] + full_ci_checks,
+                    [],
+                    extra_env={"SUPERSEDED_RELEASE_RUN_IDS": "51934102306"},
+                ).returncode,
+                1,
+            )
+
         # 2. Dynamically verify deploy/contained/Dockerfile mandatory SELFWARE_BIN_SHA256 & run-contained.sh build wiring
         df_text = (REPO_ROOT / "deploy/contained/Dockerfile").read_text()
         run_m = re.search(
@@ -2983,8 +3031,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             ("k8s/README.md", k8s_readme_text),
         ):
             self.assertIn("/releases/latest/download/install.sh", doc_body, doc_label)
-            self.assertIn("--version v0.9.28", doc_body, doc_label)
-        self.assertNotIn('git rev-parse --short=12 v0.9.28)', k8s_readme_text)
+            self.assertIn("--version v0.9.29", doc_body, doc_label)
+        self.assertNotIn('git rev-parse --short=12 v0.9.29)', k8s_readme_text)
 
         tracked_docs = [
             p

@@ -2291,7 +2291,7 @@ impl Agent {
     /// Task text for completion-gate classification: the live task context
     /// when set, otherwise the checkpoint's original task description (the
     /// same fallback `non_code_artifact_readback` uses).
-    fn completion_gate_task(&self) -> &str {
+    pub(super) fn completion_gate_task(&self) -> &str {
         if self.current_task_context.trim().is_empty() {
             self.current_checkpoint
                 .as_ref()
@@ -3118,12 +3118,127 @@ impl Agent {
         )
     }
 
+    /// Directive injected at the verification-deadline mark (or on redundant
+    /// re-reads) for read-only tasks that have already collected `file_read`
+    /// evidence: never demand a build/test verification command on a read-only task.
+    pub(super) const READ_ONLY_FINALIZATION_DIRECTIVE: &str = "<selfware_system_directive>\n\
+         You have already read the requested file(s). Do NOT re-read unchanged files and do NOT \
+         run shell commands — return the requested grounded answer directly now.\n\
+         </selfware_system_directive>";
+
+    /// True when `task` is a read-only file-read + exact-output prompt (e.g.
+    /// `"Use file_read to read README.txt. Return only the value of PROJECT_STATUS, with no prefix and no explanation."`)
+    /// without any mutating tool or edit request.
+    pub(super) fn task_prompt_is_readonly_exact_inspection(task: &str) -> bool {
+        let lower = task
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        let mentions_mutating_tool_or_edit = [
+            "file_edit",
+            "file_write",
+            "file_multi_edit",
+            "file_fim_edit",
+            "file_delete",
+            "patch_apply",
+            "change ",
+            "replace ",
+            "modify ",
+            "update ",
+            "rewrite ",
+            "create ",
+            "implement ",
+            "refactor ",
+            "delete ",
+            "remove ",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        if mentions_mutating_tool_or_edit {
+            return false;
+        }
+        let starts_or_uses_read = lower.starts_with("read ")
+            || lower.starts_with("use file_read ")
+            || lower.starts_with("use `file_read` ")
+            || lower.starts_with("call file_read ")
+            || lower.starts_with("call `file_read` ")
+            || lower.starts_with("open ")
+            || lower.starts_with("inspect ");
+        starts_or_uses_read && super::prompt_builder::task_requests_exact_raw_output(&lower)
+    }
+
+    /// True when this run is exempt from mutation/build verification demands:
+    /// explicit `read_only_mode`, latched explicit mutation prohibition, or an
+    /// active read-only / non-mutating task with zero mutations recorded.
+    ///
+    /// Returns `false` when no task prompt or read-only flag is active on a bare
+    /// `Agent::new(...)` instance so standalone unit tests of mutation deadlines
+    /// retain their default behavior.
+    pub(super) fn is_read_only_task_exempt(&self) -> bool {
+        if self.read_only_mode || self.is_explicit_mutation_prohibited() {
+            return true;
+        }
+        if self.mutation_sequence > 0
+            || self.total_mutating_tool_calls() > 0
+            || self.has_written_any_file
+        {
+            return false;
+        }
+        if self.current_task_is_read_only() {
+            return true;
+        }
+        let gate_task = self.completion_gate_task().trim();
+        let fallback_prompt;
+        let task = if !gate_task.is_empty() && gate_task != "general" {
+            gate_task
+        } else {
+            fallback_prompt = self.current_task_prompt();
+            let trimmed = fallback_prompt.trim();
+            if trimmed.is_empty() || trimmed == "general" {
+                return false;
+            }
+            trimmed
+        };
+        super::tool_dispatch::task_is_read_only_inspection(task)
+            || Self::task_prompt_is_readonly_exact_inspection(task)
+            || super::task_looks_read_only(task)
+            || super::task_explicitly_prohibits_mutations(task)
+            || !super::tool_dispatch::task_requires_mutation(task)
+    }
+
+    /// True when a read-only task has satisfied any explicit required tools,
+    /// is not mid-reading a multi-file review plan, and has already collected
+    /// `file_read` evidence.
+    pub(super) fn has_collected_file_read_evidence(&self) -> bool {
+        if !self.missing_required_task_tools().is_empty() {
+            return false;
+        }
+        if self.review_phase() == Some(super::review_coverage::ReviewPhase::Reading) {
+            return false;
+        }
+        let checkpoint_read = self.current_checkpoint.as_ref().is_some_and(|cp| {
+            cp.tool_calls.iter().any(|tc| {
+                tc.success && matches!(tc.tool_name.as_str(), "file_read" | "context_bulk_read")
+            })
+        });
+        checkpoint_read || !self.delivered_read_results.is_empty() || self.content_read_count() > 0
+    }
+
     /// Loop-12 verification deadline: once the run passes
     /// VERIFICATION_DEADLINE_PCT of `agent.max_iterations` without any
     /// successful verification command on record, inject a one-time directive
     /// to stop exploring and produce the minimal working version now. Fires at
     /// most once per task (latch reset in run_task); fail-open — it only ever
     /// adds a message, never blocks or errors.
+    ///
+    /// Read-only tasks NEVER receive `"no verification command has passed yet ...
+    /// run the project's verification command"`; if they have already collected
+    /// `file_read` evidence, they receive a one-time read-only finalization
+    /// directive instead.
     pub(super) fn maybe_inject_verification_deadline_directive(&mut self) {
         /// Fraction of the iteration budget past which a run with no passing
         /// verification must converge on a minimal working deliverable.
@@ -3140,6 +3255,27 @@ impl Agent {
         }
         let iteration = self.loop_control.current_iteration();
         if iteration * 100 < max_iterations * VERIFICATION_DEADLINE_PCT {
+            return;
+        }
+        if self.is_read_only_task_exempt() {
+            if self.has_collected_file_read_evidence() {
+                self.verification_deadline_directive_done
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                info!(
+                    "Read-only finalization directive injected at iteration {}/{} — file_read evidence already collected",
+                    iteration, max_iterations
+                );
+                let already_tailed = self.messages.last().is_some_and(|m| {
+                    m.content
+                        .text()
+                        .contains("You have already read the requested file(s).")
+                });
+                if !already_tailed {
+                    self.messages.push(Message::user(
+                        Self::READ_ONLY_FINALIZATION_DIRECTIVE.to_string(),
+                    ));
+                }
+            }
             return;
         }
         if self.has_successful_verification_tool_call() {
@@ -11280,5 +11416,84 @@ mod m4_completion_gate_tests {
             assert_eq!(edit_agent.evaluate_verification_credit_gate(), Ok(()));
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn verification_deadline_never_demands_verification_command_on_read_only_tasks() {
+        let _state = crate::test_support::ExecGuard::hold();
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+
+        // 1. Exact Windows QA FunctionGemma read-only task at 3/4 iterations after file_read:
+        //    must NEVER inject "no verification command has passed yet", and instead injects
+        //    the read-only finalization directive once.
+        let mut agent = Agent::new(cfg.clone()).await.unwrap();
+        agent.config.agent.max_iterations = 4;
+        let ro_task = "Use file_read to read README.txt. Return only the value of PROJECT_STATUS, with no prefix and no explanation.";
+        let mut cp = TaskCheckpoint::new("ro-deadline-1".to_string(), ro_task.to_string());
+        cp.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_read".to_string(),
+            arguments: r#"{"path":"README.txt"}"#.to_string(),
+            result: Some(
+                r#"{"content":"PROJECT_STATUS=READY_FOR_WINDOWS_QA\n","total_lines":1,"truncated":false}"#
+                    .to_string(),
+            ),
+            success: true,
+            duration_ms: Some(2),
+        });
+        agent.current_checkpoint = Some(cp);
+        agent.loop_control.restore_progress(3, 3);
+        agent.maybe_inject_verification_deadline_directive();
+
+        assert!(
+            !agent.messages.iter().any(|m| {
+                let text = m.content.text_all();
+                text.contains("VERIFICATION DEADLINE")
+                    || text.contains("no verification command has passed yet")
+                    || text.contains("run the project's verification command")
+            }),
+            "read-only task must NEVER receive VERIFICATION DEADLINE: {:?}",
+            agent.messages
+        );
+        let ro_directives = agent
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content
+                    .text_all()
+                    .contains("You have already read the requested file(s).")
+            })
+            .count();
+        assert_eq!(
+            ro_directives, 1,
+            "read-only task with collected file_read evidence at >=60% budget should receive read-only finalization once"
+        );
+        // Latch holds on subsequent iterations.
+        agent.loop_control.restore_progress(4, 4);
+        agent.maybe_inject_verification_deadline_directive();
+        let ro_directives_after = agent
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content
+                    .text_all()
+                    .contains("You have already read the requested file(s).")
+            })
+            .count();
+        assert_eq!(ro_directives_after, 1);
+
+        // 2. Read-only mode / explicit no-edit task before any file_read evidence:
+        //    stays completely silent and never demands a verification command.
+        let mut ro_mode_agent = Agent::new(cfg).await.unwrap();
+        ro_mode_agent.config.agent.max_iterations = 4;
+        ro_mode_agent.read_only_mode = true;
+        ro_mode_agent.loop_control.restore_progress(3, 3);
+        let before_len = ro_mode_agent.messages.len();
+        ro_mode_agent.maybe_inject_verification_deadline_directive();
+        assert_eq!(
+            ro_mode_agent.messages.len(),
+            before_len,
+            "read_only_mode without file_read evidence yet must skip deadline injection cleanly"
+        );
     }
 }

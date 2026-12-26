@@ -28,12 +28,20 @@ pub(crate) fn run_init_wizard(template: Option<String>, scaffold: bool) -> Resul
 /// Run the synchronous `init` wizard; returns `Ok(true)` if the user selected
 /// `[0]` to hand off into the async pure-Rust small-model interactive guide.
 pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool) -> Result<bool> {
+    run_init_wizard_or_guide_for_path(template, scaffold, None)
+}
+
+pub(crate) fn run_init_wizard_or_guide_for_path(
+    template: Option<String>,
+    scaffold: bool,
+    explicit_config_path: Option<&std::path::Path>,
+) -> Result<bool> {
     use std::io::{self, BufRead, IsTerminal, Write};
     use std::path::PathBuf;
 
     // If a template is provided, skip the interactive wizard
     if let Some(ref tmpl) = template {
-        write_template_config(tmpl)?;
+        write_template_config_for_path(tmpl, explicit_config_path)?;
         return Ok(false);
     }
 
@@ -46,9 +54,13 @@ pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool)
 
     let mut overwrite_confirmed = false;
     if scaffold {
-        let config_path = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("selfware.toml");
+        let config_path = explicit_config_path
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join("selfware.toml")
+            });
         if !confirm_overwrite_if_exists(&config_path)? {
             return Ok(false);
         }
@@ -233,7 +245,14 @@ pub(crate) fn run_init_wizard_or_guide(template: Option<String>, scaffold: bool)
     wizard_print!();
 
     // Write config
-    write_config_file_with_confirm(&endpoint, &model, mode, &allowed_paths, overwrite_confirmed)?;
+    write_config_file_with_confirm(
+        &endpoint,
+        &model,
+        mode,
+        &allowed_paths,
+        overwrite_confirmed,
+        explicit_config_path,
+    )?;
     Ok(false)
 }
 
@@ -499,16 +518,29 @@ fn run_scaffold_interview() -> Result<()> {
     Ok(())
 }
 
-fn write_template_config(template: &str) -> Result<()> {
+fn write_template_config_for_path(
+    template: &str,
+    explicit_config_path: Option<&std::path::Path>,
+) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();
-    write_template_config_in_dir(template, &cwd, &mut lock)
+    write_template_config_in_dir_with_config_path(template, &cwd, explicit_config_path, &mut lock)
 }
 
+#[cfg(test)]
 fn write_template_config_in_dir(
     template: &str,
     cwd: &std::path::Path,
+    reader: &mut dyn std::io::BufRead,
+) -> Result<()> {
+    write_template_config_in_dir_with_config_path(template, cwd, None, reader)
+}
+
+pub(crate) fn write_template_config_in_dir_with_config_path(
+    template: &str,
+    cwd: &std::path::Path,
+    explicit_config_path: Option<&std::path::Path>,
     reader: &mut dyn std::io::BufRead,
 ) -> Result<()> {
     // Validate template name first before prompting or touching the filesystem
@@ -523,7 +555,9 @@ fn write_template_config_in_dir(
     }
 
     // Confirm overwrite of existing selfware.toml BEFORE scaffolding any template files
-    let config_path = cwd.join("selfware.toml");
+    let config_path = explicit_config_path
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| cwd.join("selfware.toml"));
     if !confirm_overwrite_with_reader(&config_path, reader)? {
         return Ok(());
     }
@@ -585,7 +619,16 @@ fn write_template_config_in_dir(
         _ => ("normal", "[\"./**\"]".to_string()),
     };
 
-    write_config_file_in_dir(cwd, &endpoint, &model, mode, &allowed_paths, true, reader)
+    write_config_file_in_dir_with_config_path(
+        cwd,
+        explicit_config_path,
+        &endpoint,
+        &model,
+        mode,
+        &allowed_paths,
+        true,
+        reader,
+    )
 }
 
 /// Build the generated `selfware.toml` body. Execution mode is deliberately
@@ -707,12 +750,14 @@ fn write_config_file_with_confirm(
     mode: &str,
     allowed_paths: &str,
     overwrite_confirmed: bool,
+    explicit_config_path: Option<&std::path::Path>,
 ) -> Result<()> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let stdin = std::io::stdin();
     let mut lock = stdin.lock();
-    write_config_file_in_dir(
+    write_config_file_in_dir_with_config_path(
         &cwd,
+        explicit_config_path,
         endpoint,
         model,
         mode,
@@ -722,8 +767,32 @@ fn write_config_file_with_confirm(
     )
 }
 
+#[cfg(test)]
 fn write_config_file_in_dir(
     cwd: &std::path::Path,
+    endpoint: &str,
+    model: &str,
+    mode: &str,
+    allowed_paths: &str,
+    overwrite_confirmed: bool,
+    reader: &mut dyn std::io::BufRead,
+) -> Result<()> {
+    write_config_file_in_dir_with_config_path(
+        cwd,
+        None,
+        endpoint,
+        model,
+        mode,
+        allowed_paths,
+        overwrite_confirmed,
+        reader,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_config_file_in_dir_with_config_path(
+    cwd: &std::path::Path,
+    explicit_config_path: Option<&std::path::Path>,
     endpoint: &str,
     model: &str,
     mode: &str,
@@ -736,9 +805,11 @@ fn write_config_file_in_dir(
     // be redacted to `REDACTED@host` and rejected by the next `Config::load`.
     let validated_endpoint = validate_wizard_endpoint(endpoint)?;
 
-    // Write the workspace config to `./selfware.toml` so the loader finds it
-    // before falling back to the global config directory.
-    let config_path = cwd.join("selfware.toml");
+    // Write the workspace config to the explicit `--config` path when provided,
+    // or `./selfware.toml` so the loader finds it before global config.
+    let config_path = explicit_config_path
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| cwd.join("selfware.toml"));
 
     if std::fs::symlink_metadata(&config_path).is_ok_and(|m| m.file_type().is_symlink()) {
         anyhow::bail!(
@@ -1066,6 +1137,45 @@ mod ml02_tests {
         assert!(
             !fail_proj.join("selfware.toml").exists(),
             "failed trust registration must roll back selfware.toml in init_wizard"
+        );
+    }
+
+    #[test]
+    fn w40_4_init_template_writes_and_trusts_explicit_nonexistent_config_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home_guard = crate::test_support::EnvGuard::capture(&["HOME", "USERPROFILE"]);
+        let isolated_home = dir.path().join("home");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        home_guard.set("HOME", &isolated_home);
+        home_guard.set("USERPROFILE", &isolated_home);
+
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let custom_cfg = dir.path().join("custom_configs").join("my_selfware.toml");
+        assert!(!custom_cfg.exists());
+
+        let mut input = std::io::Cursor::new(Vec::<u8>::new());
+        write_template_config_in_dir_with_config_path(
+            "minimal",
+            &workspace,
+            Some(&custom_cfg),
+            &mut input,
+        )
+        .expect("init --template minimal --config <new-path> must create and trust file");
+
+        assert!(
+            custom_cfg.is_file(),
+            "explicit --config target must be created"
+        );
+        assert!(
+            !workspace.join("selfware.toml").exists(),
+            "explicit --config must not also pollute cwd/selfware.toml"
+        );
+        let body = std::fs::read_to_string(&custom_cfg).unwrap();
+        crate::config::Config::validate_generated_toml(&body).unwrap();
+        assert!(
+            crate::config::trust::is_config_trusted(&custom_cfg),
+            "newly created explicit --config file must be registered in workspace trust"
         );
     }
 }

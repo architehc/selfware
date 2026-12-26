@@ -156,7 +156,7 @@ jobs:
           statuses_file="${RUNNER_TEMP}/release_commit_statuses.ndjson"
           verifier_py="${RUNNER_TEMP}/verify_ci_status.py"
           cat > "$verifier_py" <<'PY'
-          import json, pathlib, re, sys
+          import json, os, pathlib, re, sys
 
           REQUIRED_CI_JOBS = (
               "Test ubuntu-24.04 / default",
@@ -192,6 +192,13 @@ jobs:
               "Formal models changed?",
               "Formal models (Lean)",
           }
+          # live-endpoint.yml is scheduled/manual-only against external llm.selfware.design
+          # ("the per-commit gate stays hermetic"); a daily cron firing while an endpoint
+          # is offline must not block releasing a commit whose hermetic CI gates passed.
+          NON_HERMETIC_SCHEDULED_CI_JOBS = {
+              "Live endpoint (deepseek-v4.1-flash)",
+              "Live eval (quick scenarios)",
+          }
 
           def load_json_stream(path: str) -> list[dict]:
               raw = pathlib.Path(path).read_text(encoding="utf-8")
@@ -212,23 +219,26 @@ jobs:
                       raise ValueError(f"unexpected JSON payload in {path}: {type(obj).__name__}")
               return items
 
-          def is_same_release_run(cr: dict, repo: str, current_run_id: str) -> bool:
-              if not current_run_id or not current_run_id.isdigit():
+          def is_same_release_run(cr: dict, repo: str, release_run_ids: set[str]) -> bool:
+              valid_ids = {rid for rid in release_run_ids if rid and rid.isdigit()}
+              if not valid_ids:
                   return False
               app_slug = ((cr.get("app") or {}).get("slug") or "").strip()
               if app_slug and app_slug != "github-actions":
                   return False
               details_url = (cr.get("details_url") or "").strip()
-              if repo:
-                  prefix = f"https://github.com/{repo}/actions/runs/{current_run_id}/job/"
-                  job_tail = details_url[len(prefix):].split("?", 1)[0].split("#", 1)[0]
-                  return details_url.startswith(prefix) and job_tail.isdigit()
-              return bool(
-                  re.match(
-                      rf"^https://github\.com/[^/]+/[^/]+/actions/runs/{re.escape(current_run_id)}/job/[0-9]+(?:[?#].*)?$",
+              for rid in valid_ids:
+                  if repo:
+                      prefix = f"https://github.com/{repo}/actions/runs/{rid}/job/"
+                      job_tail = details_url[len(prefix):].split("?", 1)[0].split("#", 1)[0]
+                      if details_url.startswith(prefix) and job_tail.isdigit():
+                          return True
+                  elif re.match(
+                      rf"^https://github\.com/[^/]+/[^/]+/actions/runs/{re.escape(rid)}/job/[0-9]+(?:[?#].*)?$",
                       details_url,
-                  )
-              )
+                  ):
+                      return True
+              return False
 
           def check_run_attempt_sort_key(cr: dict, idx: int) -> tuple:
               cr_id = cr.get("id")
@@ -242,9 +252,18 @@ jobs:
           repo = sys.argv[3].strip()
           current_run_id = sys.argv[4].strip()
           allow_wait = len(sys.argv) > 5 and sys.argv[5] == "--allow-wait"
+          superseded_ids = {
+              tok.strip()
+              for tok in os.environ.get("SUPERSEDED_RELEASE_RUN_IDS", "").replace(",", " ").split()
+              if tok.strip().isdigit()
+          }
+          release_run_ids = ({current_run_id} if current_run_id.isdigit() else set()) | superseded_ids
 
           raw_other_check_runs = [
-              cr for cr in all_check_runs if not is_same_release_run(cr, repo, current_run_id)
+              cr
+              for cr in all_check_runs
+              if not is_same_release_run(cr, repo, release_run_ids)
+              and (cr.get("name") or "").strip() not in NON_HERMETIC_SCHEDULED_CI_JOBS
           ]
 
           # A-P2-16: Collapse multiple check-run attempts for the same job identity to the latest attempt
@@ -376,6 +395,11 @@ jobs:
           elapsed=0
           max_wait="${VERIFY_CI_MAX_WAIT_SECS:-0}"
           poll_interval="${VERIFY_CI_POLL_INTERVAL_SECS:-30}"
+          superseded_release_runs="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/runs?head_sha=${RELEASE_SHA}&per_page=100" \
+              --jq '.workflow_runs[].id' 2>/dev/null | tr '\n' ' ' || true
+          )"
+          export SUPERSEDED_RELEASE_RUN_IDS="$superseded_release_runs"
           while true; do
             gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_SHA}/check-runs?per_page=100" \
               --jq '.check_runs[]' > "$checks_file"

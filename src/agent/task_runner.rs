@@ -36,6 +36,490 @@ pub(super) fn strip_focus_overlay(content: &str) -> String {
     }
 }
 
+/// Extract a requested key name when `task` unambiguously asks for only the
+/// value of a specific key (e.g. `"Return only the value of PROJECT_STATUS, with no prefix and no explanation."`).
+pub(crate) fn extract_requested_only_value_key(task: &str) -> Option<String> {
+    let collapsed = task.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = collapsed.to_ascii_lowercase();
+    let prefixes = [
+        "return only the value of ",
+        "output only the value of ",
+        "print only the value of ",
+        "reply only with the value of ",
+        "reply with only the value of ",
+        "respond only with the value of ",
+        "respond with only the value of ",
+    ];
+    let rest = prefixes
+        .iter()
+        .find_map(|prefix| {
+            lower
+                .find(prefix)
+                .map(|idx| &collapsed[idx + prefix.len()..])
+        })
+        .or_else(|| {
+            if super::prompt_builder::task_requests_exact_raw_output(&collapsed) {
+                let marker = "the value of ";
+                lower
+                    .find(marker)
+                    .map(|idx| &collapsed[idx + marker.len()..])
+            } else {
+                None
+            }
+        })?;
+    let trimmed = rest.trim_start_matches(['`', '"', '\'', ' ']);
+    let key: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    let key = key.trim_end_matches('.').to_string();
+    if key.is_empty() {
+        return None;
+    }
+    let key_lower = key.to_ascii_lowercase();
+    if matches!(
+        key_lower.as_str(),
+        "the" | "a" | "an" | "its" | "this" | "that" | "it" | "file"
+    ) {
+        return None;
+    }
+    Some(key)
+}
+
+/// Look up an unambiguous literal `<KEY>=<VAL>` or `<KEY>: <VAL>` assignment across
+/// verified `file_read` payloads. Returns `None` if `<KEY>` is absent or has
+/// conflicting values across the read contents (never fabricates).
+pub(crate) fn lookup_literal_key_value_in_reads(
+    key: &str,
+    read_contents: &[String],
+) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut found: Vec<String> = Vec::new();
+    for content in read_contents {
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+                continue;
+            }
+            let line = line
+                .strip_prefix("export ")
+                .map(str::trim_start)
+                .unwrap_or(line);
+            let Some(sep_idx) = line.find(['=', ':']) else {
+                continue;
+            };
+            let lhs = line[..sep_idx].trim().trim_matches(['"', '\'', '`']).trim();
+            if lhs != key {
+                continue;
+            }
+            let mut rhs = line[sep_idx + 1..].trim();
+            if line.as_bytes()[sep_idx] == b':' {
+                rhs = rhs.trim_end_matches(',').trim();
+            }
+            let unquoted = if (rhs.starts_with('"') && rhs.ends_with('"') && rhs.len() >= 2)
+                || (rhs.starts_with('\'') && rhs.ends_with('\'') && rhs.len() >= 2)
+            {
+                let inner = &rhs[1..rhs.len() - 1];
+                if !inner.contains(rhs.chars().next().unwrap()) {
+                    inner
+                } else {
+                    rhs
+                }
+            } else {
+                rhs
+            };
+            if !unquoted.is_empty() && !found.iter().any(|v| v == unquoted) {
+                found.push(unquoted.to_string());
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.into_iter().next().unwrap())
+}
+
+fn task_requests_only_contents(task: &str) -> bool {
+    let lower = task
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    lower.contains("exact contents")
+        || lower.contains("exact content")
+        || lower.contains("verbatim contents")
+        || lower.contains("verbatim content")
+        || lower.contains("only its contents")
+        || lower.contains("only its content")
+        || lower.contains("only its text")
+        || lower.contains("only the contents")
+        || (lower.contains("contents") && lower.contains("nothing else"))
+}
+
+fn extract_markdown_fenced_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut rest = text;
+    while let Some(fence_pos) = rest.find("```") {
+        let after_ticks = &rest[fence_pos + 3..];
+        let Some(nl_pos) = after_ticks.find('\n') else {
+            if let Some(close_inline) = after_ticks.find("```") {
+                blocks.push(after_ticks[..close_inline].to_string());
+                rest = &after_ticks[close_inline + 3..];
+                continue;
+            }
+            break;
+        };
+        let lang_tag = after_ticks[..nl_pos].trim();
+        // Single-line ```value``` with no newline inside the fence.
+        if let Some(inline_close) = lang_tag.find("```") {
+            blocks.push(lang_tag[..inline_close].to_string());
+            rest = &after_ticks[inline_close + 3..];
+            continue;
+        }
+        let body_start = &after_ticks[nl_pos + 1..];
+        if let Some(close_pos) = body_start.find("```") {
+            let body = &body_start[..close_pos];
+            blocks.push(body.to_string());
+            rest = &body_start[close_pos + 3..];
+        } else {
+            break;
+        }
+    }
+    blocks
+}
+
+fn json_value_wraps_expected(val: &serde_json::Value, expected: &str) -> bool {
+    match val {
+        serde_json::Value::String(s) => s.trim_end_matches(['\r', '\n']) == expected,
+        serde_json::Value::Object(map) => {
+            const WRAPPER_KEYS: &[&str] = &[
+                "answer",
+                "content",
+                "contents",
+                "result",
+                "output",
+                "value",
+                "text",
+                "exact_contents",
+                "response",
+                "data",
+            ];
+            let mut matched_wrapper = false;
+            for key in WRAPPER_KEYS {
+                if let Some(serde_json::Value::String(s)) = map.get(*key) {
+                    if s.trim_end_matches(['\r', '\n']) == expected {
+                        matched_wrapper = true;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            if matched_wrapper {
+                return true;
+            }
+            if map.len() == 1 {
+                if let Some(sole) = map.values().next() {
+                    if json_value_wraps_expected(sole, expected) {
+                        return true;
+                    }
+                }
+            }
+            // Handle SLQ-style tool-call JSON echoes such as:
+            // `{"name":"file_edit","arguments":{"path":"...","old_str":"SELFWARE_BENCH_OK","new_str":"SELFWARE_BENCH_OK"}}`
+            let args_obj: Option<serde_json::Value> = match map.get("arguments") {
+                Some(serde_json::Value::Object(o)) => Some(serde_json::Value::Object(o.clone())),
+                Some(serde_json::Value::String(s)) => serde_json::from_str(s).ok(),
+                _ => None,
+            };
+            if let Some(serde_json::Value::Object(args)) = args_obj {
+                if let (
+                    Some(serde_json::Value::String(old_s)),
+                    Some(serde_json::Value::String(new_s)),
+                ) = (args.get("old_str"), args.get("new_str"))
+                {
+                    if old_s.trim_end_matches(['\r', '\n']) == expected
+                        && new_s.trim_end_matches(['\r', '\n']) == expected
+                    {
+                        return true;
+                    }
+                }
+                if let Some(serde_json::Value::String(c)) = args.get("content") {
+                    if c.trim_end_matches(['\r', '\n']) == expected {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn contains_at_identifier_boundaries(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let mut search_from = 0;
+    while let Some(pos) = haystack[search_from..].find(needle) {
+        let start = search_from + pos;
+        let end = start + needle.len();
+        let prev_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_id_char(c));
+        let next_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_id_char(c));
+        if prev_ok && next_ok {
+            return true;
+        }
+        search_from = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn raw_answer_wraps_key_value(stripped: &str, key: &str, expected_val: &str) -> bool {
+    let trimmed = stripped.trim();
+    if trimmed == expected_val {
+        return true;
+    }
+    // Reject if the answer assigns `<KEY>` to a conflicting literal value.
+    if let Some(ans_val) = lookup_literal_key_value_in_reads(key, &[trimmed.to_string()]) {
+        return ans_val == expected_val;
+    }
+    for block in extract_markdown_fenced_blocks(trimmed) {
+        let b = block.trim();
+        if b == expected_val {
+            return true;
+        }
+        if let Some(ans_val) = lookup_literal_key_value_in_reads(key, &[b.to_string()]) {
+            return ans_val == expected_val;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(b) {
+            if let Some(serde_json::Value::String(s)) = v.get(key) {
+                return s.trim() == expected_val;
+            }
+            if json_value_wraps_expected(&v, expected_val) {
+                return true;
+            }
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(serde_json::Value::String(s)) = v.get(key) {
+            return s.trim() == expected_val;
+        }
+        if json_value_wraps_expected(&v, expected_val) {
+            return true;
+        }
+    }
+    if !expected_val.contains('\n') {
+        let unquoted = trimmed.trim_matches(['`', '"', '\'']).trim();
+        if unquoted == expected_val {
+            return true;
+        }
+    }
+    contains_at_identifier_boundaries(trimmed, expected_val)
+}
+
+/// Pure post-tool final-answer normalizer for 0-mutation read-only tasks that
+/// explicitly demand exact/raw/only output.
+///
+/// Never fabricates: if `raw_answer` is non-empty unrelated wrong text that does
+/// not contain the verified read value/contents, returns `raw_answer` unchanged.
+pub(crate) fn normalize_exact_readonly_final_answer(
+    task: &str,
+    raw_answer: &str,
+    read_contents: &[String],
+) -> String {
+    let task_trimmed = task.trim();
+    if task_trimmed.is_empty() {
+        return raw_answer.to_string();
+    }
+    let is_readonly_task = super::tool_dispatch::task_is_read_only_inspection(task_trimmed)
+        || Agent::task_prompt_is_readonly_exact_inspection(task_trimmed)
+        || super::task_looks_read_only(task_trimmed)
+        || super::task_explicitly_prohibits_mutations(task_trimmed)
+        || !super::tool_dispatch::task_requires_mutation(task_trimmed);
+    if !is_readonly_task {
+        return raw_answer.to_string();
+    }
+
+    let requested_key = extract_requested_only_value_key(task_trimmed);
+    let wants_only_contents = task_requests_only_contents(task_trimmed);
+    let wants_exact_raw = super::prompt_builder::task_requests_exact_raw_output(task_trimmed);
+    if requested_key.is_none() && !wants_only_contents && !wants_exact_raw {
+        return raw_answer.to_string();
+    }
+
+    let stripped = super::recovery::strip_think_blocks(raw_answer);
+
+    // Case B: `"return only the value of <KEY>"` (with `no prefix` / `no explanation`).
+    if let Some(ref key) = requested_key {
+        if let Some(expected_val) = lookup_literal_key_value_in_reads(key, read_contents) {
+            if stripped.trim().is_empty()
+                || raw_answer_wraps_key_value(&stripped, key, &expected_val)
+            {
+                return expected_val;
+            }
+        }
+        return raw_answer.to_string();
+    }
+
+    // Case A: `"exact contents"` / `"nothing else"` with a single unambiguous read payload.
+    let mut unique_expected: Vec<&str> = Vec::new();
+    for content in read_contents {
+        let candidate = content.trim_end_matches(['\r', '\n']);
+        if !candidate.is_empty() && !unique_expected.contains(&candidate) {
+            unique_expected.push(candidate);
+        }
+    }
+    if unique_expected.len() != 1 {
+        return raw_answer.to_string();
+    }
+    let expected = unique_expected[0];
+
+    if raw_answer == expected || stripped.trim_end_matches(['\r', '\n']) == expected {
+        return expected.to_string();
+    }
+
+    for block in extract_markdown_fenced_blocks(&stripped) {
+        let block_no_trailing_nl = block.trim_end_matches(['\r', '\n']);
+        if block_no_trailing_nl == expected {
+            return expected.to_string();
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(block.trim()) {
+            if json_value_wraps_expected(&v, expected) {
+                return expected.to_string();
+            }
+        }
+    }
+
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stripped.trim()) {
+        if json_value_wraps_expected(&v, expected) {
+            return expected.to_string();
+        }
+    }
+
+    if !expected.contains('\n') {
+        let trimmed = stripped.trim();
+        for delim in ['`', '"', '\''] {
+            if let Some(inner) = trimmed
+                .strip_prefix(delim)
+                .and_then(|s| s.strip_suffix(delim))
+            {
+                if inner == expected {
+                    return expected.to_string();
+                }
+            }
+        }
+    }
+
+    raw_answer.to_string()
+}
+
+/// Deterministically extract an unambiguously requested grounded answer from
+/// already-verified `file_read` payloads when a 270M fallback tool-router cannot
+/// synthesize prose or refuses (`"I cannot assist..."`).
+///
+/// Never fabricates anything not literally present in `read_contents`.
+pub(crate) fn extract_deterministic_readonly_answer_from_reads(
+    task: &str,
+    whole_file_contents: &[String],
+    all_read_contents: &[String],
+) -> Option<String> {
+    let task_trimmed = task.trim();
+    if task_trimmed.is_empty() {
+        return None;
+    }
+    let is_readonly_task = super::tool_dispatch::task_is_read_only_inspection(task_trimmed)
+        || Agent::task_prompt_is_readonly_exact_inspection(task_trimmed)
+        || super::task_looks_read_only(task_trimmed)
+        || super::task_explicitly_prohibits_mutations(task_trimmed)
+        || !super::tool_dispatch::task_requires_mutation(task_trimmed);
+    if !is_readonly_task {
+        return None;
+    }
+
+    if let Some(key) = extract_requested_only_value_key(task_trimmed) {
+        let source = if !whole_file_contents.is_empty() {
+            whole_file_contents
+        } else {
+            all_read_contents
+        };
+        return lookup_literal_key_value_in_reads(&key, source);
+    }
+
+    if task_requests_only_contents(task_trimmed) {
+        let mut unique: Vec<&str> = Vec::new();
+        for content in whole_file_contents {
+            let trimmed = content.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() && !unique.contains(&trimmed) {
+                unique.push(trimmed);
+            }
+        }
+        if unique.len() == 1 {
+            return Some(unique[0].to_string());
+        }
+    }
+
+    None
+}
+
+/// True when `text` is empty, a 270M router refusal/disclaimer (`"I cannot assist..."`),
+/// or raw tool-call markup emitted during a tool-free finalization turn.
+pub(crate) fn is_readonly_fallback_refusal_or_tool_echo(text: &str) -> bool {
+    let stripped = super::recovery::strip_think_blocks(text);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if super::verification::is_capability_disclaimer_response(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const REFUSAL_PHRASES: &[&str] = &[
+        "i cannot assist",
+        "i can't assist",
+        "sorry, i cannot",
+        "sorry, i can't",
+        "i am unable to assist",
+        "i'm unable to assist",
+        "i cannot help with",
+        "i can't help with",
+        "i cannot fulfill",
+        "i do not have access",
+        "i don't have access",
+    ];
+    if REFUSAL_PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    if trimmed.contains("<start_function_call>")
+        || trimmed.contains("<tool_call>")
+        || trimmed.contains("<tool>")
+        || trimmed.contains("[TOOL_CALLS]")
+        || super::recovery::looks_like_malformed_tool_xml(trimmed)
+    {
+        return true;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(name) = v.get("name").and_then(serde_json::Value::as_str) {
+            if matches!(
+                name,
+                "file_read"
+                    | "directory_tree"
+                    | "glob_find"
+                    | "grep_search"
+                    | "shell_exec"
+                    | "tool_search"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Rebuild the leading system message for THIS turn: strip any previous
 /// overlay, then stamp the current one onto the clean base. An empty overlay
 /// leaves exactly the base (and removes a stale overlay from an earlier
@@ -2349,6 +2833,11 @@ impl Agent {
         if completed {
             return Ok(PlannedToolExecution::Completed);
         }
+        if self.read_only_evidence_ready(task_description)
+            && self.latest_turn_had_redundant_readonly_tool_call()
+        {
+            self.arm_readonly_tool_free_finalization();
+        }
 
         self.loop_control.increment_step()?;
         self.reflect_on_step(step_for_reflection).await;
@@ -2936,11 +3425,11 @@ impl Agent {
             // task-type preamble, no primary-tools steering — only the
             // file hint and explicit tool requirements stay.
             let focus_block = if skip_mutation_workflow {
-                if file_hint.is_empty() && explicit_tool_guidance.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n\n## TASK FOCUS\n{file_hint}{explicit_tool_guidance}")
-                }
+                super::prompt_builder::build_readonly_task_focus_block(
+                    &task_description,
+                    &file_hint,
+                    &explicit_tool_guidance,
+                )
             } else if let Some(edit_contract) =
                 super::tool_dispatch::ExplicitEditContract::from_task(&task_description)
             {
@@ -3596,30 +4085,43 @@ impl Agent {
         };
         let elapsed = self.budget_elapsed_secs();
         let pct = elapsed.saturating_mul(100) / max_wall.max(1);
+        let read_only = self.is_read_only_task_exempt();
         if pct >= 85
             && !self
                 .commit_mode_85_fired
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            self.messages.push(Message::user(
+            let directive = if read_only {
+                "<selfware_system_directive>\n\
+                 FINAL STRETCH: 85% of the wall-clock budget is gone. Return your grounded \
+                 read-only answer NOW from the evidence already read — do not re-read unchanged \
+                 files or run shell commands.\n\
+                 </selfware_system_directive>"
+            } else {
                 "<selfware_system_directive>\n\
                  FINAL STRETCH: 85% of the wall-clock budget is gone. Complete with the best \
                  working state you have NOW — do not start new approaches.\n\
                  </selfware_system_directive>"
-                    .to_string(),
-            ));
+            };
+            self.messages.push(Message::user(directive.to_string()));
         } else if pct >= 65
             && !self
                 .commit_mode_65_fired
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            self.messages.push(Message::user(
+            let directive = if read_only {
+                "<selfware_system_directive>\n\
+                 COMMIT MODE: 65% of the wall-clock budget is used. Stop exploring and do NOT \
+                 run build or verification commands on this read-only task — finish any required \
+                 read and return the requested grounded answer directly.\n\
+                 </selfware_system_directive>"
+            } else {
                 "<selfware_system_directive>\n\
                  COMMIT MODE: 65% of the wall-clock budget is used. Stop exploring; produce the \
                  minimal working deliverable now, verify once, then refine only if time remains.\n\
                  </selfware_system_directive>"
-                    .to_string(),
-            ));
+            };
+            self.messages.push(Message::user(directive.to_string()));
         }
     }
 
@@ -3713,31 +4215,65 @@ impl Agent {
                 return Ok(false);
             }
             if !done_check {
-                if !(self.cap_hit_with_fresh_green_verification()
-                    && self.check_completion_gate().await.is_none())
+                let readonly_cap_grounded = if self.read_only_evidence_ready(task_description)
+                    && (self.is_reflex_or_offline_fallback_active()
+                        || is_readonly_fallback_refusal_or_tool_echo(&self.last_assistant_response))
                 {
-                    return Ok(false);
+                    self.try_extract_grounded_readonly_fallback_answer(task_description)
+                } else {
+                    None
+                };
+                if let Some(grounded) = readonly_cap_grounded {
+                    let prev_resp = self.last_assistant_response.clone();
+                    self.last_assistant_response = grounded.clone();
+                    if self.check_completion_gate().await.is_none()
+                        && !self.is_cancelled()
+                        && self
+                            .check_stop_hooks_before_completion(false)
+                            .await
+                            .is_none()
+                    {
+                        if self.is_cancelled() {
+                            return Ok(false);
+                        }
+                        output::final_answer(&grounded);
+                        self.messages.push(Message::assistant(grounded));
+                        self.emit_progress(super::progress::ProgressEvent::TurnDecision {
+                            decision: "readonly_cap_grounded_finalization".to_string(),
+                            detail: "extracted requested literal answer from verified file_read evidence at iteration cap"
+                                .to_string(),
+                        });
+                    } else {
+                        self.last_assistant_response = prev_resp;
+                        return Ok(false);
+                    }
+                } else {
+                    if !(self.cap_hit_with_fresh_green_verification()
+                        && self.check_completion_gate().await.is_none())
+                    {
+                        return Ok(false);
+                    }
+                    if self.is_cancelled() {
+                        return Ok(false);
+                    }
+                    if self
+                        .check_stop_hooks_before_completion(false)
+                        .await
+                        .is_some()
+                    {
+                        return Ok(false);
+                    }
+                    if self.is_cancelled() {
+                        return Ok(false);
+                    }
+                    self.emit_progress(super::progress::ProgressEvent::TurnDecision {
+                        decision: "cap_completion_gate".to_string(),
+                        detail: format!(
+                            "iteration cap {} reached right after a green verification covering every edit; completion gate accepted",
+                            self.loop_control.max_iterations()
+                        ),
+                    });
                 }
-                if self.is_cancelled() {
-                    return Ok(false);
-                }
-                if self
-                    .check_stop_hooks_before_completion(false)
-                    .await
-                    .is_some()
-                {
-                    return Ok(false);
-                }
-                if self.is_cancelled() {
-                    return Ok(false);
-                }
-                self.emit_progress(super::progress::ProgressEvent::TurnDecision {
-                    decision: "cap_completion_gate".to_string(),
-                    detail: format!(
-                        "iteration cap {} reached right after a green verification covering every edit; completion gate accepted",
-                        self.loop_control.max_iterations()
-                    ),
-                });
             }
             record_state_transition("Failed", "Completed");
             let fm = self.finalize_natural_completion(task_description).await;
@@ -4274,6 +4810,9 @@ impl Agent {
                 if self.is_cancelled() {
                     return Err(self.cancellation_loop_exit(task_description));
                 }
+                let draft = self.normalize_readonly_final_answer_if_applicable(&draft);
+                self.sync_normalized_last_assistant_message(&draft);
+                self.last_assistant_response = draft.clone();
                 output::final_answer(&draft);
                 record_state_transition("Executing", "Completed");
                 let fm = self
@@ -4521,6 +5060,8 @@ impl Agent {
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
+                    let answer = self.normalize_readonly_final_answer_if_applicable(&answer);
+                    self.sync_normalized_last_assistant_message(&answer);
                     output::final_answer(&answer);
                     self.last_assistant_response = answer;
                     record_state_transition("Planning", "Completed");
@@ -4829,6 +5370,8 @@ impl Agent {
                 if self.is_cancelled() {
                     return Err(self.cancellation_loop_exit(task_description));
                 }
+                let answer = self.normalize_readonly_final_answer_if_applicable(&answer);
+                self.sync_normalized_last_assistant_message(&answer);
                 output::final_answer(&answer);
                 self.last_assistant_response = answer;
                 record_state_transition("Executing", "Completed");
@@ -5338,6 +5881,14 @@ impl Agent {
             self.maybe_inject_verification_deadline_directive();
             self.maybe_inject_commit_mode_directive();
             self.maybe_inject_wrap_up();
+            if matches!(state, AgentState::Executing { .. })
+                && self.loop_control.max_iterations() > 0
+                && self.loop_control.current_iteration() >= self.loop_control.max_iterations()
+                && self.is_reflex_or_offline_fallback_active()
+                && self.read_only_evidence_ready(task_description)
+            {
+                self.arm_readonly_tool_free_finalization();
+            }
             self.enforce_hard_budgets_boxed(task_description).await?;
             if self.is_cancelled() {
                 return Err(self.cancellation_loop_exit(task_description));
@@ -5453,6 +6004,11 @@ impl Agent {
                                     NaturalProgressAction::CompleteCurrentPhase,
                                 )?;
                                 return Ok(LoopSegmentExit::Finished);
+                            }
+                            if self.read_only_evidence_ready(task_description)
+                                && self.latest_turn_had_redundant_readonly_tool_call()
+                            {
+                                self.arm_readonly_tool_free_finalization();
                             }
                             self.loop_control.increment_step()?;
                             self.reflect_on_step_boxed(step + 1).await;
@@ -5878,6 +6434,423 @@ impl Agent {
             .map(|c| c.task_id.clone())?;
         let home = dirs::home_dir()?;
         Some(home.join(".selfware").join("checkpoints").join(task_id))
+    }
+
+    /// True when the local 270M Reflex / FunctionGemma / offline fallback model is active.
+    pub(super) fn is_reflex_or_offline_fallback_active(&self) -> bool {
+        self.offline_fallback.is_active()
+            || crate::boot::offline_fallback::is_offline_forced(&self.config)
+            || super::is_functiongemma_reflex_model(&self.config.model)
+    }
+
+    fn task_mentioned_existing_files(&self, task: &str) -> Vec<String> {
+        let root = self.tools.workspace_root().path();
+        let mut files = Vec::new();
+        for tok in task.split_whitespace() {
+            let clean = tok
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+                    )
+                })
+                .trim_end_matches(['.', '!', '?']);
+            if clean.is_empty() {
+                continue;
+            }
+            if (clean.contains('.') || clean.contains('/') || clean.contains('\\'))
+                && root.join(clean).is_file()
+            {
+                let norm = clean
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string();
+                if !files.contains(&norm) {
+                    files.push(norm);
+                }
+            }
+        }
+        files
+    }
+
+    fn path_matches_target(read_path: &str, target_rel: &str, root: &std::path::Path) -> bool {
+        let rp = read_path.replace('\\', "/");
+        let rp_rel = rp.trim_start_matches("./");
+        if rp_rel == target_rel {
+            return true;
+        }
+        let root_str = root.to_string_lossy().replace('\\', "/");
+        let prefix = format!("{}/", root_str.trim_end_matches('/'));
+        if let Some(stripped) = rp.strip_prefix(&prefix) {
+            if stripped == target_rel {
+                return true;
+            }
+        }
+        !target_rel.contains('/') && rp_rel.rsplit('/').next() == Some(target_rel)
+    }
+
+    /// Collect `(whole_file_contents, all_read_contents)` from verified `file_read`
+    /// payloads delivered in this task, scoped to task-mentioned target file(s) when
+    /// any are named in `task`.
+    pub(super) fn verified_file_read_payloads_for_task(
+        &self,
+        task: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let root = self.tools.workspace_root().path();
+        let target_files = self.task_mentioned_existing_files(task);
+        let mut records: Vec<(Option<String>, bool, String)> = Vec::new();
+
+        let parse_file_read_json = |json_str: &str,
+                                    args_opt: Option<&str>|
+         -> Option<(Option<String>, bool, String)> {
+            let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+            if v.get("error").is_some()
+                || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
+                || v.get(super::result_compaction::COMPACTED_RESULT_KEY)
+                    .is_some()
+            {
+                return None;
+            }
+            let content = crate::tools::line_numbers::raw_file_read_content(&v)?;
+            let args_val: Option<serde_json::Value> =
+                args_opt.and_then(|a| serde_json::from_str(a).ok());
+            let path = args_val
+                .as_ref()
+                .and_then(|a| {
+                    ["path", "file_path", "file", "filepath"]
+                        .iter()
+                        .find_map(|k| a.get(*k).and_then(serde_json::Value::as_str))
+                })
+                .or_else(|| v.get("path").and_then(serde_json::Value::as_str))
+                .map(|s| s.trim().to_string());
+            let args_has_range = args_val
+                .as_ref()
+                .and_then(|a| a.get("line_range"))
+                .is_some_and(|r| !r.is_null());
+            let truncated = v.get("truncated").and_then(serde_json::Value::as_bool) == Some(true)
+                || v.get("has_more").and_then(serde_json::Value::as_bool) == Some(true);
+            let partial_lines = match (
+                v.get("lines_returned").and_then(serde_json::Value::as_u64),
+                v.get("total_lines").and_then(serde_json::Value::as_u64),
+            ) {
+                (Some(ret), Some(tot)) => ret < tot,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let whole_file = !truncated
+                && !partial_lines
+                && (!args_has_range
+                    || (v.get("lines_returned").is_some()
+                        && v.get("lines_returned") == v.get("total_lines")));
+            Some((path, whole_file, content))
+        };
+
+        let mut call_map: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        for msg in &self.messages {
+            if msg.role == "assistant" {
+                if let Some(ref tcs) = msg.tool_calls {
+                    for tc in tcs {
+                        call_map.insert(
+                            tc.id.clone(),
+                            (tc.function.name.clone(), tc.function.arguments.clone()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut pending_xml_calls: std::collections::VecDeque<(String, String)> =
+            std::collections::VecDeque::new();
+        for msg in &self.messages {
+            if msg.role == "assistant" && msg.tool_calls.is_none() {
+                for tc in crate::api::tool_calling::extract_tool_calls_from_text(msg.content.text())
+                {
+                    pending_xml_calls.push_back((tc.function.name, tc.function.arguments));
+                }
+            } else if msg.role == "tool" {
+                let meta = msg.tool_call_id.as_ref().and_then(|id| call_map.get(id));
+                if meta.is_none_or(|(name, _)| name == "file_read") {
+                    let args_opt = meta.map(|(_, args)| args.as_str());
+                    if let Some(rec) = parse_file_read_json(msg.content.text(), args_opt) {
+                        records.push(rec);
+                    }
+                }
+            } else if msg.role == "user" {
+                let text = msg.content.text();
+                let mut search = text;
+                while let Some(start) = search.find("<tool_result>") {
+                    let after = &search[start + "<tool_result>".len()..];
+                    let Some(end) = after.find("</tool_result>") else {
+                        break;
+                    };
+                    let raw_inner = &after[..end];
+                    let inner_body = match raw_inner.find("\n[framing: ") {
+                        Some(idx) => &raw_inner[..idx],
+                        None => raw_inner,
+                    };
+                    let decoded = super::result_envelope::decode(inner_body);
+                    let xml_call = pending_xml_calls.pop_front();
+                    if xml_call
+                        .as_ref()
+                        .is_none_or(|(name, _)| name == "file_read")
+                    {
+                        let args_opt = xml_call.as_ref().map(|(_, a)| a.as_str());
+                        if let Some(rec) = parse_file_read_json(&decoded, args_opt) {
+                            records.push(rec);
+                        }
+                    }
+                    search = &after[end + "</tool_result>".len()..];
+                }
+            }
+        }
+
+        if let Some(cp) = self.current_checkpoint.as_ref() {
+            for tc in &cp.tool_calls {
+                if tc.success && tc.tool_name == "file_read" {
+                    if let Some(ref res) = tc.result {
+                        if let Some(rec) = parse_file_read_json(res, Some(&tc.arguments)) {
+                            records.push(rec);
+                        }
+                    }
+                }
+            }
+        }
+
+        let filtered: Vec<&(Option<String>, bool, String)> = if !target_files.is_empty() {
+            let matching: Vec<_> = records
+                .iter()
+                .filter(|(p_opt, _, _)| {
+                    p_opt.as_deref().is_some_and(|p| {
+                        target_files
+                            .iter()
+                            .any(|t| Self::path_matches_target(p, t, &root))
+                    })
+                })
+                .collect();
+            if matching.is_empty() {
+                records.iter().collect()
+            } else {
+                matching
+            }
+        } else {
+            records.iter().collect()
+        };
+
+        let mut whole_files = Vec::new();
+        let mut all_reads = Vec::new();
+        for (_, is_whole, content) in filtered {
+            if *is_whole && !whole_files.contains(content) {
+                whole_files.push(content.clone());
+            }
+            if !all_reads.contains(content) {
+                all_reads.push(content.clone());
+            }
+        }
+        (whole_files, all_reads)
+    }
+
+    pub(super) fn active_readonly_task_text(&self) -> String {
+        let gate_task = self.completion_gate_task().trim();
+        if !gate_task.is_empty() && gate_task != "general" {
+            gate_task.to_string()
+        } else {
+            self.current_task_prompt()
+        }
+    }
+
+    /// Normalize `raw_answer` when `0` mutations occurred on a read-only task that
+    /// explicitly demands exact/only output.
+    pub(super) fn normalize_readonly_final_answer_if_applicable(&self, raw_answer: &str) -> String {
+        if self.mutation_sequence > 0
+            || self.total_mutating_tool_calls() > 0
+            || self.has_written_any_file
+            || !self.is_read_only_task_exempt()
+        {
+            return raw_answer.to_string();
+        }
+        let task = self.active_readonly_task_text();
+        let (whole_reads, all_reads) = self.verified_file_read_payloads_for_task(&task);
+        let source = if extract_requested_only_value_key(&task).is_some() {
+            if !whole_reads.is_empty() {
+                &whole_reads
+            } else {
+                &all_reads
+            }
+        } else {
+            &whole_reads
+        };
+        normalize_exact_readonly_final_answer(&task, raw_answer, source)
+    }
+
+    /// Keep the trailing tool-less assistant message in `self.messages` aligned
+    /// with a normalized read-only exact answer so checkpoint transcripts match stdout.
+    pub(super) fn sync_normalized_last_assistant_message(&mut self, normalized: &str) {
+        if let Some(last_assistant) = self
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.role == "assistant")
+        {
+            let has_tools = last_assistant
+                .tool_calls
+                .as_ref()
+                .is_some_and(|tcs| !tcs.is_empty());
+            if !has_tools && last_assistant.content.text() != normalized {
+                last_assistant.content = crate::api::types::MessageContent::from_text(normalized);
+            }
+        }
+    }
+
+    /// True when a targeted read-only inspection task has `0` mutations, satisfied
+    /// all explicit required tools, is not in a repository code-review session,
+    /// names at least one existing target file (or explicit required read tool),
+    /// and has verified `file_read` content for every task-mentioned existing file.
+    pub(super) fn read_only_evidence_ready(&self, task_description: &str) -> bool {
+        if !self.is_read_only_task_exempt()
+            || self.mutation_sequence > 0
+            || self.total_mutating_tool_calls() > 0
+            || self.has_written_any_file
+            || !self.missing_required_task_tools().is_empty()
+            || self.review_phase().is_some()
+            || super::task_policy::task_is_code_review(task_description)
+        {
+            return false;
+        }
+        let is_targeted_readonly = !self.required_task_tools.is_empty()
+            || super::tool_dispatch::task_is_read_only_inspection(task_description)
+            || Self::task_prompt_is_readonly_exact_inspection(task_description);
+        if !is_targeted_readonly {
+            return false;
+        }
+        let mentioned = self.task_mentioned_existing_files(task_description);
+        if mentioned.is_empty() && self.required_task_tools.is_empty() {
+            return false;
+        }
+        let (_, all_reads) = self.verified_file_read_payloads_for_task(task_description);
+        if all_reads.is_empty() {
+            return false;
+        }
+        if mentioned.is_empty() {
+            return true;
+        }
+        let root = self.tools.workspace_root().path();
+        let Some(cp) = self.current_checkpoint.as_ref() else {
+            return false;
+        };
+        mentioned.iter().all(|target| {
+            cp.tool_calls.iter().any(|tc| {
+                tc.success
+                    && tc.tool_name == "file_read"
+                    && serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                        .ok()
+                        .and_then(|v| {
+                            ["path", "file_path", "file", "filepath"]
+                                .iter()
+                                .find_map(|k| {
+                                    v.get(*k)
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_string)
+                                })
+                        })
+                        .is_some_and(|p| Self::path_matches_target(&p, target, &root))
+            })
+        })
+    }
+
+    /// True when the latest dispatched tool call on a read-only task was a
+    /// duplicate / unchanged / sub-range `file_read` of a file whose actual
+    /// content was already delivered in an earlier turn.
+    pub(super) fn latest_turn_had_redundant_readonly_tool_call(&self) -> bool {
+        if let Some(last_msg) = self.messages.iter().rev().find(|m| {
+            m.role == "tool" || (m.role == "user" && m.content.text().contains("<tool_result>"))
+        }) {
+            let text = last_msg.content.text();
+            if text.contains("Unchanged since turn ")
+                || text.contains("\"unchanged_since_turn\":")
+                || text.contains("Repeated unchanged reread blocked")
+            {
+                return true;
+            }
+        }
+        let Some(cp) = self.current_checkpoint.as_ref() else {
+            return false;
+        };
+        let Some(last_tc) = cp.tool_calls.last() else {
+            return false;
+        };
+        if !last_tc.success || last_tc.tool_name != "file_read" {
+            return false;
+        }
+        let extract_path_and_range = |args_str: &str| -> Option<(String, Option<String>)> {
+            let v: serde_json::Value = serde_json::from_str(args_str).ok()?;
+            let raw_path = ["path", "file_path", "file", "filepath"]
+                .iter()
+                .find_map(|k| v.get(*k).and_then(serde_json::Value::as_str))?
+                .trim();
+            if raw_path.is_empty() {
+                return None;
+            }
+            let canon = self.canonical_path_key(raw_path);
+            let range = v
+                .get("line_range")
+                .filter(|r| !r.is_null())
+                .map(ToString::to_string);
+            Some((canon, range))
+        };
+        let Some((last_canon, last_range)) = extract_path_and_range(&last_tc.arguments) else {
+            return false;
+        };
+        cp.tool_calls[..cp.tool_calls.len() - 1]
+            .iter()
+            .any(|earlier| {
+                if !earlier.success || earlier.tool_name != "file_read" {
+                    return false;
+                }
+                if earlier.result.as_deref().is_some_and(|r| {
+                    r.contains("review_shards_already_read") || r.contains("\"error\":")
+                }) {
+                    return false;
+                }
+                let Some((earlier_canon, earlier_range)) =
+                    extract_path_and_range(&earlier.arguments)
+                else {
+                    return false;
+                };
+                earlier_canon == last_canon
+                    && (earlier_range.is_none() || earlier_range == last_range)
+            })
+    }
+
+    /// Force the next LLM completion turn to run without tool definitions
+    /// (`tools = None`) and inject the read-only finalization directive so a
+    /// 270M tool-router does not loop on `file_read` until `max_iterations`.
+    pub(super) fn arm_readonly_tool_free_finalization(&mut self) {
+        info!("Arming tool-free finalization turn for read-only task after redundant read or last-iteration boundary");
+        self.force_tool_free_answer_next_turn = true;
+        let already_tailed = self.messages.last().is_some_and(|m| {
+            m.content
+                .text()
+                .contains("You have already read the requested file(s).")
+        });
+        if !already_tailed {
+            self.messages.push(Message::user(
+                Self::READ_ONLY_FINALIZATION_DIRECTIVE.to_string(),
+            ));
+        }
+    }
+
+    /// Extract a deterministic literal answer from verified `file_read` payloads
+    /// when unambiguously requested by `task` and all read-only evidence is ready.
+    pub(super) fn try_extract_grounded_readonly_fallback_answer(
+        &self,
+        task: &str,
+    ) -> Option<String> {
+        if !self.read_only_evidence_ready(task) {
+            return None;
+        }
+        let (whole_reads, all_reads) = self.verified_file_read_payloads_for_task(task);
+        extract_deterministic_readonly_answer_from_reads(task, &whole_reads, &all_reads)
     }
 }
 
@@ -7233,5 +8206,265 @@ mod mixed_verification_and_scout_tests {
 
             server.stop().await;
         }
+    }
+
+    #[test]
+    fn exact_readonly_final_answer_normalization_unwraps_lfm3_slq_omni_and_never_fabricates() {
+        let task =
+            "Use file_read to read deep-read-only-fixture.txt, then return its exact contents and nothing else.";
+        let reads = vec!["SELFWARE_BENCH_OK\n".to_string()];
+
+        // 1. LFM3 fenced JSON wrapper:
+        let lfm3_raw = "```json\n{\n  \"answer\": \"SELFWARE_BENCH_OK\"\n}\n```";
+        assert_eq!(
+            normalize_exact_readonly_final_answer(task, lfm3_raw, &reads),
+            "SELFWARE_BENCH_OK"
+        );
+
+        // 2. SLQ `file_edit`-shaped JSON echo with identical old/new values:
+        let slq_raw = r#"{"name":"file_edit","arguments":{"path":"deep-read-only-fixture.txt","old_str":"SELFWARE_BENCH_OK","new_str":"SELFWARE_BENCH_OK"}}"#;
+        assert_eq!(
+            normalize_exact_readonly_final_answer(task, slq_raw, &reads),
+            "SELFWARE_BENCH_OK"
+        );
+
+        // 3. LFM3-Omni prose framing + fenced block:
+        let omni_raw =
+            "Here are the exact contents of `deep-read-only-fixture.txt`:\n\n```\nSELFWARE_BENCH_OK\n```\n";
+        assert_eq!(
+            normalize_exact_readonly_final_answer(task, omni_raw, &reads),
+            "SELFWARE_BENCH_OK"
+        );
+
+        // 4. Exact internal whitespace (leading spaces, tabs, internal newlines) is preserved:
+        let multiline_reads = vec!["  first line  \n\tsecond line\n".to_string()];
+        let multiline_fenced = "Contents:\n```\n  first line  \n\tsecond line\n```";
+        assert_eq!(
+            normalize_exact_readonly_final_answer(task, multiline_fenced, &multiline_reads),
+            "  first line  \n\tsecond line"
+        );
+
+        // 5. Anti-fabrication: unrelated wrong answers are NEVER overwritten!
+        for wrong in [
+            "COMPLETELY_WRONG_TEXT",
+            "```json\n{\"answer\": \"HALLUCINATED_BENCH_FAIL\"}\n```",
+            r#"{"name":"file_edit","arguments":{"path":"deep-read-only-fixture.txt","old_str":"WRONG","new_str":"WRONG"}}"#,
+        ] {
+            assert_eq!(
+                normalize_exact_readonly_final_answer(task, wrong, &reads),
+                wrong,
+                "must refuse to fabricate when model output does not contain expected read payload"
+            );
+        }
+
+        // 6. Case B: `PROJECT_STATUS=READY_FOR_WINDOWS_QA\n` value extraction:
+        let status_task = "Use file_read to read README.txt. Return only the value of PROJECT_STATUS, with no prefix and no explanation.";
+        let status_reads = vec!["PROJECT_STATUS=READY_FOR_WINDOWS_QA\n".to_string()];
+        for wrapped in [
+            "PROJECT_STATUS=READY_FOR_WINDOWS_QA",
+            "```READY_FOR_WINDOWS_QA```",
+            "```\nPROJECT_STATUS=READY_FOR_WINDOWS_QA\n```",
+            "{\"PROJECT_STATUS\": \"READY_FOR_WINDOWS_QA\"}",
+            "",
+        ] {
+            assert_eq!(
+                normalize_exact_readonly_final_answer(status_task, wrapped, &status_reads),
+                "READY_FOR_WINDOWS_QA",
+                "failed to normalize `{wrapped}`"
+            );
+        }
+        // Refuses to fabricate when model gave a different non-empty wrong status or key absent:
+        assert_eq!(
+            normalize_exact_readonly_final_answer(status_task, "BROKEN_STATUS", &status_reads),
+            "BROKEN_STATUS"
+        );
+        let missing_key_reads = vec!["OTHER_KEY=READY_FOR_WINDOWS_QA\n".to_string()];
+        assert_eq!(
+            normalize_exact_readonly_final_answer(status_task, "", &missing_key_reads),
+            ""
+        );
+        assert_eq!(
+            extract_deterministic_readonly_answer_from_reads(
+                status_task,
+                &missing_key_reads,
+                &missing_key_reads,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn readonly_cli_exact_contents_unwraps_lfm3_slq_and_omni_end_to_end() {
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let task =
+            "Use file_read to read deep-read-only-fixture.txt, then return its exact contents and nothing else.";
+
+        for (label, wrapped_reply) in [
+            (
+                "lfm3",
+                "```json\n{\n  \"answer\": \"SELFWARE_BENCH_OK\"\n}\n```",
+            ),
+            (
+                "slq",
+                r#"{"name":"file_edit","arguments":{"path":"deep-read-only-fixture.txt","old_str":"SELFWARE_BENCH_OK","new_str":"SELFWARE_BENCH_OK"}}"#,
+            ),
+            (
+                "omni",
+                "The file `deep-read-only-fixture.txt` contains:\n\n```\nSELFWARE_BENCH_OK\n```",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("deep-read-only-fixture.txt"),
+                "SELFWARE_BENCH_OK\n",
+            )
+            .unwrap();
+            let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+            let server = MockLlmServer::builder()
+                .with_response(
+                    r#"<tool>
+<name>file_read</name>
+<arguments>{"path":"deep-read-only-fixture.txt"}</arguments>
+</tool>"#,
+                )
+                .with_default_response(MockResponse::Text(wrapped_reply.to_string()))
+                .build()
+                .await;
+
+            let cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+            let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+                .await
+                .unwrap();
+
+            let res = crate::tools::workspace_root::scope(root, agent.run_task(task)).await;
+            assert!(
+                res.is_ok(),
+                "{label}: exact read-only task must succeed: {res:?}"
+            );
+            assert_eq!(
+                agent.last_assistant_response, "SELFWARE_BENCH_OK",
+                "{label}: wrapped exact-contents answer must normalize cleanly to SELFWARE_BENCH_OK"
+            );
+            assert!(
+                agent.messages[0]
+                    .content
+                    .text()
+                    .contains(crate::agent::prompt_builder::EXACT_RAW_OUTPUT_CONTRACT_RULE),
+                "{label}: <selfware_focus_overlay> must carry EXACT_RAW_OUTPUT_CONTRACT_RULE"
+            );
+            let fm = agent.last_run_failure_mode().expect("failure mode");
+            assert_eq!(fm.kind, FailureKind::NoChange);
+            assert!(
+                fm.is_clean_success(),
+                "{label}: expected clean NO_CHANGES: {fm:?}"
+            );
+
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "mock TCP server unreliable on Windows CI"
+    )]
+    async fn functiongemma_fallback_duplicate_read_forces_tool_free_turn_and_extracts_project_status_without_fake_complete(
+    ) {
+        use crate::testing::mock_api::{MockLlmServer, MockResponse, MockToolCall};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("README.txt"),
+            "PROJECT_STATUS=READY_FOR_WINDOWS_QA\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let task = "Use file_read to read README.txt. Return only the value of PROJECT_STATUS, with no prefix and no explanation.";
+
+        // Exact Windows QA transcript shape:
+        // Turn 1: FunctionGemma calls `file_read({"path":"README.txt"})`
+        // Turn 2: FunctionGemma calls `file_read({"path":"README.txt"})` again -> "Unchanged since turn 1..."
+        // Turn 3: Forced tool-free turn (`tools = None`); 270M router refuses ("I cannot assist with that.")
+        let server = MockLlmServer::builder()
+            .with_tool_calls(vec![MockToolCall {
+                id: "call_read_1".to_string(),
+                name: "file_read".to_string(),
+                arguments: r#"{"path":"README.txt"}"#.to_string(),
+            }])
+            .with_tool_calls(vec![MockToolCall {
+                id: "call_read_2".to_string(),
+                name: "file_read".to_string(),
+                arguments: r#"{"path":"README.txt"}"#.to_string(),
+            }])
+            .with_default_response(MockResponse::Text("I cannot assist with that.".to_string()))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.model = "functiongemma-270m-it".to_string();
+        cfg.agent.native_function_calling = true;
+        cfg.agent.streaming = false;
+        cfg.agent.max_iterations = 4;
+
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+
+        let res = crate::tools::workspace_root::scope(root, agent.run_task(task)).await;
+        assert!(
+            res.is_ok(),
+            "FunctionGemma fallback duplicate-read task must succeed without FAKE_COMPLETE: {res:?}"
+        );
+        assert_eq!(agent.last_assistant_response, "READY_FOR_WINDOWS_QA");
+
+        let fm = agent
+            .last_run_failure_mode()
+            .expect("classified failure mode");
+        assert_ne!(
+            fm.kind,
+            FailureKind::FakeComplete,
+            "must NEVER fail with FAKE_COMPLETE: {fm:?}"
+        );
+        assert_eq!(fm.kind, FailureKind::NoChange);
+        assert!(
+            fm.is_clean_success(),
+            "expected clean read-only completion: {fm:?}"
+        );
+
+        // Confirm `VERIFICATION DEADLINE` / "no verification command has passed yet" was NEVER injected.
+        assert!(
+            !agent.messages.iter().any(|m| {
+                let text = m.content.text_all();
+                text.contains("VERIFICATION DEADLINE")
+                    || text.contains("no verification command has passed yet")
+            }),
+            "read-only FunctionGemma task must never receive VERIFICATION DEADLINE"
+        );
+
+        // Confirm Turn 3's request was genuinely sent with `tools = None` (no `"tools"` key on wire).
+        let requests = server.captured_request_bodies().await;
+        assert!(
+            requests.len() >= 3,
+            "expected at least 3 LLM turns (read, duplicate read, tool-free finalization), got {}",
+            requests.len()
+        );
+        let turn3_json: serde_json::Value =
+            serde_json::from_str(&requests[2]).expect("valid request JSON");
+        assert!(
+            turn3_json.get("tools").is_none() || turn3_json["tools"].is_null(),
+            "forced tool-free finalization turn must omit `tools` definitions, got: {:?}",
+            turn3_json.get("tools")
+        );
+
+        server.stop().await;
     }
 }

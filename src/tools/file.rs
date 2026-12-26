@@ -1299,15 +1299,38 @@ impl Tool for FileEdit {
         // Catastrophic whole-file replacement guard. Replacing the vast majority
         // of a file is almost always an accidental loss of context; prefer
         // smaller, targeted edits. Use file_write if a full rewrite is intended.
+        // Exempt genuinely tiny micro-files where 1-2 lines of context already
+        // span >85% of the file.
         if !content.is_empty() {
             let ratio = args.old_str.len() as f64 / content.len() as f64;
-            if ratio > 0.85 {
+            if ratio > 0.85 && !is_exempt_micro_file_edit(&content, &args.old_str, &args.new_str) {
+                let total_lines = content.lines().count();
+                let old_line_count = args.old_str.lines().count();
+                let (prefix, suffix, changed_old_lines, _) =
+                    edit_line_diff_span(&args.old_str, &args.new_str);
+                let narrow_detail = if prefix + suffix > 0 {
+                    let match_offset = content.find(&args.old_str).unwrap_or(0);
+                    let match_start_line = content[..match_offset]
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count()
+                        + 1;
+                    let first_changed_line = match_start_line + prefix;
+                    let span_count = changed_old_lines.max(1);
+                    format!(
+                        " Your old_str spans {old_line_count} of {total_lines} lines, whereas only ~{span_count} line(s) near line {first_changed_line} actually change."
+                    )
+                } else {
+                    String::new()
+                };
                 bail!(
-                    "file_edit rejected: old_str matches {:.0}% of {}. \
-                     Use a smaller, targeted edit with surrounding context, \
-                     or use file_write if you truly intend to replace the entire file.",
+                    "file_edit rejected: old_str matches {:.0}% of {}.{} \
+                     Keep using file_edit with a narrower old_str and new_str containing only the \
+                     1-3 changed line(s) plus 1-2 surrounding context lines, or use file_write \
+                     only if you truly intend to replace the entire file.",
                     ratio * 100.0,
-                    args.path
+                    args.path,
+                    narrow_detail
                 );
             }
         }
@@ -3182,6 +3205,186 @@ fn ensure_valid_utf8(bytes: &[u8], path: &str, tool: &str) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+/// Shared leading/trailing line counts and changed old-line span between `old_str` and `new_str`.
+/// Returns `(prefix_lines, suffix_lines, changed_old_line_count, changed_old_bytes)`.
+fn edit_line_diff_span(old_str: &str, new_str: &str) -> (usize, usize, usize, usize) {
+    let old_lines: Vec<&str> = old_str.lines().collect();
+    let new_lines: Vec<&str> = new_str.lines().collect();
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_lines.len().saturating_sub(prefix)
+        && suffix < new_lines.len().saturating_sub(prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let changed_slice = &old_lines[prefix..old_lines.len() - suffix];
+    let changed_bytes: usize = changed_slice.iter().map(|line| line.len() + 1).sum();
+    (prefix, suffix, changed_slice.len(), changed_bytes)
+}
+
+/// Exempt genuinely tiny micro-files from the >85% whole-file replacement guard:
+/// - Files of 1..=4 lines and <= 256 bytes (where including 1 surrounding context
+///   line on a 2-line function like `def answer():\n    return 1\n` is 96% of the file).
+/// - Files of 5..=8 lines and <= 256 bytes when `old_str`/`new_str` preserve surrounding
+///   context lines so the actually-mutated lines cover <= 85% of the file (while still
+///   rejecting true whole-file rewrites that replace every line).
+fn is_exempt_micro_file_edit(content: &str, old_str: &str, new_str: &str) -> bool {
+    const TINY_FILE_MAX_LINES: usize = 4;
+    const MICRO_FILE_MAX_LINES: usize = 8;
+    const MICRO_FILE_MAX_BYTES: usize = 256;
+
+    if content.len() > MICRO_FILE_MAX_BYTES {
+        return false;
+    }
+    let line_count = content.lines().count();
+    if line_count <= TINY_FILE_MAX_LINES {
+        return true;
+    }
+    if line_count > MICRO_FILE_MAX_LINES {
+        return false;
+    }
+
+    let (prefix, suffix, _changed_lines, changed_bytes) = edit_line_diff_span(old_str, new_str);
+    if prefix + suffix == 0 {
+        return false;
+    }
+    (changed_bytes as f64 / content.len() as f64) <= 0.85
+}
+
+#[cfg(test)]
+mod micro_file_edit_tests {
+    use super::*;
+
+    fn permissive_dir_safety(root: &Path) -> SafetyConfig {
+        SafetyConfig {
+            allowed_paths: vec![format!("{}/**", root.display())],
+            denied_paths: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn slq_two_line_answer_edit_succeeds_and_preserves_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let calc = root.join("calculator.py");
+        std::fs::write(&calc, "def answer():\n    return 1\n").unwrap();
+
+        let tool = FileEdit::with_safety_config(permissive_dir_safety(&root));
+        let res = tool
+            .execute(serde_json::json!({
+                "path": calc.to_string_lossy(),
+                "old_str": "def answer():\n    return 1",
+                "new_str": "def answer():\n    return 2"
+            }))
+            .await
+            .expect("2-line SLQ controlled edit with 1 context line must succeed");
+        assert_eq!(res["success"], true);
+        assert_eq!(
+            std::fs::read(&calc).unwrap(),
+            b"def answer():\n    return 2\n",
+            "trailing newline must be preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn practical_python_two_line_add_edit_succeeds_and_preserves_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let calc = root.join("calculator.py");
+        std::fs::write(&calc, "def add(left, right):\n    return left - right\n").unwrap();
+
+        let tool = FileEdit::with_safety_config(permissive_dir_safety(&root));
+        let res = tool
+            .execute(serde_json::json!({
+                "path": calc.to_string_lossy(),
+                "old_str": "def add(left, right):\n    return left - right",
+                "new_str": "def add(left, right):\n    return left + right"
+            }))
+            .await
+            .expect("2-line Practical Python repair edit must succeed");
+        assert_eq!(res["success"], true);
+        assert_eq!(
+            std::fs::read(&calc).unwrap(),
+            b"def add(left, right):\n    return left + right\n",
+            "trailing newline must be preserved"
+        );
+    }
+
+    #[tokio::test]
+    async fn six_line_micro_file_context_preserving_edit_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let clamp = root.join("clamp.py");
+        let initial = "def clamp(val, lo, hi):\n    if val < lo:\n        return lo\n    if val > hi:\n        return lo\n    return val\n";
+        std::fs::write(&clamp, initial).unwrap();
+
+        let tool = FileEdit::with_safety_config(permissive_dir_safety(&root));
+        let res = tool
+            .execute(serde_json::json!({
+                "path": clamp.to_string_lossy(),
+                "old_str": "def clamp(val, lo, hi):\n    if val < lo:\n        return lo\n    if val > hi:\n        return lo\n    return val",
+                "new_str": "def clamp(val, lo, hi):\n    if val < lo:\n        return lo\n    if val > hi:\n        return hi\n    return val"
+            }))
+            .await
+            .expect("6-line micro-file edit disambiguating duplicate line via context must succeed");
+        assert_eq!(res["success"], true);
+        assert_eq!(
+            std::fs::read_to_string(&clamp).unwrap(),
+            "def clamp(val, lo, hi):\n    if val < lo:\n        return lo\n    if val > hi:\n        return hi\n    return val\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn large_multiline_whole_file_edit_is_still_rejected_with_narrow_edit_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let large = root.join("module.py");
+        let lines: Vec<String> = (1..=20)
+            .map(|i| format!("def helper_{i}(x):\n    return x + {i}"))
+            .collect();
+        let original = format!("{}\n", lines.join("\n"));
+        std::fs::write(&large, &original).unwrap();
+
+        let old_whole = lines.join("\n");
+        let mut new_lines = lines.clone();
+        new_lines[10] = "def helper_11(x):\n    return x * 11".to_string();
+        let new_whole = new_lines.join("\n");
+
+        let tool = FileEdit::with_safety_config(permissive_dir_safety(&root));
+        let err = tool
+            .execute(serde_json::json!({
+                "path": large.to_string_lossy(),
+                "old_str": old_whole,
+                "new_str": new_whole
+            }))
+            .await
+            .expect_err("large multi-line whole-file file_edit must still be rejected")
+            .to_string();
+
+        assert!(
+            err.contains("file_edit rejected: old_str matches"),
+            "must preserve rejection prefix: {err}"
+        );
+        assert!(
+            err.contains("Keep using file_edit with a narrower old_str"),
+            "must include actionable narrow-edit guidance: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&large).unwrap(),
+            original,
+            "rejected edit must leave file untouched"
+        );
+    }
 }
 
 #[cfg(test)]

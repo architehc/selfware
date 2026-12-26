@@ -59,7 +59,9 @@ use super::kv_cache::{
     KvPrefixCheckpoint, DEFAULT_KV_PAGE_TOKENS,
 };
 use super::native_gemma3::{NativeGenOptions, NativeGenResult};
-use super::native_server::{NativeCausalModel, NativeStreamResult};
+use super::native_server::{
+    format_chat_prompt_for_arch, NativeCausalModel, NativeChatMessage, NativeStreamResult,
+};
 use super::quant_kernels::{
     apply_prism_hadamard_activation, detect_cpu_isa, dot_f32_slice, fwht_normalized_inplace, CpuIsa,
 };
@@ -5138,11 +5140,10 @@ impl NativeBonsaiEngine {
                 break;
             }
             generated_ids.push(next_tok);
-            self.tokenizer.decode_token_bytes(
-                next_tok,
-                opts.include_special_tokens,
-                &mut decoded_bytes,
-            );
+            let include_special = opts.include_special_tokens
+                || is_bonsai_wire_special_token(&self.tokenizer, next_tok);
+            self.tokenizer
+                .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_token) {
                 callback_stopped = true;
                 break;
@@ -5219,6 +5220,54 @@ impl NativeBonsaiEngine {
             reuse_len,
         ))
     }
+}
+
+/// Maximum completion token budget (`max_tokens <= 128`) below or at which
+/// Qwen3 / Qwen3.5 / Ternary-Bonsai closes the assistant `<think>` block
+/// immediately (`<think>\n\n</think>\n\n`) when `enable_thinking` is unspecified,
+/// so short-budget requests emit direct answers rather than exhausting all tokens
+/// inside an unclosed `<think>` block.
+pub const BONSAI_SHORT_BUDGET_MAX_TOKENS: usize = 128;
+
+/// Canonical closed-empty-thinking suffix appended after `<|im_start|>assistant\n`
+/// for Qwen3 / Qwen3.5 / Ternary-Bonsai when thinking is suppressed.
+pub const BONSAI_CLOSED_EMPTY_THINK_SUFFIX: &str = "<think>\n\n</think>\n\n";
+
+/// Returns `true` when Qwen3 / Qwen3.5 / Ternary-Bonsai thinking should be suppressed
+/// via [`BONSAI_CLOSED_EMPTY_THINK_SUFFIX`] (`enable_thinking == Some(false)` or
+/// `enable_thinking.is_none() && max_tokens <= 128`).
+#[inline]
+pub fn should_suppress_bonsai_thinking(enable_thinking: Option<bool>, max_tokens: usize) -> bool {
+    enable_thinking == Some(false)
+        || (enable_thinking.is_none() && max_tokens <= BONSAI_SHORT_BUDGET_MAX_TOKENS)
+}
+
+/// Format a `qwen35` / Ternary-Bonsai ChatML prompt, prefilling the assistant turn
+/// with closed empty thinking (`<think>\n\n</think>\n\n`) whenever
+/// [`should_suppress_bonsai_thinking`] holds.
+pub fn format_bonsai_chat_prompt(
+    messages: &[NativeChatMessage],
+    tools: Option<&serde_json::Value>,
+    enable_thinking: Option<bool>,
+    max_tokens: usize,
+) -> String {
+    let mut prompt = format_chat_prompt_for_arch("qwen35", messages, tools);
+    if should_suppress_bonsai_thinking(enable_thinking, max_tokens)
+        && prompt.ends_with("<|im_start|>assistant\n")
+    {
+        prompt.push_str(BONSAI_CLOSED_EMPTY_THINK_SUFFIX);
+    }
+    prompt
+}
+
+#[inline]
+fn is_bonsai_wire_special_token(tok: &GgufTokenizer, id: u32) -> bool {
+    tok.tokens.get(id as usize).is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "<think>" | "</think>" | "<tool_call>" | "</tool_call>"
+        )
+    })
 }
 
 impl NativeCausalModel for NativeBonsaiEngine {
@@ -8061,5 +8110,61 @@ mod tests {
             .downcast_ref::<super::super::gguf_loader::NonFiniteLogitsError>()
             .is_some());
         assert_eq!(NativeCausalModel::cached_prefix_len(&engine), 0);
+    }
+
+    #[test]
+    fn bonsai_short_budget_closes_empty_think_and_preserves_wire_control_tokens() {
+        assert!(should_suppress_bonsai_thinking(None, 32));
+        assert!(should_suppress_bonsai_thinking(None, 64));
+        assert!(should_suppress_bonsai_thinking(None, 128));
+        assert!(!should_suppress_bonsai_thinking(None, 129));
+        assert!(!should_suppress_bonsai_thinking(None, 512));
+        assert!(should_suppress_bonsai_thinking(Some(false), 512));
+        assert!(!should_suppress_bonsai_thinking(Some(true), 64));
+
+        let msgs = vec![NativeChatMessage::new(
+            "user",
+            "Calculate 17 * 23. Return only the number.",
+        )];
+        let p_short = format_bonsai_chat_prompt(&msgs, None, None, 64);
+        assert!(
+            p_short.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "short-budget Bonsai prompt must close empty <think>: {p_short}"
+        );
+        let p_disabled = format_bonsai_chat_prompt(&msgs, None, Some(false), 512);
+        assert!(
+            p_disabled.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "enable_thinking=false Bonsai prompt must close empty <think>: {p_disabled}"
+        );
+        let p_normal = format_bonsai_chat_prompt(&msgs, None, None, 512);
+        assert!(
+            p_normal.ends_with("<|im_start|>assistant\n"),
+            "normal-budget Bonsai prompt must leave thinking open to model: {p_normal}"
+        );
+        let p_forced_on = format_bonsai_chat_prompt(&msgs, None, Some(true), 64);
+        assert!(
+            p_forced_on.ends_with("<|im_start|>assistant\n"),
+            "explicit enable_thinking=true must not suppress thinking: {p_forced_on}"
+        );
+
+        let gguf = build_micro_bonsai_gguf_with_ctx(Some(128));
+        let mut engine = NativeBonsaiEngine::from_gguf_with_kv(gguf, 128, Some(KvPrecision::Q8_0))
+            .expect("load micro bonsai");
+        for wire_tok in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
+            let tid = engine.tokenizer.tokens.len() as u32;
+            engine.tokenizer.tokens.push(wire_tok.to_string());
+            engine.tokenizer.token_types.push(TOKEN_TYPE_CONTROL);
+            assert!(
+                is_bonsai_wire_special_token(&engine.tokenizer, tid),
+                "expected `{wire_tok}` to be recognized as Bonsai wire special token"
+            );
+            let mut decoded = Vec::new();
+            engine.tokenizer.decode_token_bytes(
+                tid,
+                is_bonsai_wire_special_token(&engine.tokenizer, tid),
+                &mut decoded,
+            );
+            assert_eq!(std::str::from_utf8(&decoded).unwrap(), wire_tok);
+        }
     }
 }
