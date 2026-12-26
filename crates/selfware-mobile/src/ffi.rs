@@ -1927,6 +1927,13 @@ fn clamp_plan_for_memory_pressure(plan: &mut MobileRuntimePlan) {
     plan.recommended_tier = ModelTier::Tier1RouterOnly;
     plan.max_context_tokens = plan.max_context_tokens.min(8_192);
     plan.kv_precision = "TurboQuantK3V2".to_string();
+    plan.medgemma_e4b_supported = false;
+    plan.medgemma_e4b_residency_tier =
+        crate::engine::MedGemmaE4bResidencyTier::UnsupportedInsufficientRam;
+    plan.medgemma_e4b_max_context = 0;
+    plan.medgemma_e4b_reason =
+        "MedGemma 2 E4B disabled under active memory-pressure downgrade (clamped <=8192 ctx, TurboQuantK3V2)"
+            .to_string();
     if !plan.notes.contains("memory_pressure_downgraded") {
         if !plan.notes.is_empty() {
             plan.notes.push_str("; ");
@@ -3191,8 +3198,10 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
                 .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
         let (feasibility_avail_ram_mb, feasibility_jetsam_mb) = if state.memory_pressure_downgraded
         {
+            // Never fabricate a 2,048 MiB RAM witness when RAM/Jetsam was not measured (`AGENTS.md` Rule 3/4):
+            // clamp only already-measured headroom so unmeasured RAM stays `None` (never publishing `fits: true`).
             (
-                avail_ram_mb.map(|mb| mb.min(2_048)).or(Some(2_048)),
+                avail_ram_mb.map(|mb| mb.min(2_048)),
                 jetsam_mb.map(|mb| mb.min(2_048)),
             )
         } else {
@@ -9923,6 +9932,22 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
                     }));
                 }
             };
+            if (verified_platform_att.attestation_format
+                == crate::ed25519_mesh::ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1
+                || verified_platform_att
+                    .canonical_provenance
+                    .eq_ignore_ascii_case("enrolled_p256_root"))
+                && !state.allow_debug_test_seams
+            {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                let _ = state.vault.save_privacy_ledger(&state.ledger);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "biometric_platform_attestation_required",
+                    "error_code": "biometric_platform_attestation_required",
+                    "detail": "p256_root_transcript_v1 software root self-enrollment is disabled in production; supply Apple App Attest (apple_app_attest_cbor_v1) or Android Hardware Key Attestation (android_key_attestation_x509_v1)",
+                }));
+            }
             let bio_uncompressed = verified_platform_att.biometric_p256_uncompressed;
 
             // If caller also passed a separate top-level `biometric_pubkey_hex`, ensure it matches!
@@ -10193,12 +10218,24 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
             }));
         }
         if let Some(ref prov) = input.key_provenance {
-            if canonicalize_hardware_key_provenance(prov).is_none() {
+            let Some(canonical_input_prov) = canonicalize_hardware_key_provenance(prov) else {
                 state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
                 return Ok(json!({
                     "ok": false,
                     "error": "biometric_hardware_attestation_required",
                     "detail": format!("disallowed non-hardware key_provenance '{prov}'"),
+                }));
+            };
+            if canonical_input_prov.eq_ignore_ascii_case("enrolled_p256_root")
+                && !state.allow_debug_test_seams
+            {
+                state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+                let _ = state.vault.save_privacy_ledger(&state.ledger);
+                return Ok(json!({
+                    "ok": false,
+                    "error": "biometric_platform_attestation_required",
+                    "error_code": "biometric_platform_attestation_required",
+                    "detail": "software-enrolled enrolled_p256_root provenance is disabled in production remote approval",
                 }));
             }
         }
@@ -10288,6 +10325,22 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
                     "decision device_id '{}' mismatches vaulted hardware biometric enrollment '{}'",
                     device_id, enrolled_hw.device_id
                 ),
+            }));
+        }
+        if enrolled_hw
+            .key_provenance
+            .trim()
+            .eq_ignore_ascii_case("enrolled_p256_root")
+            && !state.allow_debug_test_seams
+        {
+            let _ = state.vault.clear_enrolled_hardware_biometric();
+            state.ledger.consent_blocks = state.ledger.consent_blocks.saturating_add(1);
+            let _ = state.vault.save_privacy_ledger(&state.ledger);
+            return Ok(json!({
+                "ok": false,
+                "error": "biometric_re_attestation_required",
+                "error_code": "biometric_re_attestation_required",
+                "detail": "software-enrolled enrolled_p256_root record invalidated; re-attest with non-exportable Secure Enclave, StrongBox, or Hardware TEE platform attestation",
             }));
         }
         if canonicalize_hardware_key_provenance(&enrolled_hw.key_provenance).is_none() {
@@ -13226,10 +13279,12 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
     let eff_platform = resolve_effective_platform(state, None, None)
         .unwrap_or("macos")
         .to_string();
-    let snap_supplied_ram = state
-        .latest_energy_snapshot
-        .as_ref()
-        .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some());
+    let snap_supplied_ram = state.latest_energy_snapshot.as_ref().is_some_and(|s| {
+        s.available_ram_mb.is_some()
+            || s.jetsam_available_ram_mb.is_some()
+            || s.ram_available_measured.is_some()
+            || s.jetsam_available_measured.is_some()
+    });
     let snap_measured_avail = state
         .latest_energy_snapshot
         .as_ref()
@@ -13274,10 +13329,14 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
             .as_ref()
             .is_some_and(MobileNeuralRuntime::is_memory_pressure_active);
     let (effective_avail, effective_jetsam, ram_available_measured) = if memory_pressure_active {
+        // Clamp only already-measured RAM/Jetsam under memory pressure; never fabricate 2,048 MiB
+        // when no OS memory witness exists (`AGENTS.md` Rule 3/4).
         if is_apple_mobile {
-            (None, Some(jetsam.unwrap_or(2_048).min(2_048)), true)
+            let clamped_jetsam = jetsam.map(|mb| mb.min(2_048));
+            (None, clamped_jetsam, clamped_jetsam.is_some())
         } else {
-            (Some(avail.unwrap_or(2_048).min(2_048)), None, true)
+            let clamped_avail = avail.map(|mb| mb.min(2_048));
+            (clamped_avail, None, clamped_avail.is_some())
         }
     } else if is_apple_mobile {
         (None, jetsam, jetsam.is_some())
@@ -18433,10 +18492,12 @@ fn observe_live_telemetry(state: &MobileRuntimeState) -> LiveTelemetryObservatio
                 .thermal_measured
                 .then(|| thermal_code_for_state(state.device_profile.thermal_state))
         });
-    let snap_supplied_ram = state
-        .latest_energy_snapshot
-        .as_ref()
-        .is_some_and(|s| s.available_ram_mb.is_some() || s.jetsam_available_ram_mb.is_some());
+    let snap_supplied_ram = state.latest_energy_snapshot.as_ref().is_some_and(|s| {
+        s.available_ram_mb.is_some()
+            || s.jetsam_available_ram_mb.is_some()
+            || s.ram_available_measured.is_some()
+            || s.jetsam_available_measured.is_some()
+    });
     let avail_ram_mb = if snap_supplied_ram {
         state.latest_energy_snapshot.as_ref().and_then(|s| {
             s.measured_jetsam_available_ram_mb()
@@ -19211,19 +19272,29 @@ fn dispatch_substrate_voice_command(
             } else {
                 measured_avail_mb.is_some()
             };
-            let router_clamped_to_turboquant = !ram_measured_witness
+            let router_clamped_to_turboquant = state.memory_pressure_downgraded
+                || !ram_measured_witness
                 || state
                     .neural_slot
                     .as_ref()
                     .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
                     .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
+            let (feasibility_avail_mb, feasibility_jetsam_mb) = if state.memory_pressure_downgraded
+            {
+                (
+                    measured_avail_mb.map(|mb| mb.min(2_048)),
+                    jetsam_mb.map(|mb| mb.min(2_048)),
+                )
+            } else {
+                (measured_avail_mb, jetsam_mb)
+            };
             let catalog = evaluate_catalog_feasibility_for_runtime(
                 None,
                 device_model,
                 platform_str,
                 state.device_profile.total_ram_mb,
-                measured_avail_mb,
-                jetsam_mb,
+                feasibility_avail_mb,
+                feasibility_jetsam_mb,
                 state.runtime_plan.max_context_tokens,
                 measured_thermal,
                 router_clamped_to_turboquant,
@@ -26869,6 +26940,18 @@ mod tests {
             .expect("enroll trusted hardware root");
         }
 
+        // Production default (`allow_debug_test_seams == false`) MUST reject client-seeded `p256_root_transcript_v1`
+        // even after the root pubkey is present in `trusted_attestation_roots.enc`; opt into debug test seams for
+        // the synthetic software-root fixture (`AGENTS.md` Rule 2).
+        let prod_rejected_pair =
+            take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
+        assert_eq!(prod_rejected_pair["ok"], false, "{prod_rejected_pair}");
+        assert_eq!(
+            prod_rejected_pair["error"],
+            "biometric_platform_attestation_required"
+        );
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
+
         let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
         assert_eq!(pair_out["ok"], true, "{pair_out}");
         assert_eq!(
@@ -28626,6 +28709,15 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        // Production default rejects `p256_root_transcript_v1`; enable debug test seams for the synthetic fixture.
+        let prod_pair_rej =
+            take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
+        assert_eq!(prod_pair_rej["ok"], false, "{prod_pair_rej}");
+        assert_eq!(
+            prod_pair_rej["error"],
+            "biometric_platform_attestation_required"
+        );
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
         let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
         assert_eq!(pair_out["ok"], true, "{pair_out}");
         let dev_pk_hex = pair_out["device_public_key_hex"].as_str().unwrap();
@@ -30313,6 +30405,15 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        // Production default rejects `p256_root_transcript_v1`; opt into debug test seams for synthetic fixture.
+        let prod_pair_rej =
+            take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
+        assert_eq!(prod_pair_rej["ok"], false, "{prod_pair_rej}");
+        assert_eq!(
+            prod_pair_rej["error"],
+            "biometric_platform_attestation_required"
+        );
+        let _ = take_c_json(unsafe { sw_mobile_set_debug_test_seams_json(handle, true) });
         let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(handle, pair_c.as_ptr()) });
         assert_eq!(pair_out["ok"], true, "{pair_out}");
         let dev_pk_hex = pair_out["device_public_key_hex"].as_str().unwrap();
@@ -35138,6 +35239,329 @@ mod tests {
             stale_post_standalone["error_code"],
             "action_completion_mismatch"
         );
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn round42_finding1_and_3_memory_pressure_without_ram_witness_never_fabricates_2048_fits_or_medgemma_plan(
+    ) {
+        let sb = FfiSandbox::new("round42_mp_no_ram_witness");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xe1u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Case A: Memory pressure with MEASURED Nominal thermal and NO RAM witness must NEVER invent
+        // a 2,048 MiB RAM reading (`fits: true` for FunctionGemma / LFM3 1GB / SLQ) and must clear
+        // all MedGemma fields on `plan` (`medgemma_e4b_supported: false`, `medgemma_e4b_max_context: 0`).
+        let no_ram_snap = CString::new(
+            json!({
+                "platform": "android",
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "ram_available_measured": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_res =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, no_ram_snap.as_ptr()) });
+        assert_eq!(snap_res["ok"], true, "{snap_res}");
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 0;
+            st.device_profile.ram_measured = false;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.runtime_plan = plan_mobile_runtime(&st.device_profile);
+        }
+        assert_eq!(unsafe { sw_mobile_on_lifecycle_event(h, 2) }, 0);
+
+        let probe_mp_unm = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(probe_mp_unm["ok"], true, "{probe_mp_unm}");
+        assert_eq!(
+            probe_mp_unm["plan"]["medgemma_e4b_supported"], false,
+            "memory-pressure plan must clear medgemma_e4b_supported: {probe_mp_unm}"
+        );
+        assert_eq!(
+            probe_mp_unm["plan"]["medgemma_e4b_max_context"], 0,
+            "memory-pressure plan must clear medgemma_e4b_max_context: {probe_mp_unm}"
+        );
+        assert!(
+            probe_mp_unm["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 8_192,
+            "memory-pressure plan must clamp max_context_tokens <= 8192: {probe_mp_unm}"
+        );
+        assert_eq!(probe_mp_unm["plan"]["kv_precision"], "TurboQuantK3V2");
+
+        let feasibility = probe_mp_unm["model_feasibility"]
+            .as_array()
+            .expect("model_feasibility array");
+        assert!(!feasibility.is_empty());
+        for entry in feasibility {
+            assert_eq!(
+                entry["fits"], false,
+                "memory pressure with NO RAM witness must never fabricate 2048 MiB fits:true for {}: {entry}",
+                entry["model_id"]
+            );
+        }
+
+        let clinical_mp_unm =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(h, ptr::null()) });
+        assert_eq!(clinical_mp_unm["medgemma_e4b_supported"], false);
+        assert!(
+            !clinical_mp_unm["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("avail=2048"),
+            "clinical probe under memory pressure without RAM witness must not fabricate avail=2048 MiB: {clinical_mp_unm}"
+        );
+
+        let health_mp_unm = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
+        assert_eq!(health_mp_unm["medgemma_e4b_supported"], false);
+
+        // Case B: High-RAM measured flagship (16 GiB / 8 GiB avail, Nominal) unlocks MedGemma + >=32k ctx,
+        // then `MemoryWarning` MUST clear `plan.medgemma_e4b_supported`, `plan.medgemma_e4b_max_context`,
+        // AND clamp `plan.max_context_tokens <= 8_192` on `sw_mobile_probe_device_json`!
+        let sb_b = FfiSandbox::new("round42_mp_flagship_plan_clear");
+        let vault_b_c = CString::new(sb_b.dir.to_str().unwrap()).unwrap();
+        let key_b = [0xe2u8; 32];
+        let hb = unsafe { sw_mobile_init(vault_b_c.as_ptr(), key_b.as_ptr(), 32, 0) };
+        assert!(!hb.is_null());
+        let high_ram_snap = CString::new(
+            json!({
+                "platform": "android",
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "available_ram_mb": 8_192,
+                "ram_available_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(hb, high_ram_snap.as_ptr()) })
+                ["ok"],
+            true
+        );
+        {
+            let mut st = lock_handle(hb).unwrap();
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 8_192;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.device_profile.low_power_mode = false;
+            st.runtime_plan = plan_mobile_runtime(&st.device_profile);
+        }
+        let probe_before = take_c_json(unsafe { sw_mobile_probe_device_json(hb) });
+        assert_eq!(probe_before["plan"]["medgemma_e4b_supported"], true);
+        assert!(
+            probe_before["plan"]["medgemma_e4b_max_context"]
+                .as_u64()
+                .unwrap()
+                >= 16_384
+        );
+        assert!(probe_before["plan"]["max_context_tokens"].as_u64().unwrap() >= 32_768);
+
+        assert_eq!(unsafe { sw_mobile_on_lifecycle_event(hb, 2) }, 0);
+        let probe_after = take_c_json(unsafe { sw_mobile_probe_device_json(hb) });
+        assert_eq!(
+            probe_after["plan"]["medgemma_e4b_supported"], false,
+            "probe plan must turn medgemma_e4b_supported off on MemoryWarning: {probe_after}"
+        );
+        assert_eq!(
+            probe_after["plan"]["medgemma_e4b_max_context"], 0,
+            "probe plan must zero medgemma_e4b_max_context on MemoryWarning: {probe_after}"
+        );
+        assert_eq!(
+            probe_after["plan"]["medgemma_e4b_residency_tier"],
+            "unsupported_insufficient_ram"
+        );
+        assert!(
+            probe_after["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 8_192
+        );
+        assert_eq!(probe_after["plan"]["kv_precision"], "TurboQuantK3V2");
+
+        unsafe {
+            sw_mobile_destroy(h);
+            sw_mobile_destroy(hb);
+        }
+    }
+
+    #[test]
+    fn round42_finding4_pair_and_decide_reject_client_seeded_p256_root_when_debug_seams_off() {
+        use crate::ed25519_mesh::{
+            build_approval_decision_transcript, build_hardware_biometric_attestation_transcript,
+            build_paired_ack_transcript, ed25519_fingerprint_hex, ed25519_public_key, ed25519_sign,
+            hex_encode, p256_encode_der_signature, p256_public_key_uncompressed,
+            p256_sign_sha256_rfc6979, MeshPairingUri,
+        };
+
+        let sb = FfiSandbox::new("round42_pair_decide_no_seeded_root");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xe3u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 1) };
+        assert!(!h.is_null());
+
+        let desktop_sk = [0x61u8; 32];
+        let desktop_pk = ed25519_public_key(&desktop_sk);
+        let desktop_fp = ed25519_fingerprint_hex(&desktop_pk);
+        let uri = MeshPairingUri::with_fingerprint(
+            "http://192.168.1.91:7777",
+            desktop_pk,
+            vec![0x77u8; 32],
+            &desktop_fp,
+        )
+        .unwrap();
+
+        let hw_root_sk = [0x33u8; 32];
+        let hw_root_pk = p256_public_key_uncompressed(&hw_root_sk).unwrap();
+        let hw_bio_sk = [0x44u8; 32];
+        let hw_bio_pk = p256_public_key_uncompressed(&hw_bio_sk).unwrap();
+        let hw_bio_pk_hex = hex_encode(&hw_bio_pk);
+        let device_id = "prod-phone-01";
+        let now_ms = now_ffi_unix_ms();
+
+        // Seed a client P-256 root in vault `trusted_attestation_roots.enc` while keeping
+        // production default (`allow_debug_test_seams == false`).
+        {
+            let st = lock_handle(h).unwrap();
+            save_trusted_attestation_roots(
+                &st.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&hw_root_pk)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        let attest_tx =
+            build_hardware_biometric_attestation_transcript(device_id, "ios", &hw_bio_pk_hex, true);
+        let attest_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_root_sk, attest_tx.as_bytes()).unwrap(),
+        );
+        let pair_c = CString::new(
+            json!({
+                "pairing_uri": uri.format_uri(),
+                "device_id": device_id,
+                "platform": "ios",
+                "timestamp_ms": now_ms,
+                "hardware_attestation": {
+                    "algorithm": "p256_ecdsa_sha256",
+                    "biometric_pubkey_hex": hw_bio_pk_hex,
+                    "attestation_root_pubkey_hex": hex_encode(&hw_root_pk),
+                    "attestation_cert_signature_hex": hex_encode(&attest_sig),
+                    "key_provenance": "secure_enclave",
+                    "hardware_backed": true,
+                    "attestation_format": "p256_root_transcript_v1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Production `sw_mobile_pair_lan_node` MUST reject `p256_root_transcript_v1` / `enrolled_p256_root`!
+        let pair_out = take_c_json(unsafe { sw_mobile_pair_lan_node(h, pair_c.as_ptr()) });
+        assert_eq!(pair_out["ok"], false, "{pair_out}");
+        assert_eq!(pair_out["error"], "biometric_platform_attestation_required");
+        {
+            let st = lock_handle(h).unwrap();
+            assert!(
+                st.vault
+                    .load_enrolled_hardware_biometric()
+                    .unwrap()
+                    .is_none(),
+                "rejected pair must never persist enrolled_p256_root"
+            );
+            assert!(
+                st.pending_pairing_session.is_none(),
+                "rejected pair must never create pending pairing session"
+            );
+        }
+
+        // 2. Even if an `enrolled_p256_root` record + verified paired session exist in vault,
+        //    `/decide` (`sw_mobile_decide_remote_approval`) on a production handle (`allow_debug_test_seams == false`)
+        //    MUST invalidate the record and refuse fail-closed (`biometric_re_attestation_required`)!
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.vault
+                .save_enrolled_hardware_biometric(&EnrolledHardwareBiometricRecord {
+                    device_id: device_id.to_string(),
+                    platform: "ios".to_string(),
+                    algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                    key_provenance: "enrolled_p256_root".to_string(),
+                    biometric_pubkey_uncompressed_hex: hw_bio_pk_hex.clone(),
+                    attestation_root_pubkey_uncompressed_hex: hex_encode(&hw_root_pk),
+                    enrolled_at_ms: now_ms,
+                })
+                .unwrap();
+            let dev_seed = st.vault.load_or_create_mesh_identity_seed().unwrap();
+            let dev_pk_hex = hex_encode(&ed25519_public_key(&dev_seed));
+            let ack_tx = build_paired_ack_transcript(device_id, &dev_pk_hex, now_ms);
+            let ack_sig = hex_encode(&ed25519_sign(&desktop_sk, ack_tx.as_bytes()));
+            let sess = VaultPairedMeshSession {
+                device_id: device_id.to_string(),
+                device_public_key_hex: dev_pk_hex,
+                desktop_endpoint: "http://192.168.1.91:7777".to_string(),
+                desktop_public_key_hex: hex_encode(&desktop_pk),
+                desktop_fingerprint_hex: desktop_fp.clone(),
+                paired_timestamp_ms: now_ms,
+                desktop_ack_signature_hex: ack_sig,
+                desktop_ack_verified: true,
+                biometric_hardware_attested: true,
+            };
+            st.vault.save_paired_mesh_session(&sess).unwrap();
+            st.paired_mesh_session = Some(sess);
+        }
+        let payload_sha = "ab".repeat(32);
+        let bio_tx = build_approval_decision_transcript(
+            "appr-r42-001",
+            &payload_sha,
+            "once",
+            now_ms,
+            "face_id",
+        );
+        let bio_sig = p256_encode_der_signature(
+            &p256_sign_sha256_rfc6979(&hw_bio_sk, bio_tx.as_bytes()).unwrap(),
+        );
+        let decide_c = CString::new(
+            json!({
+                "approval_id": "appr-r42-001",
+                "device_id": device_id,
+                "decision": "once",
+                "payload_sha256": payload_sha,
+                "biometric_modality": "face_id",
+                "timestamp_ms": now_ms,
+                "biometric_signature_hex": hex_encode(&bio_sig),
+                "biometric_pubkey_hex": hw_bio_pk_hex,
+                "endpoint": "http://192.168.1.91:7777"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let decide_out =
+            take_c_json(unsafe { sw_mobile_decide_remote_approval(h, decide_c.as_ptr()) });
+        assert_eq!(decide_out["ok"], false, "{decide_out}");
+        assert_eq!(decide_out["error"], "biometric_re_attestation_required");
+        {
+            let st = lock_handle(h).unwrap();
+            assert!(
+                st.vault
+                    .load_enrolled_hardware_biometric()
+                    .unwrap()
+                    .is_none(),
+                "legacy enrolled_p256_root record must be cleared after /decide rejection"
+            );
+        }
 
         unsafe { sw_mobile_destroy(h) };
     }

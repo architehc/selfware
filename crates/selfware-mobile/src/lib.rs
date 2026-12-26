@@ -9164,6 +9164,17 @@ mod tests {
             ffi::seed_trusted_p256_attestation_root_for_vault(&lan_vault, &hw_root_pk_hex)
                 .expect("seed trusted attestation root");
         }
+        // Production default (`allow_debug_test_seams == false`) MUST reject client-seeded `p256_root_transcript_v1`
+        // even after the root pubkey is seeded in vault; enable debug test seams explicitly for this synthetic fixture (`AGENTS.md` Rule 2).
+        let prod_rejected_pair = take_c_json(unsafe {
+            ffi::sw_mobile_pair_lan_node(lan_handle, attested_pair_cstr.as_ptr())
+        });
+        assert_eq!(prod_rejected_pair["ok"], false, "{prod_rejected_pair}");
+        assert_eq!(
+            prod_rejected_pair["error"],
+            "biometric_platform_attestation_required"
+        );
+        let _ = take_c_json(unsafe { ffi::sw_mobile_set_debug_test_seams_json(lan_handle, true) });
         let attested_pair_out = take_c_json(unsafe {
             ffi::sw_mobile_pair_lan_node(lan_handle, attested_pair_cstr.as_ptr())
         });

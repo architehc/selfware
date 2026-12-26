@@ -1384,6 +1384,37 @@ impl MobileNeuralRuntime {
         clamp
     }
 
+    /// Evict any resident router or builder engine whose live allocated KV-cache precision
+    /// disagrees with the active clamped target KV precision (e.g. after clearing thermal or
+    /// RAM measurement, entering memory pressure, or throttling to `Serious`/`Critical`).
+    ///
+    /// Guarantees subsequent turns reload under the clamped precision (or fail closed when
+    /// unreloadable) instead of publishing a stale resident `RotatedQ4_0`/`Q8_0` as `NeuralLive`.
+    fn evict_engines_with_mismatched_kv(&mut self) {
+        let target_router_kv = self.active_router_kv_precision();
+        if self
+            .router_engine
+            .as_ref()
+            .is_some_and(|e| e.kv_stats().precision != target_router_kv)
+        {
+            if let Some(router) = self.router_engine.take() {
+                let _ = router.advise_release_weight_pages();
+            }
+            self.router_prefix_cache_key = None;
+        }
+        let target_builder_kv = self.active_builder_kv_precision();
+        if self
+            .builder_engine
+            .as_ref()
+            .is_some_and(|e| e.kv_stats().precision != target_builder_kv)
+        {
+            if let Some(builder) = self.builder_engine.take() {
+                let _ = builder.advise_release_weight_pages();
+            }
+            self.builder_grammar_vocab = None;
+        }
+    }
+
     /// Evict any resident MedGemma 2 E4B engine, zeroize ephemeral KV buffers,
     /// release mmap weight pages, clear cached `health_capability`, and demote
     /// `active_tier` from `MedGemma2E4b` to `Tier1RouterOnly`.
@@ -1531,6 +1562,7 @@ impl MobileNeuralRuntime {
             }
             self.router_prefix_cache_key = None;
         }
+        self.evict_engines_with_mismatched_kv();
 
         clamp
     }
@@ -1583,6 +1615,7 @@ impl MobileNeuralRuntime {
             }
             self.router_prefix_cache_key = None;
         }
+        self.evict_engines_with_mismatched_kv();
 
         clamp
     }
@@ -2149,6 +2182,7 @@ impl MobileNeuralRuntime {
             self.router_kv_precision = KvPrecision::TurboQuantK3V2;
             self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
             self.evict_health_engine_and_clear_tier();
+            self.evict_engines_with_mismatched_kv();
         }
     }
 
@@ -2252,6 +2286,7 @@ impl MobileNeuralRuntime {
             self.builder_kv_precision =
                 sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
         }
+        self.evict_engines_with_mismatched_kv();
     }
 
     /// Set or clear an explicit mobile KV-cache precision override (`None` = Auto)
@@ -3169,6 +3204,7 @@ impl MobileNeuralRuntime {
             ));
         }
         if !self.router_fd_sha256_verified {
+            self.evict_engines_with_mismatched_kv();
             return Ok(deterministic_route_fallback(
                 trimmed,
                 active_app_id,
@@ -3784,6 +3820,7 @@ impl MobileNeuralRuntime {
             ));
         }
         if !self.builder_fd_sha256_verified {
+            self.evict_engines_with_mismatched_kv();
             return Err(NeuralError::BuilderUnavailable(
                 "BuilderUnverified: LFM3-1.7B builder artifact has not passed FD-bound SHA-256 verification"
                     .to_string(),
@@ -4113,6 +4150,7 @@ impl MobileNeuralRuntime {
             ));
         }
         if !self.builder_fd_sha256_verified {
+            self.evict_engines_with_mismatched_kv();
             return Err(NeuralError::BuilderUnavailable(
                 "BuilderUnverified: LFM3-1.7B coder artifact has not passed FD-bound SHA-256 verification"
                     .to_string(),
@@ -4266,6 +4304,7 @@ impl MobileNeuralRuntime {
             self.applied_thermal_clamp.max_context_tokens.min(8_192);
         self.router_max_context =
             ROUTER_MAX_CONTEXT.min(self.applied_thermal_clamp.max_context_tokens);
+        self.evict_engines_with_mismatched_kv();
         rep
     }
 
@@ -4311,10 +4350,13 @@ impl MobileNeuralRuntime {
                     builder.reset_kv();
                     weight_pages_released |= builder.advise_release_weight_pages();
                 }
+                let had_builder_before = self.builder_engine.is_some();
+                self.evict_engines_with_mismatched_kv();
+                let builder_evicted = had_builder_before && self.builder_engine.is_none();
                 NeuralLifecycleReport {
                     gpu_backgrounded: self.gpu_backgrounded,
-                    weight_pages_released,
-                    builder_evicted: false,
+                    weight_pages_released: weight_pages_released || builder_evicted,
+                    builder_evicted,
                     router_kv_reset: false,
                 }
             }
@@ -5327,7 +5369,7 @@ impl MobileNeuralRuntime {
         };
         let ctx = base_ctx.min(self.applied_thermal_clamp.max_context_tokens.max(512));
         if let Some(ref engine) = self.health_engine {
-            if engine.max_context() <= ctx {
+            if engine.max_context() <= ctx && engine.kv_stats().precision == kv {
                 return Ok(());
             }
             if let Some(mut stale) = self.health_engine.take() {
@@ -5389,11 +5431,15 @@ impl MobileNeuralRuntime {
             .router_max_context
             .min(self.applied_thermal_clamp.max_context_tokens.max(64))
             .max(64);
+        let active_router_kv = self.active_router_kv_precision();
         if let Some(ref router) = self.router_engine {
-            if NativeCausalModel::max_context(router) <= router_ctx {
+            let ctx_ok = NativeCausalModel::max_context(router) <= router_ctx;
+            let kv_ok = router.kv_stats().precision == active_router_kv;
+            if ctx_ok && kv_ok {
                 return Ok(());
             }
-            if self.router_verified_bytes.is_some() || self.router_verified_file.is_some() {
+            if !kv_ok || self.router_verified_bytes.is_some() || self.router_verified_file.is_some()
+            {
                 if let Some(prev) = self.router_engine.take() {
                     let _ = prev.advise_release_weight_pages();
                 }
@@ -5424,7 +5470,6 @@ impl MobileNeuralRuntime {
                 let _ = health.advise_release_weight_pages();
             }
         }
-        let active_router_kv = self.active_router_kv_precision();
         let gguf = if let Some(ref arc_bytes) = self.router_verified_bytes {
             load_gguf_from_immutable_arc(
                 arc_bytes,
@@ -5466,9 +5511,12 @@ impl MobileNeuralRuntime {
         let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
         let builder_ctx = self.builder_max_context.min(thermal_cap).max(64);
         self.builder_max_context = builder_ctx;
+        let active_kv = self.active_builder_kv_precision();
 
         if let Some(ref existing) = self.builder_engine {
-            if NativeCausalModel::max_context(existing) <= builder_ctx {
+            let ctx_ok = NativeCausalModel::max_context(existing) <= builder_ctx;
+            let kv_ok = existing.kv_stats().precision == active_kv;
+            if ctx_ok && kv_ok {
                 if self.builder_grammar_vocab.is_none() {
                     self.builder_grammar_vocab = Some(Arc::new(
                         MicroAppGrammarVocab::from_tokenizer(existing.tokenizer()),
@@ -5476,7 +5524,7 @@ impl MobileNeuralRuntime {
                 }
                 return Ok(());
             }
-            // Active thermal/context clamp tightened below resident builder's max_context -> evict & reload clamped!
+            // Active thermal/context/KV clamp tightened or diverged -> evict & reload clamped!
             let _ = self.evict_builder_after_coder_swap();
         }
         if !self.builder_fd_sha256_verified
@@ -5501,7 +5549,6 @@ impl MobileNeuralRuntime {
                 let _ = health.advise_release_weight_pages();
             }
         }
-        let active_kv = self.active_builder_kv_precision();
         let model_id = self
             .builder_model_id
             .clone()
@@ -9351,8 +9398,6 @@ pub(crate) mod tests {
     #[test]
     fn m5_medgemma_text_and_multimodal_check_cancel_on_every_token_decode_step() {
         let raw_mm = build_synthetic_gemma4_health_gguf_bytes(true);
-        let engine =
-            NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, KvPrecision::RotatedQ4_0).unwrap();
         let cap = assess_medgemma_e4b_capability_with_thermal_provenance(
             8_192,
             5_120,
@@ -9360,6 +9405,7 @@ pub(crate) mod tests {
             MobileThermalLevel::Nominal,
             true,
         );
+        let engine = NativeGemma4Engine::from_gguf_bytes(raw_mm, 256, cap.kv_precision).unwrap();
         let measured_8gb = MobileDeviceProfile {
             platform: crate::MobilePlatform::Android,
             total_ram_mb: 8_192,
@@ -11914,6 +11960,177 @@ pub(crate) mod tests {
             KvPrecision::TurboQuantK3V2
         );
         assert!(rt.health_capability().is_none());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn round42_finding2_clearing_thermal_or_ram_measurement_evicts_cool_kv_router_and_builder_before_next_turn(
+    ) {
+        use sha2::{Digest, Sha256};
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_r42_finding2_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let router_bytes = build_synthetic_router_gguf_bytes(4_096);
+        let router_path = tmp_dir.join("router_fg270m.gguf");
+        fs::write(&router_path, &router_bytes).unwrap();
+        let router_sha = hex::encode(Sha256::digest(&router_bytes));
+
+        let builder_bytes = build_synthetic_lfm3_builder_gguf_bytes(8_192);
+        let builder_path = tmp_dir.join("builder_lfm3.gguf");
+        fs::write(&builder_path, &builder_bytes).unwrap();
+        let builder_sha = hex::encode(Sha256::digest(&builder_bytes));
+
+        let measured_16gb = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Android,
+            total_ram_mb: 16_384,
+            available_ram_mb: 8_192,
+            ram_measured: true,
+            performance_cores: 4,
+            efficiency_cores: 4,
+            has_metal: false,
+            has_vulkan: true,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        let mut ledger = PrivacyLedger::new(PrivacyMode::SovereignDeviceOnly);
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        rt.set_kv_precision_override(Some(KvPrecision::Q8_0));
+        rt.register_verified_model_against_digest(
+            TIER1_ROUTER_MODEL_ID,
+            "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+            "Q8_0",
+            &router_path,
+            &router_sha,
+            router_bytes.len() as u64,
+            true,
+            &mut ledger,
+        )
+        .expect("register verified Q8_0 router");
+        rt.ensure_router_loaded()
+            .expect("load verified Q8_0 router");
+        assert!(rt.is_router_loaded());
+        assert_eq!(
+            rt.router_engine.as_ref().unwrap().kv_stats().precision,
+            KvPrecision::Q8_0
+        );
+
+        // 1. Clearing thermal measurement MUST immediately evict the resident Q8_0 router
+        //    and force the next NeuralLive turn to reload at TurboQuantK3V2 (never Q8_0/RotatedQ4_0)!
+        let _ = rt.apply_unmeasured_thermal_and_context_settings(8_192);
+        assert!(
+            !rt.is_router_loaded(),
+            "clearing thermal measurement must evict resident Q8_0 router"
+        );
+        let turn_after_thermal_clear = rt
+            .route_voice_with_functiongemma("list my apps", None, &[])
+            .expect("route turn after clearing thermal measurement");
+        assert_ne!(
+            turn_after_thermal_clear.telemetry.kv_precision, "Q8_0",
+            "next turn after clearing thermal measurement must never publish Q8_0"
+        );
+        assert_ne!(
+            turn_after_thermal_clear.telemetry.kv_precision, "RotatedQ4_0",
+            "next turn after clearing thermal measurement must never publish RotatedQ4_0"
+        );
+        match turn_after_thermal_clear.telemetry.inference_mode {
+            InferenceMode::NeuralLive => {
+                assert_eq!(
+                    turn_after_thermal_clear.telemetry.kv_precision, "TurboQuantK3V2",
+                    "NeuralLive turn after clearing thermal measurement must use TurboQuantK3V2"
+                );
+            }
+            InferenceMode::DeterministicFallback => {
+                assert_eq!(turn_after_thermal_clear.telemetry.kv_precision, "none");
+            }
+        }
+        assert_eq!(
+            rt.router_engine
+                .as_ref()
+                .expect("verified router reloads at TurboQuantK3V2 on next turn")
+                .kv_stats()
+                .precision,
+            KvPrecision::TurboQuantK3V2
+        );
+
+        // 2. Re-measure and load resident RotatedQ4_0 builder + Q8_0 router, then clear RAM measurement!
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        rt.apply_measured_thermal_and_context_settings(0, 32_768);
+        rt.set_kv_precision_override(Some(KvPrecision::RotatedQ4_0));
+        rt.ensure_router_loaded()
+            .expect("reload router at RotatedQ4_0");
+        rt.register_verified_model_against_digest(
+            TIER2_BUILDER_MODEL_ID,
+            "LFM3-GSQ-Q4_0",
+            "RotatedQ4_0",
+            &builder_path,
+            &builder_sha,
+            builder_bytes.len() as u64,
+            false,
+            &mut ledger,
+        )
+        .expect("register verified RotatedQ4_0 builder");
+        rt.ensure_builder_loaded()
+            .expect("load verified RotatedQ4_0 builder");
+        assert!(rt.is_builder_loaded());
+        assert_eq!(
+            rt.builder_engine.as_ref().unwrap().kv_stats().precision,
+            KvPrecision::RotatedQ4_0
+        );
+
+        rt.set_ram_posture_measured(false);
+        assert!(
+            !rt.is_builder_loaded(),
+            "clearing RAM measurement must evict resident RotatedQ4_0 builder"
+        );
+        assert!(
+            !rt.is_router_loaded(),
+            "clearing RAM measurement must evict any non-TurboQuantK3V2 resident router"
+        );
+        // Reloading builder under unmeasured RAM must allocate TurboQuantK3V2!
+        rt.ensure_builder_loaded()
+            .expect("verified builder reloads cleanly at TurboQuantK3V2");
+        assert_eq!(
+            rt.builder_engine.as_ref().unwrap().kv_stats().precision,
+            KvPrecision::TurboQuantK3V2
+        );
+
+        // 3. Unreloadable `from_loaded_engines` router at Q8_0 MUST be evicted (failing closed) when
+        //    `ensure_router_loaded` runs under unmeasured TurboQuantK3V2 posture!
+        let parsed = GgufModelFile::from_bytes(router_bytes).unwrap();
+        let unreloadable_q8 =
+            NativeGemma3Engine::from_gguf_with_kv(parsed, 512, Some(KvPrecision::Q8_0)).unwrap();
+        let mut unreloadable_rt = MobileNeuralRuntime::from_loaded_engines(
+            PrivacyMode::SovereignDeviceOnly,
+            ResidencyPolicy::SingleResidentSwap,
+            Some(unreloadable_q8),
+            None,
+        );
+        let unreloadable_turn = unreloadable_rt
+            .route_voice_with_functiongemma("list my apps", None, &[])
+            .expect("unreloadable Q8_0 router must fall back cleanly");
+        assert_eq!(
+            unreloadable_turn.telemetry.inference_mode,
+            InferenceMode::DeterministicFallback
+        );
+        assert_eq!(unreloadable_turn.telemetry.kv_precision, "none");
+        assert!(
+            !unreloadable_rt.is_router_loaded(),
+            "unreloadable Q8_0 router must be evicted fail-closed under TurboQuantK3V2 posture"
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

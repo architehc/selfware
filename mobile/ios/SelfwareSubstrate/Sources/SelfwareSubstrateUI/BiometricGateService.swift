@@ -411,7 +411,12 @@ public final class AppleBiometricGateService: BiometricAuthenticating, @unchecke
             throw BiometricGateError.invalidChallengeNonce
         }
         let cleanPosture = proof.hsmPosture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard cleanPosture == secureEnclavePosture || cleanPosture == enrolledP256RootPosture else {
+        #if DEBUG
+        let postureAllowed = cleanPosture == secureEnclavePosture || cleanPosture == enrolledP256RootPosture
+        #else
+        let postureAllowed = cleanPosture == secureEnclavePosture
+        #endif
+        guard postureAllowed else {
             throw BiometricGateError.biometryUnavailable(
                 "Hardware Secure Enclave posture required for PQ secret ceremony (rejected '\(proof.hsmPosture)')."
             )

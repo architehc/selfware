@@ -1708,6 +1708,18 @@ fn shipped_ffi_decide_remote_approval_and_decide_ack_verifier_enforce_all_six_ga
         .to_string(),
     )
     .unwrap();
+    // Production default (`allow_debug_test_seams == false`) MUST reject client-seeded `p256_root_transcript_v1`
+    // even with a seeded root pubkey; enable debug test seams explicitly for the synthetic software-root formal fixture (`AGENTS.md` Rule 2).
+    let prod_pair_out =
+        take_ffi_json(unsafe { sw_mobile_pair_lan_node(handle, pair_req_c.as_ptr()) });
+    assert_eq!(prod_pair_out["ok"], false, "{prod_pair_out}");
+    assert_eq!(
+        prod_pair_out["error"],
+        "biometric_platform_attestation_required"
+    );
+    let _ = take_ffi_json(unsafe {
+        selfware_mobile::ffi::sw_mobile_set_debug_test_seams_json(handle, true)
+    });
     // SAFETY: `handle` is live and `pair_req_c` is a valid NUL-terminated JSON string.
     let pair_out = take_ffi_json(unsafe { sw_mobile_pair_lan_node(handle, pair_req_c.as_ptr()) });
     assert_eq!(pair_out["ok"], true, "{pair_out}");
