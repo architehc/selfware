@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.biometrics.BiometricManager
 import android.net.ConnectivityManager
@@ -88,8 +89,12 @@ class DeviceLibraryAndEndpointProbeTest {
         var rustModelsSummary = JSONArray()
         var rustRecommendedKv = "unknown"
         var rustPromptChars = 0
+        var rustPromptText = ""
         var rustAvailableEndpoints = 0
         var rustRestrictedEndpoints = 0
+        var rustDeviceGroupId = "unknown"
+        var rustRecommendedUseCases = JSONArray()
+        var rustRuntimePlan = JSONObject()
         var androidServiceMap = JSONObject()
         var rustBenchMetrics = JSONObject()
 
@@ -141,11 +146,19 @@ class DeviceLibraryAndEndpointProbeTest {
                 }
             }
 
+            val rawProbe = runCatching { client.probeDeviceRawJson() }.getOrNull()
+            if (rawProbe != null) {
+                rustDeviceGroupId = rawProbe.optString("device_group_id", "unknown")
+                rustRecommendedUseCases = rawProbe.optJSONArray("recommended_use_cases") ?: JSONArray()
+                rustRuntimePlan = rawProbe.optJSONObject("plan") ?: JSONObject()
+            }
+
             val prompt = runCatching {
                 client.buildDevicePromptForContext(ctx)
             }.getOrNull()
             if (prompt != null) {
                 rustPromptChars = prompt.prompt.length
+                rustPromptText = prompt.prompt.take(3500)
                 rustAvailableEndpoints = prompt.readyCount
                 rustRestrictedEndpoints = prompt.permissionRequiredCount + prompt.unavailableCount
             }
@@ -270,37 +283,120 @@ class DeviceLibraryAndEndpointProbeTest {
             "sensor_barometer" to PackageManager.FEATURE_SENSOR_BAROMETER,
             "sensor_hinge_angle" to "android.hardware.sensor.hinge_angle",
             "wifi_direct" to PackageManager.FEATURE_WIFI_DIRECT,
-            "wifi_aware" to PackageManager.FEATURE_WIFI_AWARE
+            "wifi_aware" to PackageManager.FEATURE_WIFI_AWARE,
+            "audio_low_latency" to PackageManager.FEATURE_AUDIO_LOW_LATENCY,
+            "audio_pro" to PackageManager.FEATURE_AUDIO_PRO,
+            "midi" to PackageManager.FEATURE_MIDI,
+            "telephony" to PackageManager.FEATURE_TELEPHONY,
+            "keystore_app_attest_key" to "android.hardware.keystore.app_attest_key",
+            "identity_credential_hardware" to "android.hardware.identity_credential",
+            "security_model_compatible" to "android.hardware.security.model.compatible",
+            "ram_low" to PackageManager.FEATURE_RAM_LOW,
+            "ram_normal" to PackageManager.FEATURE_RAM_NORMAL,
+            "screen_foldable" to "android.hardware.type.foldable",
+            "pc_mode" to "android.hardware.type.pc"
         )
         for ((k, feat) in featureMap) {
             features.put(k, pm.hasSystemFeature(feat))
         }
+        val featureVersions = JSONObject()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching {
+                pm.systemAvailableFeatures?.forEach { fi ->
+                    val fname = fi.name ?: return@forEach
+                    if (fname in setOf(
+                            PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL,
+                            PackageManager.FEATURE_VULKAN_HARDWARE_VERSION,
+                            PackageManager.FEATURE_VULKAN_HARDWARE_COMPUTE,
+                            "android.software.vulkan.deqp.level",
+                            PackageManager.FEATURE_STRONGBOX_KEYSTORE,
+                            "android.hardware.hardware_keystore",
+                            "android.hardware.keystore.app_attest_key"
+                        )
+                    ) {
+                        featureVersions.put(fname, fi.version)
+                    }
+                }
+            }
+        }
+        features.put("feature_versions", featureVersions)
         val glEsVersion = runCatching { am.deviceConfigurationInfo.glEsVersion }.getOrElse { "unknown" }
         features.put("opengles_version", glEsVersion)
 
         val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
         val allSensors = sm.getSensorList(Sensor.TYPE_ALL)
         val sensorTypes = linkedSetOf<String>()
+        val sensorHardwareSummary = JSONArray()
+        val seenSensorKeys = linkedSetOf<String>()
         allSensors.forEach { s ->
-            sensorTypes.add(
-                when (s.type) {
-                    Sensor.TYPE_ACCELEROMETER -> "accelerometer"
-                    Sensor.TYPE_GYROSCOPE -> "gyroscope"
-                    Sensor.TYPE_MAGNETIC_FIELD -> "magnetometer"
-                    Sensor.TYPE_PRESSURE -> "barometer"
-                    Sensor.TYPE_LIGHT -> "light"
-                    Sensor.TYPE_PROXIMITY -> "proximity"
-                    Sensor.TYPE_STEP_COUNTER -> "step_counter"
-                    Sensor.TYPE_HEART_RATE -> "heart_rate"
-                    Sensor.TYPE_AMBIENT_TEMPERATURE -> "ambient_temp"
-                    Sensor.TYPE_ROTATION_VECTOR -> "rotation_vector"
-                    else -> "type_${s.type}"
-                }
-            )
+            val cat = when (s.type) {
+                Sensor.TYPE_ACCELEROMETER -> "accelerometer"
+                Sensor.TYPE_GYROSCOPE -> "gyroscope"
+                Sensor.TYPE_MAGNETIC_FIELD -> "magnetometer"
+                Sensor.TYPE_PRESSURE -> "barometer"
+                Sensor.TYPE_LIGHT -> "light"
+                Sensor.TYPE_PROXIMITY -> "proximity"
+                Sensor.TYPE_STEP_COUNTER -> "step_counter"
+                Sensor.TYPE_HEART_RATE -> "heart_rate"
+                Sensor.TYPE_AMBIENT_TEMPERATURE -> "ambient_temp"
+                Sensor.TYPE_ROTATION_VECTOR -> "rotation_vector"
+                Sensor.TYPE_RELATIVE_HUMIDITY -> "humidity"
+                36 -> "hinge_angle"
+                else -> "type_${s.type}"
+            }
+            sensorTypes.add(cat)
+            val key = "${s.type}:${s.vendor}:${s.name}"
+            if (seenSensorKeys.add(key) && sensorHardwareSummary.length() < 32) {
+                sensorHardwareSummary.put(
+                    JSONObject()
+                        .put("cat", cat)
+                        .put("type", s.type)
+                        .put("name", s.name.take(48))
+                        .put("vendor", s.vendor.take(32))
+                        .put("power_ma", kotlin.math.round(s.power.toDouble() * 100.0) / 100.0)
+                )
+            }
         }
 
+        val cameraProfiles = JSONArray()
         val cameraCount = runCatching {
-            (ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager).cameraIdList.size
+            val cmgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val ids = cmgr.cameraIdList
+            for (cid in ids.take(8)) {
+                runCatching {
+                    val ch = cmgr.getCameraCharacteristics(cid)
+                    val facing = when (ch.get(CameraCharacteristics.LENS_FACING)) {
+                        CameraCharacteristics.LENS_FACING_FRONT -> "front"
+                        CameraCharacteristics.LENS_FACING_BACK -> "back"
+                        CameraCharacteristics.LENS_FACING_EXTERNAL -> "external"
+                        else -> "unknown"
+                    }
+                    val hwLvl = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "level_3"
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "full"
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "limited"
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "legacy"
+                        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "external"
+                        else -> "unknown"
+                    }
+                    val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet() ?: emptySet()
+                    val focals = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.map {
+                        kotlin.math.round(it.toDouble() * 100.0) / 100.0
+                    } ?: emptyList()
+                    cameraProfiles.put(
+                        JSONObject()
+                            .put("id", cid)
+                            .put("facing", facing)
+                            .put("hw_level", hwLvl)
+                            .put("flash", ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+                            .put("raw", CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps)
+                            .put("depth", CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT in caps)
+                            .put("logical_multi", if (Build.VERSION.SDK_INT >= 28) CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in caps else false)
+                            .put("focal_mm", JSONArray(focals))
+                    )
+                }
+            }
+            ids.size
         }.getOrElse { -1 }
 
         val biometricStrongStatus = runCatching {
@@ -344,7 +440,9 @@ class DeviceLibraryAndEndpointProbeTest {
             .put("features", features)
             .put("sensor_total_count", allSensors.size)
             .put("sensor_categories", JSONArray(sensorTypes.toList()))
+            .put("sensor_hardware_catalog", sensorHardwareSummary)
             .put("camera_count", cameraCount)
+            .put("camera_profiles", cameraProfiles)
             .put("biometric_strong_status", biometricStrongStatus)
             .put("strongbox_supported_feature", keystore.isStrongBoxSupportedByDevice)
             .put("strongbox_active_vault", strongBoxBacked)
@@ -357,11 +455,15 @@ class DeviceLibraryAndEndpointProbeTest {
         val rustSummary = JSONObject()
             .put("airgap_cloud_bytes_ledger", rustCloudBytes)
             .put("airgap_uid_tx_delta_bytes", airgapDeltaTx)
+            .put("device_group_id", rustDeviceGroupId)
             .put("device_profile", rustDeviceProfile)
+            .put("runtime_plan", rustRuntimePlan)
+            .put("recommended_use_cases", rustRecommendedUseCases)
             .put("peripherals_inventory", rustPeripheralsSummary)
             .put("recommended_kv_precision", rustRecommendedKv)
             .put("models", rustModelsSummary)
             .put("device_prompt_chars", rustPromptChars)
+            .put("device_prompt_text", rustPromptText)
             .put("available_endpoints_count", rustAvailableEndpoints)
             .put("restricted_endpoints_count", rustRestrictedEndpoints)
             .put("rust_benchmarks_ops_per_sec", rustBenchMetrics)

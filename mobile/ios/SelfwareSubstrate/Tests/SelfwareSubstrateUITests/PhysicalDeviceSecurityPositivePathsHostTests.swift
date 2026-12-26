@@ -180,4 +180,122 @@ final class PhysicalDeviceSecurityPositivePathsHostTests: XCTestCase {
         ])
         XCTAssertFalse(spoofedUnverifiedEval.passed)
     }
+
+    func testNewP2_RealDeviceQ8KvPostureHarnessRequiresSuccessOnEligibleDevicesAndTypedRefusalOnlyWhenConstrained() throws {
+        let okResp = try JSONDecoder().decode(
+            SetKvPrecisionResponse.self,
+            from: Data(#"{"ok":true,"kv_precision":"Q8_0","kv_precision_cli":"q8_0","override_active":true,"compression_vs_f16":2.0,"compression_vs_f32":4.0,"cloud_egress_bytes":0}"#.utf8)
+        )
+        let nonThrowingFailResp = try JSONDecoder().decode(
+            SetKvPrecisionResponse.self,
+            from: Data(#"{"ok":false,"kv_precision":"TurboQuantK3V2","kv_precision_cli":"turboquant_k3v2","override_active":false,"compression_vs_f16":4.0,"compression_vs_f32":8.0,"cloud_egress_bytes":0}"#.utf8)
+        )
+        let incompatErr = SelfwareCoreError.backendError(
+            "incompatible_kv_for_posture: KV precision 'Q8_0' is forbidden in constrained RAM/low-power posture"
+        )
+        let unmeasuredErr = SelfwareCoreError.backendError(
+            "unmeasured_device_posture: cannot install cool kv precision 'Q8_0' while RAM or thermal posture is unmeasured"
+        )
+
+        // 1. Cool, unconstrained flagship MUST succeed on q8_0 — refusing it MUST FAIL!
+        let flagship = RealDeviceQ8KvPostureSnapshot(
+            ramMeasured: true,
+            thermalMeasured: true,
+            totalRamMb: 12_288,
+            availableRamMb: 6_144,
+            effectiveThermalCode: 0,
+            lowPowerMode: false,
+            memoryPressureActive: false
+        )
+        XCTAssertEqual(flagship.expectedQ8Outcome, .mustSucceed)
+        let flagshipOk = RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+            posture: flagship,
+            liveThermalLevel: .nominal,
+            callResult: .success(okResp)
+        )
+        XCTAssertTrue(flagshipOk.ok)
+        XCTAssertTrue(flagshipOk.detail.contains("4 modes switched cleanly"))
+
+        let flagshipWrongRefusal = RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+            posture: flagship,
+            liveThermalLevel: .nominal,
+            callResult: .failure(incompatErr)
+        )
+        XCTAssertFalse(flagshipWrongRefusal.ok, "Eligible unconstrained flagship refusing q8_0 MUST fail the harness")
+        XCTAssertTrue(flagshipWrongRefusal.detail.contains("refused on eligible unconstrained posture"))
+
+        // Non-throwing ok=false MUST fail with accurate error text (NEVER '4 modes switched cleanly')!
+        let nonThrowingFail = RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+            posture: flagship,
+            liveThermalLevel: .nominal,
+            callResult: .success(nonThrowingFailResp)
+        )
+        XCTAssertFalse(nonThrowingFail.ok)
+        XCTAssertFalse(nonThrowingFail.detail.contains("4 modes switched cleanly"))
+        XCTAssertTrue(nonThrowingFail.detail.contains("non-throwing ok=false"))
+
+        // 2. Constrained total RAM (<= 6144 MiB), constrained avail RAM (< 3584 MiB), Serious thermal,
+        //    low-power mode, and memory pressure MUST refuse with incompatible_kv_for_posture, and
+        //    unexpectedly succeeding MUST fail!
+        let constrainedCases: [RealDeviceQ8KvPostureSnapshot] = [
+            RealDeviceQ8KvPostureSnapshot(ramMeasured: true, thermalMeasured: true, totalRamMb: 4_096, availableRamMb: 3_600, effectiveThermalCode: 0, lowPowerMode: false, memoryPressureActive: false),
+            RealDeviceQ8KvPostureSnapshot(ramMeasured: true, thermalMeasured: true, totalRamMb: 8_192, availableRamMb: 2_500, effectiveThermalCode: 0, lowPowerMode: false, memoryPressureActive: false),
+            RealDeviceQ8KvPostureSnapshot(ramMeasured: true, thermalMeasured: true, totalRamMb: 12_288, availableRamMb: 6_144, effectiveThermalCode: 2, lowPowerMode: false, memoryPressureActive: false),
+            RealDeviceQ8KvPostureSnapshot(ramMeasured: true, thermalMeasured: true, totalRamMb: 12_288, availableRamMb: 6_144, effectiveThermalCode: 0, lowPowerMode: true, memoryPressureActive: false),
+            RealDeviceQ8KvPostureSnapshot(ramMeasured: true, thermalMeasured: true, totalRamMb: 12_288, availableRamMb: 6_144, effectiveThermalCode: 0, lowPowerMode: false, memoryPressureActive: true),
+        ]
+        for posture in constrainedCases {
+            XCTAssertEqual(posture.expectedQ8Outcome, .mustRefuseIncompatiblePosture)
+            let typedRefusal = RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+                posture: posture,
+                liveThermalLevel: .nominal,
+                callResult: .failure(incompatErr)
+            )
+            XCTAssertTrue(typedRefusal.ok, "Typed incompatible_kv_for_posture must pass on constrained posture: \(posture)")
+            let wrongSuccess = RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+                posture: posture,
+                liveThermalLevel: .nominal,
+                callResult: .success(okResp)
+            )
+            XCTAssertFalse(wrongSuccess.ok, "Unexpected q8_0 success on constrained posture MUST fail: \(posture)")
+            let wrongNonThrowingFail = RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+                posture: posture,
+                liveThermalLevel: .nominal,
+                callResult: .success(nonThrowingFailResp)
+            )
+            XCTAssertFalse(wrongNonThrowingFail.ok)
+            XCTAssertTrue(wrongNonThrowingFail.detail.contains("non-throwing ok=false"))
+        }
+
+        // 3. Unmeasured posture MUST refuse with unmeasured_device_posture (NOT incompatible_kv_for_posture)!
+        let unmeasured = RealDeviceQ8KvPostureSnapshot(
+            ramMeasured: false,
+            thermalMeasured: true,
+            totalRamMb: 12_288,
+            availableRamMb: 6_144,
+            effectiveThermalCode: 0,
+            lowPowerMode: false,
+            memoryPressureActive: false
+        )
+        XCTAssertEqual(unmeasured.expectedQ8Outcome, .mustRefuseUnmeasuredPosture)
+        XCTAssertTrue(
+            RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+                posture: unmeasured,
+                liveThermalLevel: .nominal,
+                callResult: .failure(unmeasuredErr)
+            ).ok
+        )
+        XCTAssertFalse(
+            RealDeviceToolExecutionView.evaluateQ8KvPostureOutcome(
+                posture: unmeasured,
+                liveThermalLevel: .nominal,
+                callResult: .failure(incompatErr)
+            ).ok
+        )
+
+        // 4. Probe JSON parser round-trip matches urgent_thermal_code + plan.notes memory pressure!
+        let probeJson = #"{"profile":{"ram_measured":true,"thermal_measured":false,"total_ram_mb":12288,"available_ram_mb":6144,"low_power_mode":false,"thermal_state":"Nominal"},"urgent_thermal_code":0,"plan":{"notes":"steady"}}"#
+        let parsed = RealDeviceQ8KvPostureSnapshot.fromProbeJson(probeJson)
+        XCTAssertEqual(parsed.expectedQ8Outcome, .mustSucceed)
+    }
 }

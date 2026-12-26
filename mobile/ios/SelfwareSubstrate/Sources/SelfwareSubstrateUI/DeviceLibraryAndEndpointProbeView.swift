@@ -19,6 +19,9 @@ import CoreHaptics
 #if canImport(CoreNFC) && os(iOS)
 import CoreNFC
 #endif
+#if canImport(NearbyInteraction) && os(iOS)
+import NearbyInteraction
+#endif
 
 /// Live on-device hardware, Apple Silicon, Metal/CoreML/ANE, dynamic framework (`dlopen`),
 /// HAL peripheral, Rust C-ABI engine, and endpoint reachability probe view.
@@ -322,6 +325,12 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication",
             "/System/Library/Frameworks/HealthKit.framework/HealthKit",
             "/System/Library/Frameworks/AccessorySetupKit.framework/AccessorySetupKit",
+            "/System/Library/Frameworks/ARKit.framework/ARKit",
+            "/System/Library/Frameworks/RoomPlan.framework/RoomPlan",
+            "/System/Library/Frameworks/DeviceCheck.framework/DeviceCheck",
+            "/System/Library/Frameworks/CryptoKit.framework/CryptoKit",
+            "/System/Library/Frameworks/CoreAudio.framework/CoreAudio",
+            "/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
         ]
         let fwProbes = probeFrameworkDlopen(fwPaths)
 
@@ -347,6 +356,9 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         var gyroAvail = false
         var magAvail = false
         var baroAvail = false
+        var uwbPreciseDistance = false
+        var uwbDirectionMeasurement = false
+        var cameraProfiles: [[String: Any]] = []
         #if os(iOS)
         #if canImport(CoreNFC)
         nfcAvailable = NFCNDEFReaderSession.readingAvailable
@@ -361,6 +373,44 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         magAvail = mm.isMagnetometerAvailable
         baroAvail = CMAltimeter.isRelativeAltitudeAvailable()
         #endif
+        #if canImport(NearbyInteraction)
+        if #available(iOS 16.0, *) {
+            uwbPreciseDistance = NISession.deviceCapabilities.supportsPreciseDistanceMeasurement
+            uwbDirectionMeasurement = NISession.deviceCapabilities.supportsDirectionMeasurement
+        }
+        #endif
+        let camTypes: [AVCaptureDevice.DeviceType] = [
+            .builtInWideAngleCamera,
+            .builtInUltraWideCamera,
+            .builtInTelephotoCamera,
+            .builtInLiDARDepthCamera,
+            .builtInTrueDepthCamera,
+            .builtInDualCamera,
+            .builtInTripleCamera,
+        ]
+        let camSession = AVCaptureDevice.DiscoverySession(
+            deviceTypes: camTypes,
+            mediaType: .video,
+            position: .unspecified
+        )
+        for cam in camSession.devices {
+            let pos: String = {
+                switch cam.position {
+                case .front: return "front"
+                case .back: return "back"
+                default: return "unspecified"
+                }
+            }()
+            cameraProfiles.append([
+                "type": cam.deviceType.rawValue,
+                "position": pos,
+                "name": cam.localizedName,
+                "has_flash": cam.hasFlash,
+                "has_torch": cam.hasTorch,
+                "min_zoom": Double(cam.minAvailableVideoZoomFactor),
+                "max_zoom": min(Double(cam.maxAvailableVideoZoomFactor), 100.0),
+            ])
+        }
         #endif
 
         // 5. Rust C-ABI Sovereign Air-Gap Engine Probe (BEFORE any network checks!)
@@ -372,6 +422,8 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         try? FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
 
         var rustSection: [String: Any] = [:]
+        var serviceMapObj: Any = [:]
+        var peripheralsInvObj: Any = [:]
         do {
             let keychain = SelfwareKeychainVaultKey(
                 service: "design.selfware.probe",
@@ -385,8 +437,17 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 maxContext: 4096,
                 kvPrecision: .q8_0
             )
+            let invJson = ApplePeripheralBridge.probeInventoryJson()
+            _ = try? client.updatePeripheralInventory(json: invJson)
+            if let invData = invJson.data(using: .utf8),
+               let parsedInv = try? JSONSerialization.jsonObject(with: invData)
+            {
+                peripheralsInvObj = parsedInv
+            }
             let ledger = try client.privacyLedger()
             let dp = try client.probeDevice()
+            let rawProbeStr = (try? client.probeDeviceRawJson()) ?? "{}"
+            let rawProbeObj = (try? JSONSerialization.jsonObject(with: Data(rawProbeStr.utf8)) as? [String: Any]) ?? [:]
             let overrideJson = ApplePeripheralBridge.probeCompatibilityProbeOverrideJson(verifySha256: false)
             let compat = try client.evaluateModelCompatibility(
                 probeOverrideJson: overrideJson,
@@ -394,6 +455,11 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 contextLen: 4096
             )
             let serviceMapJson = ApplePeripheralBridge.probeDeviceServiceMapJson()
+            if let smData = serviceMapJson.data(using: .utf8),
+               let parsedSm = try? JSONSerialization.jsonObject(with: smData)
+            {
+                serviceMapObj = parsedSm
+            }
             let prompt = try client.buildDevicePrompt(capabilityMapJson: serviceMapJson, appId: String?.none)
 
             var rustBench: [String: Int] = [:]
@@ -431,6 +497,10 @@ public struct DeviceLibraryAndEndpointProbeView: View {
             rustSection = [
                 "vault_init_ok": true,
                 "airgap_cloud_bytes_ledger": ledger.cloudBytesSent,
+                "device_group_id": (rawProbeObj["device_group_id"] as? String) ?? "unknown",
+                "runtime_plan": rawProbeObj["plan"] ?? [:],
+                "recommended_use_cases": rawProbeObj["recommended_use_cases"] ?? [],
+                "peripherals_inventory": peripheralsInvObj,
                 "device_profile": [
                     "ram_mb": dp.totalRamBytes / (1024 * 1024),
                     "avail_ram_mb": dp.availableRamBytes / (1024 * 1024),
@@ -442,6 +512,7 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 "recommended_kv_precision": String(describing: dp.recommendedKvPrecision),
                 "models": modelsArr,
                 "device_prompt_chars": prompt.prompt.count,
+                "device_prompt_text": String(prompt.prompt.prefix(3500)),
                 "ready_endpoints_count": prompt.readyCount,
                 "permission_required_count": prompt.permissionRequiredCount,
                 "unmeasured_endpoints_count": prompt.unmeasuredCount,
@@ -497,10 +568,15 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 "gyroscope": gyroAvail,
                 "magnetometer": magAvail,
                 "barometer_altimeter": baroAvail,
+                "uwb_precise_distance": uwbPreciseDistance,
+                "uwb_direction_measurement": uwbDirectionMeasurement,
+                "camera_count": cameraProfiles.count,
+                "camera_profiles": cameraProfiles,
                 "speech_on_device_en_us": speechRec?.supportsOnDeviceRecognition ?? false,
                 "speech_available_en_us": speechRec?.isAvailable ?? false,
                 "tts_total_voices": voices.count,
                 "tts_enhanced_voices": enhancedVoices,
+                "service_map": serviceMapObj,
             ],
             "rust_engine": rustSection,
             "network_endpoints": networkSection,

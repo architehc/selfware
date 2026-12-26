@@ -5997,6 +5997,13 @@ class SelfwareSubstrateClient private constructor(
         return if (h != 0L) SelfwareCoreJni.notifyLifecycleUrgent(h, event, thermalLevel) else false
     }
 
+    fun probeDeviceRawJson(): JSONObject = withHandle { h ->
+        val json = SelfwareCoreJni.nativeProbeDeviceJson(h)
+            ?: error("sw_mobile_probe_device_json returned null")
+        recordKnownOpGenerationFromRawJson(json)
+        SelfwareJsonParser.throwIfNativePanicOrMutexPoisoned(json)
+    }
+
     fun probeDevice(): DeviceProbeReport = withHandle { h ->
         val json = SelfwareCoreJni.nativeProbeDeviceJson(h)
             ?: error("sw_mobile_probe_device_json returned null")
@@ -15755,6 +15762,156 @@ internal fun reconcileWholeVaultCryptographicWipe(
         biometricVerified = biometricVerified,
         error = combinedError
     )
+}
+
+/**
+ * Exact mirror of Rust `validate_state_kv_override_for_posture` (`ffi.rs:1940`) +
+ * `validate_kv_precision_for_posture` (`neural.rs:606`) used to verify Q8_0 KV eligibility
+ * honestly in real-device & CI test harnesses (`New P2`, Rule-5 Android twin of iOS).
+ */
+enum class ExpectedQ8KvOutcome(val wireCode: String) {
+    MUST_SUCCEED("must_succeed"),
+    MUST_REFUSE_UNMEASURED_POSTURE("must_refuse_unmeasured_posture"),
+    MUST_REFUSE_INCOMPATIBLE_POSTURE("must_refuse_incompatible_posture")
+}
+
+data class AndroidQ8KvPostureSnapshot(
+    val ramMeasured: Boolean,
+    val thermalMeasured: Boolean,
+    val totalRamMb: Long,
+    val availableRamMb: Long,
+    val effectiveThermalCode: Int,
+    val lowPowerMode: Boolean,
+    val memoryPressureActive: Boolean
+) {
+    val effectiveAvailableRamMb: Long
+        get() = if (memoryPressureActive) minOf(availableRamMb, 2_048L) else availableRamMb
+
+    val expectedQ8Outcome: ExpectedQ8KvOutcome
+        get() {
+            val postureFullyMeasured =
+                ramMeasured && thermalMeasured && totalRamMb > 0L && effectiveAvailableRamMb > 0L
+            if (!postureFullyMeasured) return ExpectedQ8KvOutcome.MUST_REFUSE_UNMEASURED_POSTURE
+            if (memoryPressureActive ||
+                effectiveThermalCode >= 2 ||
+                totalRamMb <= 6_144L ||
+                effectiveAvailableRamMb < 3_584L ||
+                lowPowerMode
+            ) {
+                return ExpectedQ8KvOutcome.MUST_REFUSE_INCOMPATIBLE_POSTURE
+            }
+            return ExpectedQ8KvOutcome.MUST_SUCCEED
+        }
+}
+
+data class AndroidQ8KvEvaluationResult(
+    val ok: Boolean,
+    val detail: String
+)
+
+object AndroidQ8KvPostureEvaluator {
+    fun snapshotFromProbeJson(root: JSONObject): AndroidQ8KvPostureSnapshot {
+        val profile = root.optJSONObject("profile") ?: JSONObject()
+        val plan = root.optJSONObject("plan") ?: JSONObject()
+        val ramMeasured = profile.optBoolean("ram_measured", false)
+        val profileThermalMeasured = profile.optBoolean("thermal_measured", false)
+        val totalRamMb = profile.optLong("total_ram_mb", 0L)
+        val availableRamMb = profile.optLong("available_ram_mb", 0L)
+        val lowPowerMode = profile.optBoolean("low_power_mode", false)
+        val urgentTc = root.optInt("urgent_thermal_code", 255)
+        val urgentTm = urgentTc in 0..3
+        val thermalMeasured = profileThermalMeasured || urgentTm
+        val profileTc = when (profile.optString("thermal_state", "").lowercase(Locale.US)) {
+            "nominal" -> 0
+            "fair" -> 1
+            "serious" -> 2
+            "critical" -> 3
+            else -> 0
+        }
+        val effectiveTc = when {
+            profileThermalMeasured && urgentTm -> maxOf(profileTc, urgentTc)
+            profileThermalMeasured -> profileTc
+            urgentTm -> urgentTc
+            else -> 255
+        }
+        val notes = plan.optString("notes", "")
+        val memoryPressureActive = notes.contains("memory_pressure_downgraded")
+        return AndroidQ8KvPostureSnapshot(
+            ramMeasured = ramMeasured,
+            thermalMeasured = thermalMeasured,
+            totalRamMb = totalRamMb,
+            availableRamMb = availableRamMb,
+            effectiveThermalCode = effectiveTc,
+            lowPowerMode = lowPowerMode,
+            memoryPressureActive = memoryPressureActive
+        )
+    }
+
+    fun evaluate(
+        posture: AndroidQ8KvPostureSnapshot,
+        response: SetKvPrecisionResponse
+    ): AndroidQ8KvEvaluationResult {
+        val expected = posture.expectedQ8Outcome
+        val desc = "total=${posture.totalRamMb}MiB avail=${posture.effectiveAvailableRamMb}MiB " +
+            "ram_measured=${posture.ramMeasured} thermal_measured=${posture.thermalMeasured} " +
+            "thermal_code=${posture.effectiveThermalCode} low_power=${posture.lowPowerMode} " +
+            "mem_pressure=${posture.memoryPressureActive}"
+        val errText = response.error.orEmpty()
+        return when (expected) {
+            ExpectedQ8KvOutcome.MUST_SUCCEED -> {
+                if (response.ok) {
+                    AndroidQ8KvEvaluationResult(true, "4 modes switched cleanly ($desc)")
+                } else {
+                    AndroidQ8KvEvaluationResult(
+                        false,
+                        "setKvPrecision(q8_0) failed on eligible unconstrained posture ($desc): ${errText.ifBlank { "ok=false with empty error" }}"
+                    )
+                }
+            }
+            ExpectedQ8KvOutcome.MUST_REFUSE_INCOMPATIBLE_POSTURE -> {
+                if (response.ok) {
+                    AndroidQ8KvEvaluationResult(
+                        false,
+                        "setKvPrecision(q8_0) unexpectedly succeeded despite constrained posture ($desc)"
+                    )
+                } else if (errText.contains("incompatible_kv_for_posture", ignoreCase = true) ||
+                    errText.contains("constrained RAM", ignoreCase = true) ||
+                    errText.contains("thermal posture", ignoreCase = true) ||
+                    errText.contains("memory-pressure", ignoreCase = true)
+                ) {
+                    AndroidQ8KvEvaluationResult(
+                        true,
+                        "q8_0 honestly refused by incompatible_kv_for_posture ($desc): $errText"
+                    )
+                } else {
+                    AndroidQ8KvEvaluationResult(
+                        false,
+                        "setKvPrecision(q8_0) returned ok=false without typed incompatible_kv_for_posture error ($desc): ${errText.ifBlank { "<empty>" }}"
+                    )
+                }
+            }
+            ExpectedQ8KvOutcome.MUST_REFUSE_UNMEASURED_POSTURE -> {
+                if (response.ok) {
+                    AndroidQ8KvEvaluationResult(
+                        false,
+                        "setKvPrecision(q8_0) unexpectedly succeeded while posture is unmeasured ($desc)"
+                    )
+                } else if (errText.contains("unmeasured_device_posture", ignoreCase = true) ||
+                    errText.contains("unmeasured", ignoreCase = true)
+                ) {
+                    AndroidQ8KvEvaluationResult(
+                        true,
+                        "q8_0 honestly refused by unmeasured_device_posture ($desc): $errText"
+                    )
+                } else {
+                    AndroidQ8KvEvaluationResult(
+                        false,
+                        "setKvPrecision(q8_0) returned ok=false without typed unmeasured_device_posture error ($desc): ${errText.ifBlank { "<empty>" }}"
+                    )
+                }
+            }
+        }
+    }
 }
 
 

@@ -419,24 +419,24 @@ public struct RealDeviceToolExecutionView: View {
             }
             #endif
             client.onLifecycleEvent(.thermalChange, thermalLevel: liveThermalLevel)
+            let probeRawForKv = try client.probeDeviceRawJson()
+            let kvPosture = RealDeviceQ8KvPostureSnapshot.fromProbeJson(probeRawForKv)
             let k1 = try client.setKvPrecision(.rotatedQ4_0)
             let k2 = try client.setKvPrecision(.gsqQ4_0)
             let k3 = try client.setKvPrecision(.turboQuantK3V2)
-            let k4Ok: Bool
-            let k4Detail: String
+            let q8CallResult: Result<SetKvPrecisionResponse, Error>
             do {
-                let k4 = try client.setKvPrecision(.q8_0)
-                k4Ok = k4.ok
-                k4Detail = "4 modes switched cleanly (thermal=\(liveThermalLevel))"
+                q8CallResult = .success(try client.setKvPrecision(.q8_0))
             } catch {
-                let msg = error.localizedDescription
-                if msg.contains("incompatible_kv_for_posture") {
-                    k4Ok = true
-                    k4Detail = "3 quantized modes switched; q8_0 honestly refused by incompatible_kv_for_posture (thermal=\(liveThermalLevel))"
-                } else {
-                    throw error
-                }
+                q8CallResult = .failure(error)
             }
+            let q8Eval = Self.evaluateQ8KvPostureOutcome(
+                posture: kvPosture,
+                liveThermalLevel: liveThermalLevel,
+                callResult: q8CallResult
+            )
+            let k4Ok = q8Eval.ok
+            let k4Detail = q8Eval.detail
             record("11_kv_precision", "11. KV Precision Switching", k3Unmeasured.ok && k1.ok && k2.ok && k3.ok && k4Ok, k4Detail)
 
             // 12. Strict Air-Gap 0 B Cloud Ledger
@@ -1018,5 +1018,175 @@ public struct RealDeviceToolExecutionView: View {
         let data = (try? JSONSerialization.data(withJSONObject: fullObj, options: [.sortedKeys])) ?? Data("{}".utf8)
         let jsonStr = String(data: data, encoding: .utf8) ?? "{}"
         return (rows, allOk, jsonStr)
+    }
+}
+
+/// Exact mirror of Rust `validate_state_kv_override_for_posture` (`ffi.rs:1940`) +
+/// `validate_kv_precision_for_posture` (`neural.rs:606`) used to enforce honest Q8_0
+/// expectations in the real-device tool execution harness (`New P2`).
+public struct RealDeviceQ8KvPostureSnapshot: Equatable, Sendable {
+    public enum ExpectedOutcome: String, Equatable, Sendable {
+        case mustSucceed = "must_succeed"
+        case mustRefuseUnmeasuredPosture = "must_refuse_unmeasured_posture"
+        case mustRefuseIncompatiblePosture = "must_refuse_incompatible_posture"
+    }
+
+    public let ramMeasured: Bool
+    public let thermalMeasured: Bool
+    public let totalRamMb: UInt64
+    public let availableRamMb: UInt64
+    public let effectiveThermalCode: Int
+    public let lowPowerMode: Bool
+    public let memoryPressureActive: Bool
+
+    public init(
+        ramMeasured: Bool,
+        thermalMeasured: Bool,
+        totalRamMb: UInt64,
+        availableRamMb: UInt64,
+        effectiveThermalCode: Int,
+        lowPowerMode: Bool,
+        memoryPressureActive: Bool
+    ) {
+        self.ramMeasured = ramMeasured
+        self.thermalMeasured = thermalMeasured
+        self.totalRamMb = totalRamMb
+        self.availableRamMb = availableRamMb
+        self.effectiveThermalCode = effectiveThermalCode
+        self.lowPowerMode = lowPowerMode
+        self.memoryPressureActive = memoryPressureActive
+    }
+
+    public var effectiveAvailableRamMb: UInt64 {
+        memoryPressureActive ? min(availableRamMb, 2_048) : availableRamMb
+    }
+
+    public var expectedQ8Outcome: ExpectedOutcome {
+        let postureFullyMeasured =
+            ramMeasured && thermalMeasured && totalRamMb > 0 && effectiveAvailableRamMb > 0
+        if !postureFullyMeasured {
+            return .mustRefuseUnmeasuredPosture
+        }
+        if memoryPressureActive
+            || effectiveThermalCode >= 2
+            || totalRamMb <= 6_144
+            || effectiveAvailableRamMb < 3_584
+            || lowPowerMode
+        {
+            return .mustRefuseIncompatiblePosture
+        }
+        return .mustSucceed
+    }
+
+    public static func fromProbeJson(_ rawJson: String) -> RealDeviceQ8KvPostureSnapshot {
+        guard let data = rawJson.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return RealDeviceQ8KvPostureSnapshot(
+                ramMeasured: false,
+                thermalMeasured: false,
+                totalRamMb: 0,
+                availableRamMb: 0,
+                effectiveThermalCode: 255,
+                lowPowerMode: false,
+                memoryPressureActive: false
+            )
+        }
+        let profile = root["profile"] as? [String: Any] ?? [:]
+        let plan = root["plan"] as? [String: Any] ?? [:]
+        let ramMeasured = (profile["ram_measured"] as? Bool) ?? false
+        let profileThermalMeasured = (profile["thermal_measured"] as? Bool) ?? false
+        let totalRamMb = (profile["total_ram_mb"] as? NSNumber)?.uint64Value ?? 0
+        let availableRamMb = (profile["available_ram_mb"] as? NSNumber)?.uint64Value ?? 0
+        let lowPowerMode = (profile["low_power_mode"] as? Bool) ?? false
+        let urgentTc = (root["urgent_thermal_code"] as? NSNumber)?.intValue ?? 255
+        let urgentTm = (0...3).contains(urgentTc)
+        let thermalMeasured = profileThermalMeasured || urgentTm
+        let profileTc: Int = {
+            switch (profile["thermal_state"] as? String ?? "").lowercased() {
+            case "nominal": return 0
+            case "fair": return 1
+            case "serious": return 2
+            case "critical": return 3
+            default: return 0
+            }
+        }()
+        let effectiveTc: Int = {
+            switch (profileThermalMeasured, urgentTm) {
+            case (true, true): return max(profileTc, urgentTc)
+            case (true, false): return profileTc
+            case (false, true): return urgentTc
+            case (false, false): return 255
+            }
+        }()
+        let notes = (plan["notes"] as? String) ?? ""
+        let memoryPressureActive = notes.contains("memory_pressure_downgraded")
+        return RealDeviceQ8KvPostureSnapshot(
+            ramMeasured: ramMeasured,
+            thermalMeasured: thermalMeasured,
+            totalRamMb: totalRamMb,
+            availableRamMb: availableRamMb,
+            effectiveThermalCode: effectiveTc,
+            lowPowerMode: lowPowerMode,
+            memoryPressureActive: memoryPressureActive
+        )
+    }
+}
+
+public extension RealDeviceToolExecutionView {
+    nonisolated static func evaluateQ8KvPostureOutcome(
+        posture: RealDeviceQ8KvPostureSnapshot,
+        liveThermalLevel: MobileThermalLevel,
+        callResult: Result<SetKvPrecisionResponse, Error>
+    ) -> (ok: Bool, detail: String) {
+        let expected = posture.expectedQ8Outcome
+        let postureDesc = "total=\(posture.totalRamMb)MiB avail=\(posture.effectiveAvailableRamMb)MiB ram_measured=\(posture.ramMeasured) thermal_measured=\(posture.thermalMeasured) thermal_code=\(posture.effectiveThermalCode) live_thermal=\(liveThermalLevel) low_power=\(posture.lowPowerMode) mem_pressure=\(posture.memoryPressureActive)"
+        switch callResult {
+        case .success(let resp):
+            guard resp.ok else {
+                return (
+                    false,
+                    "q8_0 returned non-throwing ok=false without typed refusal (expected=\(expected.rawValue), kv=\(resp.kvPrecisionCli), \(postureDesc))"
+                )
+            }
+            if expected == .mustSucceed {
+                return (true, "4 modes switched cleanly (\(postureDesc))")
+            }
+            return (
+                false,
+                "q8_0 unexpectedly succeeded despite constrained/unmeasured posture (expected=\(expected.rawValue), \(postureDesc))"
+            )
+        case .failure(let err):
+            let msg = err.localizedDescription
+            switch expected {
+            case .mustSucceed:
+                return (
+                    false,
+                    "q8_0 refused on eligible unconstrained posture (\(postureDesc)): \(msg)"
+                )
+            case .mustRefuseIncompatiblePosture:
+                if msg.contains("incompatible_kv_for_posture") {
+                    return (
+                        true,
+                        "3 quantized modes switched; q8_0 honestly refused by incompatible_kv_for_posture (\(postureDesc))"
+                    )
+                }
+                return (
+                    false,
+                    "q8_0 failed with wrong error code on constrained posture (expected incompatible_kv_for_posture, \(postureDesc)): \(msg)"
+                )
+            case .mustRefuseUnmeasuredPosture:
+                if msg.contains("unmeasured_device_posture") {
+                    return (
+                        true,
+                        "3 quantized modes switched; q8_0 honestly refused by unmeasured_device_posture (\(postureDesc))"
+                    )
+                }
+                return (
+                    false,
+                    "q8_0 failed with wrong error code on unmeasured posture (expected unmeasured_device_posture, \(postureDesc)): \(msg)"
+                )
+            }
+        }
     }
 }

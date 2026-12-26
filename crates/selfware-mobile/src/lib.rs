@@ -119,6 +119,7 @@ pub mod micro_app;
 pub mod migrations;
 pub mod mirage_vision_adapter;
 pub mod model_compatibility;
+pub mod multimodal_ux_catalog;
 pub mod multimodel_mix_orchestrator;
 pub mod neural;
 pub mod peripherals;

@@ -12,10 +12,13 @@ import design.selfware.substrate.bridge.AndroidBiometricRevocationReason
 import design.selfware.substrate.bridge.AndroidEnrollmentTransactionCoordinator
 import design.selfware.substrate.bridge.AndroidEnrollmentTransactionStage
 import design.selfware.substrate.bridge.AndroidKeystoreBiometricIntentSigner
+import design.selfware.substrate.bridge.AndroidQ8KvPostureEvaluator
+import design.selfware.substrate.bridge.AndroidQ8KvPostureSnapshot
 import design.selfware.substrate.bridge.AndroidRecoveryResetScope
 import design.selfware.substrate.bridge.AndroidRevocationLockReadOutcome
 import design.selfware.substrate.bridge.AndroidWalReadOutcome
 import design.selfware.substrate.bridge.BiometricIntentSigner
+import design.selfware.substrate.bridge.ExpectedQ8KvOutcome
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
 import design.selfware.substrate.bridge.HonestKeystoreKeyProvenance
@@ -29,6 +32,7 @@ import design.selfware.substrate.bridge.RenderedAppState
 import design.selfware.substrate.bridge.SelfwareCoreJni
 import design.selfware.substrate.bridge.SelfwareOffMainThreadOrchestrator
 import design.selfware.substrate.bridge.SelfwareSubstrateClient
+import design.selfware.substrate.bridge.SetKvPrecisionResponse
 import design.selfware.substrate.bridge.SovereignLanChannelValidator
 import design.selfware.substrate.bridge.StrictPrivacySnapshotParser
 import design.selfware.substrate.bridge.StrongBoxKeystoreManager
@@ -43,6 +47,7 @@ import design.selfware.substrate.ui.AndroidRecoveryGuidance
 import design.selfware.substrate.ui.ApprovalTransactionOutcome
 import design.selfware.substrate.ui.ControlPlaneCoordinator
 import design.selfware.substrate.ui.DefaultBootRecipes
+import org.json.JSONObject
 import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.KaleidoEditionMode
 import design.selfware.substrate.ui.LiveApprovalLifecycleState
@@ -2986,5 +2991,80 @@ class ControlPlaneP0P1SecurityUnitTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun newP2_q8KvPostureHarnessRequiresSuccessOnEligibleDevicesAndTypedRefusalOnlyWhenConstrained() {
+        val okResp = SetKvPrecisionResponse(ok = true, kvPrecision = KvPrecision.Q8_0, kvPrecisionCli = "q8_0", overrideActive = true, compressionVsF16 = 2.0, compressionVsF32 = 4.0)
+        val incompatResp = SetKvPrecisionResponse(
+            ok = false,
+            kvPrecision = KvPrecision.TURBOQUANT_K3V2,
+            kvPrecisionCli = "turboquant_k3v2",
+            overrideActive = false,
+            compressionVsF16 = 4.0,
+            compressionVsF32 = 8.0,
+            error = "incompatible_kv_for_posture: KV precision 'Q8_0' is forbidden in constrained RAM/low-power posture"
+        )
+        val unmeasuredResp = SetKvPrecisionResponse(
+            ok = false,
+            kvPrecision = KvPrecision.TURBOQUANT_K3V2,
+            kvPrecisionCli = "turboquant_k3v2",
+            overrideActive = false,
+            compressionVsF16 = 4.0,
+            compressionVsF32 = 8.0,
+            error = "unmeasured_device_posture: cannot install cool kv precision 'Q8_0' while RAM or thermal posture is unmeasured"
+        )
+        val blankFailResp = SetKvPrecisionResponse(
+            ok = false,
+            kvPrecision = KvPrecision.TURBOQUANT_K3V2,
+            kvPrecisionCli = "turboquant_k3v2",
+            overrideActive = false,
+            compressionVsF16 = 4.0,
+            compressionVsF32 = 8.0,
+            error = ""
+        )
+
+        val flagship = AndroidQ8KvPostureSnapshot(
+            ramMeasured = true,
+            thermalMeasured = true,
+            totalRamMb = 12_288L,
+            availableRamMb = 6_144L,
+            effectiveThermalCode = 0,
+            lowPowerMode = false,
+            memoryPressureActive = false
+        )
+        assertEquals(ExpectedQ8KvOutcome.MUST_SUCCEED, flagship.expectedQ8Outcome)
+        assertTrue(AndroidQ8KvPostureEvaluator.evaluate(flagship, okResp).ok)
+        val flagshipWrongRefusal = AndroidQ8KvPostureEvaluator.evaluate(flagship, incompatResp)
+        assertFalse("Eligible unconstrained flagship refusing q8_0 MUST fail", flagshipWrongRefusal.ok)
+        assertTrue(flagshipWrongRefusal.detail.contains("eligible unconstrained posture"))
+        val flagshipBlankFail = AndroidQ8KvPostureEvaluator.evaluate(flagship, blankFailResp)
+        assertFalse(flagshipBlankFail.ok)
+        assertFalse(flagshipBlankFail.detail.contains("4 modes switched cleanly"))
+
+        val constrainedList = listOf(
+            AndroidQ8KvPostureSnapshot(true, true, 4_096L, 3_600L, 0, false, false),
+            AndroidQ8KvPostureSnapshot(true, true, 8_192L, 2_500L, 0, false, false),
+            AndroidQ8KvPostureSnapshot(true, true, 12_288L, 6_144L, 2, false, false),
+            AndroidQ8KvPostureSnapshot(true, true, 12_288L, 6_144L, 0, true, false),
+            AndroidQ8KvPostureSnapshot(true, true, 12_288L, 6_144L, 0, false, true)
+        )
+        for (p in constrainedList) {
+            assertEquals(ExpectedQ8KvOutcome.MUST_REFUSE_INCOMPATIBLE_POSTURE, p.expectedQ8Outcome)
+            assertTrue("Typed refusal must pass on $p", AndroidQ8KvPostureEvaluator.evaluate(p, incompatResp).ok)
+            assertFalse("Unexpected q8_0 success MUST fail on $p", AndroidQ8KvPostureEvaluator.evaluate(p, okResp).ok)
+            assertFalse("Untyped blank failure MUST fail on $p", AndroidQ8KvPostureEvaluator.evaluate(p, blankFailResp).ok)
+        }
+
+        val unmeasured = AndroidQ8KvPostureSnapshot(false, true, 12_288L, 6_144L, 0, false, false)
+        assertEquals(ExpectedQ8KvOutcome.MUST_REFUSE_UNMEASURED_POSTURE, unmeasured.expectedQ8Outcome)
+        assertTrue(AndroidQ8KvPostureEvaluator.evaluate(unmeasured, unmeasuredResp).ok)
+        assertFalse(AndroidQ8KvPostureEvaluator.evaluate(unmeasured, incompatResp).ok)
+        assertFalse(AndroidQ8KvPostureEvaluator.evaluate(unmeasured, okResp).ok)
+
+        val probeSnap = AndroidQ8KvPostureEvaluator.snapshotFromProbeJson(
+            JSONObject("""{"profile":{"ram_measured":true,"thermal_measured":false,"total_ram_mb":12288,"available_ram_mb":6144,"low_power_mode":false,"thermal_state":"Nominal"},"urgent_thermal_code":0,"plan":{"notes":"steady"}}""")
+        )
+        assertEquals(ExpectedQ8KvOutcome.MUST_SUCCEED, probeSnap.expectedQ8Outcome)
     }
 }

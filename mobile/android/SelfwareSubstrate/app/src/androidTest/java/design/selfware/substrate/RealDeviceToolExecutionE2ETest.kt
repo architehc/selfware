@@ -12,6 +12,7 @@ import android.os.Process
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import design.selfware.substrate.bridge.AndroidQ8KvPostureEvaluator
 import design.selfware.substrate.bridge.BiometricIntentSigner
 import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
 import design.selfware.substrate.bridge.HonestKeystoreKeyProvenance
@@ -379,17 +380,15 @@ class RealDeviceToolExecutionE2ETest {
                     design.selfware.substrate.bridge.MobileThermalLevel.NOMINAL
                 )
             )
+            val probeRawForKv = client.probeDeviceRawJson()
+            val kvPosture = AndroidQ8KvPostureEvaluator.snapshotFromProbeJson(probeRawForKv)
             var q8RefusedByPosture = false
             for (prec in listOf("rotated_q4_0", "gsq_q4_0", "turboquant_k3v2", "q8_0")) {
                 val res = client.setKvPrecision(prec)
-                if (prec == "q8_0" && !res.ok) {
-                    val errText = res.error ?: ""
-                    assertTrue(
-                        "setKvPrecision(q8_0) refusal must be explicit constrained-RAM posture guard, got: $errText",
-                        errText.contains("constrained RAM", ignoreCase = true) ||
-                            errText.contains("incompatible_kv_for_posture", ignoreCase = true)
-                    )
-                    q8RefusedByPosture = true
+                if (prec == "q8_0") {
+                    val eval = AndroidQ8KvPostureEvaluator.evaluate(kvPosture, res)
+                    assertTrue(eval.detail, eval.ok)
+                    q8RefusedByPosture = !res.ok
                 } else {
                     assertTrue("setKvPrecision($prec) must succeed once thermal is measured cool (err=${res.error})", res.ok)
                 }
@@ -399,6 +398,7 @@ class RealDeviceToolExecutionE2ETest {
                 JSONObject()
                     .put("pass", true)
                     .put("modes_tested", 4)
+                    .put("q8_expected_outcome", kvPosture.expectedQ8Outcome.wireCode)
                     .put("q8_refused_constrained_ram", q8RefusedByPosture)
             )
 

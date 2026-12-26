@@ -21563,11 +21563,16 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return true
     }
 
-    public func probeDevice() throws -> DeviceProbeReport {
+    public func probeDeviceRawJson() throws -> String {
         let json = try invokeStringOperation("sw_mobile_probe_device_json") { h in
             sw_mobile_probe_device_json(h)
         }
         try checkFfiError(json)
+        return json
+    }
+
+    public func probeDevice() throws -> DeviceProbeReport {
+        let json = try probeDeviceRawJson()
         return try decode(DeviceProbeReport.self, from: json, operation: "sw_mobile_probe_device_json")
     }
 
