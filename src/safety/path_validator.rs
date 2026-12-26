@@ -1385,7 +1385,8 @@ impl PathValidator {
             let Some(scoped_pattern) = expand_scoped_allowed_pattern(raw_pattern) else {
                 continue;
             };
-            let pattern = &scoped_pattern;
+            let stripped_pattern = strip_unc_prefix(&scoped_pattern);
+            let pattern = &stripped_pattern;
             // Expand a leading "~" to the user's home directory so that
             // patterns like "~/project" match the real canonical path.
             let home_expanded: String = if let Some(rest) = pattern.strip_prefix("~/") {

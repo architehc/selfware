@@ -1225,12 +1225,26 @@ impl Tool for ShellExec {
         } else {
             let (shell, flag) = default_shell();
             let mut c = tokio::process::Command::new(shell);
+            #[cfg(windows)]
+            {
+                if shell.eq_ignore_ascii_case("cmd") && !args.command.contains(['\r', '\n', '\0']) {
+                    use std::os::windows::process::CommandExt;
+                    c.args(["/D", "/S", flag]);
+                    c.as_std_mut().raw_arg(format!("\"{}\"", args.command));
+                } else {
+                    c.arg(flag).arg(&args.command);
+                }
+            }
+            #[cfg(not(windows))]
             c.arg(flag).arg(&args.command);
 
             // Run in the agent's workspace root (an explicit `cwd` overrides it).
             crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut c);
             if let Some(cwd) = &args.cwd {
-                c.current_dir(cwd);
+                let clean_cwd = crate::tools::workspace_root::simplify_windows_verbatim_path(
+                    std::path::Path::new(cwd),
+                );
+                c.current_dir(clean_cwd);
             }
 
             // Clear inherited environment to prevent secret leakage, then re-add

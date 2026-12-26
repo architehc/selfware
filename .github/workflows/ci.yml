@@ -18,6 +18,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "8388608"
 
 permissions:
   contents: read
@@ -130,7 +131,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     concurrency:
-      group: macos15-slot-${{ github.sha }}
+      group: macos15-ci-${{ github.ref }}
       cancel-in-progress: false
 
     steps:

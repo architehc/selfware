@@ -326,3 +326,23 @@ fn test_command_runs_in_explicit_root() {
     let pwd = String::from_utf8_lossy(&out.stdout).trim().to_string();
     assert_eq!(canon(Path::new(&pwd)), canon(&wt));
 }
+
+#[test]
+fn test_simplify_windows_verbatim_drive_str_handles_drive_unc_and_max_path() {
+    assert_eq!(
+        simplify_windows_verbatim_drive_str(
+            r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpdx4HPS"
+        ),
+        Some(r"C:\Users\runneradmin\AppData\Local\Temp\.tmpdx4HPS")
+    );
+    assert_eq!(
+        simplify_windows_verbatim_drive_str(r"\\?\UNC\fileserver\share\repo"),
+        None
+    );
+    assert_eq!(
+        simplify_windows_verbatim_drive_str(r"C:\Users\Alice\repo"),
+        None
+    );
+    let over_max = format!(r"\\?\C:\{}", "a".repeat(250));
+    assert_eq!(simplify_windows_verbatim_drive_str(&over_max), None);
+}

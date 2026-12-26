@@ -60,6 +60,44 @@ fn process_cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// Pure string helper stripping a Windows `\\?\X:\...` verbatim drive prefix
+/// when the simplified path fits within Win32 directory `MAX_PATH` (`< 248` chars).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn simplify_windows_verbatim_drive_str(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+        && rest.len() < 248
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Strip a Windows `\\?\X:\...` verbatim drive prefix so legacy Win32 console
+/// hosts (`cmd.exe`) accept `path` as `lpCurrentDirectory` instead of printing
+/// `"UNC paths are not supported. Defaulting to Windows directory."` and falling
+/// back to `C:\Windows`. No-op on non-Windows platforms, network UNC paths
+/// (`\\?\UNC\...`), and paths `>= 248` chars that require extended-length syntax.
+pub fn simplify_windows_verbatim_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = simplify_windows_verbatim_drive_str(&raw) {
+            return PathBuf::from(rest);
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 impl Default for WorkspaceRoot {
     fn default() -> Self {
         Self::follow_process_cwd()
@@ -81,6 +119,7 @@ impl WorkspaceRoot {
         } else {
             process_cwd().join(base)
         };
+        let base = simplify_windows_verbatim_path(&base);
         Self::with_base(Some(base))
     }
 
@@ -175,7 +214,7 @@ impl WorkspaceRoot {
     /// root follows the process cwd (the child inherits the right directory).
     pub fn command_dir(&self) -> Option<PathBuf> {
         if self.is_explicit() {
-            Some(self.path())
+            Some(simplify_windows_verbatim_path(&self.path()))
         } else {
             None
         }

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-26
+
+### Fixed
+- **Windows `cmd.exe` Verbatim `\\?\` Working-Directory & `raw_arg` Command-Line Quoting (`src/tools/workspace_root.rs`, `src/tools/pty_shell.rs`, `src/tools/shell_exec/mod.rs`, `src/safety/path_validator.rs`, `tests/windows_job_cancel_test.rs`):** Simplified `< 248`-character Win32 `\\?\X:\...` canonicalized drive paths before passing `lpCurrentDirectory` to `cmd.exe` (preventing `cmd.exe` from printing `UNC paths are not supported. Defaulting to Windows directory.` and falling back to `C:\Windows`), invoked `cmd.exe /D /S /C` via `CommandExt::raw_arg` so quoted executable paths and arguments are not corrupted by MSVCRT `\"` escaping, and stripped `\\?\` prefixes from `SafetyConfig::allowed_paths` entries before glob compilation.
+- **MSRV 1.95.0 `opt-level=0` `llm-doctor` Stack-Frame Isolation (`src/cli/mod.rs`, `src/llm_doctor.rs`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`):** Extracted `Commands::LlmDoctor` into a standalone `#[inline(never)]` `handle_llm_doctor_command` dispatcher outside the 3,200-line `handle_command_inner` `Future::poll` frame, heap-pinned `probe_llm_doctor_json_verdict`, `run_llm_doctor_inner`, and `verify_tool_and_first_task_stages_in_workspace_with_client`, and configured `RUST_MIN_STACK=8388608` across CI and release verification workflows.
+
+### Rule-2 Sign-Offs (`AGENTS.md` Rule 2)
+- **Release `v0.9.27` manifest freeze digest (`crates/selfware-mobile/tests/e2e_substrate_suite.rs`):** Updated `FROZEN_MOBILE_CARGO_TOML_SHA256` to `6f944cafa8eed3fa22411b9530b6cc86e34e9921b13350b70b051303ff6764c0` for the lockstep `0.9.26 -> 0.9.27` (`versionCode = 927`) workspace and mobile release bump so crates.io and GitHub Releases ship from the exact same commit SHA.
+
 ## [0.9.26] - 2026-12-25
 
 ### Added & Fixed
@@ -2565,7 +2574,8 @@ notes are folded in below.
 - Protected paths system
 - Git force push prevention
 
-[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.26...HEAD
+[Unreleased]: https://github.com/architehc/selfware/compare/v0.9.27...HEAD
+[0.9.27]: https://github.com/architehc/selfware/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/architehc/selfware/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/architehc/selfware/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/architehc/selfware/compare/v0.9.22...v0.9.24

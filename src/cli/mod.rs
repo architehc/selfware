@@ -9580,6 +9580,13 @@ fn handle_command_boxed<'a>(
     config_path: Option<String>,
     json_stdout_emitted: &'a mut bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+    if matches!(command, Commands::LlmDoctor) {
+        return Box::pin(handle_llm_doctor_command(
+            config,
+            output_format,
+            json_stdout_emitted,
+        ));
+    }
     Box::pin(handle_command_inner(
         command,
         quiet,
@@ -9592,6 +9599,233 @@ fn handle_command_boxed<'a>(
         config_path,
         json_stdout_emitted,
     ))
+}
+
+#[inline(never)]
+async fn handle_llm_doctor_command(
+    config: Config,
+    output_format: HeadlessOutputFormat,
+    json_stdout_emitted: &mut bool,
+) -> Result<()> {
+    // No workshop banner: a diagnostic report, not a session.
+    if is_structured_format(output_format) {
+        output::set_json_mode(true);
+        let cfg_checks = crate::doctor::config_checks(&config);
+        let cfg_ok = cfg_checks
+            .iter()
+            .all(|c| c.status != crate::doctor::CheckStatus::Missing);
+        if let Err(off_err) =
+            crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+                &config.endpoint,
+                config.agent.offline_mode,
+            )
+        {
+            let payload = serde_json::json!({
+                "ok": false,
+                "healthy": false,
+                "status": "offline_egress_blocked",
+                "endpoint": crate::config::redact_endpoint(&config.endpoint),
+                "model": config.model,
+                "error": crate::observability::telemetry::redact_secrets(&off_err.to_string()),
+                "config_checks": cfg_checks,
+            });
+            write_headless_stdout_line(&format_cli_json_payload(
+                &payload,
+                matches!(output_format, HeadlessOutputFormat::StreamJson),
+            )?)?;
+            *json_stdout_emitted = true;
+            crate::mark_failure_reported();
+            return Err(off_err);
+        }
+        let llm_offline =
+            config.agent.offline_mode || crate::boot::offline_fallback::is_process_offline_mode();
+        if requires_explicit_unattended_provider_decision(&config, llm_offline) {
+            let payload = serde_json::json!({
+                "ok": false,
+                "healthy": false,
+                "status": "unconfigured",
+                "endpoint": crate::config::redact_endpoint(&config.endpoint),
+                "model": config.model,
+                "coding_ready": false,
+                "readiness_level": crate::boot::ReadinessEvidenceLevel::Unconfigured,
+                "config_checks": cfg_checks,
+                "detail": "No config file or explicit `--endpoint` configured; skipped contacting compiled hosted default.",
+                "remediation": "Run `selfware guide --use lfm3 --yes` or `selfware boot` to configure an explicit local or hosted provider.",
+            });
+            write_headless_stdout_line(&format_cli_json_payload(
+                &payload,
+                matches!(output_format, HeadlessOutputFormat::StreamJson),
+            )?)?;
+            *json_stdout_emitted = true;
+            if is_doctor_report_only_requested() {
+                return Ok(());
+            }
+            crate::mark_failure_reported();
+            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                    .as_str()
+                    .to_string(),
+                shadowed: false,
+                live_endpoint_failure: false,
+                detail: "llm-doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)"
+                    .to_string(),
+            }));
+        }
+        let (probe_healthy, probe_status, diag, llm_rep) = Box::pin(probe_llm_doctor_json_verdict(
+            &config,
+            std::time::Duration::from_secs(15),
+        ))
+        .await;
+        let healthy = cfg_ok && probe_healthy;
+        let status = if healthy {
+            "healthy"
+        } else if !cfg_ok {
+            "failed"
+        } else {
+            probe_status
+        };
+        let readiness_level = llm_rep
+            .as_ref()
+            .map(|r| r.readiness_level)
+            .unwrap_or(crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified);
+        let coding_ready = cfg_ok && llm_rep.as_ref().is_some_and(|r| r.coding_ready);
+        let payload = serde_json::json!({
+            "ok": healthy,
+            "healthy": healthy,
+            "status": status,
+            "endpoint": diag.endpoint,
+            "model": config.model,
+            "coding_ready": coding_ready,
+            "readiness_level": readiness_level,
+            "config_checks": cfg_checks,
+            "endpoint_diagnostic": diag,
+            "report": llm_rep,
+        });
+        write_headless_stdout_line(&format_cli_json_payload(
+            &payload,
+            matches!(output_format, HeadlessOutputFormat::StreamJson),
+        )?)?;
+        *json_stdout_emitted = true;
+        if is_doctor_report_only_requested() {
+            return Ok(());
+        }
+        if !healthy {
+            crate::mark_failure_reported();
+            let failed_cfg_details: Vec<String> = cfg_checks
+                .iter()
+                .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
+                .map(|c| format!("{}: {}", c.name, c.message))
+                .collect();
+            let (err_readiness_level, live_endpoint_failure, detail) = if !cfg_ok {
+                (
+                    crate::boot::ReadinessEvidenceLevel::Unconfigured
+                        .as_str()
+                        .to_string(),
+                    false,
+                    failed_cfg_details.join("; "),
+                )
+            } else {
+                let live_detail = llm_rep
+                    .as_ref()
+                    .and_then(|r| {
+                        r.connection_test
+                            .as_ref()
+                            .filter(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
+                            .map(|c| c.detail.clone())
+                            .or_else(|| {
+                                r.model_available
+                                    .as_ref()
+                                    .filter(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
+                                    .map(|c| c.detail.clone())
+                            })
+                            .or_else(|| {
+                                r.capabilities
+                                    .iter()
+                                    .find(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
+                                    .map(|c| format!("{}: {}", c.name, c.detail))
+                            })
+                            .or_else(|| {
+                                (!r.coding_ready).then(|| {
+                                    format!(
+                                        "stopped at `{}` (coding_ready=false)",
+                                        r.readiness_level.as_str()
+                                    )
+                                })
+                            })
+                    })
+                    .unwrap_or_else(|| diag.detail.clone());
+                (
+                    readiness_level.as_str().to_string(),
+                    !probe_healthy,
+                    live_detail,
+                )
+            };
+            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                readiness_level: err_readiness_level.clone(),
+                shadowed: false,
+                live_endpoint_failure,
+                detail: format!(
+                    "llm-doctor failed (status={status}, readiness={err_readiness_level}): {detail}"
+                ),
+            }));
+        }
+    } else {
+        let report_only = is_doctor_report_only_requested();
+        crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+            &config.endpoint,
+            config.agent.offline_mode,
+        )?;
+        let llm_offline =
+            config.agent.offline_mode || crate::boot::offline_fallback::is_process_offline_mode();
+        if requires_explicit_unattended_provider_decision(&config, llm_offline) {
+            println!(
+                "  LLM Endpoint: unconfigured (skipped contacting compiled hosted default `{}` without explicit provider configuration).",
+                crate::config::redact_endpoint(&config.endpoint)
+            );
+            println!(
+                "  Next step: run `selfware guide --use lfm3 --yes` or `selfware boot` to configure a local or hosted backend."
+            );
+            if report_only {
+                return Ok(());
+            }
+            return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                    .as_str()
+                    .to_string(),
+                shadowed: false,
+                live_endpoint_failure: false,
+                detail: "llm-doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)"
+                    .to_string(),
+            }));
+        }
+        let failed_cfg_details: Vec<String> = crate::doctor::config_checks(&config)
+            .into_iter()
+            .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
+            .map(|c| format!("{}: {}", c.name, c.message))
+            .collect();
+        if let Err(err) = Box::pin(crate::llm_doctor::run_llm_doctor_with_options(
+            &config,
+            report_only,
+        ))
+        .await
+        {
+            if !failed_cfg_details.is_empty() {
+                return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
+                    readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
+                        .as_str()
+                        .to_string(),
+                    shadowed: false,
+                    live_endpoint_failure: false,
+                    detail: format!(
+                        "llm-doctor failed (status=failed, readiness=unconfigured): {}",
+                        failed_cfg_details.join("; ")
+                    ),
+                }));
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11097,223 +11331,7 @@ async fn handle_command_inner(
         }
 
         Commands::LlmDoctor => {
-            // No workshop banner: a diagnostic report, not a session.
-            if is_structured_format(output_format) {
-                output::set_json_mode(true);
-                let cfg_checks = crate::doctor::config_checks(&config);
-                let cfg_ok = cfg_checks
-                    .iter()
-                    .all(|c| c.status != crate::doctor::CheckStatus::Missing);
-                if let Err(off_err) =
-                    crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
-                        &config.endpoint,
-                        config.agent.offline_mode,
-                    )
-                {
-                    let payload = serde_json::json!({
-                        "ok": false,
-                        "healthy": false,
-                        "status": "offline_egress_blocked",
-                        "endpoint": crate::config::redact_endpoint(&config.endpoint),
-                        "model": config.model,
-                        "error": crate::observability::telemetry::redact_secrets(&off_err.to_string()),
-                        "config_checks": cfg_checks,
-                    });
-                    write_headless_stdout_line(&format_cli_json_payload(
-                        &payload,
-                        matches!(output_format, HeadlessOutputFormat::StreamJson),
-                    )?)?;
-                    *json_stdout_emitted = true;
-                    crate::mark_failure_reported();
-                    return Err(off_err);
-                }
-                let llm_offline = config.agent.offline_mode
-                    || crate::boot::offline_fallback::is_process_offline_mode();
-                if requires_explicit_unattended_provider_decision(&config, llm_offline) {
-                    let payload = serde_json::json!({
-                        "ok": false,
-                        "healthy": false,
-                        "status": "unconfigured",
-                        "endpoint": crate::config::redact_endpoint(&config.endpoint),
-                        "model": config.model,
-                        "coding_ready": false,
-                        "readiness_level": crate::boot::ReadinessEvidenceLevel::Unconfigured,
-                        "config_checks": cfg_checks,
-                        "detail": "No config file or explicit `--endpoint` configured; skipped contacting compiled hosted default.",
-                        "remediation": "Run `selfware guide --use lfm3 --yes` or `selfware boot` to configure an explicit local or hosted provider.",
-                    });
-                    write_headless_stdout_line(&format_cli_json_payload(
-                        &payload,
-                        matches!(output_format, HeadlessOutputFormat::StreamJson),
-                    )?)?;
-                    *json_stdout_emitted = true;
-                    if is_doctor_report_only_requested() {
-                        return Ok(());
-                    }
-                    crate::mark_failure_reported();
-                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                        readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
-                            .as_str()
-                            .to_string(),
-                        shadowed: false,
-                        live_endpoint_failure: false,
-                        detail: "llm-doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)"
-                            .to_string(),
-                    }));
-                }
-                let (probe_healthy, probe_status, diag, llm_rep) =
-                    probe_llm_doctor_json_verdict(&config, std::time::Duration::from_secs(15))
-                        .await;
-                let healthy = cfg_ok && probe_healthy;
-                let status = if healthy {
-                    "healthy"
-                } else if !cfg_ok {
-                    "failed"
-                } else {
-                    probe_status
-                };
-                let readiness_level = llm_rep
-                    .as_ref()
-                    .map(|r| r.readiness_level)
-                    .unwrap_or(crate::boot::ReadinessEvidenceLevel::ConfigWrittenUnverified);
-                let coding_ready = cfg_ok && llm_rep.as_ref().is_some_and(|r| r.coding_ready);
-                let payload = serde_json::json!({
-                    "ok": healthy,
-                    "healthy": healthy,
-                    "status": status,
-                    "endpoint": diag.endpoint,
-                    "model": config.model,
-                    "coding_ready": coding_ready,
-                    "readiness_level": readiness_level,
-                    "config_checks": cfg_checks,
-                    "endpoint_diagnostic": diag,
-                    "report": llm_rep,
-                });
-                write_headless_stdout_line(&format_cli_json_payload(
-                    &payload,
-                    matches!(output_format, HeadlessOutputFormat::StreamJson),
-                )?)?;
-                *json_stdout_emitted = true;
-                if is_doctor_report_only_requested() {
-                    return Ok(());
-                }
-                if !healthy {
-                    crate::mark_failure_reported();
-                    let failed_cfg_details: Vec<String> = cfg_checks
-                        .iter()
-                        .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
-                        .map(|c| format!("{}: {}", c.name, c.message))
-                        .collect();
-                    let (err_readiness_level, live_endpoint_failure, detail) = if !cfg_ok {
-                        (
-                            crate::boot::ReadinessEvidenceLevel::Unconfigured
-                                .as_str()
-                                .to_string(),
-                            false,
-                            failed_cfg_details.join("; "),
-                        )
-                    } else {
-                        let live_detail = llm_rep
-                            .as_ref()
-                            .and_then(|r| {
-                                r.connection_test
-                                    .as_ref()
-                                    .filter(|c| c.status == crate::llm_doctor::CheckOutcome::Fail)
-                                    .map(|c| c.detail.clone())
-                                    .or_else(|| {
-                                        r.model_available
-                                            .as_ref()
-                                            .filter(|c| {
-                                                c.status == crate::llm_doctor::CheckOutcome::Fail
-                                            })
-                                            .map(|c| c.detail.clone())
-                                    })
-                                    .or_else(|| {
-                                        r.capabilities
-                                            .iter()
-                                            .find(|c| {
-                                                c.status == crate::llm_doctor::CheckOutcome::Fail
-                                            })
-                                            .map(|c| format!("{}: {}", c.name, c.detail))
-                                    })
-                                    .or_else(|| {
-                                        (!r.coding_ready).then(|| {
-                                            format!(
-                                                "stopped at `{}` (coding_ready=false)",
-                                                r.readiness_level.as_str()
-                                            )
-                                        })
-                                    })
-                            })
-                            .unwrap_or_else(|| diag.detail.clone());
-                        (
-                            readiness_level.as_str().to_string(),
-                            !probe_healthy,
-                            live_detail,
-                        )
-                    };
-                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                        readiness_level: err_readiness_level.clone(),
-                        shadowed: false,
-                        live_endpoint_failure,
-                        detail: format!(
-                            "llm-doctor failed (status={status}, readiness={err_readiness_level}): {detail}"
-                        ),
-                    }));
-                }
-            } else {
-                let report_only = is_doctor_report_only_requested();
-                crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
-                    &config.endpoint,
-                    config.agent.offline_mode,
-                )?;
-                let llm_offline = config.agent.offline_mode
-                    || crate::boot::offline_fallback::is_process_offline_mode();
-                if requires_explicit_unattended_provider_decision(&config, llm_offline) {
-                    println!(
-                        "  LLM Endpoint: unconfigured (skipped contacting compiled hosted default `{}` without explicit provider configuration).",
-                        crate::config::redact_endpoint(&config.endpoint)
-                    );
-                    println!(
-                        "  Next step: run `selfware guide --use lfm3 --yes` or `selfware boot` to configure a local or hosted backend."
-                    );
-                    if report_only {
-                        return Ok(());
-                    }
-                    return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                        readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
-                            .as_str()
-                            .to_string(),
-                        shadowed: false,
-                        live_endpoint_failure: false,
-                        detail: "llm-doctor: no explicit LLM provider configured (run `selfware guide --use lfm3 --yes` or `selfware boot`)"
-                            .to_string(),
-                    }));
-                }
-                let failed_cfg_details: Vec<String> = crate::doctor::config_checks(&config)
-                    .into_iter()
-                    .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
-                    .map(|c| format!("{}: {}", c.name, c.message))
-                    .collect();
-                if let Err(err) =
-                    crate::llm_doctor::run_llm_doctor_with_options(&config, report_only).await
-                {
-                    if !failed_cfg_details.is_empty() {
-                        return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
-                            readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
-                                .as_str()
-                                .to_string(),
-                            shadowed: false,
-                            live_endpoint_failure: false,
-                            detail: format!(
-                                "llm-doctor failed (status=failed, readiness=unconfigured): {}",
-                                failed_cfg_details.join("; ")
-                            ),
-                        }));
-                    }
-                    return Err(err);
-                }
-            }
+            unreachable!("LlmDoctor is dispatched directly in handle_command_boxed")
         }
 
         Commands::Test { pattern, format } => {

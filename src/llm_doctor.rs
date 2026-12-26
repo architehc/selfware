@@ -276,7 +276,7 @@ pub async fn run_llm_doctor_with_options(
     report_only: bool,
 ) -> Result<DoctorReport> {
     let json_out = crate::output::is_json_mode();
-    let (report, had_fail) = run_llm_doctor_inner(config).await?;
+    let (report, had_fail) = Box::pin(run_llm_doctor_inner(config)).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
@@ -377,7 +377,7 @@ pub async fn run_llm_doctor_with_options(
 /// report, even if some checks failed.  The `had_failures` field on the
 /// report indicates whether any FAIL-level check was encountered.
 pub async fn run_llm_doctor_report(config: &Config) -> Result<DoctorReport> {
-    let (report, _) = run_llm_doctor_inner(config).await?;
+    let (report, _) = Box::pin(run_llm_doctor_inner(config)).await?;
     Ok(report)
 }
 
@@ -1140,13 +1140,15 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
                     crate::config::api_key::assert_credential_endpoint_safe(&chat_url, true).is_ok()
                 });
                 let mut stage_notes = Vec::new();
-                match crate::boot::wizard::verify_tool_and_first_task_stages_in_workspace_with_client(
-                    &probe_client,
-                    &endpoint,
-                    served_id,
-                    safe_api_key,
-                    cwd.as_deref(),
-                    &mut stage_notes,
+                match Box::pin(
+                    crate::boot::wizard::verify_tool_and_first_task_stages_in_workspace_with_client(
+                        &probe_client,
+                        &endpoint,
+                        served_id,
+                        safe_api_key,
+                        cwd.as_deref(),
+                        &mut stage_notes,
+                    ),
                 )
                 .await
                 {

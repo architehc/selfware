@@ -343,7 +343,9 @@ async fn cancelling_bounded_command_acknowledges_under_2s_kills_3_level_tree_und
 async fn cancelling_pty_shell_command_tears_down_3_level_tree_releases_port_and_runs_next_session_cleanly(
 ) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let canon_ws = std::fs::canonicalize(tmp.path()).expect("canonicalize temp workspace");
+    let canon_ws = selfware::tools::workspace_root::simplify_windows_verbatim_path(
+        &std::fs::canonicalize(tmp.path()).expect("canonicalize temp workspace"),
+    );
     let ws_root = selfware::tools::workspace_root::WorkspaceRoot::fixed(canon_ws.clone());
 
     selfware::tools::workspace_root::scope(ws_root.clone(), async move {
@@ -355,10 +357,16 @@ async fn cancelling_pty_shell_command_tears_down_3_level_tree_releases_port_and_
         )
         .expect("write worker spec file");
 
-        let exe = std::env::current_exe().expect("current_exe");
+        let exe = selfware::tools::workspace_root::simplify_windows_verbatim_path(
+            &std::env::current_exe().expect("current_exe"),
+        );
         let cmd_line = shell_invoke_worker_command(&exe);
+        let canon_ws_glob = canon_ws.to_string_lossy().replace('\\', "/");
         let safety = selfware::config::SafetyConfig {
-            allowed_paths: vec![canon_ws.to_string_lossy().into_owned()],
+            allowed_paths: vec![
+                canon_ws.to_string_lossy().into_owned(),
+                format!("{canon_ws_glob}/**"),
+            ],
             ..Default::default()
         };
 
@@ -369,13 +377,14 @@ async fn cancelling_pty_shell_command_tears_down_3_level_tree_releases_port_and_
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let ws_for_task = ws_root.clone();
+        let cmd_for_task = cmd_line.clone();
         let pty_task = tokio::spawn(selfware::tools::workspace_root::scope(
             ws_for_task,
             async move {
                 let outcome = tokio::select! {
                     biased;
                     _ = cancel_rx => Err("pty_command_cancelled"),
-                    res = pty.send_command(&cmd_line, 60) => Ok(res),
+                    res = pty.send_command(&cmd_for_task, 60) => Ok(res),
                 };
                 // Explicitly close the session on cancellation, mirroring tool/REPL teardown.
                 pty.close().await;
@@ -383,7 +392,31 @@ async fn cancelling_pty_shell_command_tears_down_3_level_tree_releases_port_and_
             },
         ));
 
-        let tree = wait_for_tree_ready(&state_dir, Duration::from_secs(15)).await;
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        while !state_dir.join("ready.marker").exists() {
+            if pty_task.is_finished() {
+                let detail = match pty_task.await {
+                    Ok(Ok(Ok(out))) => format!(
+                        "exit_code={}, timed_out={}, stdout={:?}, stderr={:?}",
+                        out.exit_code, out.timed_out, out.stdout, out.stderr
+                    ),
+                    Ok(Ok(Err(err))) => format!("send_command error: {err:#}"),
+                    Ok(Err(cancel_msg)) => format!("cancelled early: {cancel_msg}"),
+                    Err(join_err) => format!("task join error: {join_err}"),
+                };
+                panic!(
+                    "PTY worker command `{cmd_line}` exited early before writing ready.marker in {}: {detail}",
+                    state_dir.display()
+                );
+            }
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for PTY parent -> child -> grandchild readiness in {}",
+                state_dir.display()
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let tree = wait_for_tree_ready(&state_dir, Duration::from_secs(1)).await;
         assert!(is_process_alive(tree.grandchild_pid));
         assert!(
             TcpListener::bind(("127.0.0.1", tree.port)).is_err(),

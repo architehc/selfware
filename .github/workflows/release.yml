@@ -119,6 +119,7 @@ jobs:
       CARGO_PROFILE_TEST_STRIP: "symbols"
       CARGO_PROFILE_DEV_OPT_LEVEL: "2"
       CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "8388608"
     steps:
       - name: Checkout resolved release revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

@@ -145,7 +145,7 @@ fn resolve_initial_pty_cwd(
         );
     }
     let Some(raw) = cwd else {
-        return Ok(canon_ws);
+        return Ok(crate::tools::workspace_root::simplify_windows_verbatim_path(&canon_ws));
     };
     if raw.trim().is_empty() {
         bail!("PTY cwd must not be empty");
@@ -196,7 +196,7 @@ fn resolve_initial_pty_cwd(
     validate_tool_path(&canonical_display, safety_config).with_context(|| {
         format!("PTY cwd target rejected after resolving links: {canonical_display}")
     })?;
-    Ok(canonical)
+    Ok(crate::tools::workspace_root::simplify_windows_verbatim_path(&canonical))
 }
 
 #[cfg(unix)]
@@ -1114,7 +1114,7 @@ impl PtySession {
         validate_tool_path(&canonical_display, &self.safety_config).with_context(|| {
             format!("PTY cwd target rejected after resolving links: {canonical_display}")
         })?;
-        Ok(canonical)
+        Ok(crate::tools::workspace_root::simplify_windows_verbatim_path(&canonical))
     }
 
     #[cfg(not(unix))]
@@ -1151,7 +1151,20 @@ impl PtySession {
             .to_ascii_lowercase();
         match shell_name.as_str() {
             "cmd" => {
-                command.args(["/D", "/S", "/C", cmd]);
+                #[cfg(windows)]
+                {
+                    if !cmd.contains(['\r', '\n', '\0']) {
+                        use std::os::windows::process::CommandExt;
+                        command.args(["/D", "/S", "/C"]);
+                        command.as_std_mut().raw_arg(format!("\"{cmd}\""));
+                    } else {
+                        command.args(["/D", "/S", "/C", cmd]);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    command.args(["/D", "/S", "/C", cmd]);
+                }
             }
             "powershell" | "pwsh" => {
                 command.args(["-NoProfile", "-NonInteractive", "-Command", cmd]);

@@ -5,7 +5,7 @@ metadata:
   namespace: selfware
   labels:
     app.kubernetes.io/name: selfware
-    app.kubernetes.io/version: "0.9.26"
+    app.kubernetes.io/version: "0.9.27"
     app.kubernetes.io/component: toolbox
 spec:
   replicas: 1
@@ -16,7 +16,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: selfware
-        app.kubernetes.io/version: "0.9.26"
+        app.kubernetes.io/version: "0.9.27"
         app.kubernetes.io/component: toolbox
     spec:
       automountServiceAccountToken: false
@@ -30,15 +30,15 @@ spec:
       containers:
         - name: selfware
           # NOTE: GitHub Releases ship signed binary archives and SBOMs rather than an
-          # auto-published public container image (`ghcr.io/architehc/selfware:v0.9.26`
+          # auto-published public container image (`ghcr.io/architehc/selfware:v0.9.27`
           # will fail to pull from GHCR unless built/loaded by the operator, and before
-          # the `v0.9.26` tag is cut you must build from `HEAD`). For local clusters
+          # the `v0.9.27` tag is cut you must build from `HEAD`). For local clusters
           # (`kind`/`minikube`), build from the root `Dockerfile` and load
-          # `ghcr.io/architehc/selfware:v0.9.26` (`imagePullPolicy: IfNotPresent`). For
+          # `ghcr.io/architehc/selfware:v0.9.27` (`imagePullPolicy: IfNotPresent`). For
           # production clusters, build from the release ref, push to your registry, and
           # pin an immutable digest:
-          #   image: <registry>/selfware:v0.9.26@sha256:<digest>
-          image: ghcr.io/architehc/selfware:v0.9.26
+          #   image: <registry>/selfware:v0.9.27@sha256:<digest>
+          image: ghcr.io/architehc/selfware:v0.9.27
           imagePullPolicy: IfNotPresent
           workingDir: /workspace
           # Keep the CLI toolbox pod running and exit cleanly on SIGTERM/SIGINT;

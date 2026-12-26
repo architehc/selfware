@@ -356,9 +356,9 @@ jobs:
     name: Build iOS SelfwareCore.xcframework & Xcode Project
     needs: [mobile-rust-host-tests]
     runs-on: macos-26
-    timeout-minutes: 75
+    timeout-minutes: 120
     concurrency:
-      group: macos15-slot-${{ github.sha }}
+      group: macos15-mobile-${{ github.ref }}
       cancel-in-progress: false
 
     steps:
