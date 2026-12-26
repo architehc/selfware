@@ -5299,17 +5299,15 @@ class V0923BridgeAndMeshConformanceUnitTest {
                     override fun deleteVaultKey(): Boolean = true
                     override fun deleteSocialByoToken(): Boolean = true
                     override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport {
-                        for (alias in listOf(
+                        val allAliases = linkedSetOf(
                             StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
                             StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
-                        )) {
+                        ).apply { addAll(keystoreEntries.keys) }
+                        for (alias in allAliases) {
                             diHwProvider.deleteKeyEntryQuietly(alias)
                         }
                         diHwProvider.clearPersistedAttestationReceipt()
-                        val remaining = listOf(
-                            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
-                            StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
-                        ).filter { diHwProvider.containsAlias(it) }
+                        val remaining = allAliases.filter { diHwProvider.containsAlias(it) }
                         return StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
                             ok = remaining.isEmpty(),
                             keystoreVerifiedEmpty = remaining.isEmpty(),
@@ -5344,7 +5342,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
                         val persisted = target.readPersistedVaultBiometricEnrollmentOrNull()
                         val inspected = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
                             provider = diHwProvider,
-                            primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                            primaryAlias = target.activeBiometricKeyAlias,
                             expectedPubkeyHex = persisted?.biometricPubkeyHex ?: target.enrolledBiometricPubkeyHex
                         )
                         val savedReceipt = diHwProvider.loadPersistedAttestationReceiptOrNull()
@@ -5401,7 +5399,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
                     ): HardwareBiometricSignedAssertion {
                         val inspected = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
                             provider = diHwProvider,
-                            primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+                            primaryAlias = clientRef().activeBiometricKeyAlias
                         ) ?: error("Expected enrolled hardware biometric key in Keystore")
                         val sig = Signature.getInstance("SHA256withECDSA").apply {
                             initSign(inspected.entry.privateKey)
@@ -5517,7 +5515,12 @@ class V0923BridgeAndMeshConformanceUnitTest {
                     initialBioPubHex = receipt1.getString("public_key_hex")
                     assertEquals(initialBioPubHex, client1.enrolledBiometricPubkeyHex)
                     assertEquals(1, keyGenCount)
-                    assertTrue(diHwProvider.containsAlias(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS))
+                    val activeAliasStep1 = client1.activeBiometricKeyAlias
+                    assertTrue(
+                        "Expected versioned active alias under MESH_BIOMETRIC_KEY_ALIAS, got $activeAliasStep1",
+                        activeAliasStep1.startsWith(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+                    )
+                    assertTrue(diHwProvider.containsAlias(activeAliasStep1))
 
                     val sealed1 = client1.sealPqPortableBackup(
                         plaintext = "wave29-secret-$expectedRustPosture",
@@ -5680,10 +5683,13 @@ class V0923BridgeAndMeshConformanceUnitTest {
                         useStrongBox = diHwProvider.isStrongBoxSupported
                     )
                     assertTrue(diHwProvider.containsAlias(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS))
+                    val activeAliasBeforeWipe = client3.activeBiometricKeyAlias
                     val wipeReport = backend.deleteAllHardwareKeysDetailed()
                     assertTrue(wipeReport.ok)
+                    assertFalse(diHwProvider.containsAlias(activeAliasBeforeWipe))
                     assertFalse(diHwProvider.containsAlias(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS))
                     assertFalse(diHwProvider.containsAlias(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS))
+                    assertTrue("All hardware keystore entries must be wiped", keystoreEntries.isEmpty())
                 }
             } finally {
                 server.close()

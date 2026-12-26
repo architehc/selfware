@@ -3196,11 +3196,20 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
 
         private let lock = NSLock()
         private var keysById: [String: P256.Signing.PrivateKey] = [:]
+        private var attestedKeyIds: Set<String> = []
+        private var revokedKeyIds: Set<String> = []
         private(set) var generateKeyCount: Int = 0
         private(set) var attestKeyCount: Int = 0
         private(set) var generateAssertionCount: Int = 0
+        var enforceOneTimeAttestationPerKey: Bool = false
         var injectedAttestError: Error? = nil
         var injectedAssertionError: Error? = nil
+
+        func markKeyRevoked(_ keyId: String) {
+            lock.lock()
+            revokedKeyIds.insert(keyId)
+            lock.unlock()
+        }
 
         init(
             testCa: TestAppleAppAttestChainBuilder.TestCaHierarchy,
@@ -3237,11 +3246,28 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             if simulatedAsyncDelayNs > 0 {
                 try await Task.sleep(nanoseconds: simulatedAsyncDelayNs)
             }
-            let injectedErr: Error? = {
+            let (injectedErr, isRevoked, alreadyAttested, enforceOneTime): (Error?, Bool, Bool, Bool) = {
                 lock.lock()
                 defer { lock.unlock() }
-                return injectedAttestError
+                return (
+                    injectedAttestError,
+                    revokedKeyIds.contains(keyId),
+                    attestedKeyIds.contains(keyId),
+                    enforceOneTimeAttestationPerKey
+                )
             }()
+            if isRevoked {
+                throw NSError(
+                    domain: "com.apple.devicecheck.error",
+                    code: 3, // DCError.invalidKey
+                    userInfo: [NSLocalizedDescriptionKey: "DCError.invalidKey key permanently invalidated"]
+                )
+            }
+            if enforceOneTime && alreadyAttested {
+                throw MeshProtocolError.appAttestFailed(
+                    "DCAppAttestService.attestKey is one-time-only and cannot re-attest keyId '\(keyId)'."
+                )
+            }
             if let injectedErr {
                 throw injectedErr
             }
@@ -3249,6 +3275,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
                 lock.lock()
                 defer { lock.unlock() }
                 attestKeyCount += 1
+                attestedKeyIds.insert(keyId)
                 return keysById[keyId]
             }()
             guard let credPrivateKey = key else {
@@ -3287,11 +3314,18 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             keyId: String,
             clientDataHash: Data
         ) async throws -> Data {
-            let injectedErr: Error? = {
+            let (injectedErr, isRevoked): (Error?, Bool) = {
                 lock.lock()
                 defer { lock.unlock() }
-                return injectedAssertionError
+                return (injectedAssertionError, revokedKeyIds.contains(keyId))
             }()
+            if isRevoked {
+                throw NSError(
+                    domain: "com.apple.devicecheck.error",
+                    code: 3, // DCError.invalidKey
+                    userInfo: [NSLocalizedDescriptionKey: "DCError.invalidKey key permanently invalidated"]
+                )
+            }
             if let injectedErr {
                 throw injectedErr
             }
@@ -5303,8 +5337,14 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             try JSONSerialization.jsonObject(with: Data(p2.json.utf8)) as? [String: Any]
         )
         XCTAssertEqual(receipt["all_six_passed"] as? Bool, true)
+        XCTAssertEqual(receipt["all_verified"] as? Bool, true)
+        XCTAssertEqual(receipt["skipped_unverified_checks_count"] as? Int, 0)
+        XCTAssertEqual(receipt["has_unverified_release_skips"] as? Bool, false)
         let matrix = try XCTUnwrap(receipt["v0926_validation_matrix"] as? [String: Any])
         XCTAssertEqual(matrix["passed"] as? Bool, true, "v0926_validation_matrix failed: \(matrix)")
+        XCTAssertEqual(matrix["verified"] as? Bool, true)
+        XCTAssertEqual(matrix["skipped"] as? Bool, false)
+        XCTAssertEqual(matrix["unverified_in_release"] as? Bool, false)
 
         let boundaries = try XCTUnwrap(matrix["enrollment_and_recovery_boundaries"] as? [String: Any])
         XCTAssertEqual(boundaries["all_13_stages_passed"] as? Bool, true)
@@ -5312,6 +5352,10 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(boundaries["crash_relaunch_convergence_passed"] as? Bool, true)
         XCTAssertEqual(boundaries["repair_latch_zero_extra_keys_minted"] as? Bool, true)
         XCTAssertEqual(boundaries["idempotent_retry_zero_duplicate_keys"] as? Bool, true)
+        XCTAssertEqual(boundaries["pre_attest_wal_staged_key_id_persisted"] as? Bool, true)
+        XCTAssertEqual(boundaries["pre_attest_crash_retry_zero_duplicate_keys"] as? Bool, true)
+        XCTAssertEqual(boundaries["post_attest_wal_staged_attestation_persisted"] as? Bool, true)
+        XCTAssertEqual(boundaries["post_attest_crash_retry_zero_duplicate_keys_and_no_reattest"] as? Bool, true)
 
         let concurrency = try XCTUnwrap(matrix["concurrency_and_generation_fencing"] as? [String: Any])
         XCTAssertEqual(concurrency["single_owner_generation_verified"] as? Bool, true)
@@ -5322,6 +5366,9 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(revocation["zero_protected_tool_effects"] as? Bool, true)
         XCTAssertEqual(revocation["unconfirmed_reset_rejected"] as? Bool, true)
         XCTAssertEqual(revocation["confirmed_reset_unlocked"] as? Bool, true)
+        XCTAssertEqual(revocation["revoked_key_retired_on_confirmed_reset"] as? Bool, true)
+        XCTAssertEqual(revocation["post_reset_fresh_key_enrolled"] as? Bool, true)
+        XCTAssertEqual(revocation["post_reset_fresh_key_signing_verified"] as? Bool, true)
 
         let legacy = try XCTUnwrap(matrix["legacy_identity_migration"] as? [String: Any])
         XCTAssertEqual(legacy["legacy_detected"] as? Bool, true)
@@ -5347,6 +5394,547 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(ux["offline_zero_egress_bytes"] as? Int, 0)
         XCTAssertEqual(ux["offline_vs_attestation_window_distinct"] as? Bool, true)
         XCTAssertEqual(ux["accessibility_recovery_checks_passed"] as? Bool, true)
+    }
+
+    /// P1 — Confirmed Reset MUST Retire/Clear the Revoked Key (NEVER Reuse It):
+    /// Proves enroll Key A -> trigger revocation (`DCError.invalidKey`) -> confirmed reset (default AND explicit
+    /// `clearStoredCanonicalRecord: false` AND `ControlPlaneStore.resetLockedCredentialAfterTwoStepConfirmation`)
+    /// -> ALWAYS clears Keychain + `mesh_biometric.enc` + `trusted_attestation_roots.enc` + retires revoked `keyId`,
+    /// and re-enroll succeeds with a genuinely NEW `keyId != keyA.keyId`.
+    func testP1_ConfirmedResetRetiresRevokedKeyAndReEnrollMintsFreshKeyId() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs: UInt64 = 1_766_940_000_000
+
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-p1-reset-fresh-\(UUID().uuidString)", isDirectory: true)
+        let models = root.appendingPathComponent("models", isDirectory: true)
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        try fm.createDirectory(at: models, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.p1reset.\(UUID().uuidString)", account: "vault-key")
+        let client = try SelfwareCoreClient(
+            modelsDirectory: models,
+            vaultDirectory: vault,
+            keychain: kc,
+            privacyMode: .allowPrivateLanPairing
+        )
+        defer {
+            client.destroy()
+            _ = kc.deleteAllHardwareKeys()
+            try? fm.removeItem(at: root)
+        }
+
+        let recordStore = InMemoryAppAttestKeyRecordStore()
+        let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: root.appendingPathComponent("wal.json"))
+        let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+        let coord = SharedAppAttestEnrollmentCoordinator(
+            recordStore: recordStore,
+            intentStore: intentStore,
+            lockDirectory: root
+        )
+        let signer = SecureEnclaveBiometricKeyManager(
+            lockDirectory: root,
+            appAttestProvider: provider,
+            trustedRootCertsDer: trustedRoots,
+            enrollmentCoordinator: coord,
+            vaultClient: client,
+            biometricEvaluator: { _ in "face_id" }
+        )
+        let gate = AppleBiometricGateService(
+            appAttestProvider: provider,
+            enrollmentCoordinator: coord,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: client
+        )
+        let approvalCard = MobilePendingApproval(
+            approvalId: "appr_p1_reset_01",
+            toolName: "workspace_commit",
+            riskLabel: "HIGH",
+            summary: "Verify confirmed reset retires revoked key and mints fresh keyId",
+            diffOrPreview: "+fresh",
+            payloadSha256: String(repeating: "a", count: 64),
+            biometricChallengeNonce: "p1resetnonce0123456789ab",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 600_000
+        )
+        let meshURL = vault.appendingPathComponent("mesh_biometric.enc")
+        let rootsURL = vault.appendingPathComponent("trusted_attestation_roots.enc")
+
+        // 1. Enroll Key A cleanly
+        let enrolledA = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+        let keyA = enrolledA.record
+        XCTAssertEqual(provider.generateKeyCount, 1)
+        XCTAssertTrue(fm.fileExists(atPath: meshURL.path))
+        XCTAssertTrue(fm.fileExists(atPath: rootsURL.path))
+
+        // 2. Permanently revoke Key A (`DCError.invalidKey`) -> latches `.credentialRevoked` WITHOUT silently deleting Key A yet!
+        provider.markKeyRevoked(keyA.keyId)
+        do {
+            _ = try await signer.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 100
+            )
+            XCTFail("Revoked Key A MUST throw credentialRevokedOrLocked")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+        XCTAssertEqual(try intentStore.loadIntent()?.state, .credentialRevoked)
+        XCTAssertEqual(try recordStore.loadRecord(), keyA, "Keychain record must remain untouched prior to user confirmation")
+        XCTAssertTrue(fm.fileExists(atPath: meshURL.path), "Vault files must remain untouched prior to user confirmation")
+
+        // 3. Confirmed reset with default parameter (`clearStoredCanonicalRecord: Bool = true`)
+        //    MUST retire Key A and clear Keychain + `mesh_biometric.enc` + `trusted_attestation_roots.enc`!
+        try await coord.resetRevokedCredentialLatchAfterConfirmation(
+            userConfirmedReset: true,
+            coreClient: client
+        )
+        XCTAssertNil(try intentStore.loadIntent())
+        XCTAssertNil(try recordStore.loadRecord(), "Confirmed reset MUST clear revoked canonical Keychain record")
+        XCTAssertNil(try client.enrolledHardwareBiometricRecord(), "Confirmed reset MUST clear mesh_biometric.enc")
+        XCTAssertFalse(fm.fileExists(atPath: meshURL.path), "mesh_biometric.enc MUST be cleared on confirmed revocation reset")
+        XCTAssertFalse(fm.fileExists(atPath: rootsURL.path), "trusted_attestation_roots.enc MUST be cleared on confirmed revocation reset")
+        XCTAssertTrue(coord.isKeyIdRetiredAsRevoked(keyA.keyId), "Revoked keyId MUST be marked retired")
+
+        // 4. Re-enroll -> MUST mint genuinely NEW Key B (`keyB.keyId != keyA.keyId`) and NEVER reuse revoked Key A!
+        let enrolledB = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+        let keyB = enrolledB.record
+        XCTAssertFalse(enrolledB.reusedExistingKey, "Post-reset re-enrollment MUST mint a fresh App Attest key")
+        XCTAssertNotEqual(keyB.keyId, keyA.keyId, "Post-reset re-enrollment MUST NEVER reuse revoked keyId")
+        XCTAssertNotEqual(keyB.p256PublicKeyX963Hex, keyA.p256PublicKeyX963Hex)
+        XCTAssertEqual(provider.generateKeyCount, 2)
+        let assertionB = try await signer.signApprovalAssertion(
+            deviceId: canonicalDeviceId,
+            approval: approvalCard,
+            decision: "once",
+            timestampMs: nowMs + 200
+        )
+        XCTAssertEqual(assertionB.p256PublicKeyX963Hex, keyB.p256PublicKeyX963Hex)
+
+        // 5. Even if a caller explicitly passes `clearStoredCanonicalRecord: false` while `.credentialRevoked` is active,
+        //    the coordinator MUST STILL force-retire the revoked Key B so `reset -> enroll` never loops!
+        provider.markKeyRevoked(keyB.keyId)
+        do {
+            _ = try await signer.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 300
+            )
+            XCTFail("Revoked Key B MUST throw credentialRevokedOrLocked")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+        try await coord.resetRevokedCredentialLatchAfterConfirmation(
+            userConfirmedReset: true,
+            coreClient: client,
+            clearStoredCanonicalRecord: false
+        )
+        XCTAssertNil(try recordStore.loadRecord(), "Revocation reset MUST force-retire revoked Key B even when clearStoredCanonicalRecord == false")
+        XCTAssertFalse(fm.fileExists(atPath: meshURL.path))
+        XCTAssertFalse(fm.fileExists(atPath: rootsURL.path))
+        XCTAssertTrue(coord.isKeyIdRetiredAsRevoked(keyB.keyId))
+
+        // Also guard against a stale re-injection of revoked Key B into Keychain: `loadVerifiedRecord` MUST refuse it!
+        try recordStore.saveRecord(keyB)
+        XCTAssertNil(
+            try coord.loadVerifiedRecord(matchingVaultRecord: nil, requireVaultMatchWhenPresent: false),
+            "Retired revoked keyId MUST NEVER be loaded or reused even if re-injected"
+        )
+        let pairingEnrollC = try await signer.enrollHardwareBiometricKey(
+            deviceId: canonicalDeviceId,
+            timestampMs: nowMs + 400
+        )
+        XCTAssertNotEqual(pairingEnrollC.appAttestKeyId, keyA.keyId)
+        XCTAssertNotEqual(pairingEnrollC.appAttestKeyId, keyB.keyId)
+        XCTAssertEqual(provider.generateKeyCount, 3)
+
+        // 6. Verify confirmed UI path `ControlPlaneStore.resetLockedCredentialAfterTwoStepConfirmation` also retires revoked Key C!
+        let keyC = try XCTUnwrap(try recordStore.loadRecord())
+        provider.markKeyRevoked(keyC.keyId)
+        do {
+            _ = try await signer.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 500
+            )
+            XCTFail("Revoked Key C MUST throw credentialRevokedOrLocked")
+        } catch SelfwareCoreError.credentialRevokedOrLocked {}
+        let cpStore = await MainActor.run {
+            ControlPlaneStore(client: client, biometricSigner: signer)
+        }
+        let uiResetResult = await cpStore.resetLockedCredentialAfterTwoStepConfirmation(userConfirmed: true)
+        if case .failure(let err) = uiResetResult {
+            XCTFail("Expected confirmed UI credential reset to succeed: \(err)")
+        }
+        XCTAssertNil(try recordStore.loadRecord())
+        XCTAssertFalse(fm.fileExists(atPath: meshURL.path))
+        XCTAssertFalse(fm.fileExists(atPath: rootsURL.path))
+        let enrolledD = try await gate.enrollOrReuseSharedAppAttestInCoreVault(client)
+        XCTAssertNotEqual(enrolledD.record.keyId, keyC.keyId)
+        XCTAssertEqual(provider.generateKeyCount, 4)
+    }
+
+    /// P2 — Prevent Duplicate App Attest Keys via Pre-Attest & Post-Attest WAL Staging:
+    /// Proves:
+    /// 1. `AppAttestEnrollmentIntentRecord` decodes legacy JSON without `staged*` fields cleanly.
+    /// 2. Immediately after `generateKey()` (BEFORE `attestKey()`), `stagedKeyId` + nonce + `deviceId` are durably
+    ///    persisted in `intentStore`, and crash recovery + retry reuses `stagedKeyId` with `generateKeyCount == 1`.
+    /// 3. Immediately after `attestKey()` (BEFORE `generateAssertion()` / Phase 3), `stagedAttestationObjectBase64` +
+    ///    `stagedClientDataJson` are durably persisted in `intentStore`, and crash recovery + retry completes enrollment
+    ///    with `generateKeyCount == 1` AND `attestKeyCount == 1` (even when provider forbids double-attestation).
+    /// 4. If a previous valid Key A already existed (`previousCanonicalRecord != nil`), crash recovery cleanly restores
+    ///    Key A with zero corruption and zero new keys minted during recovery.
+    /// 5. Network-loss abort during initial `attestKey()` preserves `stagedKeyId` in `.repairRequired` WAL so retry
+    ///    after `repairEnrollmentState` reuses `stagedKeyId` with zero duplicate keys.
+    func testP2_PreAttestAndPostAttestWalStagedKeyIdDurabilityPreventsDuplicateOrphanKeys() async throws {
+        let fm = FileManager.default
+        let testCa = try TestAppleAppAttestChainBuilder.TestCaHierarchy()
+        let trustedRoots = [testCa.rootCertDer]
+        let canonicalDeviceId = SharedAppAttestEnrollmentCoordinator.canonicalDefaultDeviceId
+        let nowMs: UInt64 = 1_766_950_000_000
+
+        // 1. Backward-compatible Codable check: legacy WAL JSON lacking all `staged*` keys decodes cleanly!
+        let legacyWalJson = """
+        {
+          "transactionId": "tx_legacy_v0926",
+          "state": "in_progress",
+          "hadCoreClient": true,
+          "createdAtMs": 1766950000000
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(
+            AppAttestEnrollmentIntentRecord.self,
+            from: Data(legacyWalJson.utf8)
+        )
+        XCTAssertEqual(decodedLegacy.transactionId, "tx_legacy_v0926")
+        XCTAssertEqual(decodedLegacy.state, .inProgress)
+        XCTAssertNil(decodedLegacy.stagedKeyId)
+        XCTAssertNil(decodedLegacy.stagedChallengeNonceHex)
+        XCTAssertNil(decodedLegacy.stagedClientDataJson)
+        XCTAssertNil(decodedLegacy.stagedAttestationObjectBase64)
+        XCTAssertNil(decodedLegacy.stagedDeviceId)
+
+        func makeSandbox(_ tag: String) throws -> (root: URL, vault: URL, kc: SelfwareKeychainVaultKey, client: SelfwareCoreClient) {
+            let root = fm.temporaryDirectory.appendingPathComponent("sw-p2-wal-\(tag)-\(UUID().uuidString)", isDirectory: true)
+            let models = root.appendingPathComponent("models", isDirectory: true)
+            let vault = root.appendingPathComponent("vault", isDirectory: true)
+            try fm.createDirectory(at: models, withIntermediateDirectories: true)
+            try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+            let kc = SelfwareKeychainVaultKey(service: "design.selfware.test.p2wal.\(tag).\(UUID().uuidString)", account: "vault-key")
+            let client = try SelfwareCoreClient(
+                modelsDirectory: models,
+                vaultDirectory: vault,
+                keychain: kc,
+                privacyMode: .allowPrivateLanPairing
+            )
+            return (root, vault, kc, client)
+        }
+
+        let approvalCard = MobilePendingApproval(
+            approvalId: "appr_p2_wal_01",
+            toolName: "workspace_commit",
+            riskLabel: "HIGH",
+            summary: "Verify staged WAL key recovery signs cleanly",
+            diffOrPreview: "+wal",
+            payloadSha256: String(repeating: "d", count: 64),
+            biometricChallengeNonce: "p2walnonce0123456789abcd",
+            createdAtMs: nowMs,
+            expiresAtMs: nowMs + 600_000
+        )
+
+        final class TestLockedWalBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: AppAttestEnrollmentIntentRecord? = nil
+            func set(_ v: AppAttestEnrollmentIntentRecord?) { lock.withLock { value = v } }
+            func get() -> AppAttestEnrollmentIntentRecord? { lock.withLock { value } }
+        }
+
+        // 2. Crash RIGHT AFTER `generateKey()` (BEFORE `attestKey()`):
+        //    `stagedKeyId` + nonce + `deviceId` MUST be durable in WAL before `attestKey()` and reused on retry!
+        do {
+            let sb = try makeSandbox("after_gen")
+            defer {
+                sb.client.destroy()
+                _ = sb.kc.deleteAllHardwareKeys()
+                try? fm.removeItem(at: sb.root)
+            }
+            let recordStore = InMemoryAppAttestKeyRecordStore()
+            let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: sb.root.appendingPathComponent("wal.json"))
+            let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+            provider.enforceOneTimeAttestationPerKey = true
+            let coord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let gate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: coord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+
+            let preAttestBox = TestLockedWalBox()
+            coord.injectedStageHook = { stage in
+                if stage == .afterKeyCreation {
+                    let loaded = try? intentStore.loadIntent()
+                    preAttestBox.set(loaded)
+                    throw SelfwareCoreError.backendError("simulated_crash_after_generate_key")
+                }
+            }
+            do {
+                _ = try await gate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+                XCTFail("Expected simulated crash right after generateKey()")
+            } catch let SelfwareCoreError.backendError(msg) {
+                XCTAssertEqual(msg, "simulated_crash_after_generate_key")
+            }
+            coord.injectedStageHook = nil
+
+            let walSnap = try XCTUnwrap(preAttestBox.get())
+            XCTAssertEqual(walSnap.state, .inProgress)
+            let stagedKeyId = try XCTUnwrap(walSnap.stagedKeyId)
+            XCTAssertFalse(stagedKeyId.isEmpty)
+            XCTAssertNotNil(walSnap.stagedChallengeNonceHex)
+            XCTAssertEqual(walSnap.stagedDeviceId, canonicalDeviceId)
+            XCTAssertNil(walSnap.stagedAttestationObjectBase64, "Attestation has not run yet")
+            XCTAssertNil(walSnap.targetCanonicalRecord)
+            XCTAssertEqual(provider.generateKeyCount, 1)
+            XCTAssertEqual(provider.attestKeyCount, 0)
+
+            // Re-persist the exact pre-attest WAL snapshot to simulate hard OS crash (`SIGKILL`) before rollback ran,
+            // then instantiate a brand-new restarted coordinator/gate/signer!
+            try intentStore.saveIntent(walSnap)
+            let restartedCoord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let restartedGate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: restartedCoord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+            let restartedSigner = SecureEnclaveBiometricKeyManager(
+                lockDirectory: sb.root,
+                appAttestProvider: provider,
+                trustedRootCertsDer: trustedRoots,
+                enrollmentCoordinator: restartedCoord,
+                vaultClient: sb.client,
+                biometricEvaluator: { _ in "face_id" }
+            )
+            XCTAssertThrowsError(try restartedCoord.verifyNoRepairRequired(allowInProgressIntent: false))
+
+            let recovered = try await restartedGate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+            XCTAssertEqual(recovered.record.keyId, stagedKeyId, "Retry after pre-attest crash MUST reuse WAL-persisted stagedKeyId")
+            XCTAssertEqual(provider.generateKeyCount, 1, "Crash recovery + retry MUST NOT mint a duplicate orphan App Attest key")
+            XCTAssertEqual(provider.attestKeyCount, 1)
+            XCTAssertNil(try intentStore.loadIntent())
+            let assertion = try await restartedSigner.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 100
+            )
+            XCTAssertEqual(assertion.p256PublicKeyX963Hex, recovered.record.p256PublicKeyX963Hex)
+        }
+
+        // 3. Crash RIGHT AFTER `attestKey()` (BEFORE `generateAssertion()` and Phase 3):
+        //    `stagedAttestationObjectBase64` + `stagedClientDataJson` MUST be durable in WAL before assertion/Phase 3,
+        //    and retry MUST NOT mint a duplicate key AND MUST NOT re-call `attestKey()`!
+        do {
+            let sb = try makeSandbox("after_attest")
+            defer {
+                sb.client.destroy()
+                _ = sb.kc.deleteAllHardwareKeys()
+                try? fm.removeItem(at: sb.root)
+            }
+            let recordStore = InMemoryAppAttestKeyRecordStore()
+            let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: sb.root.appendingPathComponent("wal.json"))
+            let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+            provider.enforceOneTimeAttestationPerKey = true
+            let coord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let gate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: coord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+
+            let postAttestBox = TestLockedWalBox()
+            coord.injectedStageHook = { stage in
+                if stage == .afterAttestation {
+                    let loaded = try? intentStore.loadIntent()
+                    postAttestBox.set(loaded)
+                    throw SelfwareCoreError.backendError("simulated_crash_after_attest_key")
+                }
+            }
+            do {
+                _ = try await gate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+                XCTFail("Expected simulated crash right after attestKey()")
+            } catch let SelfwareCoreError.backendError(msg) {
+                XCTAssertEqual(msg, "simulated_crash_after_attest_key")
+            }
+            coord.injectedStageHook = nil
+
+            let walSnap = try XCTUnwrap(postAttestBox.get())
+            XCTAssertEqual(walSnap.state, .inProgress)
+            let stagedKeyId = try XCTUnwrap(walSnap.stagedKeyId)
+            XCTAssertFalse(try XCTUnwrap(walSnap.stagedAttestationObjectBase64).isEmpty)
+            XCTAssertFalse(try XCTUnwrap(walSnap.stagedClientDataJson).isEmpty)
+            XCTAssertEqual(walSnap.stagedDeviceId, canonicalDeviceId)
+            XCTAssertNil(walSnap.targetCanonicalRecord, "Phase 3 has not run yet")
+            XCTAssertEqual(provider.generateKeyCount, 1)
+            XCTAssertEqual(provider.attestKeyCount, 1)
+            XCTAssertEqual(provider.generateAssertionCount, 0)
+
+            // Simulate hard OS crash right after `attestKey()` and recover with brand-new coordinator!
+            try intentStore.saveIntent(walSnap)
+            let restartedCoord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let restartedGate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: restartedCoord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+            let recovered = try await restartedGate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+            XCTAssertEqual(recovered.record.keyId, stagedKeyId)
+            XCTAssertEqual(provider.generateKeyCount, 1, "Post-attest crash retry MUST NOT mint a duplicate key")
+            XCTAssertEqual(provider.attestKeyCount, 1, "Post-attest crash retry MUST reuse WAL stagedAttestationObjectBase64 without re-attesting")
+            XCTAssertNil(try intentStore.loadIntent())
+            let persistedVault = try XCTUnwrap(try sb.client.enrolledHardwareBiometricRecord())
+            XCTAssertTrue(recovered.record.matchesVaultRecord(persistedVault))
+        }
+
+        // 4. Crash right after `generateKey()` when a previous valid Key A already existed (`previousCanonicalRecord != nil`):
+        //    Crash recovery MUST cleanly restore Key A with zero corruption and zero new keys minted during recovery!
+        do {
+            let sb = try makeSandbox("prev_key_a")
+            defer {
+                sb.client.destroy()
+                _ = sb.kc.deleteAllHardwareKeys()
+                try? fm.removeItem(at: sb.root)
+            }
+            let recordStore = InMemoryAppAttestKeyRecordStore()
+            let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: sb.root.appendingPathComponent("wal.json"))
+            let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+            let coord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let signer = SecureEnclaveBiometricKeyManager(
+                lockDirectory: sb.root,
+                appAttestProvider: provider,
+                trustedRootCertsDer: trustedRoots,
+                enrollmentCoordinator: coord,
+                vaultClient: sb.client,
+                biometricEvaluator: { _ in "face_id" }
+            )
+            let gate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: coord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+            let enrolledA = try await gate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+            let keyA = enrolledA.record
+            let meshBytesA = try Data(contentsOf: sb.vault.appendingPathComponent("mesh_biometric.enc"))
+            let rootsBytesA = try Data(contentsOf: sb.vault.appendingPathComponent("trusted_attestation_roots.enc"))
+
+            let rotWalBox = TestLockedWalBox()
+            coord.injectedStageHook = { stage in
+                if stage == .afterKeyCreation {
+                    let loaded = try? intentStore.loadIntent()
+                    rotWalBox.set(loaded)
+                    throw SelfwareCoreError.backendError("simulated_rotation_crash_after_gen")
+                }
+            }
+            _ = try? await signer.enrollHardwareBiometricKey(
+                deviceId: canonicalDeviceId,
+                timestampMs: nowMs + 500,
+                challengeNonceHex: String(repeating: "e", count: 32)
+            )
+            coord.injectedStageHook = nil
+
+            let walSnap = try XCTUnwrap(rotWalBox.get())
+            XCTAssertEqual(walSnap.previousCanonicalRecord, keyA)
+            XCTAssertNotNil(walSnap.stagedKeyId)
+            try intentStore.saveIntent(walSnap)
+
+            let keysBeforeRecovery = provider.generateKeyCount
+            let restartedCoord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let restartedGate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: restartedCoord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+            let restored = try await restartedGate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+            XCTAssertTrue(restored.reusedExistingKey, "Crash recovery with previous Key A MUST cleanly restore and reuse Key A")
+            XCTAssertEqual(restored.record, keyA)
+            XCTAssertEqual(provider.generateKeyCount, keysBeforeRecovery, "Zero new keys minted during Key A crash recovery")
+            XCTAssertEqual(try Data(contentsOf: sb.vault.appendingPathComponent("mesh_biometric.enc")), meshBytesA)
+            XCTAssertEqual(try Data(contentsOf: sb.vault.appendingPathComponent("trusted_attestation_roots.enc")), rootsBytesA)
+            XCTAssertNil(try intentStore.loadIntent())
+        }
+
+        // 5. Network-loss abort during initial `attestKey()` retains `stagedKeyId` in `.repairRequired` WAL;
+        //    after `repairEnrollmentState`, retry reuses `stagedKeyId` with `generateKeyCount == 1`!
+        do {
+            let sb = try makeSandbox("net_abort_initial")
+            defer {
+                sb.client.destroy()
+                _ = sb.kc.deleteAllHardwareKeys()
+                try? fm.removeItem(at: sb.root)
+            }
+            let recordStore = InMemoryAppAttestKeyRecordStore()
+            let intentStore = FileAppAttestEnrollmentIntentStore(fileURL: sb.root.appendingPathComponent("wal.json"))
+            let provider = CountingSharedMockAppAttestProvider(testCa: testCa)
+            provider.enforceOneTimeAttestationPerKey = true
+            provider.injectedAttestError = URLError(.notConnectedToInternet)
+            let coord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: recordStore,
+                intentStore: intentStore,
+                lockDirectory: sb.root
+            )
+            let gate = AppleBiometricGateService(
+                appAttestProvider: provider,
+                enrollmentCoordinator: coord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb.client
+            )
+            do {
+                _ = try await gate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+                XCTFail("Expected enrollmentRepairRequired on initial network-loss attestation abort")
+            } catch SelfwareCoreError.enrollmentRepairRequired {}
+            let repairWal = try XCTUnwrap(try intentStore.loadIntent())
+            XCTAssertEqual(repairWal.state, .repairRequired)
+            let stagedKeyId = try XCTUnwrap(repairWal.stagedKeyId)
+            XCTAssertEqual(provider.generateKeyCount, 1)
+
+            provider.injectedAttestError = nil
+            try await coord.repairEnrollmentState(coreClient: sb.client)
+            XCTAssertNil(try intentStore.loadIntent())
+
+            let retried = try await gate.enrollOrReuseSharedAppAttestInCoreVault(sb.client)
+            XCTAssertEqual(retried.record.keyId, stagedKeyId)
+            XCTAssertEqual(provider.generateKeyCount, 1, "Retry after network-loss repair MUST reuse stagedKeyId without minting a duplicate key")
+            XCTAssertEqual(provider.attestKeyCount, 1)
+        }
     }
 }
 

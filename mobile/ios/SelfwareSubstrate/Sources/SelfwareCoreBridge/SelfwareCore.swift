@@ -14298,6 +14298,11 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
     public let previousSlotOrigin: AppAttestKeySlotOrigin?
     public let opGeneration: UInt64?
     public let migrationTargetDeviceId: String?
+    public let stagedKeyId: String?
+    public let stagedChallengeNonceHex: String?
+    public let stagedClientDataJson: String?
+    public let stagedAttestationObjectBase64: String?
+    public let stagedDeviceId: String?
 
     public init(
         transactionId: String = UUID().uuidString,
@@ -14313,7 +14318,12 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
         createdAtMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000),
         previousSlotOrigin: AppAttestKeySlotOrigin? = nil,
         opGeneration: UInt64? = nil,
-        migrationTargetDeviceId: String? = nil
+        migrationTargetDeviceId: String? = nil,
+        stagedKeyId: String? = nil,
+        stagedChallengeNonceHex: String? = nil,
+        stagedClientDataJson: String? = nil,
+        stagedAttestationObjectBase64: String? = nil,
+        stagedDeviceId: String? = nil
     ) {
         self.transactionId = transactionId
         self.state = state
@@ -14329,6 +14339,69 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
         self.previousSlotOrigin = previousSlotOrigin
         self.opGeneration = opGeneration
         self.migrationTargetDeviceId = migrationTargetDeviceId
+        self.stagedKeyId = stagedKeyId
+        self.stagedChallengeNonceHex = stagedChallengeNonceHex
+        self.stagedClientDataJson = stagedClientDataJson
+        self.stagedAttestationObjectBase64 = stagedAttestationObjectBase64
+        self.stagedDeviceId = stagedDeviceId
+    }
+
+    public func withStagedGeneratedKey(
+        keyId: String,
+        challengeNonceHex: String,
+        deviceId: String
+    ) -> AppAttestEnrollmentIntentRecord {
+        AppAttestEnrollmentIntentRecord(
+            transactionId: transactionId,
+            state: state,
+            repairReason: repairReason,
+            previousCanonicalRecord: previousCanonicalRecord,
+            targetCanonicalRecord: targetCanonicalRecord,
+            previousVaultRecord: previousVaultRecord,
+            previousMeshBiometricCiphertextBase64: previousMeshBiometricCiphertextBase64,
+            previousTrustedRootsCiphertextBase64: previousTrustedRootsCiphertextBase64,
+            vaultDirectoryPath: vaultDirectoryPath,
+            hadCoreClient: hadCoreClient,
+            createdAtMs: createdAtMs,
+            previousSlotOrigin: previousSlotOrigin,
+            opGeneration: opGeneration,
+            migrationTargetDeviceId: migrationTargetDeviceId,
+            stagedKeyId: keyId,
+            stagedChallengeNonceHex: challengeNonceHex,
+            stagedClientDataJson: stagedClientDataJson,
+            stagedAttestationObjectBase64: stagedAttestationObjectBase64,
+            stagedDeviceId: deviceId
+        )
+    }
+
+    public func withStagedAttestation(
+        keyId: String,
+        attestationObjectBase64: String,
+        clientDataJson: String,
+        challengeNonceHex: String,
+        deviceId: String
+    ) -> AppAttestEnrollmentIntentRecord {
+        AppAttestEnrollmentIntentRecord(
+            transactionId: transactionId,
+            state: state,
+            repairReason: repairReason,
+            previousCanonicalRecord: previousCanonicalRecord,
+            targetCanonicalRecord: targetCanonicalRecord,
+            previousVaultRecord: previousVaultRecord,
+            previousMeshBiometricCiphertextBase64: previousMeshBiometricCiphertextBase64,
+            previousTrustedRootsCiphertextBase64: previousTrustedRootsCiphertextBase64,
+            vaultDirectoryPath: vaultDirectoryPath,
+            hadCoreClient: hadCoreClient,
+            createdAtMs: createdAtMs,
+            previousSlotOrigin: previousSlotOrigin,
+            opGeneration: opGeneration,
+            migrationTargetDeviceId: migrationTargetDeviceId,
+            stagedKeyId: keyId,
+            stagedChallengeNonceHex: challengeNonceHex,
+            stagedClientDataJson: clientDataJson,
+            stagedAttestationObjectBase64: attestationObjectBase64,
+            stagedDeviceId: deviceId
+        )
     }
 
     public func withTargetCanonicalRecord(_ target: CanonicalAppAttestKeyRecord) -> AppAttestEnrollmentIntentRecord {
@@ -14346,7 +14419,12 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
             createdAtMs: createdAtMs,
             previousSlotOrigin: previousSlotOrigin,
             opGeneration: opGeneration,
-            migrationTargetDeviceId: migrationTargetDeviceId
+            migrationTargetDeviceId: migrationTargetDeviceId,
+            stagedKeyId: stagedKeyId ?? target.keyId,
+            stagedChallengeNonceHex: stagedChallengeNonceHex ?? target.attestationChallengeNonceHex,
+            stagedClientDataJson: stagedClientDataJson ?? target.appAttestClientDataJson,
+            stagedAttestationObjectBase64: stagedAttestationObjectBase64 ?? target.attestationObjectBase64,
+            stagedDeviceId: stagedDeviceId ?? target.attestedDeviceId
         )
     }
 
@@ -14365,7 +14443,12 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
             createdAtMs: createdAtMs,
             previousSlotOrigin: previousSlotOrigin,
             opGeneration: opGeneration,
-            migrationTargetDeviceId: migrationTargetDeviceId
+            migrationTargetDeviceId: migrationTargetDeviceId,
+            stagedKeyId: stagedKeyId,
+            stagedChallengeNonceHex: stagedChallengeNonceHex,
+            stagedClientDataJson: stagedClientDataJson,
+            stagedAttestationObjectBase64: stagedAttestationObjectBase64,
+            stagedDeviceId: stagedDeviceId
         )
     }
 
@@ -14384,7 +14467,12 @@ public struct AppAttestEnrollmentIntentRecord: Codable, Equatable, Sendable {
             createdAtMs: createdAtMs,
             previousSlotOrigin: previousSlotOrigin,
             opGeneration: opGeneration,
-            migrationTargetDeviceId: migrationTargetDeviceId
+            migrationTargetDeviceId: migrationTargetDeviceId,
+            stagedKeyId: stagedKeyId,
+            stagedChallengeNonceHex: stagedChallengeNonceHex,
+            stagedClientDataJson: stagedClientDataJson,
+            stagedAttestationObjectBase64: stagedAttestationObjectBase64,
+            stagedDeviceId: stagedDeviceId
         )
     }
 }
@@ -14841,11 +14929,22 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
     public let recordStore: any AppAttestKeyRecordStoring
     public let intentStore: any AppAttestEnrollmentIntentStoring
     public let lockDirectory: URL?
+    private struct StagedAppAttestKeyCandidate: Equatable, Sendable {
+        let keyId: String
+        let deviceId: String?
+        let challengeNonceHex: String?
+        let attestationObjectBase64: String?
+        let clientDataJson: String?
+        let providerInstanceId: ObjectIdentifier?
+    }
+
     private let transactionGate = EnrollmentTransactionGate()
     private let cacheLock = NSLock()
     private var cachedRecord: CanonicalAppAttestKeyRecord?
     private var latchedRepairRequiredReason: String?
     private var latchedCredentialRevokedReason: String?
+    private var retiredRevokedKeyIds: Set<String> = []
+    private var pendingStagedKeyCandidate: StagedAppAttestKeyCandidate?
     private var stageHook: AppAttestEnrollmentStageHook?
     private var opGenerationCounter: UInt64 = 0
     private var activeOwnerGeneration: UInt64?
@@ -14988,8 +15087,115 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         latchedCredentialRevokedReason = reason
         if reason != nil {
             cachedRecord = nil
+            pendingStagedKeyCandidate = nil
         }
         cacheLock.unlock()
+    }
+
+    /// Returns `true` if `keyId` was explicitly retired after a confirmed credential-revocation reset
+    /// and therefore MUST NEVER be reused on subsequent enrollments (`P1-5`).
+    public func isKeyIdRetiredAsRevoked(_ keyId: String) -> Bool {
+        let clean = keyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return retiredRevokedKeyIds.contains(clean)
+    }
+
+    private func markKeyIdsRetiredAsRevoked(_ keyIds: [String?]) {
+        cacheLock.lock()
+        for raw in keyIds {
+            if let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+                retiredRevokedKeyIds.insert(clean)
+            }
+        }
+        if let stagedId = pendingStagedKeyCandidate?.keyId,
+           retiredRevokedKeyIds.contains(stagedId)
+        {
+            pendingStagedKeyCandidate = nil
+        }
+        cacheLock.unlock()
+    }
+
+    private func currentStagedKeyCandidateKeyId() -> String? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return pendingStagedKeyCandidate?.keyId
+    }
+
+    private func setPendingStagedKeyCandidate(_ candidate: StagedAppAttestKeyCandidate?) {
+        cacheLock.lock()
+        if let candidate, retiredRevokedKeyIds.contains(candidate.keyId) {
+            pendingStagedKeyCandidate = nil
+        } else {
+            pendingStagedKeyCandidate = candidate
+        }
+        cacheLock.unlock()
+    }
+
+    private static func providerInstanceIdentifier(for provider: any AppAttestProviding) -> ObjectIdentifier? {
+        guard type(of: provider) is AnyClass else {
+            return nil
+        }
+        return ObjectIdentifier(provider as AnyObject)
+    }
+
+    private func stagedCandidate(
+        from intent: AppAttestEnrollmentIntentRecord,
+        providerInstanceId: ObjectIdentifier? = nil
+    ) -> StagedAppAttestKeyCandidate? {
+        guard intent.previousCanonicalRecord == nil,
+              let rawKeyId = intent.stagedKeyId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawKeyId.isEmpty,
+              !isKeyIdRetiredAsRevoked(rawKeyId)
+        else {
+            return nil
+        }
+        return StagedAppAttestKeyCandidate(
+            keyId: rawKeyId,
+            deviceId: intent.stagedDeviceId,
+            challengeNonceHex: intent.stagedChallengeNonceHex,
+            attestationObjectBase64: intent.stagedAttestationObjectBase64,
+            clientDataJson: intent.stagedClientDataJson,
+            providerInstanceId: providerInstanceId
+        )
+    }
+
+    private func peekStagedKeyCandidate(
+        matchingDeviceId deviceId: String,
+        explicitNonce: String?,
+        providerInstanceId: ObjectIdentifier?
+    ) -> StagedAppAttestKeyCandidate? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let candidate = pendingStagedKeyCandidate else { return nil }
+        let cleanId = candidate.keyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, !retiredRevokedKeyIds.contains(cleanId) else {
+            return nil
+        }
+        if let candidateProviderId = candidate.providerInstanceId,
+           let requestedProviderId = providerInstanceId,
+           candidateProviderId != requestedProviderId
+        {
+            return nil
+        }
+        if let stagedDev = candidate.deviceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !stagedDev.isEmpty,
+           stagedDev != deviceId
+        {
+            return nil
+        }
+        if let attestB64 = candidate.attestationObjectBase64, !attestB64.isEmpty {
+            guard let clientJson = candidate.clientDataJson, !clientJson.isEmpty else {
+                return nil
+            }
+            if let explicitNonce, candidate.challengeNonceHex != explicitNonce {
+                // Apple App Attest `attestKey` is one-time-only per `keyId` and cryptographically binds
+                // `challengeNonceHex`, so an attestation bound to a different explicit nonce cannot be reused.
+                return nil
+            }
+        }
+        return candidate
     }
 
     /// Classifies hardware/Keychain/App Attest/biometric-set invalidation or revocation errors
@@ -15130,10 +15336,16 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
 
     /// Clears a latched `.credentialRevoked` / `.repairRequired` lock ONLY after explicit 2-step user
     /// confirmation (`userConfirmedReset == true`), advancing `enrollmentOpGeneration` (`P0-2`, `P1-5`).
+    ///
+    /// Defaults `clearStoredCanonicalRecord` to `true` — and whenever clearing an active `.credentialRevoked`
+    /// latch (even if a caller explicitly passes `clearStoredCanonicalRecord: false`), ALWAYS retires the
+    /// revoked `keyId` and clears the canonical Keychain record + `mesh_biometric.enc` +
+    /// `trusted_attestation_roots.enc` so `reset -> enroll` mints a genuinely fresh App Attest key and
+    /// NEVER loops on the revoked credential.
     public func resetRevokedCredentialLatchAfterConfirmation(
         userConfirmedReset: Bool,
         coreClient: SelfwareCoreClient?,
-        clearStoredCanonicalRecord: Bool = false
+        clearStoredCanonicalRecord: Bool = true
     ) async throws {
         guard userConfirmedReset else {
             throw SelfwareCoreError.credentialRevokedOrLocked(
@@ -15143,22 +15355,44 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         try await withSerializedTransaction { generation in
             try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
                 try assertGenerationOwnership(generation)
-                if clearStoredCanonicalRecord {
+                let existingIntent = try? intentStore.loadIntent()
+                let isClearingRevocationLatch = (currentLatchedCredentialRevokedReason() != nil)
+                    || (existingIntent?.state == .credentialRevoked)
+                let currentStoredRecord = try? recordStore.loadRecord()
+                let currentStagedId = currentStagedKeyCandidateKeyId()
+
+                if isClearingRevocationLatch {
+                    markKeyIdsRetiredAsRevoked([
+                        currentStoredRecord?.keyId,
+                        existingIntent?.previousCanonicalRecord?.keyId,
+                        existingIntent?.targetCanonicalRecord?.keyId,
+                        existingIntent?.stagedKeyId,
+                        currentStagedId,
+                    ])
+                }
+
+                // Whenever clearing a `.credentialRevoked` latch, force-retire the revoked canonical
+                // record and encrypted vault files even if `clearStoredCanonicalRecord: false` was passed.
+                let mustClearStoredCredentials = clearStoredCanonicalRecord || isClearingRevocationLatch
+                if mustClearStoredCredentials {
                     try recordStore.clearRecord()
-                    if let coreClient {
+                    let resolvedVaultDir = coreClient?.vaultDirectory
+                        ?? existingIntent?.vaultDirectoryPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                    if let resolvedVaultDir {
                         try Self.restoreOptionalFileData(
                             nil,
-                            to: coreClient.vaultDirectory.appendingPathComponent("mesh_biometric.enc")
+                            to: resolvedVaultDir.appendingPathComponent("mesh_biometric.enc")
                         )
                         try Self.restoreOptionalFileData(
                             nil,
-                            to: coreClient.vaultDirectory.appendingPathComponent("trusted_attestation_roots.enc")
+                            to: resolvedVaultDir.appendingPathComponent("trusted_attestation_roots.enc")
                         )
                     }
                 }
                 try intentStore.clearIntent()
                 setLatchedCredentialRevokedReason(nil)
                 setLatchedRepairReason(nil)
+                setPendingStagedKeyCandidate(nil)
                 setCachedRecord(nil)
             }
         }
@@ -15488,6 +15722,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                     try invokeStageHook(.duringFinalReconciliation)
                     try intentStore.clearIntent()
                     setLatchedRepairReason(nil)
+                    setPendingStagedKeyCandidate(nil)
                     setCachedRecord(targetRecord)
                     return
                 } catch let finErr {
@@ -15499,11 +15734,16 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         }
 
         // Otherwise roll back BOTH Keychain and native vault to exact pre-mutation snapshots with read-back verification.
+        // If this was an interrupted initial enrollment (`previousCanonicalRecord == nil`) with a WAL-persisted
+        // `stagedKeyId` (and optionally `stagedAttestationObjectBase64`), preserve the staged candidate so the
+        // immediate retry resumes with that key instead of minting a duplicate orphan App Attest key (`P2-1`).
+        let recoveredStaged = stagedCandidate(from: pending)
         do {
             try compensateToPreviousStateLocked(intent: pending, coreClient: coreClient)
             try invokeStageHook(.duringFinalReconciliation)
             try intentStore.clearIntent()
             setLatchedRepairReason(nil)
+            setPendingStagedKeyCandidate(recoveredStaged)
             setCachedRecord(pending.previousCanonicalRecord)
         } catch let compErr {
             let repairMsg = "enrollment_repair_required: unable to reconcile interrupted enrollment transaction '\(pending.transactionId)' (\(compErr.localizedDescription)); signing and new-key minting blocked until repaired."
@@ -15586,6 +15826,10 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             clearInMemoryCache()
             return nil
         }
+        if isKeyIdRetiredAsRevoked(record.keyId) {
+            clearInMemoryCache()
+            return nil
+        }
         _ = try record.verifyCryptographicSelfConsistency()
         if requireVaultMatchWhenPresent, let vaultRecord {
             guard record.matchesVaultRecord(vaultRecord) else {
@@ -15648,7 +15892,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         intent: AppAttestEnrollmentIntentRecord,
         primaryError: Error,
         isNetworkAttestationAbort: Bool,
-        coreClient: SelfwareCoreClient?
+        coreClient: SelfwareCoreClient?,
+        preserveStagedCandidateOnCleanRollback: Bool = true,
+        stagedProviderInstanceId: ObjectIdentifier? = nil
     ) throws -> Never {
         do {
             try compensateToPreviousStateLocked(intent: intent, coreClient: coreClient)
@@ -15657,6 +15903,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                     ? revocationReason
                     : "credential_revoked_or_locked: \(revocationReason)"
                 setLatchedCredentialRevokedReason(formatted)
+                setPendingStagedKeyCandidate(nil)
                 try? intentStore.saveIntent(intent.markedCredentialRevoked(formatted))
                 throw SelfwareCoreError.credentialRevokedOrLocked(formatted)
             }
@@ -15665,7 +15912,11 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 latchRepairRequiredLocked(intent: intent, reason: netMsg)
                 throw SelfwareCoreError.enrollmentRepairRequired(netMsg)
             }
+            let recoveredStaged = preserveStagedCandidateOnCleanRollback
+                ? stagedCandidate(from: intent, providerInstanceId: stagedProviderInstanceId)
+                : nil
             try intentStore.clearIntent()
+            setPendingStagedKeyCandidate(recoveredStaged)
             setCachedRecord(intent.previousCanonicalRecord)
         } catch let mappedErr as SelfwareCoreError {
             if case .credentialRevokedOrLocked = mappedErr { throw mappedErr }
@@ -15756,6 +16007,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         try invokeStageHook(.duringFinalReconciliation)
         try assertGenerationOwnership(generation)
         try intentStore.clearIntent()
+        setPendingStagedKeyCandidate(nil)
         setCachedRecord(record)
     }
 
@@ -15814,6 +16066,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         cleanDeviceId: String,
         timestampMs: UInt64,
         resolvedNonceHex: String,
+        explicitNonceHex: String? = nil,
         modality: String,
         appAttestProvider: any AppAttestProviding,
         trustedRootCertsDer: [Data],
@@ -15821,51 +16074,137 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         generation: UInt64
     ) async throws -> (enrollment: BiometricHardwareEnrollment, record: CanonicalAppAttestKeyRecord) {
         // Phase 1 (sync lock): persist durable pre-mutation WAL snapshot BEFORE minting/attesting/mutating!
+        // If crash reconciliation recovered an uncommitted `stagedKeyId` (and optional `stagedAttestationObjectBase64`)
+        // from an interrupted initial enrollment, carry it forward into the new WAL so retry reuses it without
+        // minting a duplicate orphan App Attest key (`P2-1`).
+        let providerInstanceId = Self.providerInstanceIdentifier(for: appAttestProvider)
+        var reusedStagedCandidate: StagedAppAttestKeyCandidate? = nil
         var activeIntent: AppAttestEnrollmentIntentRecord = try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
             try assertGenerationOwnership(generation)
             try reconcilePendingIntentLocked(coreClient: coreClient)
-            let intent = try capturePreMutationIntentLocked(
+            var intent = try capturePreMutationIntentLocked(
                 targetRecord: nil,
                 targetDeviceId: cleanDeviceId,
                 generation: generation,
                 coreClient: coreClient
             )
+            if intent.previousCanonicalRecord == nil,
+               let candidate = peekStagedKeyCandidate(
+                   matchingDeviceId: cleanDeviceId,
+                   explicitNonce: explicitNonceHex,
+                   providerInstanceId: providerInstanceId
+               )
+            {
+                reusedStagedCandidate = candidate
+                let stagedNonce = explicitNonceHex ?? candidate.challengeNonceHex ?? resolvedNonceHex
+                if let savedAttestB64 = candidate.attestationObjectBase64, !savedAttestB64.isEmpty,
+                   let savedClientJson = candidate.clientDataJson, !savedClientJson.isEmpty
+                {
+                    intent = intent.withStagedAttestation(
+                        keyId: candidate.keyId,
+                        attestationObjectBase64: savedAttestB64,
+                        clientDataJson: savedClientJson,
+                        challengeNonceHex: stagedNonce,
+                        deviceId: cleanDeviceId
+                    )
+                } else {
+                    intent = intent.withStagedGeneratedKey(
+                        keyId: candidate.keyId,
+                        challengeNonceHex: stagedNonce,
+                        deviceId: cleanDeviceId
+                    )
+                }
+            }
             try invokeStageHook(.beforeDurableIntent)
             try intentStore.saveIntent(intent)
             return intent
         }
 
+        let effectiveNonceHex = explicitNonceHex ?? reusedStagedCandidate?.challengeNonceHex ?? resolvedNonceHex
+
         // Phase 2 (async under EnrollmentTransactionGate) + Phase 3 (sync commit) wrapped in full rollback handler!
         var isNetworkAttestationAbort = false
+        var stagedKeyRejectedByProvider = false
         do {
             try invokeStageHook(.afterDurableIntent)
             try Task.checkCancellation()
             try assertGenerationOwnership(generation)
 
-            let generatedKeyId = try await appAttestProvider.generateKey()
+            let generatedKeyId: String
+            if let candidate = reusedStagedCandidate {
+                generatedKeyId = candidate.keyId
+            } else {
+                generatedKeyId = try await appAttestProvider.generateKey()
+                try Task.checkCancellation()
+                try assertGenerationOwnership(generation)
+                // Immediately persist `stagedKeyId` + nonce + deviceId into intent WAL BEFORE `attestKey()` (`P2-1`)!
+                activeIntent = try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                    try assertGenerationOwnership(generation)
+                    let updated = activeIntent.withStagedGeneratedKey(
+                        keyId: generatedKeyId,
+                        challengeNonceHex: effectiveNonceHex,
+                        deviceId: cleanDeviceId
+                    )
+                    try intentStore.saveIntent(updated)
+                    return updated
+                }
+            }
             try Task.checkCancellation()
             try assertGenerationOwnership(generation)
             try invokeStageHook(.afterKeyCreation)
 
-            let canonicalClientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
-                deviceId: cleanDeviceId,
-                platform: "ios",
-                appAttestKeyId: generatedKeyId,
-                challengeNonceHex: resolvedNonceHex
-            )
-            let clientDataHash = Data(SHA256.hash(data: Data(canonicalClientDataJson.utf8)))
+            let canonicalClientDataJson: String
             let appAttestArtifact: AppleAppAttestArtifact
-            do {
-                appAttestArtifact = try await appAttestProvider.attestKey(
+            if let candidate = reusedStagedCandidate,
+               let savedAttestB64 = candidate.attestationObjectBase64, !savedAttestB64.isEmpty,
+               let savedClientJson = candidate.clientDataJson, !savedClientJson.isEmpty
+            {
+                canonicalClientDataJson = savedClientJson
+                let clientDataHash = Data(SHA256.hash(data: Data(canonicalClientDataJson.utf8)))
+                appAttestArtifact = AppleAppAttestArtifact(
                     keyId: generatedKeyId,
-                    clientDataHash: clientDataHash,
-                    clientDataJson: canonicalClientDataJson
+                    attestationObjectBase64: savedAttestB64,
+                    clientDataJson: canonicalClientDataJson,
+                    clientDataSha256Hex: MeshHexCodec.encodeHex(clientDataHash)
                 )
-            } catch {
-                if Self.isNetworkLossAttestationError(error) {
-                    isNetworkAttestationAbort = true
+            } else {
+                canonicalClientDataJson = MeshProtocolSchemas.buildAppAttestClientDataJson(
+                    deviceId: cleanDeviceId,
+                    platform: "ios",
+                    appAttestKeyId: generatedKeyId,
+                    challengeNonceHex: effectiveNonceHex
+                )
+                let clientDataHash = Data(SHA256.hash(data: Data(canonicalClientDataJson.utf8)))
+                do {
+                    appAttestArtifact = try await appAttestProvider.attestKey(
+                        keyId: generatedKeyId,
+                        clientDataHash: clientDataHash,
+                        clientDataJson: canonicalClientDataJson
+                    )
+                } catch {
+                    if Self.isNetworkLossAttestationError(error) {
+                        isNetworkAttestationAbort = true
+                    } else if reusedStagedCandidate != nil {
+                        stagedKeyRejectedByProvider = true
+                    }
+                    throw error
                 }
-                throw error
+                try Task.checkCancellation()
+                try assertGenerationOwnership(generation)
+                // Immediately persist `stagedAttestationObjectBase64` + `stagedClientDataJson` into intent WAL
+                // BEFORE `generateAssertion()` and Phase 3 (`P2-1`), because Apple `attestKey` is one-time-only!
+                activeIntent = try KeyProvisioningCoordinator.withExclusiveLock(in: lockDirectory) {
+                    try assertGenerationOwnership(generation)
+                    let updated = activeIntent.withStagedAttestation(
+                        keyId: appAttestArtifact.keyId,
+                        attestationObjectBase64: appAttestArtifact.attestationObjectBase64,
+                        clientDataJson: canonicalClientDataJson,
+                        challengeNonceHex: effectiveNonceHex,
+                        deviceId: cleanDeviceId
+                    )
+                    try intentStore.saveIntent(updated)
+                    return updated
+                }
             }
             try Task.checkCancellation()
             try assertGenerationOwnership(generation)
@@ -15887,14 +16226,22 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 deviceId: cleanDeviceId,
                 platform: "ios",
                 biometricPubkeyHex: x963Hex,
-                challengeNonceHex: resolvedNonceHex,
+                challengeNonceHex: effectiveNonceHex,
                 timestampMs: timestampMs
             )
             let challengeDigest = Data(SHA256.hash(data: Data(challengeTranscript.utf8)))
-            let cborAssertion = try await appAttestProvider.generateAssertion(
-                keyId: appAttestArtifact.keyId,
-                clientDataHash: challengeDigest
-            )
+            let cborAssertion: Data
+            do {
+                cborAssertion = try await appAttestProvider.generateAssertion(
+                    keyId: appAttestArtifact.keyId,
+                    clientDataHash: challengeDigest
+                )
+            } catch {
+                if reusedStagedCandidate != nil && !Self.isNetworkLossAttestationError(error) {
+                    stagedKeyRejectedByProvider = true
+                }
+                throw error
+            }
             try Task.checkCancellation()
             try assertGenerationOwnership(generation)
             guard BiometricHardwareAssertion.verifyP256DerOrAppAttestAssertion(
@@ -15920,7 +16267,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 appAttestObjectB64: appAttestArtifact.attestationObjectBase64,
                 appAttestKeyId: appAttestArtifact.keyId,
                 appAttestClientDataJson: canonicalClientDataJson,
-                challengeNonceHex: resolvedNonceHex
+                challengeNonceHex: effectiveNonceHex
             )
             try enrollment.verifyPlatformAppAttestBinding(
                 expectedDeviceId: cleanDeviceId,
@@ -15934,7 +16281,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                 attestationObjectBase64: appAttestArtifact.attestationObjectBase64,
                 attestedDeviceId: cleanDeviceId,
                 appAttestClientDataJson: canonicalClientDataJson,
-                attestationChallengeNonceHex: resolvedNonceHex
+                attestationChallengeNonceHex: effectiveNonceHex
             )
 
             // Phase 3 (sync lock): update WAL target and atomically persist Keychain + vault + read-back!
@@ -15960,7 +16307,9 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
                     intent: activeIntent,
                     primaryError: primaryError,
                     isNetworkAttestationAbort: isNetworkAttestationAbort,
-                    coreClient: coreClient
+                    coreClient: coreClient,
+                    preserveStagedCandidateOnCleanRollback: !stagedKeyRejectedByProvider,
+                    stagedProviderInstanceId: providerInstanceId
                 )
             }
         }
@@ -16028,6 +16377,7 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
         }
 
         if let existing = existingVerified,
+           !isKeyIdRetiredAsRevoked(existing.keyId),
            let savedAttestB64 = existing.attestationObjectBase64, !savedAttestB64.isEmpty,
            let savedClientJson = existing.appAttestClientDataJson, !savedClientJson.isEmpty,
            let savedNonce = existing.attestationChallengeNonceHex, !savedNonce.isEmpty,
@@ -16100,12 +16450,26 @@ public final class SharedAppAttestEnrollmentCoordinator: @unchecked Sendable {
             return (enrollment, existing, true)
         }
 
-        let resolvedNonceHex = try explicitNonce ?? Self.randomNonceHex(byteCount: 16)
+        let resolvedNonceHex: String
+        if let explicitNonce {
+            resolvedNonceHex = explicitNonce
+        } else if let stagedNonce = peekStagedKeyCandidate(
+            matchingDeviceId: cleanDeviceId,
+            explicitNonce: nil,
+            providerInstanceId: Self.providerInstanceIdentifier(for: appAttestProvider)
+        )?.challengeNonceHex,
+            !stagedNonce.isEmpty
+        {
+            resolvedNonceHex = stagedNonce
+        } else {
+            resolvedNonceHex = try Self.randomNonceHex(byteCount: 16)
+        }
         let (enrollment, newRecord) = try await mintAttestAndCommitTransactionalUnlocked(
             keyTag: keyTag,
             cleanDeviceId: cleanDeviceId,
             timestampMs: timestampMs,
             resolvedNonceHex: resolvedNonceHex,
+            explicitNonceHex: explicitNonce,
             modality: modality,
             appAttestProvider: appAttestProvider,
             trustedRootCertsDer: trustedRootCertsDer,

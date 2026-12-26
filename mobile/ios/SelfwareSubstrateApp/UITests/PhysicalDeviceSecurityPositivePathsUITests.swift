@@ -79,7 +79,11 @@ final class PhysicalDeviceSecurityPositivePathsUITests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.5)
         }
         attachMilestoneScreenshot(named: "phys_pos6_ios_phase2_all6_certified")
-        XCTAssertFalse(phase2FailedBadge.exists, "Phase 2 (Paths 5–6) reported failure after OS process restart")
-        XCTAssertTrue(allPassedBadge.exists, "Expected all 6 positive security paths to pass (phys_pos6_all_passed)")
+        XCTAssertFalse(phase2FailedBadge.exists, "Phase 2 (Paths 5–6) reported failure or unverified Release skip after OS process restart")
+        XCTAssertTrue(allPassedBadge.exists, "Expected all 6 positive security paths + v0.9.26 matrix (P1-5 fresh-key reset, P2-1 pre-attest WAL stagedKeyId) to pass (phys_pos6_all_passed)")
+        let v0926MatrixFailed = appPhase2.staticTexts["phys_pos6_v0926_matrix_failed"]
+        let v0926MatrixPassed = appPhase2.staticTexts["phys_pos6_v0926_matrix_passed"]
+        XCTAssertFalse(v0926MatrixFailed.exists, "v0.9.26 validation matrix reported failure or unverified Release skip")
+        XCTAssertTrue(v0926MatrixPassed.exists, "Expected v0.9.26 validation matrix row to report passed on real hardware")
     }
 }

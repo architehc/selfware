@@ -63,14 +63,20 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12))
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    let isSkippedUnverified = !row.1 && row.2.contains(Self.releaseFaultInjectionSkippedStatus)
                     HStack(alignment: .top, spacing: 8) {
-                        Text(row.1 ? "PASS" : "FAIL")
+                        Text(row.1 ? "PASS" : (isSkippedUnverified ? "SKIP" : "FAIL"))
                             .font(.caption2.monospaced().weight(.bold))
-                            .foregroundStyle(row.1 ? Color.green : Color.red)
+                            .foregroundStyle(row.1 ? Color.green : (isSkippedUnverified ? Color.orange : Color.red))
                             .frame(width: 38, alignment: .leading)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(row.0)
                                 .font(.caption.weight(.semibold))
+                                .accessibilityIdentifier(
+                                    row.0 == "v0.9.26 Validation Matrix"
+                                        ? (row.1 ? "phys_pos6_v0926_matrix_passed" : "phys_pos6_v0926_matrix_failed")
+                                        : ""
+                                )
                             Text(row.2)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
@@ -583,6 +589,237 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
             NSLog("SELFWARE_PHYS_POS6_CHUNK:%d/%d:%@", idx, total, String(chars[s..<e]))
         }
         NSLog("SELFWARE_PHYS_POS6_END")
+    }
+
+    // MARK: - Honest Release Evidence & Aggregate Summary Helpers (AGENTS.md Rule 3)
+
+    public nonisolated static let releaseFaultInjectionSkippedStatus = "skipped_unverified_release_fault_injection_unavailable"
+
+    public struct ReleaseCompiledOutCheckResult: Equatable, Sendable {
+        public let passed: Bool
+        public let verified: Bool
+        public let skipped: Bool
+        public let unverifiedInRelease: Bool
+        public let status: String
+        public let detail: String
+
+        public init(
+            passed: Bool,
+            verified: Bool,
+            skipped: Bool,
+            unverifiedInRelease: Bool,
+            status: String,
+            detail: String
+        ) {
+            self.passed = passed
+            self.verified = verified
+            self.skipped = skipped
+            self.unverifiedInRelease = unverifiedInRelease
+            self.status = status
+            self.detail = detail
+        }
+    }
+
+    public struct HarnessAggregateSummary: Equatable, Sendable {
+        public let allSixPassed: Bool
+        public let allVerified: Bool
+        public let verifiedChecksCount: Int
+        public let skippedUnverifiedChecksCount: Int
+        public let failedChecksCount: Int
+
+        public init(
+            allSixPassed: Bool,
+            allVerified: Bool,
+            verifiedChecksCount: Int,
+            skippedUnverifiedChecksCount: Int,
+            failedChecksCount: Int
+        ) {
+            self.allSixPassed = allSixPassed
+            self.allVerified = allVerified
+            self.verifiedChecksCount = verifiedChecksCount
+            self.skippedUnverifiedChecksCount = skippedUnverifiedChecksCount
+            self.failedChecksCount = failedChecksCount
+        }
+    }
+
+    /// Honest Release-build status payload for compiled-out Phase-1 WAL fault injection (`AGENTS.md` Rule 3).
+    /// NEVER reports `passed: true` or `verified: true`.
+    public nonisolated static func makeReleaseCompiledOutWalPhase1Payload() -> (
+        result: ReleaseCompiledOutCheckResult,
+        extraMetrics: [String: Any]
+    ) {
+        let result = ReleaseCompiledOutCheckResult(
+            passed: false,
+            verified: false,
+            skipped: true,
+            unverifiedInRelease: true,
+            status: releaseFaultInjectionSkippedStatus,
+            detail: "\(releaseFaultInjectionSkippedStatus): App Attest WAL Phase-1 fault injector is compiled out in Release builds"
+        )
+        let extra: [String: Any] = [
+            "app_attest_wal_passed": false,
+            "app_attest_wal_verified": false,
+            "app_attest_wal_skipped": true,
+            "app_attest_wal_unverified_in_release": true,
+            "app_attest_wal_status": releaseFaultInjectionSkippedStatus,
+            "app_attest_wal_debug_fault_injector_compiled_out": true,
+            "status": releaseFaultInjectionSkippedStatus,
+            "skipped": true,
+            "verified": false,
+            "unverified_in_release": true,
+        ]
+        return (result, extra)
+    }
+
+    /// Honest Release-build status payload for compiled-out Phase-2 WAL crash reconciliation (`AGENTS.md` Rule 3).
+    /// NEVER reports `passed: true` or `verified: true`.
+    public nonisolated static func makeReleaseCompiledOutWalPhase2Payload() -> (
+        result: ReleaseCompiledOutCheckResult,
+        extraMetrics: [String: Any]
+    ) {
+        let result = ReleaseCompiledOutCheckResult(
+            passed: false,
+            verified: false,
+            skipped: true,
+            unverifiedInRelease: true,
+            status: releaseFaultInjectionSkippedStatus,
+            detail: "\(releaseFaultInjectionSkippedStatus): App Attest WAL Phase-2 crash reconciliation check is compiled out in Release builds"
+        )
+        let extra: [String: Any] = [
+            "app_attest_wal_post_restart_crash_reconciled": false,
+            "app_attest_wal_post_restart_verified": false,
+            "app_attest_wal_post_restart_skipped": true,
+            "app_attest_wal_post_restart_unverified_in_release": true,
+            "app_attest_wal_post_restart_status": releaseFaultInjectionSkippedStatus,
+            "app_attest_wal_debug_reconcile_compiled_out": true,
+            "status": releaseFaultInjectionSkippedStatus,
+            "skipped": true,
+            "verified": false,
+            "unverified_in_release": true,
+        ]
+        return (result, extra)
+    }
+
+    /// Honest Release-build status payload for compiled-out WAL artifact erasure verification (`AGENTS.md` Rule 3).
+    /// NEVER reports `passed: true` or `verified: true`.
+    public nonisolated static func makeReleaseCompiledOutWalCleanupPayload() -> ReleaseCompiledOutCheckResult {
+        ReleaseCompiledOutCheckResult(
+            passed: false,
+            verified: false,
+            skipped: true,
+            unverifiedInRelease: true,
+            status: releaseFaultInjectionSkippedStatus,
+            detail: "\(releaseFaultInjectionSkippedStatus): App Attest WAL cleanup check is compiled out in Release builds"
+        )
+    }
+
+    /// Honest Release-build status payload for compiled-out `v0.9.26` fault-injection matrix (`AGENTS.md` Rule 3).
+    /// NEVER reports `passed: true` or `verified: true`.
+    public nonisolated static func makeReleaseCompiledOutV0926ValidationMatrixPayload() -> [String: Any] {
+        [
+            "passed": false,
+            "verified": false,
+            "skipped": true,
+            "unverified_in_release": true,
+            "status": releaseFaultInjectionSkippedStatus,
+            "summary": "\(releaseFaultInjectionSkippedStatus): v0.9.26 fault-injection validation matrix is compiled out in Release builds",
+            "debug_matrix_compiled_out": true,
+        ]
+    }
+
+    /// Strictly evaluates whether a receipt check dictionary was genuinely verified and passed,
+    /// refusing to count any `skipped`, `unverified_in_release`, `verified == false`, or compiled-out check as passed.
+    public nonisolated static func evaluateCheckPassedStrictly(_ entry: [String: Any]) -> (passed: Bool, skipped: Bool) {
+        let skippedKeys = [
+            "skipped",
+            "unverified_in_release",
+            "debug_matrix_compiled_out",
+            "app_attest_wal_skipped",
+            "app_attest_wal_unverified_in_release",
+            "app_attest_wal_debug_fault_injector_compiled_out",
+            "app_attest_wal_post_restart_skipped",
+            "app_attest_wal_post_restart_unverified_in_release",
+            "app_attest_wal_debug_reconcile_compiled_out",
+            "app_attest_wal_cleanup_skipped",
+            "app_attest_wal_cleanup_unverified_in_release",
+        ]
+        let isSkipped = skippedKeys.contains(where: { (entry[$0] as? Bool) == true })
+            || (entry["status"] as? String) == releaseFaultInjectionSkippedStatus
+            || (entry["app_attest_wal_status"] as? String) == releaseFaultInjectionSkippedStatus
+            || (entry["app_attest_wal_post_restart_status"] as? String) == releaseFaultInjectionSkippedStatus
+            || (entry["app_attest_wal_cleanup_status"] as? String) == releaseFaultInjectionSkippedStatus
+        if isSkipped {
+            return (false, true)
+        }
+        let explicitVerifiedFalse = (entry["verified"] as? Bool) == false
+            || (entry["app_attest_wal_verified"] as? Bool) == false
+            || (entry["app_attest_wal_post_restart_verified"] as? Bool) == false
+            || (entry["app_attest_wal_cleanup_verified"] as? Bool) == false
+        if explicitVerifiedFalse {
+            return (false, false)
+        }
+        return ((entry["passed"] as? Bool) == true, false)
+    }
+
+    /// Aggregates the 6 positive paths + `v0926_validation_matrix` + Day/Night legibility audit without ever
+    /// counting skipped or Release-compiled-out checks as `passed` (`AGENTS.md` Rule 3).
+    public nonisolated static func aggregateHarnessPassSummary(
+        positivePaths: [String: [String: Any]],
+        v0926Matrix: [String: Any],
+        dayNightPassed: Bool
+    ) -> HarnessAggregateSummary {
+        let allSixKeys = [
+            "enrolled_root_attestation",
+            "desktop_signed_approvals",
+            "delayed_permission_cancellation",
+            "crash_safe_rollback",
+            "process_restart_recovery",
+            "complete_erasure",
+        ]
+        var verifiedCount = 0
+        var skippedCount = 0
+        var failedCount = 0
+        var allPathsPassed = true
+
+        for key in allSixKeys {
+            guard let entry = positivePaths[key] else {
+                allPathsPassed = false
+                failedCount += 1
+                continue
+            }
+            let eval = evaluateCheckPassedStrictly(entry)
+            if eval.passed {
+                verifiedCount += 1
+            } else {
+                allPathsPassed = false
+                if eval.skipped {
+                    skippedCount += 1
+                } else {
+                    failedCount += 1
+                }
+            }
+        }
+
+        let matrixEval = evaluateCheckPassedStrictly(v0926Matrix)
+        if matrixEval.passed {
+            verifiedCount += 1
+        } else {
+            allPathsPassed = false
+            if matrixEval.skipped {
+                skippedCount += 1
+            } else {
+                failedCount += 1
+            }
+        }
+
+        let allVerified = allPathsPassed && dayNightPassed && skippedCount == 0 && failedCount == 0
+        return HarnessAggregateSummary(
+            allSixPassed: allVerified,
+            allVerified: allVerified,
+            verifiedChecksCount: verifiedCount,
+            skippedUnverifiedChecksCount: skippedCount,
+            failedChecksCount: failedCount
+        )
     }
 
     // MARK: - Main Execution (Supports 2-Process OS Relaunch `phase=1` -> `app.terminate()` -> `phase=2` OR Single-Pass `phase=all`)
@@ -1102,17 +1339,27 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     runId: runId,
                     requirePhysical: requirePhysical
                 )
+                let walPhase1VerifiedPass = walPhase1.passed
+                    && walPhase1.verified
+                    && !walPhase1.skipped
+                    && !walPhase1.unverifiedInRelease
                 if var p1Entry = positivePaths["enrolled_root_attestation"] {
                     for (k, v) in walPhase1.extraMetrics {
                         p1Entry[k] = v
                     }
                     let existingOk = (p1Entry["passed"] as? Bool) ?? false
-                    p1Entry["passed"] = existingOk && walPhase1.passed
+                    p1Entry["passed"] = existingOk && walPhase1VerifiedPass
+                    p1Entry["verified"] = existingOk && walPhase1VerifiedPass
+                    p1Entry["skipped"] = walPhase1.skipped
+                    p1Entry["unverified_in_release"] = walPhase1.unverifiedInRelease
+                    if walPhase1.skipped || walPhase1.unverifiedInRelease {
+                        p1Entry["status"] = walPhase1.status
+                    }
                     positivePaths["enrolled_root_attestation"] = p1Entry
                 }
                 rows.append((
                     "4b. App Attest WAL Keychain+Vault Faults",
-                    walPhase1.passed,
+                    walPhase1VerifiedPass,
                     walPhase1.detail
                 ))
 
@@ -1130,13 +1377,15 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 try p1Data.write(to: phase1StateURL, options: [.atomic])
 
                 if phase == "1" {
-                    let p1AllOk = rows.allSatisfy { $0.1 }
+                    let p1AllOk = rows.allSatisfy { $0.1 } && walPhase1VerifiedPass
                     let p1Json = String(data: p1Data, encoding: .utf8) ?? "{}"
                     NSLog("SELFWARE_PHYS_POS6_PHASE1_READY:ok=%d:run_id=%@", p1AllOk ? 1 : 0, runId)
                     return (
                         rows,
                         p1AllOk,
-                        p1AllOk ? "PHASE 1 (4/4) PASS" : "PHASE 1 FAILED",
+                        p1AllOk
+                            ? "PHASE 1 (4/4) PASS"
+                            : (walPhase1.unverifiedInRelease ? "PHASE 1 UNVERIFIED" : "PHASE 1 FAILED"),
                         p1AllOk ? "phys_pos6_phase1_passed" : "phys_pos6_failed",
                         p1Json
                     )
@@ -1219,7 +1468,11 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     requirePhysical: requirePhysical,
                     osProcessRelaunched: (phase == "2")
                 )
-                walPhase2CrashPassed = walPhase2.passed
+                let walPhase2VerifiedPass = walPhase2.passed
+                    && walPhase2.verified
+                    && !walPhase2.skipped
+                    && !walPhase2.unverifiedInRelease
+                walPhase2CrashPassed = walPhase2VerifiedPass
 
                 let p5Ok = recBundle.version >= 1
                     && recVitals == 5
@@ -1228,13 +1481,19 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                     && recWs.content == "clean_ios_v1_\(runId)"
                     && !expectedPqFp.isEmpty
                     && recFp == expectedPqFp
-                    && walPhase2.passed
+                    && walPhase2VerifiedPass
                 var p5Extra: [String: Any] = [
                     "recovered_pid": Int(getpid()),
                     "recovered_vitals_count": recVitals,
                     "recovered_pq_fingerprint": recFp,
                     "os_process_relaunched": (phase == "2"),
+                    "verified": p5Ok,
+                    "skipped": walPhase2.skipped,
+                    "unverified_in_release": walPhase2.unverifiedInRelease,
                 ]
+                if walPhase2.skipped || walPhase2.unverifiedInRelease {
+                    p5Extra["status"] = walPhase2.status
+                }
                 for (k, v) in walPhase2.extraMetrics {
                     p5Extra[k] = v
                 }
@@ -1307,7 +1566,11 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 let freshPq = try freshClient.getOrCreatePqIdentity()
                 freshDistinctPqFp = (freshPq.identity.recovery_fingerprint_hex != expectedPqFp) && trigGone
             }
-            let walErased = cleanupPhysicalAppAttestWalArtifactsAndVerifyErased(rootDir: rootDir, runId: runId)
+            let walCleanup = cleanupPhysicalAppAttestWalArtifactsAndVerifyErased(rootDir: rootDir, runId: runId)
+            let walErased = walCleanup.passed
+                && walCleanup.verified
+                && !walCleanup.skipped
+                && !walCleanup.unverifiedInRelease
 
             // -----------------------------------------------------------------
             // v0.9.26 VALIDATION MATRIX (P0-1, P0-2, P1-4, P1-5, Wave-38 Posture, FG Isolation, Real-Device UX)
@@ -1319,7 +1582,8 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 phase2StartupMs: phase2StartupMs,
                 cancelAckMs: phase1CancelAckMs
             )
-            let v0926Passed = (v0926Matrix["passed"] as? Bool) ?? false
+            let v0926Eval = Self.evaluateCheckPassedStrictly(v0926Matrix)
+            let v0926Passed = v0926Eval.passed
             let v0926Summary = (v0926Matrix["summary"] as? String) ?? "v0926 matrix executed"
             rows.append(("v0.9.26 Validation Matrix", v0926Passed, v0926Summary))
 
@@ -1331,30 +1595,32 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 && remainingEnc.isEmpty
                 && priorDataUnrecoverable
                 && freshDistinctPqFp
+            var p6Extra: [String: Any] = [
+                "pq_files_shredded": shreddedReceiptCount,
+                "keychain_item_erased": keychainErased,
+                "app_attest_wal_keychain_erased": walErased,
+                "app_attest_wal_cleanup_status": walCleanup.status,
+                "app_attest_wal_cleanup_verified": walCleanup.verified,
+                "app_attest_wal_cleanup_skipped": walCleanup.skipped,
+                "app_attest_wal_cleanup_unverified_in_release": walCleanup.unverifiedInRelease,
+                "remaining_enc_files": remainingEnc.count,
+                "prior_records_unrecoverable": priorDataUnrecoverable,
+                "post_erasure_pq_distinct": freshDistinctPqFp,
+                "verified": p6Ok,
+                "skipped": walCleanup.skipped,
+                "unverified_in_release": walCleanup.unverifiedInRelease,
+            ]
+            if walCleanup.skipped || walCleanup.unverifiedInRelease {
+                p6Extra["status"] = walCleanup.status
+            }
             recordPath(
                 "complete_erasure",
                 "6. Complete Cryptographic Erasure",
                 p6Ok,
-                "SEP-authenticated shredPqIdentity(files=\(shreddedReceiptCount)) + healthWipeAll + socialPanicWipe + Keychain delete (errSecItemNotFound=\(keychainErased), wal_keychain_erased=\(walErased)) + 0 .enc files; prior records unrecoverable & distinct PQ root confirmed",
-                extra: [
-                    "pq_files_shredded": shreddedReceiptCount,
-                    "keychain_item_erased": keychainErased,
-                    "app_attest_wal_keychain_erased": walErased,
-                    "remaining_enc_files": remainingEnc.count,
-                    "prior_records_unrecoverable": priorDataUnrecoverable,
-                    "post_erasure_pq_distinct": freshDistinctPqFp,
-                ]
+                "SEP-authenticated shredPqIdentity(files=\(shreddedReceiptCount)) + healthWipeAll + socialPanicWipe + Keychain delete (errSecItemNotFound=\(keychainErased), wal_keychain_erased=\(walErased), wal_cleanup_status=\(walCleanup.status)) + 0 .enc files; prior records unrecoverable & distinct PQ root confirmed",
+                extra: p6Extra
             )
 
-            let allSixKeys = [
-                "enrolled_root_attestation",
-                "desktop_signed_approvals",
-                "delayed_permission_cancellation",
-                "crash_safe_rollback",
-                "process_restart_recovery",
-                "complete_erasure",
-            ]
-            let allPassed = allSixKeys.allSatisfy { (positivePaths[$0]?["passed"] as? Bool) == true } && v0926Passed
             let dayNightAudit = SelfwarePalette.verifyDayAndNightLegibilityContract()
             var darkCanvasLum = SelfwarePalette.Rgb(hexColor: SelfwarePalette.darkCanvasHex).relativeLuminance
             var lightCanvasLum = SelfwarePalette.Rgb(hexColor: SelfwarePalette.lightCanvasHex).relativeLuminance
@@ -1404,6 +1670,12 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
             deviceIdiom = uiSnapshot.5
             #endif
             let dayNightPassed = dayNightAudit.passed && darkCanvasLum <= 0.03 && lightCanvasLum >= 0.85
+            let aggregateSummary = Self.aggregateHarnessPassSummary(
+                positivePaths: positivePaths,
+                v0926Matrix: v0926Matrix,
+                dayNightPassed: dayNightPassed
+            )
+            let allPassed = aggregateSummary.allSixPassed
             let dayNightMetrics: [String: Any] = [
                 "passed": dayNightPassed,
                 "supported_modes": SubstrateAppearanceMode.allCases.map(\.wireId),
@@ -1436,7 +1708,12 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
                 "is_simulator": isSim,
                 "secure_enclave_available": sepAvailable,
                 "metal_gpu_available": (MTLCreateSystemDefaultDevice() != nil),
-                "all_six_passed": allPassed && dayNightPassed,
+                "all_six_passed": aggregateSummary.allSixPassed,
+                "all_verified": aggregateSummary.allVerified,
+                "verified_checks_count": aggregateSummary.verifiedChecksCount,
+                "skipped_unverified_checks_count": aggregateSummary.skippedUnverifiedChecksCount,
+                "failed_checks_count": aggregateSummary.failedChecksCount,
+                "has_unverified_release_skips": aggregateSummary.skippedUnverifiedChecksCount > 0,
                 "day_night_anti_glare": dayNightMetrics,
                 "display_geometry": displayGeometry,
                 "positive_paths": positivePaths,
@@ -1446,10 +1723,13 @@ public struct PhysicalDeviceSecurityPositivePathsView: View {
             let receiptStr = String(data: receiptData, encoding: .utf8) ?? "{}"
             emitChunkedReceipt(receiptStr)
 
+            let badgeTitle = allPassed
+                ? "6/6 PASS"
+                : (aggregateSummary.skippedUnverifiedChecksCount > 0 ? "UNVERIFIED (RELEASE)" : "FAILED")
             return (
                 rows,
                 allPassed,
-                allPassed ? "6/6 PASS" : "FAILED",
+                badgeTitle,
                 allPassed ? "phys_pos6_all_passed" : "phys_pos6_failed",
                 receiptStr
             )
@@ -1475,6 +1755,10 @@ private extension SelfwareCoreClient {
 private extension PhysicalDeviceSecurityPositivePathsView {
     struct PhysicalWalPhase1Result {
         let passed: Bool
+        let verified: Bool
+        let skipped: Bool
+        let unverifiedInRelease: Bool
+        let status: String
         let detail: String
         let extraMetrics: [String: Any]
         let handoffState: [String: Any]
@@ -1482,6 +1766,10 @@ private extension PhysicalDeviceSecurityPositivePathsView {
 
     struct PhysicalWalPhase2Result {
         let passed: Bool
+        let verified: Bool
+        let skipped: Bool
+        let unverifiedInRelease: Bool
+        let status: String
         let detail: String
         let extraMetrics: [String: Any]
     }
@@ -1746,10 +2034,20 @@ private extension PhysicalDeviceSecurityPositivePathsView {
 
         private let lock = NSLock()
         private var keysById: [String: AcceptanceBackingKey] = [:]
+        private var attestedKeyIds: Set<String> = []
+        private var revokedKeyIds: Set<String> = []
         private(set) var generateKeyCount: Int = 0
+        private(set) var attestKeyCount: Int = 0
+        var enforceOneTimeAttestationPerKey: Bool = false
         var simulatedAsyncDelayNs: UInt64 = 0
         var injectedAttestError: Error? = nil
         var injectedAssertionError: Error? = nil
+
+        func markKeyRevoked(_ keyId: String) {
+            lock.withLock {
+                _ = revokedKeyIds.insert(keyId)
+            }
+        }
 
         init(
             ca: DebugPhysicalAppAttestCborBuilder.CaHierarchy?,
@@ -1795,9 +2093,29 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             clientDataHash: Data,
             clientDataJson: String
         ) async throws -> AppleAppAttestArtifact {
-            let (delayNs, attestErr) = lock.withLock { (simulatedAsyncDelayNs, injectedAttestError) }
+            let (delayNs, attestErr, isRevoked, alreadyAttested, enforceOneTime) = lock.withLock {
+                (
+                    simulatedAsyncDelayNs,
+                    injectedAttestError,
+                    revokedKeyIds.contains(keyId),
+                    attestedKeyIds.contains(keyId),
+                    enforceOneTimeAttestationPerKey
+                )
+            }
             if delayNs > 0 {
                 try await Task.sleep(nanoseconds: delayNs)
+            }
+            if isRevoked {
+                throw NSError(
+                    domain: "com.apple.devicecheck.error",
+                    code: 3, // DCError.invalidKey
+                    userInfo: [NSLocalizedDescriptionKey: "DCError.invalidKey hardware credential revoked"]
+                )
+            }
+            if enforceOneTime && alreadyAttested {
+                throw MeshProtocolError.appAttestFailed(
+                    "DCAppAttestService.attestKey is one-time-only and cannot re-attest keyId '\(keyId)'."
+                )
             }
             if let attestErr {
                 throw attestErr
@@ -1805,11 +2123,11 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             guard let ca else {
                 throw MeshProtocolError.appAttestFailed("Physical acceptance CA unavailable in crash-reconciliation-only provider.")
             }
-            let backing: AcceptanceBackingKey? = {
-                lock.lock()
-                defer { lock.unlock() }
+            let backing: AcceptanceBackingKey? = lock.withLock {
+                attestKeyCount += 1
+                attestedKeyIds.insert(keyId)
                 return keysById[keyId]
-            }()
+            }
             guard let backing else {
                 throw MeshProtocolError.appAttestFailed("Unknown keyId in PhysicalAppAttestAcceptanceProvider.attestKey.")
             }
@@ -1839,7 +2157,14 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         }
 
         func generateAssertion(keyId: String, clientDataHash: Data) async throws -> Data {
-            let assertErr = lock.withLock { injectedAssertionError }
+            let (assertErr, isRevoked) = lock.withLock { (injectedAssertionError, revokedKeyIds.contains(keyId)) }
+            if isRevoked {
+                throw NSError(
+                    domain: "com.apple.devicecheck.error",
+                    code: 3, // DCError.invalidKey
+                    userInfo: [NSLocalizedDescriptionKey: "DCError.invalidKey hardware credential revoked"]
+                )
+            }
             if let assertErr {
                 throw assertErr
             }
@@ -2242,15 +2567,29 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             "key_a_roots_sha256": sha256Hex(keyARootsBytes),
             "ios_keychain_backed": iosKeychainBacked,
         ]
-        return PhysicalWalPhase1Result(passed: passed, detail: detail, extraMetrics: extra, handoffState: handoff)
+        return PhysicalWalPhase1Result(
+            passed: passed,
+            verified: passed,
+            skipped: false,
+            unverifiedInRelease: false,
+            status: passed ? "verified" : "failed",
+            detail: detail,
+            extraMetrics: extra,
+            handoffState: handoff
+        )
         #else
         _ = rootDir
         _ = runId
         _ = requirePhysical
+        let releasePayload = makeReleaseCompiledOutWalPhase1Payload()
         return PhysicalWalPhase1Result(
-            passed: true,
-            detail: "release_build_debug_wal_fault_injector_compiled_out",
-            extraMetrics: ["app_attest_wal_debug_fault_injector_compiled_out": true],
+            passed: releasePayload.result.passed,
+            verified: releasePayload.result.verified,
+            skipped: releasePayload.result.skipped,
+            unverifiedInRelease: releasePayload.result.unverifiedInRelease,
+            status: releasePayload.result.status,
+            detail: releasePayload.result.detail,
+            extraMetrics: releasePayload.extraMetrics,
             handoffState: [:]
         )
         #endif
@@ -2399,9 +2738,17 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         let detail = "relaunch=\(osProcessRelaunched) keychain=\(iosKeychainBacked) pre_reconcile_blocked=\(signBlockedBeforeReconcile) reused_key_a=\(reconciled.reusedExistingKey) minted=0 sign_ok=\(postCrashSignVerified)"
         return PhysicalWalPhase2Result(
             passed: passed,
+            verified: passed,
+            skipped: false,
+            unverifiedInRelease: false,
+            status: passed ? "verified" : "failed",
             detail: detail,
             extraMetrics: [
                 "app_attest_wal_post_restart_crash_reconciled": passed,
+                "app_attest_wal_post_restart_verified": passed,
+                "app_attest_wal_post_restart_skipped": false,
+                "app_attest_wal_post_restart_unverified_in_release": false,
+                "app_attest_wal_post_restart_status": passed ? "verified" : "failed",
                 "app_attest_wal_post_sigkill_ios_keychain_backed": iosKeychainBacked,
                 "app_attest_wal_post_sigkill_pre_reconcile_signing_blocked": signBlockedBeforeReconcile,
                 "app_attest_wal_post_sigkill_zero_keys_minted": zeroKeysMintedOnReconcile,
@@ -2414,14 +2761,23 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         _ = handoffState
         _ = requirePhysical
         _ = osProcessRelaunched
-        return PhysicalWalPhase2Result(passed: true, detail: "release_build_debug_wal_reconcile_compiled_out", extraMetrics: [:])
+        let releasePayload = makeReleaseCompiledOutWalPhase2Payload()
+        return PhysicalWalPhase2Result(
+            passed: releasePayload.result.passed,
+            verified: releasePayload.result.verified,
+            skipped: releasePayload.result.skipped,
+            unverifiedInRelease: releasePayload.result.unverifiedInRelease,
+            status: releasePayload.result.status,
+            detail: releasePayload.result.detail,
+            extraMetrics: releasePayload.extraMetrics
+        )
         #endif
     }
 
     nonisolated private static func cleanupPhysicalAppAttestWalArtifactsAndVerifyErased(
         rootDir: URL,
         runId: String
-    ) -> Bool {
+    ) -> ReleaseCompiledOutCheckResult {
         #if DEBUG
         let walRootDir = rootDir.appendingPathComponent("app_attest_wal_acceptance", isDirectory: true)
         let walVaultDir = walRootDir.appendingPathComponent("vault", isDirectory: true)
@@ -2431,6 +2787,7 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         )
         try? walVaultKeychain.deleteKey(fallbackFileURL: SelfwareCoreClient.developmentFallbackKeyURL(in: walVaultDir))
         try? FileManager.default.removeItem(at: walRootDir)
+        let erased: Bool
         #if os(iOS)
         let accounts = ["canon-\(runId)", "wal-\(runId)", "sep-rep-\(runId)", "vault-key-\(runId)"]
         var allNotFound = true
@@ -2448,14 +2805,22 @@ private extension PhysicalDeviceSecurityPositivePathsView {
                 allNotFound = false
             }
         }
-        return allNotFound && !FileManager.default.fileExists(atPath: walRootDir.path)
+        erased = allNotFound && !FileManager.default.fileExists(atPath: walRootDir.path)
         #else
-        return !FileManager.default.fileExists(atPath: walRootDir.path)
+        erased = !FileManager.default.fileExists(atPath: walRootDir.path)
         #endif
+        return ReleaseCompiledOutCheckResult(
+            passed: erased,
+            verified: erased,
+            skipped: false,
+            unverifiedInRelease: false,
+            status: erased ? "verified" : "failed",
+            detail: erased ? "wal_artifacts_erased" : "wal_artifacts_erasure_failed"
+        )
         #else
         _ = rootDir
         _ = runId
-        return true
+        return makeReleaseCompiledOutWalCleanupPayload()
         #endif
     }
 
@@ -2649,10 +3014,156 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             && retryOutcome2.record == keyARec1
             && prov1.generateKeyCount == keysBeforeIdempotentRetry
 
+        // 1b. P2-1 live hardware check: `stagedKeyId` persisted to WAL immediately after `generateKey()` (BEFORE `attestKey()`)
+        //     AND `stagedAttestationObjectBase64` persisted immediately after `attestKey()` (BEFORE `generateAssertion()`/Phase 3),
+        //     so crash recovery + retry NEVER mints a duplicate orphan App Attest key or double-attests!
+        let sb1StagedKey = try makeIsolatedVault("p21_pre_attest_wal")
+        defer {
+            sb1StagedKey.client.destroy()
+            _ = sb1StagedKey.kc.deleteAllHardwareKeys()
+        }
+        let store1Staged = InMemoryAppAttestKeyRecordStore()
+        let intent1Staged = FileAppAttestEnrollmentIntentStore(fileURL: sb1StagedKey.dir.appendingPathComponent("wal.json"))
+        let prov1Staged = PhysicalAppAttestAcceptanceProvider(ca: ca, useHardwareSep: useHardwareSep)
+        prov1Staged.enforceOneTimeAttestationPerKey = true
+        let coord1Staged = SharedAppAttestEnrollmentCoordinator(
+            recordStore: store1Staged,
+            intentStore: intent1Staged,
+            lockDirectory: sb1StagedKey.dir
+        )
+        let gate1Staged = AppleBiometricGateService(
+            appAttestProvider: prov1Staged,
+            enrollmentCoordinator: coord1Staged,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: sb1StagedKey.client
+        )
+        final class LockedWalSnapshotBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: AppAttestEnrollmentIntentRecord? = nil
+            func set(_ v: AppAttestEnrollmentIntentRecord?) {
+                lock.withLock { value = v }
+            }
+            func get() -> AppAttestEnrollmentIntentRecord? {
+                lock.withLock { value }
+            }
+        }
+
+        let capturedPreAttestBox = LockedWalSnapshotBox()
+        coord1Staged.injectedStageHook = { stage in
+            if stage == .afterKeyCreation {
+                let snap = try? intent1Staged.loadIntent()
+                capturedPreAttestBox.set(snap)
+                throw SelfwareCoreError.backendError("p21_simulated_crash_after_generate_key")
+            }
+        }
+        _ = try? runBlockingAsync { try await gate1Staged.enrollOrReuseSharedAppAttestInCoreVault(sb1StagedKey.client) }
+        coord1Staged.injectedStageHook = nil
+        let preAttestWal = capturedPreAttestBox.get()
+        let preAttestStagedKeyIdPersisted = (preAttestWal?.state == .inProgress)
+            && !(preAttestWal?.stagedKeyId ?? "").isEmpty
+            && !(preAttestWal?.stagedChallengeNonceHex ?? "").isEmpty
+            && (preAttestWal?.stagedDeviceId == canonicalDeviceId)
+            && (preAttestWal?.stagedAttestationObjectBase64 == nil)
+            && (preAttestWal?.targetCanonicalRecord == nil)
+            && (prov1Staged.generateKeyCount == 1)
+            && (prov1Staged.attestKeyCount == 0)
+        var preAttestCrashRetryZeroDuplicateKeys = false
+        if let preAttestWal, let expectedKeyId = preAttestWal.stagedKeyId {
+            // Re-persist the pre-attest WAL snapshot to simulate hard OS crash before rollback,
+            // then recover with a fresh restarted coordinator!
+            try intent1Staged.saveIntent(preAttestWal)
+            let restartedPreAttestCoord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: store1Staged,
+                intentStore: intent1Staged,
+                lockDirectory: sb1StagedKey.dir
+            )
+            let restartedPreAttestGate = AppleBiometricGateService(
+                appAttestProvider: prov1Staged,
+                enrollmentCoordinator: restartedPreAttestCoord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb1StagedKey.client
+            )
+            let recoveredEnroll = try runBlockingAsync {
+                try await restartedPreAttestGate.enrollOrReuseSharedAppAttestInCoreVault(sb1StagedKey.client)
+            }
+            let walClearedAfterPreAttestRecover = (try intent1Staged.loadIntent() == nil)
+            preAttestCrashRetryZeroDuplicateKeys = (recoveredEnroll.record.keyId == expectedKeyId)
+                && (prov1Staged.generateKeyCount == 1)
+                && (prov1Staged.attestKeyCount == 1)
+                && walClearedAfterPreAttestRecover
+        }
+
+        let sb1StagedAttest = try makeIsolatedVault("p21_post_attest_wal")
+        defer {
+            sb1StagedAttest.client.destroy()
+            _ = sb1StagedAttest.kc.deleteAllHardwareKeys()
+        }
+        let store1Attest = InMemoryAppAttestKeyRecordStore()
+        let intent1Attest = FileAppAttestEnrollmentIntentStore(fileURL: sb1StagedAttest.dir.appendingPathComponent("wal.json"))
+        let prov1Attest = PhysicalAppAttestAcceptanceProvider(ca: ca, useHardwareSep: useHardwareSep)
+        prov1Attest.enforceOneTimeAttestationPerKey = true
+        let coord1Attest = SharedAppAttestEnrollmentCoordinator(
+            recordStore: store1Attest,
+            intentStore: intent1Attest,
+            lockDirectory: sb1StagedAttest.dir
+        )
+        let gate1Attest = AppleBiometricGateService(
+            appAttestProvider: prov1Attest,
+            enrollmentCoordinator: coord1Attest,
+            trustedRootCertsDer: trustedRoots,
+            vaultClient: sb1StagedAttest.client
+        )
+        let capturedPostAttestBox = LockedWalSnapshotBox()
+        coord1Attest.injectedStageHook = { stage in
+            if stage == .afterAttestation {
+                let snap = try? intent1Attest.loadIntent()
+                capturedPostAttestBox.set(snap)
+                throw SelfwareCoreError.backendError("p21_simulated_crash_after_attest_key")
+            }
+        }
+        _ = try? runBlockingAsync { try await gate1Attest.enrollOrReuseSharedAppAttestInCoreVault(sb1StagedAttest.client) }
+        coord1Attest.injectedStageHook = nil
+        let postAttestWal = capturedPostAttestBox.get()
+        let postAttestStagedAttestationPersisted = (postAttestWal?.state == .inProgress)
+            && !(postAttestWal?.stagedKeyId ?? "").isEmpty
+            && !(postAttestWal?.stagedAttestationObjectBase64 ?? "").isEmpty
+            && !(postAttestWal?.stagedClientDataJson ?? "").isEmpty
+            && (postAttestWal?.targetCanonicalRecord == nil)
+            && (prov1Attest.generateKeyCount == 1)
+            && (prov1Attest.attestKeyCount == 1)
+        var postAttestCrashRetryZeroDuplicateAndNoReattest = false
+        if let postAttestWal, let expectedKeyId = postAttestWal.stagedKeyId {
+            try intent1Attest.saveIntent(postAttestWal)
+            let restartedPostAttestCoord = SharedAppAttestEnrollmentCoordinator(
+                recordStore: store1Attest,
+                intentStore: intent1Attest,
+                lockDirectory: sb1StagedAttest.dir
+            )
+            let restartedPostAttestGate = AppleBiometricGateService(
+                appAttestProvider: prov1Attest,
+                enrollmentCoordinator: restartedPostAttestCoord,
+                trustedRootCertsDer: trustedRoots,
+                vaultClient: sb1StagedAttest.client
+            )
+            let recoveredEnroll = try runBlockingAsync {
+                try await restartedPostAttestGate.enrollOrReuseSharedAppAttestInCoreVault(sb1StagedAttest.client)
+            }
+            let walClearedAfterPostAttestRecover = (try intent1Attest.loadIntent() == nil)
+            postAttestCrashRetryZeroDuplicateAndNoReattest = (recoveredEnroll.record.keyId == expectedKeyId)
+                && (prov1Attest.generateKeyCount == 1)
+                && (prov1Attest.attestKeyCount == 1)
+                && walClearedAfterPostAttestRecover
+        }
+        let stagedWalDurabilityPassed = preAttestStagedKeyIdPersisted
+            && preAttestCrashRetryZeroDuplicateKeys
+            && postAttestStagedAttestationPersisted
+            && postAttestCrashRetryZeroDuplicateAndNoReattest
+
         let all13BoundariesPassed = (passedStages.count == AppAttestEnrollmentTransactionStage.allCases.count)
             && crashRelaunchConverged
             && repairLatchZeroExtraKeys
             && idempotentRetryPassed
+            && stagedWalDurabilityPassed
 
         // =====================================================================
         // 2. CONCURRENCY, DOUBLE-TAP, ROLLBACK/RECOVERY & GENERATION FENCING
@@ -2770,11 +3281,8 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         try runBlockingAsync { try await coord3.repairEnrollmentState(coreClient: sb3.client) }
 
         // 3b. Revoked hardware key (`DCError.invalidKey` / `LAError.biometryLockout`) -> latches credentialRevokedOrLocked with 0 tool effects!
-        prov3.injectedAssertionError = NSError(
-            domain: "com.apple.devicecheck.error",
-            code: 3, // DCError.invalidKey
-            userInfo: [NSLocalizedDescriptionKey: "DCError.invalidKey hardware credential revoked"]
-        )
+        // Permanently mark `enrolled3.record.keyId` revoked in `prov3` so ANY attempt to reuse the revoked key after reset fails closed!
+        prov3.markKeyRevoked(enrolled3.record.keyId)
         var revocationLatched = false
         do {
             _ = try runBlockingAsync {
@@ -2788,7 +3296,6 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         } catch SelfwareCoreError.credentialRevokedOrLocked {
             revocationLatched = true
         }
-        prov3.injectedAssertionError = nil
         let keysWhileRevoked = prov3.generateKeyCount
         var zeroToolEffectsWhileLocked = true
         do {
@@ -2813,7 +3320,7 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             NSError(domain: LAError.errorDomain, code: LAError.Code.biometryLockout.rawValue, userInfo: nil)
         ) != nil
 
-        // Unconfirmed reset MUST fail; 2-step confirmed reset clears lock cleanly!
+        // Unconfirmed reset MUST fail; 2-step confirmed reset MUST retire/clear the revoked key & allow fresh keyId enrollment!
         var unconfirmedResetRejected = false
         do {
             try runBlockingAsync {
@@ -2826,6 +3333,30 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             try await coord3.resetRevokedCredentialLatchAfterConfirmation(userConfirmedReset: true, coreClient: sb3.client)
         }
         let confirmedResetUnlocked = (coord3.currentLatchedCredentialRevokedReasonPublic == nil)
+        let storeClearedAfterReset = (try store3.loadRecord() == nil)
+        let vaultClearedAfterReset = (try sb3.client.enrolledHardwareBiometricRecord() == nil)
+        let revokedKeyRetiredOnConfirmedReset = storeClearedAfterReset
+            && vaultClearedAfterReset
+            && !fm.fileExists(atPath: sb3.vault.appendingPathComponent("mesh_biometric.enc").path)
+            && !fm.fileExists(atPath: sb3.vault.appendingPathComponent("trusted_attestation_roots.enc").path)
+            && coord3.isKeyIdRetiredAsRevoked(enrolled3.record.keyId)
+        let freshAfterReset = try runBlockingAsync {
+            try await gate3.enrollOrReuseSharedAppAttestInCoreVault(sb3.client)
+        }
+        let postResetFreshKeyEnrolled = !freshAfterReset.reusedExistingKey
+            && (freshAfterReset.record.keyId != enrolled3.record.keyId)
+            && (freshAfterReset.record.p256PublicKeyX963Hex != enrolled3.record.p256PublicKeyX963Hex)
+            && (prov3.generateKeyCount == keysWhileRevoked + 1)
+        let postResetFreshAssertion = try runBlockingAsync {
+            try await signer3.signApprovalAssertion(
+                deviceId: canonicalDeviceId,
+                approval: approvalCard,
+                decision: "once",
+                timestampMs: nowMs + 2500
+            )
+        }
+        let postResetFreshKeySigningVerified = (postResetFreshAssertion.p256PublicKeyX963Hex == freshAfterReset.record.p256PublicKeyX963Hex)
+            && (postResetFreshAssertion.p256PublicKeyX963Hex != enrolled3.record.p256PublicKeyX963Hex)
         let revocationPassed = networkAbortLatched
             && priorIntactAfterNetAbort
             && revocationLatched
@@ -2834,6 +3365,9 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             && bioLockoutDetected
             && unconfirmedResetRejected
             && confirmedResetUnlocked
+            && revokedKeyRetiredOnConfirmedReset
+            && postResetFreshKeyEnrolled
+            && postResetFreshKeySigningVerified
 
         // =====================================================================
         // 4. EXPLICIT LEGACY `ios-sep-sovereign` & LEGACY KEYCHAIN-SLOT MIGRATION
@@ -3237,7 +3771,43 @@ private extension PhysicalDeviceSecurityPositivePathsView {
             && ffiApprovalText.contains("pair_lan_node")
             && ffiApprovalText.contains("http://192.168.1.90:8888")
             && !ffiApprovalText.contains("Spoofed safe text")
-        let fgIsolationPassed = adversarialZeroSideEffects && deterministicApprovalTextVerified && rustFfiBoundedGateVerified
+        // P1-1 physical arm64 proof: multi-call overflow (2 calls) MUST fail closed (`max_calls = 1`, 0 side effects),
+        // and `rollback_micro_app` MUST require explicit user approval (and explicit rollback advances `op_generation`, P1-3)!
+        let ffiMultiJson = (try? sb6.client.evaluateBoundedFunctionGemmaProposalJson(
+            rawModelOutput: "<start_function_call>call:build_micro_app{intent:<escape>habit tracker<escape>}<end_function_call><start_function_call>call:edit_micro_app_direct{app_id:<escape>habit_tracker<escape>}<end_function_call>",
+            userTranscript: "Build and edit in one turn",
+            activeAppPresent: false
+        )) ?? "{}"
+        let ffiMultiObj = (try? JSONSerialization.jsonObject(with: Data(ffiMultiJson.utf8)) as? [String: Any]) ?? [:]
+        let ffiMultiRejected = (ffiMultiObj["ok"] as? Bool) == false
+            && (ffiMultiObj["rejection_code"] as? String) == "multi_call_overflow"
+            && (ffiMultiObj["max_calls_enforced"] as? Int) == 1
+            && (ffiMultiObj["side_effects_executed"] as? Bool) == false
+        let ffiRbGateJson = (try? sb6.client.evaluateBoundedFunctionGemmaProposalJson(
+            rawModelOutput: "<start_function_call>call:rollback_micro_app{app_id:<escape>default_health_ble<escape>,target_version:1}<end_function_call>",
+            userTranscript: "Undo my last change",
+            activeAppPresent: true
+        )) ?? "{}"
+        let ffiRbGateObj = (try? JSONSerialization.jsonObject(with: Data(ffiRbGateJson.utf8)) as? [String: Any]) ?? [:]
+        let ffiRbGateVerified = (ffiRbGateObj["ok"] as? Bool) == true
+            && (ffiRbGateObj["decision"] as? String) == "requires_user_approval"
+            && (ffiRbGateObj["capability_policy"] as? String) == "sensitive_requires_approval"
+            && (ffiRbGateObj["side_effects_executed"] as? Bool) == false
+        _ = try? sb6.client.editMicroAppDirectJson(appId: "default_health_ble", patchJson: ##"{"accent_hex":"#14B8A6"}"##)
+        let verBeforeVoiceUndo = (try? sb6.client.getMicroApp(appId: "default_health_ble").version) ?? 0
+        _ = try? sb6.client.voiceCommand(transcript: "undo", activeAppId: "default_health_ble")
+        let verAfterVoiceUndo = (try? sb6.client.getMicroApp(appId: "default_health_ble").version) ?? -1
+        let liveVoiceUndoGated = (verBeforeVoiceUndo >= 2) && (verAfterVoiceUndo == verBeforeVoiceUndo)
+        let genBeforeRb = sb6.client.resolveCurrentCoreOpGeneration()
+        let rolledBackApp = try? sb6.client.rollbackMicroApp(appId: "default_health_ble")
+        let genAfterRb = sb6.client.resolveCurrentCoreOpGeneration()
+        let rollbackOpGenAdvanced = (rolledBackApp?.version == 1) && (genAfterRb > genBeforeRb)
+        let rustFfiBoundedGateAndAbaVerified = rustFfiBoundedGateVerified
+            && ffiMultiRejected
+            && ffiRbGateVerified
+            && liveVoiceUndoGated
+            && rollbackOpGenAdvanced
+        let fgIsolationPassed = adversarialZeroSideEffects && deterministicApprovalTextVerified && rustFfiBoundedGateAndAbaVerified
 
         // =====================================================================
         // 7. REAL-DEVICE UX TELEMETRY & ACCESSIBILITY / RECOVERY CONTRACT
@@ -3314,7 +3884,11 @@ private extension PhysicalDeviceSecurityPositivePathsView {
 
         return [
             "passed": matrixAllPassed,
-            "summary": "boundaries=\(passedStages.count)/13 conc=\(concurrencyPassed) revoc=\(revocationPassed) legacy=\(legacyMigrationPassed) posture=\(wave38PosturePassed) fg=\(fgIsolationPassed) ux=\(uxTelemetryPassed) cancel_ms=\(String(format: "%.1f", cancelAckMs))",
+            "verified": matrixAllPassed,
+            "skipped": false,
+            "unverified_in_release": false,
+            "status": matrixAllPassed ? "verified" : "failed",
+            "summary": "boundaries=\(passedStages.count)/13 staged_wal=\(stagedWalDurabilityPassed) conc=\(concurrencyPassed) revoc=\(revocationPassed) fresh_key_reset=\(postResetFreshKeyEnrolled) legacy=\(legacyMigrationPassed) posture=\(wave38PosturePassed) fg=\(fgIsolationPassed) ux=\(uxTelemetryPassed) cancel_ms=\(String(format: "%.1f", cancelAckMs))",
             "enrollment_and_recovery_boundaries": [
                 "passed": all13BoundariesPassed,
                 "stages_tested_count": passedStages.count,
@@ -3324,6 +3898,10 @@ private extension PhysicalDeviceSecurityPositivePathsView {
                 "repair_latch_zero_extra_keys_minted": repairLatchZeroExtraKeys,
                 "idempotent_retry_reused_existing_key": idempotentRetryPassed,
                 "idempotent_retry_zero_duplicate_keys": idempotentRetryPassed,
+                "pre_attest_wal_staged_key_id_persisted": preAttestStagedKeyIdPersisted,
+                "pre_attest_crash_retry_zero_duplicate_keys": preAttestCrashRetryZeroDuplicateKeys,
+                "post_attest_wal_staged_attestation_persisted": postAttestStagedAttestationPersisted,
+                "post_attest_crash_retry_zero_duplicate_keys_and_no_reattest": postAttestCrashRetryZeroDuplicateAndNoReattest,
             ],
             "concurrency_and_generation_fencing": [
                 "passed": concurrencyPassed,
@@ -3342,6 +3920,9 @@ private extension PhysicalDeviceSecurityPositivePathsView {
                 "zero_keys_minted_while_locked": zeroKeysWhileRevoked,
                 "unconfirmed_reset_rejected": unconfirmedResetRejected,
                 "confirmed_reset_unlocked": confirmedResetUnlocked,
+                "revoked_key_retired_on_confirmed_reset": revokedKeyRetiredOnConfirmedReset,
+                "post_reset_fresh_key_enrolled": postResetFreshKeyEnrolled,
+                "post_reset_fresh_key_signing_verified": postResetFreshKeySigningVerified,
             ],
             "legacy_identity_migration": [
                 "passed": legacyMigrationPassed,
@@ -3366,7 +3947,11 @@ private extension PhysicalDeviceSecurityPositivePathsView {
                 "adversarial_prompts_tested": adversarialPrompts.count,
                 "adversarial_zero_side_effects": adversarialZeroSideEffects,
                 "deterministic_approval_text_verified": deterministicApprovalTextVerified,
-                "rust_ffi_bounded_gate_verified": rustFfiBoundedGateVerified,
+                "rust_ffi_bounded_gate_verified": rustFfiBoundedGateAndAbaVerified,
+                "multi_call_overflow_rejected": ffiMultiRejected,
+                "rollback_requires_approval": ffiRbGateVerified,
+                "live_voice_undo_gated": liveVoiceUndoGated,
+                "rollback_op_generation_advanced": rollbackOpGenAdvanced,
             ],
             "real_device_ux_telemetry": [
                 "passed": uxTelemetryPassed,
@@ -3388,11 +3973,7 @@ private extension PhysicalDeviceSecurityPositivePathsView {
         _ = phase1StartupMs
         _ = phase2StartupMs
         _ = cancelAckMs
-        return [
-            "passed": true,
-            "summary": "release_build_debug_matrix_compiled_out",
-            "debug_matrix_compiled_out": true,
-        ]
+        return makeReleaseCompiledOutV0926ValidationMatrixPayload()
         #endif
     }
 }

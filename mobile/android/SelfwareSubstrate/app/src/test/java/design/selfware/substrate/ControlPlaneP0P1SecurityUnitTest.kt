@@ -6,9 +6,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 import design.selfware.substrate.bridge.AirGapTransferPolicyController
+import design.selfware.substrate.bridge.AndroidActiveAliasReadOutcome
+import design.selfware.substrate.bridge.AndroidBiometricActiveAliasRecord
 import design.selfware.substrate.bridge.AndroidBiometricRevocationReason
 import design.selfware.substrate.bridge.AndroidEnrollmentTransactionCoordinator
 import design.selfware.substrate.bridge.AndroidEnrollmentTransactionStage
+import design.selfware.substrate.bridge.AndroidKeystoreBiometricIntentSigner
+import design.selfware.substrate.bridge.AndroidRecoveryResetScope
+import design.selfware.substrate.bridge.AndroidRevocationLockReadOutcome
+import design.selfware.substrate.bridge.AndroidWalReadOutcome
 import design.selfware.substrate.bridge.BiometricIntentSigner
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
@@ -71,6 +77,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -2303,5 +2310,681 @@ class ControlPlaneP0P1SecurityUnitTest {
         assertNull(cpCoordinator.activeRecoveryGuidance)
         assertTrue(SelfwareTypography.Material3Typography.bodyMedium.fontSize.isSp)
         assertTrue(SelfwareTypography.MonoBadge.fontSize.isSp)
+    }
+
+    // =========================================================================
+    // 6. P0–P3 Android Hardening: Versioned Staging Aliases, Durable Revocation
+    //    Reset Lock, Fail-Closed Unsafe WAL/Metadata, and Scoped Confirmed Reset
+    // =========================================================================
+
+    @Test
+    fun p0_versionedStagingAliasesRetainActiveKeyAAndSignValidApprovalsAcrossEveryFailedStageUntilBCommits() {
+        val tempRoot = Files.createTempDirectory("sw_p0_versioned_staging").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+            val lockDir = File(tempRoot, "no_backup").apply { mkdirs() }
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
+            val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
+            val backend = buildTestKeystoreBackend(provider)
+            val deviceId = "android-p0-staging"
+
+            val keyPairA = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val materialA = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                leafKeyPair = keyPairA,
+                deviceId = deviceId,
+                challengeNonceHex = "11112222333344445555666677778888",
+                rootKeyPair = rootKp
+            )
+            val keyPairB = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val materialBBase = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                leafKeyPair = keyPairB,
+                deviceId = deviceId,
+                challengeNonceHex = "88887777666655554444333322221111",
+                rootKeyPair = rootKp
+            )
+
+            val bioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
+            val rootsFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_TRUSTED_ATTESTATION_ROOTS_FILENAME)
+            val walFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.WAL_FILENAME)
+            val activeAliasFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.ACTIVE_BIOMETRIC_ALIAS_FILENAME)
+
+            val aliasA = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            var committedAliasB = ""
+
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { client ->
+                client.getOrCreatePqIdentity()
+                provider.installMaterial(alias = aliasA, keyPair = keyPairA, material = materialA)
+                val enrollA = client.enrollGoogleAttestedHardwareBiometricKey(materialA)
+                assertTrue("Initial enrollment of key A must succeed: $enrollA", enrollA.optBoolean("ok"))
+                assertEquals(aliasA, client.resolveActiveBiometricAliasOrThrow())
+                assertTrue("Active alias pointer file must exist after commit", activeAliasFile.isFile)
+
+                // Attach real AndroidKeystoreBiometricIntentSigner resolving current active alias!
+                val hardwareSigner = AndroidKeystoreBiometricIntentSigner(
+                    activityProvider = { null },
+                    context = null,
+                    clientProvider = { client },
+                    keyAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                    deviceId = deviceId,
+                    keystoreProviderOverride = provider,
+                    lockDirOverride = lockDir,
+                    biometricUnlockPrompterOverride = { sig, _, _ -> sig }
+                )
+                client.registerBiometricIntentSigner(hardwareSigner)
+
+                fun assertActiveKeySignsValidApproval(expectedAlias: String, expectedPubHex: String, expectedPubKey: java.security.PublicKey, label: String) {
+                    assertEquals("Active alias pointer mismatch ($label)", expectedAlias, client.resolveActiveBiometricAliasOrThrow())
+                    assertTrue("Active alias '$expectedAlias' must exist in Keystore ($label)", provider.containsAlias(expectedAlias))
+                    val pqSign = client.signPqChallenge("sign-$label")
+                    assertTrue("PQ signing with active key '$expectedAlias' must succeed ($label): $pqSign", pqSign.optBoolean("ok"))
+                    assertEquals(expectedPubHex, pqSign.getJSONObject("biometric_receipt").getString("public_key_hex"))
+
+                    // Direct approval assertion signature via resolved active alias entry
+                    val activeEntry = provider.loadKeyEntryOrNull(expectedAlias)
+                    assertNotNull("Expected active Keystore entry for '$expectedAlias' ($label)", activeEntry)
+                    val transcript = "selfware-approval-verify:$label:${System.nanoTime()}"
+                    val sigEngine = java.security.Signature.getInstance("SHA256withECDSA").apply {
+                        initSign(activeEntry!!.privateKey)
+                    }
+                    val sigHex = StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sigEngine, transcript)
+                    val verifier = java.security.Signature.getInstance("SHA256withECDSA").apply {
+                        initVerify(expectedPubKey)
+                        update(transcript.toByteArray(StandardCharsets.UTF_8))
+                    }
+                    assertTrue(
+                        "Approval ECDSA signature from active alias '$expectedAlias' must verify ($label)",
+                        verifier.verify(MeshWireValidator.decodeHexOrNull(sigHex)!!)
+                    )
+                }
+
+                // Backward-compatibility check: when mesh_biometric_active_alias.json is absent on legacy devices,
+                // active alias defaults cleanly to MESH_BIOMETRIC_KEY_ALIAS!
+                assertTrue(activeAliasFile.delete())
+                assertEquals(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS, client.resolveActiveBiometricAliasOrThrow())
+                assertActiveKeySignsValidApproval(aliasA, materialA.publicKeyUncompressedHex, keyPairA.public, "legacy_absent_pointer")
+
+                // Re-commit pointer for clean rotation baseline
+                client.enrollmentCoordinator.writeActiveAliasAtomically(
+                    AndroidBiometricActiveAliasRecord(
+                        schemaVersion = 1,
+                        activeAlias = aliasA,
+                        publicKeyUncompressedHex = materialA.publicKeyUncompressedHex,
+                        opGeneration = client.enrollmentOpGeneration
+                    )
+                )
+                val preBioBytes = bioFile.readBytes()
+                val preRootsBytes = rootsFile.readBytes()
+                val prePointerBytes = activeAliasFile.readBytes()
+
+                // Sweep ALL 10 forward fault boundaries (including AFTER_ALIAS_SWITCH!) while rotating A -> distinct staging alias B!
+                val allForwardStages = listOf(
+                    AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT,
+                    AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT,
+                    AndroidEnrollmentTransactionStage.AFTER_KEY_CREATION,
+                    AndroidEnrollmentTransactionStage.AFTER_ATTESTATION,
+                    AndroidEnrollmentTransactionStage.AFTER_KEYSTORE_PERSIST,
+                    AndroidEnrollmentTransactionStage.DURING_VAULT_ROOT_ENROLL,
+                    AndroidEnrollmentTransactionStage.DURING_VAULT_BIOMETRIC_CONFIRM,
+                    AndroidEnrollmentTransactionStage.DURING_VAULT_READBACK,
+                    AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH,
+                    AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION
+                )
+
+                for (stage in allForwardStages) {
+                    val stagingAliasB = client.allocateVersionedStagingAlias(
+                        baseAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                        ownerGeneration = client.enrollmentOpGeneration + 1L
+                    )
+                    assertNotEquals("Staging alias B must be strictly distinct from active alias A", aliasA, stagingAliasB)
+                    val materialB = materialBBase.copy(alias = stagingAliasB)
+
+                    val err = assertThrows(IllegalStateException::class.java) {
+                        client.enrollGoogleAttestedHardwareBiometricKey(
+                            material = materialB,
+                            keyCreator = {
+                                // Generates key B under distinct staging alias B without touching A!
+                                provider.installMaterial(alias = stagingAliasB, keyPair = keyPairB, material = materialB)
+                            },
+                            faultInjector = { current ->
+                                if (current == stage) {
+                                    throw IllegalStateException("p0_staging_fault_${stage.name}")
+                                }
+                            }
+                        )
+                    }
+                    assertTrue(err.message.orEmpty().contains("p0_staging_fault_${stage.name}"))
+                    assertFalse("WAL must be deleted after compensation at $stage", walFile.exists())
+                    assertFalse("Repair latch must stay false after clean compensation at $stage", client.isEnrollmentRepairRequired)
+                    assertTrue("Active key A MUST NOT be deleted after failed stage $stage!", provider.containsAlias(aliasA))
+                    assertFalse("Orphan staging alias B MUST be deleted after failed stage $stage!", provider.containsAlias(stagingAliasB))
+                    assertArrayEquals("mesh_biometric.enc must revert byte-for-byte at $stage", preBioBytes, bioFile.readBytes())
+                    assertArrayEquals("trusted_attestation_roots.enc must revert byte-for-byte at $stage", preRootsBytes, rootsFile.readBytes())
+                    assertArrayEquals("mesh_biometric_active_alias.json must revert byte-for-byte to A at $stage", prePointerBytes, activeAliasFile.readBytes())
+                    assertEquals(materialA.publicKeyUncompressedHex, client.enrolledBiometricPubkeyHex)
+
+                    // Prove key A STILL signs valid approvals and PQ challenges after EVERY failed stage!
+                    assertActiveKeySignsValidApproval(aliasA, materialA.publicKeyUncompressedHex, keyPairA.public, "after_failed_${stage.name}")
+                }
+
+                // Simulate crash right after AFTER_ALIAS_SWITCH (before commit completes):
+                // Both A and staging B exist in Keystore, pointer was flipped to B, vault blob dirtied.
+                val crashStagingB = client.allocateVersionedStagingAlias(ownerGeneration = client.enrollmentOpGeneration + 1L)
+                provider.installMaterial(alias = crashStagingB, keyPair = keyPairB, material = materialBBase.copy(alias = crashStagingB))
+                val crashWal = client.enrollmentCoordinator.capturePreMutationWal(
+                    ownerGeneration = client.enrollmentOpGeneration + 1L,
+                    targetAlias = crashStagingB,
+                    targetPubkeyHex = materialBBase.publicKeyUncompressedHex,
+                    targetDeviceId = deviceId,
+                    keystoreProvider = provider,
+                    currentEnrolledPubkeyHex = materialA.publicKeyUncompressedHex,
+                    currentEnrolledDeviceId = deviceId,
+                    currentEnrolledProvenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE,
+                    currentGoogleChainVerified = true,
+                    previousActiveAlias = aliasA,
+                    stagingAlias = crashStagingB
+                ).copy(stage = AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH, keyCreatedOrMutated = true)
+                client.enrollmentCoordinator.writeWalRecordAtomically(crashWal)
+                client.enrollmentCoordinator.writeActiveAliasAtomically(
+                    AndroidBiometricActiveAliasRecord(
+                        schemaVersion = 1,
+                        activeAlias = crashStagingB,
+                        publicKeyUncompressedHex = materialBBase.publicKeyUncompressedHex,
+                        opGeneration = crashWal.enrollmentOpGeneration
+                    )
+                )
+                bioFile.writeBytes("torn_after_alias_switch".toByteArray(StandardCharsets.UTF_8))
+                assertTrue(provider.containsAlias(aliasA))
+                assertTrue(provider.containsAlias(crashStagingB))
+            }
+
+            // Cold reopen -> crash recovery MUST delete ONLY staging B, restore pointer + vault to A, and keep A signing!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { recoveredClient ->
+                val conv = recoveredClient.startupEnrollmentWalConvergence
+                assertNotNull(conv)
+                assertTrue("Crash recovery after AFTER_ALIAS_SWITCH must succeed: $conv", conv!!.ok && conv.walCleared)
+                assertEquals(aliasA, recoveredClient.resolveActiveBiometricAliasOrThrow())
+                assertTrue("Key A must survive crash recovery after AFTER_ALIAS_SWITCH", provider.containsAlias(aliasA))
+                assertEquals("Only key A must remain in Keystore after orphan staging B cleanup", setOf(aliasA), provider.entries.keys.toSet())
+                assertEquals(materialA.publicKeyUncompressedHex, recoveredClient.enrolledBiometricPubkeyHex)
+
+                val signer2 = AndroidKeystoreBiometricIntentSigner(
+                    activityProvider = { null },
+                    context = null,
+                    clientProvider = { recoveredClient },
+                    deviceId = deviceId,
+                    keystoreProviderOverride = provider,
+                    lockDirOverride = lockDir,
+                    biometricUnlockPrompterOverride = { sig, _, _ -> sig }
+                )
+                recoveredClient.registerBiometricIntentSigner(signer2)
+                assertTrue("Key A must still sign valid PQ challenge after crash recovery", recoveredClient.signPqChallenge("post-crash-a").optBoolean("ok"))
+
+                // Now commit rotation A -> versioned staging alias B cleanly!
+                committedAliasB = recoveredClient.allocateVersionedStagingAlias(ownerGeneration = recoveredClient.enrollmentOpGeneration + 1L)
+                assertNotEquals(aliasA, committedAliasB)
+                val materialBCommit = materialBBase.copy(alias = committedAliasB)
+                val commitRes = recoveredClient.enrollGoogleAttestedHardwareBiometricKey(
+                    material = materialBCommit,
+                    keyCreator = {
+                        provider.installMaterial(alias = committedAliasB, keyPair = keyPairB, material = materialBCommit)
+                    }
+                )
+                assertTrue("Rotation commit A -> B must succeed: $commitRes", commitRes.optBoolean("ok"))
+                assertEquals(committedAliasB, commitRes.optString("active_alias"))
+                assertEquals(committedAliasB, recoveredClient.resolveActiveBiometricAliasOrThrow())
+                assertTrue("Committed staging alias B must exist in Keystore", provider.containsAlias(committedAliasB))
+                assertFalse("Old alias A MUST be deleted ONLY AFTER B commits + pointer switches", provider.containsAlias(aliasA))
+                assertFalse("WAL must be deleted after commit", walFile.exists())
+
+                val signWithB = recoveredClient.signPqChallenge("post-commit-b")
+                assertTrue("Signing after commit must succeed using active alias B: $signWithB", signWithB.optBoolean("ok"))
+                assertEquals(materialBCommit.publicKeyUncompressedHex, signWithB.getJSONObject("biometric_receipt").getString("public_key_hex"))
+
+                // Verify lookup resolves active alias B explicitly and refuses falling back to a stale alias if B is deleted!
+                val (resolvedB, explicitB) = StrongBoxKeystoreManager.resolveActiveBiometricAliasOrThrow(
+                    targetClient = recoveredClient,
+                    vaultDir = vaultDir,
+                    keystoreProvider = provider
+                )
+                assertEquals(committedAliasB, resolvedB)
+                assertTrue(explicitB)
+                val inspectedB = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
+                    provider = provider,
+                    primaryAlias = resolvedB,
+                    expectedPubkeyHex = null,
+                    allowLegacyFallback = !explicitB
+                )
+                assertNotNull(inspectedB)
+                assertEquals(committedAliasB, inspectedB!!.entry.alias)
+                assertEquals(materialBCommit.publicKeyUncompressedHex, inspectedB.publicKeyUncompressedHex)
+            }
+
+            // Final cold reopen verifies versioned active alias B is auto-adopted cleanly across restarts!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY
+            ).use { restartedB ->
+                assertEquals(committedAliasB, restartedB.resolveActiveBiometricAliasOrThrow())
+                assertEquals(materialBBase.publicKeyUncompressedHex, restartedB.enrolledBiometricPubkeyHex)
+                val signerB = AndroidKeystoreBiometricIntentSigner(
+                    activityProvider = { null },
+                    context = null,
+                    clientProvider = { restartedB },
+                    deviceId = deviceId,
+                    keystoreProviderOverride = provider,
+                    lockDirOverride = lockDir,
+                    biometricUnlockPrompterOverride = { sig, _, _ -> sig }
+                )
+                restartedB.registerBiometricIntentSigner(signerB)
+                val signRestartB = restartedB.signPqChallenge("post-restart-b")
+                assertTrue(signRestartB.optBoolean("ok"))
+                assertEquals(materialBBase.publicKeyUncompressedHex, signRestartB.getJSONObject("biometric_receipt").getString("public_key_hex"))
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p1_durableRevocationResetLockSurvivesColdReopenAndBlocksProtectedOpsUntilExplicitConfirmedReset() {
+        val tempRoot = Files.createTempDirectory("sw_p1_durable_revocation").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
+            val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
+            val backend = buildTestKeystoreBackend(provider)
+            val deviceId = "android-p1-durable-rev"
+
+            val keyPair1 = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val material1 = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                leafKeyPair = keyPair1,
+                deviceId = deviceId,
+                challengeNonceHex = "00112233445566778899aabbccddeeff",
+                rootKeyPair = rootKp
+            )
+            val keyPair2 = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val material2 = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                leafKeyPair = keyPair2,
+                deviceId = deviceId,
+                challengeNonceHex = "ffeeddccbbaa99887766554433221100",
+                rootKeyPair = rootKp
+            )
+
+            val revLockFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.REVOCATION_LOCK_FILENAME)
+            val bioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
+            val activeAliasFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.ACTIVE_BIOMETRIC_ALIAS_FILENAME)
+            val alias1 = "${StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS}_v2_a1b2c3d4"
+
+            // Session 1: Enroll key1 under versioned alias1, delete alias1 -> latches durable revocation lock on disk!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend
+            ).use { client1 ->
+                client1.getOrCreatePqIdentity()
+                provider.installMaterial(alias = alias1, keyPair = keyPair1, material = material1.copy(alias = alias1))
+                assertTrue(client1.enrollGoogleAttestedHardwareBiometricKey(material1.copy(alias = alias1)).optBoolean("ok"))
+                assertFalse("Revocation lock file must not exist before revocation", revLockFile.exists())
+
+                provider.deleteKeyEntryQuietly(alias1)
+                val revErr = assertThrows(SecurityException::class.java) { client1.exportPqRecoveryKey() }
+                assertTrue(revErr.message.orEmpty().contains("biometric_key_revoked_locked"))
+                assertTrue(client1.isBiometricKeyRevokedLocked)
+                assertTrue("Durable mesh_biometric_revocation_lock.json MUST be persisted on disk", revLockFile.isFile)
+            }
+
+            // Session 2 (Force-Close / Cold Reopen): revocation lock MUST persist and block ALL protected ops!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend
+            ).use { client2 ->
+                assertTrue("Revocation lock MUST survive cold process reopen", client2.isBiometricKeyRevokedLocked)
+                assertEquals(
+                    AndroidBiometricRevocationReason.KEYSTORE_ALIAS_DELETED,
+                    client2.biometricRevocationState.reason
+                )
+                assertEquals(alias1, client2.biometricRevocationState.revokedAlias)
+                assertNull("Auto-adoption must be suppressed while revocation lock is active", client2.enrolledBiometricPubkeyHex)
+
+                assertThrows(SecurityException::class.java) { client2.exportPqRecoveryKey() }
+                assertThrows(SecurityException::class.java) { client2.signPqChallenge("blocked-after-reopen") }
+                assertThrows(SecurityException::class.java) { client2.sealPqPortableBackup("secret", "aad") }
+                assertThrows(SecurityException::class.java) { client2.openPqPortableBackup("{}") }
+                assertThrows(SecurityException::class.java) { client2.enrollGoogleAttestedHardwareBiometricKey(material2) }
+
+                // Unconfirmed reset MUST fail closed and retain durable lock file!
+                assertThrows(SecurityException::class.java) {
+                    client2.resetRevokedBiometricEnrollment(confirmedByUser = false)
+                }
+                assertThrows(SecurityException::class.java) {
+                    client2.confirmScopedRecoveryReset(confirmedByUser = false)
+                }
+                assertTrue(client2.isBiometricKeyRevokedLocked)
+                assertTrue(revLockFile.isFile)
+
+                // Re-plant old alias1 to verify confirmed reset retires it + clears vault binding + deletes lock file!
+                provider.installMaterial(alias = alias1, keyPair = keyPair1, material = material1.copy(alias = alias1))
+                val resetGen = client2.resetRevokedBiometricEnrollment(confirmedByUser = true)
+                assertTrue(resetGen > 1L)
+                assertFalse(client2.isBiometricKeyRevokedLocked)
+                assertFalse("Durable revocation lock file MUST be deleted after confirmed reset", revLockFile.exists())
+                assertFalse("Revoked alias1 MUST be retired during confirmed reset", provider.containsAlias(alias1))
+                assertFalse("mesh_biometric.enc MUST be cleared during confirmed reset", bioFile.exists())
+                assertFalse("Active alias pointer MUST be cleared during confirmed reset", activeAliasFile.exists())
+                assertNull(provider.loadPersistedAttestationReceiptOrNull())
+            }
+
+            // Session 3: Cold reopen stays unlocked and accepts genuinely fresh re-enrollment of key2!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend
+            ).use { client3 ->
+                assertFalse(client3.isBiometricKeyRevokedLocked)
+                assertFalse(client3.isEnrollmentRepairRequired)
+                val alias2 = client3.allocateVersionedStagingAlias(ownerGeneration = client3.enrollmentOpGeneration + 1L)
+                assertNotEquals(alias1, alias2)
+                provider.installMaterial(alias = alias2, keyPair = keyPair2, material = material2.copy(alias = alias2))
+                val reEnroll = client3.enrollGoogleAttestedHardwareBiometricKey(material2.copy(alias = alias2))
+                assertTrue("Fresh re-enrollment after confirmed reset must succeed: $reEnroll", reEnroll.optBoolean("ok"))
+                assertEquals(alias2, client3.resolveActiveBiometricAliasOrThrow())
+                assertEquals(material2.publicKeyUncompressedHex, client3.enrolledBiometricPubkeyHex)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p2_unsafeOrCorruptWalActiveAliasAndRevocationLockFailClosedAndNeverTreatAsAbsent() {
+        val tempRoot = Files.createTempDirectory("sw_p2_unsafe_fail_closed").toFile()
+        try {
+            val decoyFile = File(tempRoot, "decoy_secret.txt").apply {
+                writeText("DO_NOT_FOLLOW_OR_DELETE", StandardCharsets.UTF_8)
+            }
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
+
+            fun newIsolatedVault(name: String): Triple<File, File, SubstrateKeystoreBackend> {
+                val root = File(tempRoot, name).apply { mkdirs() }
+                val models = File(root, "models").apply { mkdirs() }
+                val vault = File(root, "vault").apply { mkdirs() }
+                return Triple(models, vault, buildTestKeystoreBackend(InMemoryTestHardwareKeystoreProvider(trustedRoots)))
+            }
+
+            // 1. Enrollment WAL: symlink, non-regular directory, and corrupt JSON MUST ALL fail closed!
+            val walCases = listOf(
+                Triple("wal_symlink", "enrollment_wal_unsafe_path") { target: File ->
+                    Files.createSymbolicLink(target.toPath(), decoyFile.toPath()); Unit
+                },
+                Triple("wal_dir", "enrollment_wal_unsafe_path") { target: File ->
+                    assertTrue(target.mkdir()); Unit
+                },
+                Triple("wal_corrupt", "enrollment_wal_corrupted") { target: File ->
+                    target.writeText("{not-valid-json", StandardCharsets.UTF_8)
+                },
+                Triple("wal_missing_schema", "enrollment_wal_corrupted") { target: File ->
+                    target.writeText("{}", StandardCharsets.UTF_8)
+                }
+            )
+            for ((caseName, expectedCode, plant) in walCases) {
+                val (modelsDir, vaultDir, backend) = newIsolatedVault(caseName)
+                val walFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.WAL_FILENAME)
+                plant(walFile)
+
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreBackend = backend
+                ).use { client ->
+                    val outcome = client.enrollmentCoordinator.readWalOutcome()
+                    assertTrue("Expected UnsafeOrCorrupt for $caseName, got $outcome", outcome is AndroidWalReadOutcome.UnsafeOrCorrupt)
+                    assertEquals(expectedCode, (outcome as AndroidWalReadOutcome.UnsafeOrCorrupt).errorCode)
+
+                    val startupConv = client.startupEnrollmentWalConvergence
+                    assertNotNull("Startup convergence must report failure for $caseName", startupConv)
+                    assertFalse("Startup convergence MUST fail closed for $caseName", startupConv!!.ok)
+                    assertEquals(expectedCode, startupConv.errorCode)
+                    assertTrue("enrollmentRepairRequired MUST latch true for $caseName", client.isEnrollmentRepairRequired)
+
+                    // Retry repairEnrollmentState() MUST fail closed and NEVER clear the latch!
+                    val repairRes = client.repairEnrollmentState()
+                    assertFalse("repairEnrollmentState MUST fail closed for $caseName", repairRes.ok)
+                    assertEquals(expectedCode, repairRes.errorCode)
+                    assertTrue("Repair latch MUST remain armed for $caseName", client.isEnrollmentRepairRequired)
+                    assertTrue("Decoy symlink target must remain untouched", decoyFile.isFile && decoyFile.readText() == "DO_NOT_FOLLOW_OR_DELETE")
+                }
+            }
+
+            // 2. Rule-5 sweep: Active-alias pointer (`mesh_biometric_active_alias.json`) symlink, directory, corrupt JSON -> fail closed!
+            val aliasCases = listOf(
+                Triple("alias_symlink", "active_alias_unsafe_path") { target: File ->
+                    Files.createSymbolicLink(target.toPath(), decoyFile.toPath()); Unit
+                },
+                Triple("alias_dir", "active_alias_unsafe_path") { target: File ->
+                    assertTrue(target.mkdir()); Unit
+                },
+                Triple("alias_corrupt", "active_alias_corrupted") { target: File ->
+                    target.writeText("{\"schema_version\":1,\"active_alias\":\"\"}", StandardCharsets.UTF_8)
+                }
+            )
+            for ((caseName, expectedCode, plant) in aliasCases) {
+                val (modelsDir, vaultDir, backend) = newIsolatedVault(caseName)
+                val aliasFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.ACTIVE_BIOMETRIC_ALIAS_FILENAME)
+                plant(aliasFile)
+
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreBackend = backend
+                ).use { client ->
+                    val out = client.enrollmentCoordinator.readActiveAliasOutcome()
+                    assertTrue("Expected UnsafeOrCorrupt active alias for $caseName, got $out", out is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt)
+                    assertEquals(expectedCode, (out as AndroidActiveAliasReadOutcome.UnsafeOrCorrupt).errorCode)
+                    assertTrue("Unsafe active alias pointer MUST latch enrollmentRepairRequired ($caseName)", client.isEnrollmentRepairRequired)
+                    assertThrows(SecurityException::class.java) { client.resolveActiveBiometricAliasOrThrow() }
+                    val rep = client.repairEnrollmentState()
+                    assertFalse("repairEnrollmentState MUST refuse to clear latch on unsafe active alias ($caseName)", rep.ok)
+                    assertEquals(expectedCode, rep.errorCode)
+                    assertTrue(decoyFile.isFile && decoyFile.readText() == "DO_NOT_FOLLOW_OR_DELETE")
+                }
+            }
+
+            // 3. Rule-5 sweep: Revocation lock (`mesh_biometric_revocation_lock.json`) symlink, directory, corrupt JSON -> fail closed!
+            val revCases = listOf(
+                Triple("rev_symlink", "revocation_lock_unsafe_path") { target: File ->
+                    Files.createSymbolicLink(target.toPath(), decoyFile.toPath()); Unit
+                },
+                Triple("rev_dir", "revocation_lock_unsafe_path") { target: File ->
+                    assertTrue(target.mkdir()); Unit
+                },
+                Triple("rev_corrupt", "revocation_lock_corrupted") { target: File ->
+                    target.writeText("{\"schema_version\":1,\"locked\":true}", StandardCharsets.UTF_8)
+                }
+            )
+            for ((caseName, expectedCode, plant) in revCases) {
+                val (modelsDir, vaultDir, backend) = newIsolatedVault(caseName)
+                val revFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.REVOCATION_LOCK_FILENAME)
+                plant(revFile)
+
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreBackend = backend
+                ).use { client ->
+                    val out = client.enrollmentCoordinator.readRevocationLockOutcome()
+                    assertTrue("Expected UnsafeOrCorrupt revocation lock for $caseName, got $out", out is AndroidRevocationLockReadOutcome.UnsafeOrCorrupt)
+                    assertEquals(expectedCode, (out as AndroidRevocationLockReadOutcome.UnsafeOrCorrupt).errorCode)
+                    assertTrue("Unsafe revocation lock MUST latch isBiometricKeyRevokedLocked ($caseName)", client.isBiometricKeyRevokedLocked)
+                    assertTrue("Unsafe revocation lock MUST latch isEnrollmentRepairRequired ($caseName)", client.isEnrollmentRepairRequired)
+                    assertThrows(SecurityException::class.java) { client.exportPqRecoveryKey() }
+                    val rep = client.repairEnrollmentState()
+                    assertFalse("repairEnrollmentState MUST fail closed on unsafe revocation lock ($caseName)", rep.ok)
+                    assertEquals(expectedCode, rep.errorCode)
+                    assertTrue(decoyFile.isFile && decoyFile.readText() == "DO_NOT_FOLLOW_OR_DELETE")
+                }
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun p3_confirmedScopedRecoveryResetIsDistinctFromRetryAcrossAllScopesAndPreservesDraftsAndWorkspaces() {
+        val tempRoot = Files.createTempDirectory("sw_p3_scoped_reset").toFile()
+        try {
+            val modelsDir = File(tempRoot, "models").apply { mkdirs() }
+            val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
+            val decoyFile = File(tempRoot, "decoy_symlink_target.txt").apply {
+                writeText("TARGET_MUST_SURVIVE", StandardCharsets.UTF_8)
+            }
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
+            val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
+            val backend = buildTestKeystoreBackend(provider)
+            val wsId = "ws_p3_scoped_reset"
+            val userDraft = WorkspaceEditorDraftState(
+                selectedFilePath = "clinical/care_plan.md",
+                fileContent = "# Unsaved User Draft\nKeep every byte across Retry and Confirmed Reset!",
+                commitMessage = "wip: preserve unsaved notes"
+            )
+            val uiController = WorkspaceRecoveryUiController(initialDraft = userDraft)
+
+            val keyPair1 = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val material1 = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                leafKeyPair = keyPair1,
+                deviceId = "android-p3-reset",
+                challengeNonceHex = "1234567890abcdef1234567890abcdef",
+                rootKeyPair = rootKp
+            )
+
+            // Seed committed workspace file that MUST survive all scoped resets untouched!
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend
+            ).use { setupClient ->
+                setupClient.getOrCreatePqIdentity()
+                assertTrue(setupClient.createWorkspace(wsId, "P3 Scoped Reset Workspace").ok)
+                assertTrue(setupClient.writeWorkspaceFile(wsId, "committed.md", "PROTECTED_USER_WORKSPACE_FILE_V1").ok)
+                assertTrue(setupClient.commitWorkspace(wsId, "initial committed note").ok)
+
+                // Scope 1: Revoked biometric key -> Retry stays locked; Confirmed Reset retires key & unlocks!
+                val alias1 = setupClient.allocateVersionedStagingAlias(ownerGeneration = setupClient.enrollmentOpGeneration + 1L)
+                provider.installMaterial(alias = alias1, keyPair = keyPair1, material = material1.copy(alias = alias1))
+                assertTrue(setupClient.enrollGoogleAttestedHardwareBiometricKey(material1.copy(alias = alias1)).optBoolean("ok"))
+                setupClient.latchBiometricRevocationLock(
+                    reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
+                    detail = "Biometric enrollment changed",
+                    revokedAlias = alias1
+                )
+                assertTrue(setupClient.isBiometricKeyRevokedLocked)
+                // Retry does NOT clear revocation lock
+                setupClient.repairEnrollmentState()
+                assertTrue("Retry must NOT bypass revocation lock", setupClient.isBiometricKeyRevokedLocked)
+                // Unconfirmed reset fails closed
+                assertThrows(SecurityException::class.java) { setupClient.confirmScopedRecoveryReset(confirmedByUser = false) }
+                // Confirmed reset through WorkspaceRecoveryUiController (requires dialog open first)
+                assertTrue(uiController.requestResetConfirmation())
+                val revResetOutcome = uiController.confirmReset {
+                    runCatching {
+                        val r = setupClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                        assertEquals(AndroidRecoveryResetScope.REVOKED_BIOMETRIC_KEY, r.scope)
+                        assertTrue(r.ok && r.confirmedByUser && r.userWorkspaceDataPreserved)
+                        r.detail
+                    }
+                }
+                assertTrue("Confirmed reset for revoked scope must succeed: $revResetOutcome", revResetOutcome.isSuccess)
+                assertFalse(setupClient.isBiometricKeyRevokedLocked)
+                assertFalse("Revoked alias1 must be retired", provider.containsAlias(alias1))
+                assertEquals("User drafts must be preserved byte-for-byte", userDraft, uiController.draftState)
+                assertEquals("PROTECTED_USER_WORKSPACE_FILE_V1", setupClient.readWorkspaceFile(wsId, "committed.md").contentUtf8)
+            }
+
+            // Scope 2: Symlinked enrollment WAL -> Retry FAILS CLOSED; Confirmed Reset unlinks ONLY symlink, clears latch, preserves workspace & drafts!
+            val walFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.WAL_FILENAME)
+            Files.createSymbolicLink(walFile.toPath(), decoyFile.toPath())
+
+            SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                modelsDir = modelsDir,
+                vaultDir = vaultDir,
+                keystoreBackend = backend
+            ).use { walClient ->
+                assertTrue(walClient.isEnrollmentRepairRequired)
+                val retryRes = walClient.repairEnrollmentState()
+                assertFalse("Retry MUST fail closed on symlinked WAL", retryRes.ok)
+                assertEquals("enrollment_wal_unsafe_path", retryRes.errorCode)
+                assertTrue("Retry MUST keep repair latched", walClient.isEnrollmentRepairRequired)
+
+                val genBeforeReset = walClient.enrollmentOpGeneration
+                assertTrue(uiController.requestResetConfirmation())
+                val walResetOutcome = uiController.confirmReset {
+                    runCatching {
+                        val r = walClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                        assertEquals(AndroidRecoveryResetScope.ENROLLMENT_REPAIR_STATE, r.scope)
+                        assertTrue(r.ok && r.confirmedByUser && r.userWorkspaceDataPreserved)
+                        assertTrue("Expected symlink unlink receipt: ${r.quarantinedArtifacts}", r.quarantinedArtifacts.any { it.contains("unlinked_symlink") })
+                        assertTrue("Confirmed reset must advance op_generation", r.opGeneration > genBeforeReset)
+                        r.detail
+                    }
+                }
+                assertTrue("Confirmed reset for unsafe WAL must succeed: $walResetOutcome", walResetOutcome.isSuccess)
+                assertFalse("Repair latch must clear after confirmed reset", walClient.isEnrollmentRepairRequired)
+                assertFalse("Symlinked WAL must be removed", Files.exists(walFile.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                assertTrue("Symlink target file MUST NEVER be deleted!", decoyFile.isFile && decoyFile.readText() == "TARGET_MUST_SURVIVE")
+                assertEquals("User drafts must remain intact", userDraft, uiController.draftState)
+                assertEquals("PROTECTED_USER_WORKSPACE_FILE_V1", walClient.readWorkspaceFile(wsId, "committed.md").contentUtf8)
+
+                // Scope 3: Corrupt pending _rollback_wal.enc -> Retry FAILS CLOSED; Confirmed Reset quarantines corrupt WAL, unlocks workspace, preserves drafts & committed files!
+                val wsDir = File(File(vaultDir, "workspaces"), wsId).apply { mkdirs() }
+                val corruptRollbackWal = File(wsDir, "_rollback_wal.enc")
+                corruptRollbackWal.writeBytes("corrupted_unrecoverable_rollback_journal".toByteArray(StandardCharsets.UTF_8))
+
+                val retryRollback = walClient.recoverPendingRollbacks()
+                assertFalse("Retry MUST fail closed on corrupted _rollback_wal.enc", retryRollback.ok)
+                assertTrue("Retry MUST keep recoveryPending=true", retryRollback.recoveryPending)
+                assertTrue(walClient.isRollbackRecoveryPending)
+
+                val genBeforeRollbackReset = walClient.lastObservedOpGeneration
+                assertTrue(uiController.requestResetConfirmation())
+                val rbResetOutcome = uiController.confirmReset {
+                    runCatching {
+                        val r = walClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                        assertEquals(AndroidRecoveryResetScope.PENDING_ROLLBACK_RECOVERY, r.scope)
+                        assertTrue(r.ok && r.confirmedByUser && r.userWorkspaceDataPreserved)
+                        assertTrue("Expected quarantined rollback WAL record", r.quarantinedArtifacts.isNotEmpty())
+                        assertTrue("Confirmed rollback reset must advance op_generation", r.opGeneration > genBeforeRollbackReset)
+                        r.detail
+                    }
+                }
+                assertTrue("Confirmed rollback reset must succeed: $rbResetOutcome", rbResetOutcome.isSuccess)
+                assertFalse("isRollbackRecoveryPending must clear after confirmed reset", walClient.isRollbackRecoveryPending)
+                assertFalse("Corrupt _rollback_wal.enc must be quarantined out of workspace dir", corruptRollbackWal.exists())
+                assertEquals("User drafts must survive rollback reset untouched", userDraft, uiController.draftState)
+                assertEquals("Committed workspace file must remain intact", "PROTECTED_USER_WORKSPACE_FILE_V1", walClient.readWorkspaceFile(wsId, "committed.md").contentUtf8)
+                // Workspace mutations now work cleanly again!
+                assertTrue(walClient.writeWorkspaceFile(wsId, "after_reset.md", "RESUMED_OK").ok)
+                assertTrue(walClient.commitWorkspace(wsId, "post confirmed reset commit").ok)
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }

@@ -58,5 +58,126 @@ final class PhysicalDeviceSecurityPositivePathsHostTests: XCTestCase {
             let entry = try XCTUnwrap(paths[requiredPath], "Missing positive path '\(requiredPath)'")
             XCTAssertEqual(entry["passed"] as? Bool, true, "Path '\(requiredPath)' failed: \(entry)")
         }
+        XCTAssertEqual(receipt["all_verified"] as? Bool, true)
+        XCTAssertEqual(receipt["skipped_unverified_checks_count"] as? Int, 0)
+        XCTAssertEqual(receipt["has_unverified_release_skips"] as? Bool, false)
+    }
+
+    /// P2 (`AGENTS.md` Rule 3): Verifies Release-build compiled-out fault-injection status builders and
+    /// aggregate summary calculation NEVER report `passed == true` or `verified == true` for unverified/skipped
+    /// checks compiled out in Release builds.
+    func testP2_ReleaseCompiledOutFaultInjectionNeverReportsPassedOrVerified() throws {
+        let expectedStatus = PhysicalDeviceSecurityPositivePathsView.releaseFaultInjectionSkippedStatus
+        XCTAssertEqual(expectedStatus, "skipped_unverified_release_fault_injection_unavailable")
+
+        // 1. Phase-1 WAL fault injector compiled-out Release payload
+        let p1 = PhysicalDeviceSecurityPositivePathsView.makeReleaseCompiledOutWalPhase1Payload()
+        XCTAssertFalse(p1.result.passed, "Compiled-out Release WAL Phase 1 MUST NEVER report passed == true")
+        XCTAssertFalse(p1.result.verified, "Compiled-out Release WAL Phase 1 MUST NEVER report verified == true")
+        XCTAssertTrue(p1.result.skipped)
+        XCTAssertTrue(p1.result.unverifiedInRelease)
+        XCTAssertEqual(p1.result.status, expectedStatus)
+        XCTAssertEqual(p1.extraMetrics["app_attest_wal_passed"] as? Bool, false)
+        XCTAssertEqual(p1.extraMetrics["app_attest_wal_verified"] as? Bool, false)
+        XCTAssertEqual(p1.extraMetrics["app_attest_wal_skipped"] as? Bool, true)
+        XCTAssertEqual(p1.extraMetrics["app_attest_wal_unverified_in_release"] as? Bool, true)
+        XCTAssertEqual(p1.extraMetrics["status"] as? String, expectedStatus)
+
+        // 2. Phase-2 WAL crash-reconciliation compiled-out Release payload
+        let p2 = PhysicalDeviceSecurityPositivePathsView.makeReleaseCompiledOutWalPhase2Payload()
+        XCTAssertFalse(p2.result.passed, "Compiled-out Release WAL Phase 2 MUST NEVER report passed == true")
+        XCTAssertFalse(p2.result.verified, "Compiled-out Release WAL Phase 2 MUST NEVER report verified == true")
+        XCTAssertTrue(p2.result.skipped)
+        XCTAssertTrue(p2.result.unverifiedInRelease)
+        XCTAssertEqual(p2.result.status, expectedStatus)
+        XCTAssertEqual(p2.extraMetrics["app_attest_wal_post_restart_crash_reconciled"] as? Bool, false)
+        XCTAssertEqual(p2.extraMetrics["app_attest_wal_post_restart_verified"] as? Bool, false)
+        XCTAssertEqual(p2.extraMetrics["app_attest_wal_post_restart_skipped"] as? Bool, true)
+        XCTAssertEqual(p2.extraMetrics["app_attest_wal_post_restart_unverified_in_release"] as? Bool, true)
+        XCTAssertEqual(p2.extraMetrics["status"] as? String, expectedStatus)
+
+        // 3. WAL cleanup compiled-out Release payload
+        let cleanup = PhysicalDeviceSecurityPositivePathsView.makeReleaseCompiledOutWalCleanupPayload()
+        XCTAssertFalse(cleanup.passed, "Compiled-out Release WAL cleanup MUST NEVER report passed == true")
+        XCTAssertFalse(cleanup.verified, "Compiled-out Release WAL cleanup MUST NEVER report verified == true")
+        XCTAssertTrue(cleanup.skipped)
+        XCTAssertTrue(cleanup.unverifiedInRelease)
+        XCTAssertEqual(cleanup.status, expectedStatus)
+
+        // 4. v0.9.26 validation matrix compiled-out Release payload
+        let releaseMatrix = PhysicalDeviceSecurityPositivePathsView.makeReleaseCompiledOutV0926ValidationMatrixPayload()
+        XCTAssertEqual(releaseMatrix["passed"] as? Bool, false, "Compiled-out Release v0.9.26 matrix MUST NEVER report passed == true")
+        XCTAssertEqual(releaseMatrix["verified"] as? Bool, false, "Compiled-out Release v0.9.26 matrix MUST NEVER report verified == true")
+        XCTAssertEqual(releaseMatrix["skipped"] as? Bool, true)
+        XCTAssertEqual(releaseMatrix["unverified_in_release"] as? Bool, true)
+        XCTAssertEqual(releaseMatrix["status"] as? String, expectedStatus)
+        XCTAssertEqual(releaseMatrix["debug_matrix_compiled_out"] as? Bool, true)
+
+        // 5. Aggregate pass/summary MUST NOT count skipped/unverified Release checks as passed!
+        let allPassingPaths: [String: [String: Any]] = [
+            "enrolled_root_attestation": ["passed": true, "verified": true, "skipped": false, "unverified_in_release": false],
+            "desktop_signed_approvals": ["passed": true],
+            "delayed_permission_cancellation": ["passed": true],
+            "crash_safe_rollback": ["passed": true],
+            "process_restart_recovery": ["passed": true, "verified": true, "skipped": false, "unverified_in_release": false],
+            "complete_erasure": ["passed": true, "verified": true, "skipped": false, "unverified_in_release": false],
+        ]
+        let passingMatrix: [String: Any] = ["passed": true, "verified": true, "skipped": false, "unverified_in_release": false]
+
+        let verifiedSummary = PhysicalDeviceSecurityPositivePathsView.aggregateHarnessPassSummary(
+            positivePaths: allPassingPaths,
+            v0926Matrix: passingMatrix,
+            dayNightPassed: true
+        )
+        XCTAssertTrue(verifiedSummary.allSixPassed)
+        XCTAssertTrue(verifiedSummary.allVerified)
+        XCTAssertEqual(verifiedSummary.verifiedChecksCount, 7)
+        XCTAssertEqual(verifiedSummary.skippedUnverifiedChecksCount, 0)
+        XCTAssertEqual(verifiedSummary.failedChecksCount, 0)
+
+        // Release matrix skipped -> aggregate MUST be false and record 1 skipped check!
+        let releaseMatrixSummary = PhysicalDeviceSecurityPositivePathsView.aggregateHarnessPassSummary(
+            positivePaths: allPassingPaths,
+            v0926Matrix: releaseMatrix,
+            dayNightPassed: true
+        )
+        XCTAssertFalse(releaseMatrixSummary.allSixPassed, "Skipped Release matrix MUST prevent allSixPassed == true")
+        XCTAssertFalse(releaseMatrixSummary.allVerified)
+        XCTAssertEqual(releaseMatrixSummary.verifiedChecksCount, 6)
+        XCTAssertEqual(releaseMatrixSummary.skippedUnverifiedChecksCount, 1)
+
+        // Release Phase-1 & Phase-2 WAL skipped merged into paths -> MUST count as skipped, NEVER passed!
+        var releaseMergedPaths = allPassingPaths
+        var p1Merged = releaseMergedPaths["enrolled_root_attestation"]!
+        for (k, v) in p1.extraMetrics { p1Merged[k] = v }
+        p1Merged["passed"] = false
+        releaseMergedPaths["enrolled_root_attestation"] = p1Merged
+        var p5Merged = releaseMergedPaths["process_restart_recovery"]!
+        for (k, v) in p2.extraMetrics { p5Merged[k] = v }
+        p5Merged["passed"] = false
+        releaseMergedPaths["process_restart_recovery"] = p5Merged
+        let releasePathsSummary = PhysicalDeviceSecurityPositivePathsView.aggregateHarnessPassSummary(
+            positivePaths: releaseMergedPaths,
+            v0926Matrix: releaseMatrix,
+            dayNightPassed: true
+        )
+        XCTAssertFalse(releasePathsSummary.allSixPassed)
+        XCTAssertEqual(releasePathsSummary.skippedUnverifiedChecksCount, 3)
+        XCTAssertEqual(releasePathsSummary.verifiedChecksCount, 4)
+
+        // Defense-in-depth: even a spoofed entry setting `passed: true` alongside `skipped: true` / `unverified_in_release: true` / `verified: false` MUST fail!
+        let spoofedSkipEval = PhysicalDeviceSecurityPositivePathsView.evaluateCheckPassedStrictly([
+            "passed": true,
+            "skipped": true,
+            "unverified_in_release": true,
+        ])
+        XCTAssertFalse(spoofedSkipEval.passed)
+        XCTAssertTrue(spoofedSkipEval.skipped)
+
+        let spoofedUnverifiedEval = PhysicalDeviceSecurityPositivePathsView.evaluateCheckPassedStrictly([
+            "passed": true,
+            "verified": false,
+        ])
+        XCTAssertFalse(spoofedUnverifiedEval.passed)
     }
 }

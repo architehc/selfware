@@ -1132,24 +1132,11 @@ fun WorkspaceScmSheet(
                     scope.launch {
                         val res = withContext(Dispatchers.IO) {
                             runCatching {
-                                when {
-                                    activeClient.isBiometricKeyRevokedLocked -> {
-                                        val gen = activeClient.resetRevokedBiometricEnrollment(confirmedByUser = true)
-                                        "Reset revoked hardware biometric lock after confirmation (gen $gen); re-enrollment ready, drafts preserved."
-                                    }
-                                    activeClient.isEnrollmentRepairRequired -> {
-                                        val rep = activeClient.repairEnrollmentState()
-                                        if (!rep.ok) throw IllegalStateException(rep.detail)
-                                        "${rep.detail} Drafts preserved."
-                                    }
-                                    else -> {
-                                        val rec = activeClient.recoverPendingRollbacks()
-                                        if (!rec.ok || rec.recoveryPending) {
-                                            throw IllegalStateException(rec.error ?: "Recovery reset remains pending.")
-                                        }
-                                        "Completed confirmed recovery reconciliation (gen ${rec.opGeneration}); drafts preserved."
-                                    }
+                                val resetResult = activeClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                                if (!resetResult.ok) {
+                                    throw IllegalStateException(resetResult.detail)
                                 }
+                                "${resetResult.detail} Drafts preserved."
                             }
                         }
                         res.onSuccess { msg ->

@@ -2316,6 +2316,7 @@ enum class AndroidEnrollmentTransactionStage {
     DURING_VAULT_ROOT_ENROLL,
     DURING_VAULT_BIOMETRIC_CONFIRM,
     DURING_VAULT_READBACK,
+    AFTER_ALIAS_SWITCH,
     DURING_COMPENSATION,
     DURING_FINAL_RECONCILIATION
 }
@@ -2356,20 +2357,191 @@ data class AndroidBiometricRevocationState(
     val detail: String = "",
     val opGeneration: Long = 1L,
     val requiresExplicitReEnrollment: Boolean = locked,
-    val blockedProtectedEffectsCount: Int = 0
+    val blockedProtectedEffectsCount: Int = 0,
+    val revokedAlias: String? = null,
+    val latchedAtMs: Long = 0L
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", 1)
+        put("locked", locked)
+        if (reason != null) put("reason", reason.wireCode)
+        put("detail", detail)
+        put("op_generation", opGeneration)
+        put("requires_explicit_re_enrollment", requiresExplicitReEnrollment)
+        put("blocked_protected_effects_count", blockedProtectedEffectsCount)
+        if (!revokedAlias.isNullOrBlank()) put("revoked_alias", revokedAlias)
+        put("latched_at_ms", latchedAtMs)
+    }
+
+    companion object {
+        fun fromJsonStrict(obj: JSONObject): AndroidBiometricRevocationState {
+            val schemaVersion = obj.optInt("schema_version", -1)
+            if (schemaVersion != 1) {
+                throw IllegalArgumentException("Unsupported revocation lock schema_version=$schemaVersion")
+            }
+            if (!obj.has("locked") || obj.isNull("locked")) {
+                throw IllegalArgumentException("Missing required 'locked' field in revocation lock")
+            }
+            val locked = obj.getBoolean("locked")
+            val rawReason = if (obj.has("reason") && !obj.isNull("reason")) {
+                obj.optString("reason", "").trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val parsedReason = if (rawReason != null) {
+                AndroidBiometricRevocationReason.entries.firstOrNull {
+                    it.wireCode.equals(rawReason, ignoreCase = true) ||
+                        it.name.equals(rawReason, ignoreCase = true)
+                } ?: throw IllegalArgumentException("Unknown revocation reason '$rawReason'")
+            } else {
+                null
+            }
+            if (locked && parsedReason == null) {
+                throw IllegalArgumentException("Locked revocation state missing valid 'reason'")
+            }
+            val opGen = obj.optLong("op_generation", -1L)
+            if (opGen < 1L) {
+                throw IllegalArgumentException("Invalid op_generation=$opGen in revocation lock")
+            }
+            val revokedAlias = if (obj.has("revoked_alias") && !obj.isNull("revoked_alias")) {
+                obj.optString("revoked_alias", "").trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            return AndroidBiometricRevocationState(
+                locked = locked,
+                reason = parsedReason,
+                detail = obj.optString("detail", ""),
+                opGeneration = opGen,
+                requiresExplicitReEnrollment = obj.optBoolean("requires_explicit_re_enrollment", locked),
+                blockedProtectedEffectsCount = obj.optInt("blocked_protected_effects_count", 0).coerceAtLeast(0),
+                revokedAlias = revokedAlias,
+                latchedAtMs = obj.optLong("latched_at_ms", 0L).coerceAtLeast(0L)
+            )
+        }
+    }
+}
+
+/**
+ * Atomic durable active biometric Keystore alias pointer persisted in `<vaultDir>/mesh_biometric_active_alias.json`.
+ * Defaults to [StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS] when absent for backward compatibility.
+ */
+data class AndroidBiometricActiveAliasRecord(
+    val schemaVersion: Int = 1,
+    val activeAlias: String,
+    val publicKeyUncompressedHex: String? = null,
+    val opGeneration: Long = 1L,
+    val updatedAtMs: Long = System.currentTimeMillis()
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", schemaVersion)
+        put("active_alias", activeAlias)
+        if (!publicKeyUncompressedHex.isNullOrBlank()) {
+            put("public_key_uncompressed_hex", publicKeyUncompressedHex.trim().lowercase(Locale.US))
+        }
+        put("op_generation", opGeneration)
+        put("updated_at_ms", updatedAtMs)
+    }
+
+    companion object {
+        private val VALID_ALIAS_REGEX = Regex("^[A-Za-z0-9._:-]+$")
+
+        fun isValidAlias(alias: String): Boolean =
+            alias.isNotBlank() && alias.length <= 256 && VALID_ALIAS_REGEX.matches(alias)
+
+        fun fromJsonStrict(obj: JSONObject): AndroidBiometricActiveAliasRecord {
+            val schemaVersion = obj.optInt("schema_version", -1)
+            if (schemaVersion != 1) {
+                throw IllegalArgumentException("Unsupported active alias pointer schema_version=$schemaVersion")
+            }
+            val alias = if (obj.has("active_alias") && !obj.isNull("active_alias")) {
+                obj.optString("active_alias", "").trim()
+            } else {
+                ""
+            }
+            if (!isValidAlias(alias)) {
+                throw IllegalArgumentException("Invalid or missing 'active_alias' in active alias pointer")
+            }
+            val pub = if (obj.has("public_key_uncompressed_hex") && !obj.isNull("public_key_uncompressed_hex")) {
+                obj.optString("public_key_uncompressed_hex", "").trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val opGen = obj.optLong("op_generation", -1L)
+            if (opGen < 1L) {
+                throw IllegalArgumentException("Invalid op_generation=$opGen in active alias pointer")
+            }
+            return AndroidBiometricActiveAliasRecord(
+                schemaVersion = schemaVersion,
+                activeAlias = alias,
+                publicKeyUncompressedHex = pub,
+                opGeneration = opGen,
+                updatedAtMs = obj.optLong("updated_at_ms", 0L).coerceAtLeast(0L)
+            )
+        }
+    }
+}
+
+/** Fail-closed typed read outcome for `android_enrollment_intent_wal.json` (symlinks/non-regular NEVER treated as Absent). */
+sealed class AndroidWalReadOutcome {
+    data object Absent : AndroidWalReadOutcome()
+    data class Present(val record: AndroidEnrollmentWalRecord) : AndroidWalReadOutcome()
+    data class UnsafeOrCorrupt(val errorCode: String, val detail: String) : AndroidWalReadOutcome()
+}
+
+/** Fail-closed typed read outcome for `mesh_biometric_active_alias.json` (Rule-5 sweep). */
+sealed class AndroidActiveAliasReadOutcome {
+    data object Absent : AndroidActiveAliasReadOutcome()
+    data class Present(val record: AndroidBiometricActiveAliasRecord) : AndroidActiveAliasReadOutcome()
+    data class UnsafeOrCorrupt(val errorCode: String, val detail: String) : AndroidActiveAliasReadOutcome()
+}
+
+/** Fail-closed typed read outcome for `mesh_biometric_revocation_lock.json` (Rule-5 sweep). */
+sealed class AndroidRevocationLockReadOutcome {
+    data object Absent : AndroidRevocationLockReadOutcome()
+    data class Present(val state: AndroidBiometricRevocationState) : AndroidRevocationLockReadOutcome()
+    data class UnsafeOrCorrupt(val errorCode: String, val detail: String) : AndroidRevocationLockReadOutcome()
+}
+
+/** Scoped confirmation-gated recovery reset categories (`Reset != Retry`). */
+enum class AndroidRecoveryResetScope(val wireValue: String) {
+    REVOKED_BIOMETRIC_KEY("revoked_biometric_key"),
+    ENROLLMENT_REPAIR_STATE("enrollment_repair_state"),
+    PENDING_ROLLBACK_RECOVERY("pending_rollback_recovery"),
+    CLEAN_NOOP("clean_noop")
+}
+
+/** Structured outcome returned by [SelfwareSubstrateClient.confirmScopedRecoveryReset]. */
+data class AndroidScopedRecoveryResetResult(
+    val ok: Boolean,
+    val scope: AndroidRecoveryResetScope,
+    val confirmedByUser: Boolean,
+    val opGeneration: Long,
+    val protectedStateChanged: Boolean,
+    val userWorkspaceDataPreserved: Boolean,
+    val quarantinedArtifacts: List<String> = emptyList(),
+    val retiredAliases: List<String> = emptyList(),
+    val detail: String,
+    val errorCode: String? = null
 )
 
 /**
  * Durable WAL record persisted to `<vaultDir>/android_enrollment_intent_wal.json` BEFORE
  * mutating AndroidKeyStore or native encrypted vault files (`v0.9.28 P0-1`).
- * Captures exact pre-mutation ciphertext bytes (AES-256-GCM SWMV v1 blobs) — zero plaintext secrets.
+ * Captures exact pre-mutation ciphertext bytes (AES-256-GCM SWMV v1 blobs) and versioned
+ * active/staging aliases (`previousActiveAlias = A`, `stagingAlias = B`) — zero plaintext secrets.
  */
 data class AndroidEnrollmentWalRecord(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 2,
     val txId: String,
     val enrollmentOpGeneration: Long,
     val stage: AndroidEnrollmentTransactionStage,
     val targetAlias: String,
+    val previousActiveAlias: String = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+    val stagingAlias: String = targetAlias,
+    val previousActiveAliasPointerExisted: Boolean = false,
+    val previousActiveAliasPointerB64: String? = null,
+    val previousActiveAliasPointerSha256: String? = null,
     val targetPubkeyHex: String,
     val targetDeviceId: String,
     val previousMeshBiometricExisted: Boolean,
@@ -2395,6 +2567,11 @@ data class AndroidEnrollmentWalRecord(
         put("enrollment_op_generation", enrollmentOpGeneration)
         put("stage", stage.name)
         put("target_alias", targetAlias)
+        put("previous_active_alias", previousActiveAlias)
+        put("staging_alias", stagingAlias)
+        put("previous_active_alias_pointer_existed", previousActiveAliasPointerExisted)
+        if (previousActiveAliasPointerB64 != null) put("previous_active_alias_pointer_b64", previousActiveAliasPointerB64)
+        if (previousActiveAliasPointerSha256 != null) put("previous_active_alias_pointer_sha256", previousActiveAliasPointerSha256)
         put("target_pubkey_hex", targetPubkeyHex)
         put("target_device_id", targetDeviceId)
         put("previous_mesh_biometric_existed", previousMeshBiometricExisted)
@@ -2416,25 +2593,74 @@ data class AndroidEnrollmentWalRecord(
     }
 
     companion object {
-        fun fromJson(obj: JSONObject): AndroidEnrollmentWalRecord {
-            val rawStage = obj.optString("stage", AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT.name)
-            val parsedStage = runCatching { AndroidEnrollmentTransactionStage.valueOf(rawStage) }
-                .getOrDefault(AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT)
+        fun fromJsonStrict(obj: JSONObject): AndroidEnrollmentWalRecord {
+            val schemaVersion = obj.optInt("schema_version", -1)
+            if (schemaVersion !in 1..2) {
+                throw IllegalArgumentException("Unsupported enrollment WAL schema_version=$schemaVersion")
+            }
+            val txId = if (obj.has("tx_id") && !obj.isNull("tx_id")) {
+                obj.optString("tx_id", "").trim()
+            } else {
+                ""
+            }
+            if (txId.isEmpty()) {
+                throw IllegalArgumentException("Missing required 'tx_id' in enrollment WAL")
+            }
+            val opGen = obj.optLong("enrollment_op_generation", -1L)
+            if (opGen < 1L) {
+                throw IllegalArgumentException("Invalid enrollment_op_generation=$opGen in enrollment WAL")
+            }
+            val rawStage = if (obj.has("stage") && !obj.isNull("stage")) {
+                obj.optString("stage", "").trim()
+            } else {
+                ""
+            }
+            if (rawStage.isEmpty()) {
+                throw IllegalArgumentException("Missing required 'stage' in enrollment WAL")
+            }
+            val parsedStage = AndroidEnrollmentTransactionStage.valueOf(rawStage)
             fun optNullableStr(key: String): String? =
                 if (obj.has(key) && !obj.isNull(key)) obj.optString(key, "").takeIf { it.isNotEmpty() } else null
+
+            val targetAlias = optNullableStr("target_alias")
+                ?: optNullableStr("staging_alias")
+                ?: throw IllegalArgumentException("Missing required 'target_alias'/'staging_alias' in enrollment WAL")
+            val stagingAlias = optNullableStr("staging_alias") ?: targetAlias
+            val previousActiveAlias = optNullableStr("previous_active_alias")
+                ?: StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            val prevBioExisted = obj.optBoolean("previous_mesh_biometric_existed", false)
+            val prevBioB64 = optNullableStr("previous_mesh_biometric_b64")
+            if (prevBioExisted && prevBioB64 == null) {
+                throw IllegalArgumentException("Enrollment WAL missing previous_mesh_biometric_b64")
+            }
+            val prevRootsExisted = obj.optBoolean("previous_trusted_roots_existed", false)
+            val prevRootsB64 = optNullableStr("previous_trusted_roots_b64")
+            if (prevRootsExisted && prevRootsB64 == null) {
+                throw IllegalArgumentException("Enrollment WAL missing previous_trusted_roots_b64")
+            }
+            val prevPointerExisted = obj.optBoolean("previous_active_alias_pointer_existed", false)
+            val prevPointerB64 = optNullableStr("previous_active_alias_pointer_b64")
+            if (prevPointerExisted && prevPointerB64 == null) {
+                throw IllegalArgumentException("Enrollment WAL missing previous_active_alias_pointer_b64")
+            }
             return AndroidEnrollmentWalRecord(
-                schemaVersion = obj.optInt("schema_version", 1),
-                txId = obj.optString("tx_id", "").ifBlank { UUID.randomUUID().toString() },
-                enrollmentOpGeneration = obj.optLong("enrollment_op_generation", 1L).coerceAtLeast(1L),
+                schemaVersion = schemaVersion,
+                txId = txId,
+                enrollmentOpGeneration = opGen,
                 stage = parsedStage,
-                targetAlias = obj.optString("target_alias", StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS),
+                targetAlias = targetAlias,
+                previousActiveAlias = previousActiveAlias,
+                stagingAlias = stagingAlias,
+                previousActiveAliasPointerExisted = prevPointerExisted,
+                previousActiveAliasPointerB64 = prevPointerB64,
+                previousActiveAliasPointerSha256 = optNullableStr("previous_active_alias_pointer_sha256"),
                 targetPubkeyHex = obj.optString("target_pubkey_hex", ""),
                 targetDeviceId = obj.optString("target_device_id", ""),
-                previousMeshBiometricExisted = obj.optBoolean("previous_mesh_biometric_existed", false),
-                previousMeshBiometricB64 = optNullableStr("previous_mesh_biometric_b64"),
+                previousMeshBiometricExisted = prevBioExisted,
+                previousMeshBiometricB64 = prevBioB64,
                 previousMeshBiometricSha256 = optNullableStr("previous_mesh_biometric_sha256"),
-                previousTrustedRootsExisted = obj.optBoolean("previous_trusted_roots_existed", false),
-                previousTrustedRootsB64 = optNullableStr("previous_trusted_roots_b64"),
+                previousTrustedRootsExisted = prevRootsExisted,
+                previousTrustedRootsB64 = prevRootsB64,
                 previousTrustedRootsSha256 = optNullableStr("previous_trusted_roots_sha256"),
                 previousAttestationReceiptJson = optNullableStr("previous_attestation_receipt_json"),
                 previousEnrolledPubkeyHex = optNullableStr("previous_enrolled_pubkey_hex"),
@@ -2448,6 +2674,8 @@ data class AndroidEnrollmentWalRecord(
                 updatedAtMs = obj.optLong("updated_at_ms", 0L)
             )
         }
+
+        fun fromJson(obj: JSONObject): AndroidEnrollmentWalRecord = fromJsonStrict(obj)
     }
 }
 
@@ -2502,6 +2730,12 @@ class AndroidEnrollmentTransactionCoordinator(
     val walFile: File
         get() = File(vaultDir, WAL_FILENAME)
 
+    val activeAliasFile: File
+        get() = File(vaultDir, ACTIVE_BIOMETRIC_ALIAS_FILENAME)
+
+    val revocationLockFile: File
+        get() = File(vaultDir, REVOCATION_LOCK_FILENAME)
+
     @Volatile
     var enrollmentRepairRequired: Boolean = false
         private set
@@ -2546,6 +2780,11 @@ class AndroidEnrollmentTransactionCoordinator(
         generationHistory.add(next)
         onGenerationObserved(next)
         return next
+    }
+
+    /** Allocates a monotonic generation under [txLock] for multi-phase suspending staged enrollment. */
+    internal fun allocateStagedOperationGeneration(): Long = txLock.withLock {
+        allocateNextOwnerGenerationLocked()
     }
 
     /**
@@ -2651,29 +2890,158 @@ class AndroidEnrollmentTransactionCoordinator(
         val rev = revocationState
         if (rev.locked) {
             val count = blockedProtectedAttemptsCounter.incrementAndGet()
-            revocationState = rev.copy(blockedProtectedEffectsCount = count)
+            val updated = rev.copy(blockedProtectedEffectsCount = count)
+            revocationState = updated
+            runCatching {
+                val p = revocationLockFile.toPath()
+                if (!Files.isSymbolicLink(p) && Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    writeRevocationLockAtomically(updated)
+                }
+            }
             throw SecurityException(
                 "biometric_key_revoked_locked: '$operationName' blocked (${rev.reason?.wireCode ?: "revoked"}): ${rev.detail}"
             )
         }
     }
 
+    fun readActiveAliasOutcome(): AndroidActiveAliasReadOutcome = readActiveAliasOutcome(vaultDir)
+
+    /**
+     * Resolves the current active biometric Keystore alias from `<vaultDir>/mesh_biometric_active_alias.json`,
+     * defaulting to [StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS] when absent for backward compatibility,
+     * and failing closed (latching `enrollmentRepairRequired`) if the pointer is a symlink, non-regular file, or corrupt JSON.
+     */
+    fun resolveActiveBiometricAliasOrThrow(): String {
+        return when (val outcome = readActiveAliasOutcome()) {
+            is AndroidActiveAliasReadOutcome.Absent -> StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            is AndroidActiveAliasReadOutcome.Present -> outcome.record.activeAlias
+            is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt -> {
+                txLock.withLock {
+                    enrollmentRepairRequired = true
+                    lastRepairReason = "${outcome.errorCode}: ${outcome.detail}"
+                    lastFailureDetail = lastRepairReason
+                }
+                throw SecurityException("${outcome.errorCode}: ${outcome.detail}")
+            }
+        }
+    }
+
+    fun writeActiveAliasAtomically(record: AndroidBiometricActiveAliasRecord) {
+        writeActiveAliasAtomically(vaultDir, record)
+    }
+
+    fun deleteActiveAliasIfExists(): Boolean {
+        val path = activeAliasFile.toPath()
+        if (Files.isSymbolicLink(path)) {
+            throw SecurityException("Refusing symbolic link at active biometric alias path during delete")
+        }
+        if (Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) {
+            throw SecurityException("Refusing non-regular file at active biometric alias path during delete")
+        }
+        return Files.deleteIfExists(path)
+    }
+
+    /**
+     * Validates `<vaultDir>/mesh_biometric_active_alias.json` on startup (Rule-5 sweep):
+     * symlinks, non-regular files, or corrupt JSON fail closed by latching `enrollmentRepairRequired = true`.
+     */
+    fun reconcileStartupActiveAliasPointerIfUnsafe(): AndroidActiveAliasReadOutcome = txLock.withLock {
+        val outcome = readActiveAliasOutcome()
+        if (outcome is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt) {
+            allocateNextOwnerGenerationLocked()
+            enrollmentRepairRequired = true
+            lastRepairReason = "${outcome.errorCode}: ${outcome.detail}"
+            lastFailureDetail = lastRepairReason
+        }
+        outcome
+    }
+
+    fun readRevocationLockOutcome(): AndroidRevocationLockReadOutcome = readRevocationLockOutcome(vaultDir)
+
+    fun writeRevocationLockAtomically(state: AndroidBiometricRevocationState) {
+        writeJsonAtomicallyNoFollow(
+            targetFile = revocationLockFile,
+            jsonText = state.toJson().toString(),
+            label = "biometric revocation lock"
+        )
+    }
+
+    /**
+     * Restores the durable `<vaultDir>/mesh_biometric_revocation_lock.json` on startup so force-close /
+     * cold-reopen CANNOT bypass the required confirmed-reset acknowledgement after key invalidation.
+     * Symlinks, non-regular files, or corrupt JSON fail closed by latching revocation + repair lock.
+     */
+    fun restoreDurableRevocationLockOnStartup(): AndroidRevocationLockReadOutcome = txLock.withLock {
+        when (val outcome = readRevocationLockOutcome()) {
+            is AndroidRevocationLockReadOutcome.Absent -> {
+                outcome
+            }
+            is AndroidRevocationLockReadOutcome.Present -> {
+                val persisted = outcome.state
+                syncGenerationAtLeast(persisted.opGeneration)
+                if (persisted.locked) {
+                    revocationState = persisted
+                    blockedProtectedAttemptsCounter.updateAndGet { prev ->
+                        maxOf(prev, persisted.blockedProtectedEffectsCount)
+                    }
+                    lastFailureDetail = persisted.detail
+                }
+                outcome
+            }
+            is AndroidRevocationLockReadOutcome.UnsafeOrCorrupt -> {
+                val gen = allocateNextOwnerGenerationLocked()
+                val reasonDetail = "${outcome.errorCode}: ${outcome.detail}"
+                revocationState = AndroidBiometricRevocationState(
+                    locked = true,
+                    reason = AndroidBiometricRevocationReason.BIOMETRIC_POSTURE_CHANGED,
+                    detail = reasonDetail,
+                    opGeneration = gen,
+                    requiresExplicitReEnrollment = true,
+                    blockedProtectedEffectsCount = blockedProtectedAttemptsCounter.get(),
+                    latchedAtMs = System.currentTimeMillis()
+                )
+                enrollmentRepairRequired = true
+                lastRepairReason = reasonDetail
+                lastFailureDetail = reasonDetail
+                outcome
+            }
+        }
+    }
+
     fun latchRevocationLock(
         reason: AndroidBiometricRevocationReason,
-        detail: String
+        detail: String,
+        revokedAlias: String? = null
     ): AndroidBiometricRevocationState = txLock.withLock {
         val gen = allocateNextOwnerGenerationLocked()
         val cleanDetail = detail.trim().ifEmpty { reason.userSummary }
+        val resolvedRevokedAlias = revokedAlias?.trim()?.takeIf { it.isNotEmpty() }
+            ?: when (val activeOutcome = readActiveAliasOutcome()) {
+                is AndroidActiveAliasReadOutcome.Present -> activeOutcome.record.activeAlias
+                else -> null
+            }
         val next = AndroidBiometricRevocationState(
             locked = true,
             reason = reason,
             detail = cleanDetail,
             opGeneration = gen,
             requiresExplicitReEnrollment = true,
-            blockedProtectedEffectsCount = blockedProtectedAttemptsCounter.get()
+            blockedProtectedEffectsCount = blockedProtectedAttemptsCounter.get(),
+            revokedAlias = resolvedRevokedAlias,
+            latchedAtMs = System.currentTimeMillis()
         )
         revocationState = next
         lastFailureDetail = cleanDetail
+        runCatching {
+            writeRevocationLockAtomically(next)
+        }.onFailure { err ->
+            // Fail closed if durable lock file itself was tampered with (e.g. symlink planted).
+            enrollmentRepairRequired = true
+            lastRepairReason = "revocation_lock_persist_failed: ${err.message ?: err.javaClass.simpleName}"
+            lastFailureDetail = lastRepairReason
+        }
         next
     }
 
@@ -2685,14 +3053,36 @@ class AndroidEnrollmentTransactionCoordinator(
         }
         return txLock.withLock {
             val gen = allocateNextOwnerGenerationLocked()
+            // Unlink or quarantine durable revocation lock ONLY after explicit confirmation (NOFOLLOW_LINKS).
+            quarantineOrUnlinkPathNoFollow(revocationLockFile, gen, "revocation_lock")
+            val tmpLock = File(vaultDir, ".${revocationLockFile.name}.tmp")
+            runCatching {
+                if (Files.isSymbolicLink(tmpLock.toPath()) ||
+                    Files.isRegularFile(tmpLock.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    Files.deleteIfExists(tmpLock.toPath())
+                }
+            }
             revocationState = AndroidBiometricRevocationState(
                 locked = false,
                 reason = null,
                 detail = "",
                 opGeneration = gen,
                 requiresExplicitReEnrollment = false,
-                blockedProtectedEffectsCount = blockedProtectedAttemptsCounter.get()
+                blockedProtectedEffectsCount = blockedProtectedAttemptsCounter.get(),
+                revokedAlias = null,
+                latchedAtMs = 0L
             )
+            // If repair latch was set solely due to an unsafe/corrupt revocation lock file and WAL + active alias are clean, clear it.
+            val reasonSnap = lastRepairReason.orEmpty()
+            if (enrollmentRepairRequired &&
+                reasonSnap.startsWith("revocation_lock_") &&
+                readWalOutcome() is AndroidWalReadOutcome.Absent &&
+                readActiveAliasOutcome() !is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt
+            ) {
+                enrollmentRepairRequired = false
+                lastRepairReason = null
+            }
             lastFailureDetail = null
             gen
         }
@@ -2708,23 +3098,37 @@ class AndroidEnrollmentTransactionCoordinator(
         currentEnrolledPubkeyHex: String?,
         currentEnrolledDeviceId: String?,
         currentEnrolledProvenance: HonestKeystoreKeyProvenance?,
-        currentGoogleChainVerified: Boolean
+        currentGoogleChainVerified: Boolean,
+        previousActiveAlias: String? = null,
+        stagingAlias: String? = null
     ): AndroidEnrollmentWalRecord {
         val bioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
         val rootsFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_TRUSTED_ATTESTATION_ROOTS_FILENAME)
+        val aliasFile = activeAliasFile
 
-        val bioBytes = readRegularFileBytesOrNull(bioFile)
-        val rootsBytes = readRegularFileBytesOrNull(rootsFile)
+        val bioBytes = readRegularFileBytesStrictOrNull(bioFile)
+        val rootsBytes = readRegularFileBytesStrictOrNull(rootsFile)
+        val aliasPointerBytes = readRegularFileBytesStrictOrNull(aliasFile)
+        val resolvedPreviousActiveAlias = previousActiveAlias?.trim()?.takeIf { it.isNotEmpty() }
+            ?: resolveActiveBiometricAliasOrThrow()
+        val resolvedStagingAlias = stagingAlias?.trim()?.takeIf { it.isNotEmpty() }
+            ?: targetAlias.trim().ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
         val receiptJson = runCatching {
             keystoreProvider?.loadPersistedAttestationReceiptOrNull()?.toJson()?.toString()
         }.getOrNull()
 
         val now = System.currentTimeMillis()
         return AndroidEnrollmentWalRecord(
+            schemaVersion = 2,
             txId = txId,
             enrollmentOpGeneration = ownerGeneration,
             stage = AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT,
-            targetAlias = targetAlias,
+            targetAlias = resolvedStagingAlias,
+            previousActiveAlias = resolvedPreviousActiveAlias,
+            stagingAlias = resolvedStagingAlias,
+            previousActiveAliasPointerExisted = aliasPointerBytes != null,
+            previousActiveAliasPointerB64 = aliasPointerBytes?.let { Base64.getEncoder().encodeToString(it) },
+            previousActiveAliasPointerSha256 = aliasPointerBytes?.let { MeshWireValidator.sha256Hex(it) },
             targetPubkeyHex = targetPubkeyHex.trim().lowercase(Locale.US),
             targetDeviceId = targetDeviceId.trim(),
             previousMeshBiometricExisted = bioBytes != null,
@@ -2746,65 +3150,71 @@ class AndroidEnrollmentTransactionCoordinator(
         )
     }
 
-    fun readWalRecordOrNull(): AndroidEnrollmentWalRecord? {
-        val file = walFile
-        val path = file.toPath()
-        if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return null
+    /**
+     * Strictly typed, fail-closed WAL reader:
+     * - Symlinks and non-regular files (directories/FIFOs/etc.) NEVER return [AndroidWalReadOutcome.Absent];
+     *   they ALWAYS return [AndroidWalReadOutcome.UnsafeOrCorrupt] with `errorCode = "enrollment_wal_unsafe_path"`.
+     * - Corrupt JSON or invalid schema returns [AndroidWalReadOutcome.UnsafeOrCorrupt] with `errorCode = "enrollment_wal_corrupted"`.
+     */
+    fun readWalOutcome(): AndroidWalReadOutcome {
+        val dirPath = vaultDir.toPath()
+        if (Files.isSymbolicLink(dirPath)) {
+            return AndroidWalReadOutcome.UnsafeOrCorrupt(
+                errorCode = "enrollment_wal_unsafe_path",
+                detail = "Refusing symbolic link vault directory for enrollment WAL: ${vaultDir.name}"
+            )
         }
-        val text = String(Files.readAllBytes(path), StandardCharsets.UTF_8)
-        val obj = JSONObject(text)
-        return AndroidEnrollmentWalRecord.fromJson(obj)
+        val path = walFile.toPath()
+        if (Files.isSymbolicLink(path)) {
+            return AndroidWalReadOutcome.UnsafeOrCorrupt(
+                errorCode = "enrollment_wal_unsafe_path",
+                detail = "Refusing symbolic link at enrollment WAL path: ${walFile.name}"
+            )
+        }
+        if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return AndroidWalReadOutcome.Absent
+        }
+        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return AndroidWalReadOutcome.UnsafeOrCorrupt(
+                errorCode = "enrollment_wal_unsafe_path",
+                detail = "Enrollment WAL path is not a regular file: ${walFile.name}"
+            )
+        }
+        return try {
+            val text = String(Files.readAllBytes(path), StandardCharsets.UTF_8)
+            if (text.isBlank()) {
+                return AndroidWalReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "enrollment_wal_corrupted",
+                    detail = "Enrollment WAL file is empty"
+                )
+            }
+            val obj = JSONObject(text)
+            AndroidWalReadOutcome.Present(AndroidEnrollmentWalRecord.fromJsonStrict(obj))
+        } catch (err: Throwable) {
+            AndroidWalReadOutcome.UnsafeOrCorrupt(
+                errorCode = "enrollment_wal_corrupted",
+                detail = "Enrollment WAL failed JSON/schema validation: ${err.message ?: err.javaClass.simpleName}"
+            )
+        }
     }
 
     fun writeWalRecordAtomically(record: AndroidEnrollmentWalRecord) {
-        val parent = walFile.parentFile ?: vaultDir
-        parent.mkdirs()
-        check(!Files.isSymbolicLink(parent.toPath())) {
-            "Refusing symbolic link vault directory for enrollment WAL"
-        }
-        check(!Files.isSymbolicLink(walFile.toPath())) {
-            "Refusing symbolic link at enrollment WAL path: ${walFile.name}"
-        }
-        val tmpFile = File(parent, ".${walFile.name}.tmp")
-        val tmpPath = tmpFile.toPath()
-        check(!Files.isSymbolicLink(tmpPath)) {
-            "Refusing symbolic link temporary enrollment WAL path"
-        }
-        val bytes = record.toJson().toString().toByteArray(StandardCharsets.UTF_8)
-        java.nio.channels.FileChannel.open(
-            tmpPath,
-            java.nio.file.StandardOpenOption.CREATE,
-            java.nio.file.StandardOpenOption.WRITE,
-            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-            java.nio.file.LinkOption.NOFOLLOW_LINKS
-        ).use { ch ->
-            val buf = ByteBuffer.wrap(bytes)
-            while (buf.hasRemaining()) {
-                ch.write(buf)
-            }
-            ch.force(true)
-        }
-        try {
-            Files.move(
-                tmpPath,
-                walFile.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE
-            )
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(
-                tmpPath,
-                walFile.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING
-            )
-        }
+        writeJsonAtomicallyNoFollow(
+            targetFile = walFile,
+            jsonText = record.toJson().toString(),
+            label = "enrollment WAL"
+        )
     }
 
     fun deleteWalIfExists(): Boolean {
         val path = walFile.toPath()
         if (Files.isSymbolicLink(path)) {
             throw SecurityException("Refusing symbolic link at enrollment WAL path during delete")
+        }
+        if (Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) {
+            throw SecurityException("Refusing non-regular file at enrollment WAL path during delete")
         }
         return Files.deleteIfExists(path)
     }
@@ -2835,7 +3245,8 @@ class AndroidEnrollmentTransactionCoordinator(
             pubkeyHex: String?,
             deviceId: String?,
             provenance: HonestKeystoreKeyProvenance?,
-            googleVerified: Boolean
+            googleVerified: Boolean,
+            restoredActiveAlias: String?
         ) -> Unit
     ) {
         val bioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
@@ -2877,6 +3288,25 @@ class AndroidEnrollmentTransactionCoordinator(
             deleteRegularFileNoFollow(rootsFile)
         }
 
+        // Restore active-alias pointer back to exact pre-mutation state (key A) BEFORE touching Keystore.
+        if (wal.previousActiveAliasPointerExisted) {
+            val b64 = wal.previousActiveAliasPointerB64
+                ?: throw IOException("Enrollment WAL missing previous_active_alias_pointer_b64 snapshot")
+            val restoredBytes = Base64.getDecoder().decode(b64)
+            val expectedSha = wal.previousActiveAliasPointerSha256
+            if (!expectedSha.isNullOrBlank()) {
+                val actualSha = MeshWireValidator.sha256Hex(restoredBytes)
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    throw SecurityException(
+                        "Enrollment WAL mesh_biometric_active_alias.json digest mismatch during compensation ($actualSha != $expectedSha)"
+                    )
+                }
+            }
+            writeVaultBlobAtomically(activeAliasFile, restoredBytes)
+        } else {
+            deleteRegularFileNoFollow(activeAliasFile)
+        }
+
         if (keystoreProvider != null) {
             if (wal.previousAttestationReceiptJson != null) {
                 val parsedReceipt = runCatching {
@@ -2893,11 +3323,19 @@ class AndroidEnrollmentTransactionCoordinator(
                 keystoreProvider.clearPersistedAttestationReceipt()
             }
 
-            if (wal.keyCreatedOrMutated &&
-                wal.targetAlias.isNotBlank() &&
-                !wal.targetPubkeyHex.equals(wal.previousEnrolledPubkeyHex, ignoreCase = true)
+            // P0 invariant: delete ONLY the distinct staging alias B! NEVER delete active alias A when B != A
+            // or whenever a previous active key A existed.
+            val candidateStaging = wal.stagingAlias.trim().ifEmpty { wal.targetAlias.trim() }
+            val prevActive = wal.previousActiveAlias.trim()
+            val stagingDistinctFromPrevious = candidateStaging.isNotEmpty() && candidateStaging != prevActive
+            if (stagingDistinctFromPrevious) {
+                keystoreProvider.deleteKeyEntryQuietly(candidateStaging)
+            } else if (wal.keyCreatedOrMutated &&
+                candidateStaging.isNotEmpty() &&
+                wal.previousEnrolledPubkeyHex.isNullOrBlank() &&
+                !wal.previousMeshBiometricExisted
             ) {
-                keystoreProvider.deleteKeyEntryQuietly(wal.targetAlias)
+                keystoreProvider.deleteKeyEntryQuietly(candidateStaging)
             }
         }
 
@@ -2907,20 +3345,29 @@ class AndroidEnrollmentTransactionCoordinator(
                     it.rustHsmPosture.equals(wire, ignoreCase = true)
             }
         }
+        val restoredAlias = if (!wal.previousEnrolledPubkeyHex.isNullOrBlank() || wal.previousMeshBiometricExisted) {
+            wal.previousActiveAlias.trim().ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
+        } else {
+            null
+        }
         restoreInMemory(
             wal.previousEnrolledPubkeyHex,
             wal.previousEnrolledDeviceId,
             prevProv,
-            wal.previousGoogleChainVerified
+            wal.previousGoogleChainVerified,
+            restoredAlias
         )
     }
 
     /**
-     * Cold-open startup WAL convergence (`v0.9.28 P0-1`):
+     * Cold-open startup WAL convergence (`v0.9.28 P0-1`, P2 fail-closed):
+     * - Unsafe/symlinked/non-regular/corrupt WAL ALWAYS fails closed and latches `enrollmentRepairRequired = true`
+     *   (NEVER treated as Absent!).
      * - If an existing WAL already latched `enrollment_repair_required == true`, keeps repair mode
      *   latched across restarts so crash/retry loops NEVER mint new keys automatically.
      * - If an existing WAL reflects an interrupted in-flight transaction (`enrollment_repair_required == false`),
-     *   converges vault + receipt state cleanly back to the exact pre-mutation snapshot and clears the WAL.
+     *   converges vault + receipt + active-alias pointer cleanly back to the exact pre-mutation snapshot,
+     *   deletes ONLY orphan staging alias B (retaining active key A), and clears the WAL.
      */
     fun reconcileStartupWalIfPresent(
         keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider?,
@@ -2928,26 +3375,31 @@ class AndroidEnrollmentTransactionCoordinator(
             pubkeyHex: String?,
             deviceId: String?,
             provenance: HonestKeystoreKeyProvenance?,
-            googleVerified: Boolean
+            googleVerified: Boolean,
+            restoredActiveAlias: String?
         ) -> Unit
     ): AndroidEnrollmentRepairResult? = txLock.withLock {
-        val existingWal = runCatching { readWalRecordOrNull() }.getOrElse { err ->
-            val gen = allocateNextOwnerGenerationLocked()
-            enrollmentRepairRequired = true
-            lastRepairReason = "Corrupted enrollment WAL on startup: ${err.message}"
-            lastFailureDetail = lastRepairReason
-            return@withLock AndroidEnrollmentRepairResult(
-                ok = false,
-                repaired = false,
-                enrollmentRepairRequired = true,
-                restoredPreviousState = false,
-                protectedStateChanged = false,
-                opGeneration = gen,
-                walCleared = false,
-                detail = lastRepairReason!!,
-                errorCode = "enrollment_wal_corrupted"
-            )
-        } ?: return@withLock null
+        val existingWal = when (val walOutcome = readWalOutcome()) {
+            is AndroidWalReadOutcome.Absent -> return@withLock null
+            is AndroidWalReadOutcome.UnsafeOrCorrupt -> {
+                val gen = allocateNextOwnerGenerationLocked()
+                enrollmentRepairRequired = true
+                lastRepairReason = "${walOutcome.errorCode}: ${walOutcome.detail}"
+                lastFailureDetail = lastRepairReason
+                return@withLock AndroidEnrollmentRepairResult(
+                    ok = false,
+                    repaired = false,
+                    enrollmentRepairRequired = true,
+                    restoredPreviousState = false,
+                    protectedStateChanged = false,
+                    opGeneration = gen,
+                    walCleared = false,
+                    detail = lastRepairReason!!,
+                    errorCode = walOutcome.errorCode
+                )
+            }
+            is AndroidWalReadOutcome.Present -> walOutcome.record
+        }
 
         syncGenerationAtLeast(existingWal.enrollmentOpGeneration)
         lastTransactionStage = existingWal.stage
@@ -3005,8 +3457,10 @@ class AndroidEnrollmentTransactionCoordinator(
     }
 
     /**
-     * Explicit operator/UI repair path (`v0.9.28 P0-1`) reconciling a repair-latched or pending
-     * `android_enrollment_intent_wal.json` back to verified pre-mutation state and unlocking enrollment.
+     * Explicit non-destructive operator/UI repair path (`v0.9.28 P0-1`, P2 fail-closed) reconciling
+     * a repair-latched or pending `android_enrollment_intent_wal.json` back to verified pre-mutation
+     * state and unlocking enrollment. Refuses to clear the repair latch if the WAL, active-alias
+     * pointer, or revocation lock file is a symlink, non-regular file, or corrupted JSON.
      */
     fun repairEnrollmentState(
         keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider?,
@@ -3015,25 +3469,67 @@ class AndroidEnrollmentTransactionCoordinator(
             pubkeyHex: String?,
             deviceId: String?,
             provenance: HonestKeystoreKeyProvenance?,
-            googleVerified: Boolean
+            googleVerified: Boolean,
+            restoredActiveAlias: String?
         ) -> Unit
     ): AndroidEnrollmentRepairResult = withExclusiveOperationGeneration("repair_enrollment_state") { ownerGen ->
-        val existingWal = runCatching { readWalRecordOrNull() }.getOrElse { err ->
-            enrollmentRepairRequired = true
-            lastRepairReason = "Unable to parse enrollment WAL during repair: ${err.message}"
-            return@withExclusiveOperationGeneration AndroidEnrollmentRepairResult(
-                ok = false,
-                repaired = false,
-                enrollmentRepairRequired = true,
-                restoredPreviousState = false,
-                protectedStateChanged = false,
-                opGeneration = ownerGen,
-                walCleared = false,
-                detail = lastRepairReason!!,
-                errorCode = "enrollment_wal_corrupted"
-            )
+        val existingWal = when (val walOutcome = readWalOutcome()) {
+            is AndroidWalReadOutcome.UnsafeOrCorrupt -> {
+                enrollmentRepairRequired = true
+                lastRepairReason = "${walOutcome.errorCode}: ${walOutcome.detail}"
+                lastFailureDetail = lastRepairReason
+                return@withExclusiveOperationGeneration AndroidEnrollmentRepairResult(
+                    ok = false,
+                    repaired = false,
+                    enrollmentRepairRequired = true,
+                    restoredPreviousState = false,
+                    protectedStateChanged = false,
+                    opGeneration = ownerGen,
+                    walCleared = false,
+                    detail = lastRepairReason!!,
+                    errorCode = walOutcome.errorCode
+                )
+            }
+            is AndroidWalReadOutcome.Present -> walOutcome.record
+            is AndroidWalReadOutcome.Absent -> null
         }
+
         if (existingWal == null) {
+            // Rule-5 sweep: even when WAL is absent, verify active-alias pointer and revocation lock are safe!
+            val aliasOutcome = readActiveAliasOutcome()
+            if (aliasOutcome is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt) {
+                enrollmentRepairRequired = true
+                lastRepairReason = "${aliasOutcome.errorCode}: ${aliasOutcome.detail}"
+                lastFailureDetail = lastRepairReason
+                return@withExclusiveOperationGeneration AndroidEnrollmentRepairResult(
+                    ok = false,
+                    repaired = false,
+                    enrollmentRepairRequired = true,
+                    restoredPreviousState = false,
+                    protectedStateChanged = false,
+                    opGeneration = ownerGen,
+                    walCleared = false,
+                    detail = lastRepairReason!!,
+                    errorCode = aliasOutcome.errorCode
+                )
+            }
+            val revOutcome = readRevocationLockOutcome()
+            if (revOutcome is AndroidRevocationLockReadOutcome.UnsafeOrCorrupt) {
+                enrollmentRepairRequired = true
+                lastRepairReason = "${revOutcome.errorCode}: ${revOutcome.detail}"
+                lastFailureDetail = lastRepairReason
+                return@withExclusiveOperationGeneration AndroidEnrollmentRepairResult(
+                    ok = false,
+                    repaired = false,
+                    enrollmentRepairRequired = true,
+                    restoredPreviousState = false,
+                    protectedStateChanged = false,
+                    opGeneration = ownerGen,
+                    walCleared = false,
+                    detail = lastRepairReason!!,
+                    errorCode = revOutcome.errorCode
+                )
+            }
             val wasLatched = enrollmentRepairRequired
             enrollmentRepairRequired = false
             lastRepairReason = null
@@ -3093,10 +3589,157 @@ class AndroidEnrollmentTransactionCoordinator(
         }
     }
 
-    private fun readRegularFileBytesOrNull(file: File): ByteArray? {
-        val path = file.toPath()
-        if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+    /**
+     * Explicit confirmation-gated enrollment-state reset (`P3: Reset != Retry`):
+     * Safely unlinks symlinked WAL/pointer (without touching symlink targets) or quarantines corrupt/unrecoverable
+     * enrollment WAL & active-alias pointer into `.recovery_quarantine/`, deletes any orphan staging alias while
+     * preserving active key A when valid and leaving ALL user workspace files & drafts untouched, clears the
+     * enrollment repair latch, and advances `op_generation`.
+     */
+    fun confirmedResetEnrollmentState(
+        confirmedByUser: Boolean,
+        keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider?,
+        restoreInMemory: (
+            pubkeyHex: String?,
+            deviceId: String?,
+            provenance: HonestKeystoreKeyProvenance?,
+            googleVerified: Boolean,
+            restoredActiveAlias: String?
+        ) -> Unit
+    ): AndroidScopedRecoveryResetResult {
+        if (!confirmedByUser) {
+            throw SecurityException(
+                "confirmed_recovery_reset_required: explicit user confirmation is required before resetting enrollment repair state."
+            )
+        }
+        return withExclusiveOperationGeneration("confirmed_reset_enrollment_state") { ownerGen ->
+            val quarantined = mutableListOf<String>()
+            val retired = mutableListOf<String>()
+
+            when (val walOutcome = readWalOutcome()) {
+                is AndroidWalReadOutcome.Present -> {
+                    val wal = walOutcome.record
+                    val restoredCleanly = runCatching {
+                        restoreFilesFromWalRecord(wal, keystoreProvider, restoreInMemory)
+                    }.isSuccess
+                    if (!restoredCleanly) {
+                        val staging = wal.stagingAlias.trim().ifEmpty { wal.targetAlias.trim() }
+                        val prevActive = wal.previousActiveAlias.trim()
+                        if (keystoreProvider != null && staging.isNotEmpty() && staging != prevActive) {
+                            keystoreProvider.deleteKeyEntryQuietly(staging)
+                            retired.add(staging)
+                        }
+                    } else {
+                        val staging = wal.stagingAlias.trim().ifEmpty { wal.targetAlias.trim() }
+                        val prevActive = wal.previousActiveAlias.trim()
+                        if (staging.isNotEmpty() && staging != prevActive) {
+                            retired.add(staging)
+                        }
+                    }
+                    quarantineOrUnlinkPathNoFollow(walFile, ownerGen, "enrollment_wal")?.let {
+                        quarantined.add(it)
+                    }
+                }
+                is AndroidWalReadOutcome.UnsafeOrCorrupt -> {
+                    quarantineOrUnlinkPathNoFollow(walFile, ownerGen, "enrollment_wal")?.let {
+                        quarantined.add(it)
+                    }
+                }
+                is AndroidWalReadOutcome.Absent -> Unit
+            }
+
+            if (readActiveAliasOutcome() is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt) {
+                quarantineOrUnlinkPathNoFollow(activeAliasFile, ownerGen, "active_alias")?.let {
+                    quarantined.add(it)
+                }
+            }
+
+            // Sweep orphan temporary WAL / active-alias temp files safely without following symlinks.
+            for (tmp in listOf(
+                File(vaultDir, ".${walFile.name}.tmp"),
+                File(vaultDir, ".${activeAliasFile.name}.tmp")
+            )) {
+                runCatching {
+                    val p = tmp.toPath()
+                    if (Files.isSymbolicLink(p) || Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                        Files.deleteIfExists(p)
+                    }
+                }
+            }
+
+            enrollmentRepairRequired = false
+            lastRepairReason = null
+            lastFailureDetail = null
+            verifyAndCommitGenerationOwnership(ownerGen, "confirmed_reset_enrollment_state")
+
+            AndroidScopedRecoveryResetResult(
+                ok = true,
+                scope = AndroidRecoveryResetScope.ENROLLMENT_REPAIR_STATE,
+                confirmedByUser = true,
+                opGeneration = ownerGen,
+                protectedStateChanged = quarantined.isNotEmpty() || retired.isNotEmpty(),
+                userWorkspaceDataPreserved = true,
+                quarantinedArtifacts = quarantined,
+                retiredAliases = retired,
+                detail = "Completed confirmed enrollment-state reset (gen $ownerGen); quarantined=${quarantined.size}, retired_staging_aliases=${retired.size}, repair latch cleared, workspace files & drafts preserved."
+            )
+        }
+    }
+
+    /**
+     * Safely removes a symlink (unlinking ONLY the symlink itself without touching its target) or moves a
+     * corrupt regular file / directory into `<vaultDir>/.recovery_quarantine/` without following symlinks.
+     */
+    internal fun quarantineOrUnlinkPathNoFollow(
+        targetFile: File,
+        opGeneration: Long,
+        label: String
+    ): String? {
+        val path = targetFile.toPath()
+        if (Files.isSymbolicLink(path)) {
+            Files.deleteIfExists(path)
+            return "unlinked_symlink:${targetFile.name}"
+        }
+        if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             return null
+        }
+        val quarantineDir = File(vaultDir, RECOVERY_QUARANTINE_DIRNAME)
+        val qDirPath = quarantineDir.toPath()
+        if (Files.isSymbolicLink(qDirPath)) {
+            Files.deleteIfExists(qDirPath)
+        }
+        if (!Files.exists(qDirPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(qDirPath)
+        }
+        val safeName = "${label}_${targetFile.name}.gen${opGeneration}_${System.nanoTime()}.quarantined"
+        val destPath = File(quarantineDir, safeName).toPath()
+        try {
+            Files.move(
+                path,
+                destPath,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            Files.move(
+                path,
+                destPath,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        }
+        return "$RECOVERY_QUARANTINE_DIRNAME/$safeName"
+    }
+
+    private fun readRegularFileBytesStrictOrNull(file: File): ByteArray? {
+        val path = file.toPath()
+        if (Files.isSymbolicLink(path)) {
+            throw SecurityException("Refusing symbolic link at vault file: ${file.name}")
+        }
+        if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return null
+        }
+        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            throw SecurityException("Refusing non-regular vault file: ${file.name}")
         }
         return Files.readAllBytes(path)
     }
@@ -3106,54 +3749,240 @@ class AndroidEnrollmentTransactionCoordinator(
         if (Files.isSymbolicLink(path)) {
             throw SecurityException("Refusing symbolic link during enrollment compensation: ${file.name}")
         }
+        if (Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        ) {
+            throw SecurityException("Refusing non-regular file during enrollment compensation: ${file.name}")
+        }
         Files.deleteIfExists(path)
     }
 
+    private fun writeJsonAtomicallyNoFollow(targetFile: File, jsonText: String, label: String) {
+        writeVaultBytesAtomicallyNoFollow(
+            vaultDir = vaultDir,
+            targetFile = targetFile,
+            bytes = jsonText.toByteArray(StandardCharsets.UTF_8),
+            tmpPrefix = ".",
+            tmpSuffix = ".tmp",
+            label = label
+        )
+    }
+
     private fun writeVaultBlobAtomically(targetFile: File, bytes: ByteArray) {
-        val parent = targetFile.parentFile ?: vaultDir
-        parent.mkdirs()
-        check(!Files.isSymbolicLink(parent.toPath())) {
-            "Refusing symbolic link vault directory during compensation"
-        }
-        check(!Files.isSymbolicLink(targetFile.toPath())) {
-            "Refusing symbolic link target file during compensation: ${targetFile.name}"
-        }
-        val tmpFile = File(parent, ".${targetFile.name}.walrestore.tmp")
-        val tmpPath = tmpFile.toPath()
-        check(!Files.isSymbolicLink(tmpPath)) {
-            "Refusing symbolic link temporary compensation file"
-        }
-        java.nio.channels.FileChannel.open(
-            tmpPath,
-            java.nio.file.StandardOpenOption.CREATE,
-            java.nio.file.StandardOpenOption.WRITE,
-            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-            java.nio.file.LinkOption.NOFOLLOW_LINKS
-        ).use { ch ->
-            val buf = ByteBuffer.wrap(bytes)
-            while (buf.hasRemaining()) {
-                ch.write(buf)
-            }
-            ch.force(true)
-        }
-        try {
-            Files.move(
-                tmpPath,
-                targetFile.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE
-            )
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(
-                tmpPath,
-                targetFile.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING
-            )
-        }
+        writeVaultBytesAtomicallyNoFollow(
+            vaultDir = vaultDir,
+            targetFile = targetFile,
+            bytes = bytes,
+            tmpPrefix = ".",
+            tmpSuffix = ".walrestore.tmp",
+            label = "enrollment compensation"
+        )
     }
 
     companion object {
         const val WAL_FILENAME: String = "android_enrollment_intent_wal.json"
+        const val ACTIVE_BIOMETRIC_ALIAS_FILENAME: String = "mesh_biometric_active_alias.json"
+        const val REVOCATION_LOCK_FILENAME: String = "mesh_biometric_revocation_lock.json"
+        const val RECOVERY_QUARANTINE_DIRNAME: String = ".recovery_quarantine"
+
+        private val VERSIONED_ALIAS_SUFFIX_REGEX = Regex("_v\\d+_[0-9a-fA-F]{4,}$")
+
+        /**
+         * Allocates a globally distinct versioned Keystore staging alias (`B != A`) under `SELFWARE_ALIAS_PREFIX`,
+         * e.g. `"design.selfware.substrate.mesh.biometric.p256.v1_v3_a1b2c3d4"`.
+         */
+        fun allocateVersionedStagingAlias(
+            baseAlias: String = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+            ownerGeneration: Long,
+            txId: String = UUID.randomUUID().toString(),
+            avoidAliases: Set<String> = emptySet()
+        ): String {
+            val cleanBase = baseAlias.trim()
+                .ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
+                .replace(VERSIONED_ALIAS_SUFFIX_REGEX, "")
+            val txPrefix = txId.replace("-", "").lowercase(Locale.US)
+                .filter { it in '0'..'9' || it in 'a'..'f' }
+                .take(8)
+                .ifEmpty { UUID.randomUUID().toString().replace("-", "").take(8) }
+            val gen = ownerGeneration.coerceAtLeast(1L)
+            var candidate = "${cleanBase}_v${gen}_${txPrefix}"
+            var attempt = 0
+            while (candidate in avoidAliases) {
+                attempt += 1
+                val extra = UUID.randomUUID().toString().replace("-", "").take(6)
+                candidate = "${cleanBase}_v${gen}_${txPrefix}${attempt}${extra}"
+            }
+            return candidate
+        }
+
+        fun readActiveAliasOutcome(vaultDir: File): AndroidActiveAliasReadOutcome {
+            val dirPath = vaultDir.toPath()
+            if (Files.isSymbolicLink(dirPath)) {
+                return AndroidActiveAliasReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "active_alias_unsafe_path",
+                    detail = "Refusing symbolic link vault directory for active biometric alias pointer: ${vaultDir.name}"
+                )
+            }
+            val file = File(vaultDir, ACTIVE_BIOMETRIC_ALIAS_FILENAME)
+            val path = file.toPath()
+            if (Files.isSymbolicLink(path)) {
+                return AndroidActiveAliasReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "active_alias_unsafe_path",
+                    detail = "Refusing symbolic link at active biometric alias pointer: ${file.name}"
+                )
+            }
+            if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return AndroidActiveAliasReadOutcome.Absent
+            }
+            if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return AndroidActiveAliasReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "active_alias_unsafe_path",
+                    detail = "Active biometric alias pointer is not a regular file: ${file.name}"
+                )
+            }
+            return try {
+                val text = String(Files.readAllBytes(path), StandardCharsets.UTF_8)
+                if (text.isBlank()) {
+                    return AndroidActiveAliasReadOutcome.UnsafeOrCorrupt(
+                        errorCode = "active_alias_corrupted",
+                        detail = "Active biometric alias pointer file is empty"
+                    )
+                }
+                AndroidActiveAliasReadOutcome.Present(
+                    AndroidBiometricActiveAliasRecord.fromJsonStrict(JSONObject(text))
+                )
+            } catch (err: Throwable) {
+                AndroidActiveAliasReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "active_alias_corrupted",
+                    detail = "Active biometric alias pointer failed JSON/schema validation: ${err.message ?: err.javaClass.simpleName}"
+                )
+            }
+        }
+
+        fun writeActiveAliasAtomically(vaultDir: File, record: AndroidBiometricActiveAliasRecord) {
+            require(AndroidBiometricActiveAliasRecord.isValidAlias(record.activeAlias)) {
+                "Invalid active biometric alias '${record.activeAlias}'"
+            }
+            writeVaultBytesAtomicallyNoFollow(
+                vaultDir = vaultDir,
+                targetFile = File(vaultDir, ACTIVE_BIOMETRIC_ALIAS_FILENAME),
+                bytes = record.toJson().toString().toByteArray(StandardCharsets.UTF_8),
+                tmpPrefix = ".",
+                tmpSuffix = ".tmp",
+                label = "active biometric alias pointer"
+            )
+        }
+
+        fun readRevocationLockOutcome(vaultDir: File): AndroidRevocationLockReadOutcome {
+            val dirPath = vaultDir.toPath()
+            if (Files.isSymbolicLink(dirPath)) {
+                return AndroidRevocationLockReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "revocation_lock_unsafe_path",
+                    detail = "Refusing symbolic link vault directory for revocation lock: ${vaultDir.name}"
+                )
+            }
+            val file = File(vaultDir, REVOCATION_LOCK_FILENAME)
+            val path = file.toPath()
+            if (Files.isSymbolicLink(path)) {
+                return AndroidRevocationLockReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "revocation_lock_unsafe_path",
+                    detail = "Refusing symbolic link at revocation lock path: ${file.name}"
+                )
+            }
+            if (!Files.exists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return AndroidRevocationLockReadOutcome.Absent
+            }
+            if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return AndroidRevocationLockReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "revocation_lock_unsafe_path",
+                    detail = "Revocation lock path is not a regular file: ${file.name}"
+                )
+            }
+            return try {
+                val text = String(Files.readAllBytes(path), StandardCharsets.UTF_8)
+                if (text.isBlank()) {
+                    return AndroidRevocationLockReadOutcome.UnsafeOrCorrupt(
+                        errorCode = "revocation_lock_corrupted",
+                        detail = "Revocation lock file is empty"
+                    )
+                }
+                AndroidRevocationLockReadOutcome.Present(
+                    AndroidBiometricRevocationState.fromJsonStrict(JSONObject(text))
+                )
+            } catch (err: Throwable) {
+                AndroidRevocationLockReadOutcome.UnsafeOrCorrupt(
+                    errorCode = "revocation_lock_corrupted",
+                    detail = "Revocation lock failed JSON/schema validation: ${err.message ?: err.javaClass.simpleName}"
+                )
+            }
+        }
+
+        internal fun writeVaultBytesAtomicallyNoFollow(
+            vaultDir: File,
+            targetFile: File,
+            bytes: ByteArray,
+            tmpPrefix: String = ".",
+            tmpSuffix: String = ".tmp",
+            label: String
+        ) {
+            val parent = targetFile.parentFile ?: vaultDir
+            val parentPath = parent.toPath()
+            check(!Files.isSymbolicLink(parentPath)) {
+                "Refusing symbolic link directory for $label"
+            }
+            if (!Files.exists(parentPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                Files.createDirectories(parentPath)
+            }
+            check(Files.isDirectory(parentPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                "Parent path is not a regular directory for $label"
+            }
+            val targetPath = targetFile.toPath()
+            check(!Files.isSymbolicLink(targetPath)) {
+                "Refusing symbolic link at $label path: ${targetFile.name}"
+            }
+            if (Files.exists(targetPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isRegularFile(targetPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw SecurityException("Refusing non-regular file at $label path: ${targetFile.name}")
+            }
+            val tmpFile = File(parent, "$tmpPrefix${targetFile.name}$tmpSuffix")
+            val tmpPath = tmpFile.toPath()
+            check(!Files.isSymbolicLink(tmpPath)) {
+                "Refusing symbolic link temporary $label path"
+            }
+            if (Files.exists(tmpPath, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                !Files.isRegularFile(tmpPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+            ) {
+                throw SecurityException("Refusing non-regular temporary $label path: ${tmpFile.name}")
+            }
+            java.nio.channels.FileChannel.open(
+                tmpPath,
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                java.nio.file.LinkOption.NOFOLLOW_LINKS
+            ).use { ch ->
+                val buf = ByteBuffer.wrap(bytes)
+                while (buf.hasRemaining()) {
+                    ch.write(buf)
+                }
+                ch.force(true)
+            }
+            try {
+                Files.move(
+                    tmpPath,
+                    targetPath,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmpPath,
+                    targetPath,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        }
 
         fun isKeyPermanentlyInvalidatedThrowable(err: Throwable?): Boolean {
             var cur = err
@@ -3295,7 +4124,8 @@ class SelfwareSubstrateClient private constructor(
     private var enrolledBiometricGoogleChainVerified: Boolean = false
 
     @Volatile
-    private var enrolledBiometricAlias: String? = null
+    internal var enrolledBiometricAlias: String? = null
+        private set
 
     @Volatile
     private var enrolledAliasWasPresentInProvider: Boolean = false
@@ -3326,6 +4156,47 @@ class SelfwareSubstrateClient private constructor(
     /** Strictly monotonic generation owned by enrollment, rollback, and recovery transactions (`v0.9.28 P0-2`). */
     val enrollmentOpGeneration: Long
         get() = enrollmentCoordinator.enrollmentOpGeneration
+
+    /** Current active hardware biometric Keystore alias resolved from `<vaultDir>/mesh_biometric_active_alias.json` (defaulting to `MESH_BIOMETRIC_KEY_ALIAS` when absent). */
+    val activeBiometricKeyAlias: String
+        get() = when (val outcome = enrollmentCoordinator.readActiveAliasOutcome()) {
+            is AndroidActiveAliasReadOutcome.Present -> outcome.record.activeAlias
+            is AndroidActiveAliasReadOutcome.Absent ->
+                enrolledBiometricAlias?.takeIf { it.isNotBlank() }
+                    ?: StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt ->
+                enrolledBiometricAlias?.takeIf { it.isNotBlank() }
+                    ?: StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+        }
+
+    /** Fail-closed active biometric alias resolver; throws & latches repair if pointer is symlink/non-regular/corrupt. */
+    fun resolveActiveBiometricAliasOrThrow(): String =
+        enrollmentCoordinator.resolveActiveBiometricAliasOrThrow()
+
+    /** Allocates a distinct versioned staging alias (`B != A`) for biometric key generation/rotation. */
+    fun allocateVersionedStagingAlias(
+        baseAlias: String = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+        ownerGeneration: Long = enrollmentOpGeneration + 1L,
+        txId: String = UUID.randomUUID().toString(),
+        extraAvoidAliases: Set<String> = emptySet()
+    ): String {
+        val currentActive = runCatching { resolveActiveBiometricAliasOrThrow() }
+            .getOrDefault(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+        val avoid = linkedSetOf(
+            currentActive,
+            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+            StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+        ).apply {
+            enrolledBiometricAlias?.takeIf { it.isNotBlank() }?.let { add(it) }
+            addAll(extraAvoidAliases)
+        }
+        return AndroidEnrollmentTransactionCoordinator.allocateVersionedStagingAlias(
+            baseAlias = baseAlias,
+            ownerGeneration = ownerGeneration,
+            txId = txId,
+            avoidAliases = avoid
+        )
+    }
 
     /** Startup WAL convergence result if `android_enrollment_intent_wal.json` was present at open. */
     @Volatile
@@ -3483,15 +4354,20 @@ class SelfwareSubstrateClient private constructor(
                     }
                 }
             }
+            enrollmentCoordinator.restoreDurableRevocationLockOnStartup()
             startupEnrollmentWalConvergence = enrollmentCoordinator.reconcileStartupWalIfPresent(
                 keystoreProvider = keystoreBackend.hardwareBiometricKeystoreProvider
-            ) { prevPub, prevDev, prevProv, prevGoogle ->
-                enrolledBiometricPubkeyHex = prevPub
-                enrolledBiometricDeviceId = prevDev
-                enrolledBiometricProvenance = prevProv
-                enrolledBiometricGoogleChainVerified = prevGoogle
+            ) { prevPub, prevDev, prevProv, prevGoogle, prevAlias ->
+                restoreInMemoryBiometricEnrollmentState(
+                    prevPub = prevPub,
+                    prevDev = prevDev,
+                    prevProv = prevProv,
+                    prevGoogle = prevGoogle,
+                    prevAlias = prevAlias
+                )
             }
-            if (!isEnrollmentRepairRequired) {
+            enrollmentCoordinator.reconcileStartupActiveAliasPointerIfUnsafe()
+            if (!isEnrollmentRepairRequired && !isBiometricKeyRevokedLocked) {
                 tryAutoAdoptPersistedHardwareBiometricKeyAtOpen(provisioned.key32)
             }
         } finally {
@@ -3627,14 +4503,13 @@ class SelfwareSubstrateClient private constructor(
     }.getOrNull()
 
     private fun writeVaultSwmvAtomically(targetFile: File, encryptedSwmvBytes: ByteArray) {
-        targetFile.parentFile?.mkdirs()
-        val tmpFile = File(targetFile.parentFile ?: vaultDir, ".${targetFile.name}.tmp")
-        tmpFile.writeBytes(encryptedSwmvBytes)
-        Files.move(
-            tmpFile.toPath(),
-            targetFile.toPath(),
-            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-            java.nio.file.StandardCopyOption.ATOMIC_MOVE
+        AndroidEnrollmentTransactionCoordinator.writeVaultBytesAtomicallyNoFollow(
+            vaultDir = vaultDir,
+            targetFile = targetFile,
+            bytes = encryptedSwmvBytes,
+            tmpPrefix = ".",
+            tmpSuffix = ".tmp",
+            label = "SWMV vault blob"
         )
     }
 
@@ -3723,16 +4598,52 @@ class SelfwareSubstrateClient private constructor(
         }
     }
 
+    private fun restoreInMemoryBiometricEnrollmentState(
+        prevPub: String?,
+        prevDev: String?,
+        prevProv: HonestKeystoreKeyProvenance?,
+        prevGoogle: Boolean,
+        prevAlias: String?
+    ) {
+        enrolledBiometricPubkeyHex = prevPub
+        enrolledBiometricDeviceId = prevDev
+        enrolledBiometricProvenance = prevProv
+        enrolledBiometricGoogleChainVerified = prevGoogle
+        val resolvedAlias = if (!prevPub.isNullOrBlank()) {
+            prevAlias?.trim()?.takeIf { it.isNotEmpty() }
+                ?: runCatching { enrollmentCoordinator.resolveActiveBiometricAliasOrThrow() }
+                    .getOrDefault(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+        } else {
+            null
+        }
+        enrolledBiometricAlias = resolvedAlias
+        enrolledAliasWasPresentInProvider = if (resolvedAlias != null) {
+            keystoreBackend.hardwareBiometricKeystoreProvider
+                ?.let { runCatching { it.containsAlias(resolvedAlias) }.getOrDefault(false) } == true
+        } else {
+            false
+        }
+    }
+
     private fun tryAutoAdoptPersistedHardwareBiometricKeyAtOpen(key32: ByteArray) {
+        if (isEnrollmentRepairRequired || isBiometricKeyRevokedLocked) return
         val enrollFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
         val rootsFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_TRUSTED_ATTESTATION_ROOTS_FILENAME)
         if (!enrollFile.isFile || !rootsFile.isFile) return
         val persisted = readPersistedVaultBiometricEnrollmentOrNull(key32Override = key32) ?: return
         val provider = keystoreBackend.hardwareBiometricKeystoreProvider ?: return
+        val activeAlias = when (val aliasOutcome = enrollmentCoordinator.readActiveAliasOutcome()) {
+            is AndroidActiveAliasReadOutcome.Present -> aliasOutcome.record.activeAlias
+            is AndroidActiveAliasReadOutcome.Absent -> StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt -> {
+                enrollmentCoordinator.reconcileStartupActiveAliasPointerIfUnsafe()
+                return
+            }
+        }
         val inspected = runCatching {
             StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
                 provider = provider,
-                primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                primaryAlias = activeAlias,
                 expectedPubkeyHex = persisted.biometricPubkeyHex
             )
         }.getOrNull() ?: return
@@ -3759,7 +4670,8 @@ class SelfwareSubstrateClient private constructor(
         enrolledBiometricProvenance = provenance
         val resolvedAlias = alias?.trim()?.takeIf { it.isNotEmpty() }
             ?: enrolledBiometricAlias
-            ?: StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            ?: runCatching { enrollmentCoordinator.resolveActiveBiometricAliasOrThrow() }
+                .getOrDefault(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
         enrolledBiometricAlias = resolvedAlias
         enrolledAliasWasPresentInProvider = keystoreBackend.hardwareBiometricKeystoreProvider
             ?.let { runCatching { it.containsAlias(resolvedAlias) }.getOrDefault(false) } == true
@@ -3777,7 +4689,7 @@ class SelfwareSubstrateClient private constructor(
     /**
      * Inspects the tracked StrongBox/TEE Keystore alias when a hardware biometric key is enrolled.
      * If the alias was deleted from AndroidKeyStore or its public key diverged from `enrolledBiometricPubkeyHex`,
-     * immediately latches fail-closed revocation lock with zero protected tool effects (`v0.9.28 P0-2`).
+     * immediately latches fail-closed durable revocation lock with zero protected tool effects (`v0.9.28 P0-2`).
      */
     fun verifyTrackedHardwareBiometricAliasOrLatchRevocation(
         operationName: String = "verify_hardware_biometric_key"
@@ -3788,14 +4700,17 @@ class SelfwareSubstrateClient private constructor(
         }
         val expectedPub = enrolledBiometricPubkeyHex ?: return true
         val provider = keystoreBackend.hardwareBiometricKeystoreProvider ?: return true
-        val trackedAlias = enrolledBiometricAlias?.takeIf { it.isNotBlank() } ?: return true
+        val trackedAlias = enrolledBiometricAlias?.takeIf { it.isNotBlank() }
+            ?: runCatching { enrollmentCoordinator.resolveActiveBiometricAliasOrThrow() }.getOrNull()
+            ?: return true
         if (!enrolledAliasWasPresentInProvider) return true
 
         val exists = runCatching { provider.containsAlias(trackedAlias) }.getOrDefault(false)
         if (!exists) {
             enrollmentCoordinator.latchRevocationLock(
                 reason = AndroidBiometricRevocationReason.KEYSTORE_ALIAS_DELETED,
-                detail = "Hardware biometric alias '$trackedAlias' was deleted from Keystore; protected operation '$operationName' blocked."
+                detail = "Hardware biometric alias '$trackedAlias' was deleted from Keystore; protected operation '$operationName' blocked.",
+                revokedAlias = trackedAlias
             )
             enrollmentCoordinator.ensureProtectedOperationAllowed(operationName)
             return false
@@ -3804,7 +4719,8 @@ class SelfwareSubstrateClient private constructor(
         if (loaded == null) {
             enrollmentCoordinator.latchRevocationLock(
                 reason = AndroidBiometricRevocationReason.KEYSTORE_ALIAS_DELETED,
-                detail = "Hardware biometric alias '$trackedAlias' could not be loaded from Keystore; protected operation '$operationName' blocked."
+                detail = "Hardware biometric alias '$trackedAlias' could not be loaded from Keystore; protected operation '$operationName' blocked.",
+                revokedAlias = trackedAlias
             )
             enrollmentCoordinator.ensureProtectedOperationAllowed(operationName)
             return false
@@ -3815,7 +4731,8 @@ class SelfwareSubstrateClient private constructor(
             if (!actualPub.equals(expectedPub, ignoreCase = true)) {
                 enrollmentCoordinator.latchRevocationLock(
                     reason = AndroidBiometricRevocationReason.BIOMETRIC_POSTURE_CHANGED,
-                    detail = "Keystore alias '$trackedAlias' public key diverged from enrolled vault biometric key; protected operation '$operationName' blocked."
+                    detail = "Keystore alias '$trackedAlias' public key diverged from enrolled vault biometric key; protected operation '$operationName' blocked.",
+                    revokedAlias = trackedAlias
                 )
                 enrollmentCoordinator.ensureProtectedOperationAllowed(operationName)
                 return false
@@ -3825,23 +4742,68 @@ class SelfwareSubstrateClient private constructor(
     }
 
     /**
-     * Latches fail-closed revocation lock when hardware attestation aborts due to network/transport loss,
-     * biometric invalidation, or alias deletion (`v0.9.28 P0-2`).
+     * Latches fail-closed durable revocation lock when hardware attestation aborts due to network/transport loss,
+     * biometric invalidation, or alias deletion (`v0.9.28 P0-2`, `P1` durable across restarts).
      */
     fun latchBiometricRevocationLock(
         reason: AndroidBiometricRevocationReason,
-        detail: String
-    ): AndroidBiometricRevocationState = enrollmentCoordinator.latchRevocationLock(reason, detail)
+        detail: String,
+        revokedAlias: String? = null
+    ): AndroidBiometricRevocationState = enrollmentCoordinator.latchRevocationLock(
+        reason = reason,
+        detail = detail,
+        revokedAlias = revokedAlias ?: enrolledBiometricAlias
+    )
 
     /**
-     * Explicit user-confirmed reset after a hardware biometric key revocation lock (`v0.9.28 P0-2`).
+     * Explicit user-confirmed reset after a hardware biometric key revocation lock (`v0.9.28 P0-2`, `P1`).
      * Refuses fail-closed unless `confirmedByUser == true`.
+     * Retires the revoked Keystore alias(es), clears vault biometric binding + active-alias pointer +
+     * attestation receipt, and deletes the durable revocation lock file ONLY on explicit confirmation
+     * so re-enrollment generates a genuinely fresh hardware key.
      */
     fun resetRevokedBiometricEnrollment(confirmedByUser: Boolean): Long {
-        val gen = enrollmentCoordinator.clearRevocationLockAfterExplicitConfirmation(confirmedByUser)
+        if (!confirmedByUser) {
+            throw SecurityException(
+                "revocation_reset_confirmation_required: explicit user confirmation is required before resetting a revoked hardware biometric enrollment."
+            )
+        }
+        val provider = keystoreBackend.hardwareBiometricKeystoreProvider
+        val aliasesToRetire = linkedSetOf<String>().apply {
+            enrollmentCoordinator.revocationState.revokedAlias?.takeIf { it.isNotBlank() }?.let { add(it) }
+            enrolledBiometricAlias?.takeIf { it.isNotBlank() }?.let { add(it) }
+            when (val activeOut = enrollmentCoordinator.readActiveAliasOutcome()) {
+                is AndroidActiveAliasReadOutcome.Present -> add(activeOut.record.activeAlias)
+                else -> Unit
+            }
+            provider?.loadPersistedAttestationReceiptOrNull()?.alias?.takeIf { it.isNotBlank() }?.let { add(it) }
+            add(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+            add(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+        }
+
+        val gen = enrollmentCoordinator.clearRevocationLockAfterExplicitConfirmation(confirmedByUser = true)
+        observeOpGeneration(gen)
+
+        if (provider != null) {
+            for (alias in aliasesToRetire) {
+                runCatching { provider.deleteKeyEntryQuietly(alias) }
+            }
+            runCatching { provider.clearPersistedAttestationReceipt() }
+        }
         val bioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
-        runCatching { Files.deleteIfExists(bioFile.toPath()) }
-        keystoreBackend.hardwareBiometricKeystoreProvider?.clearPersistedAttestationReceipt()
+        runCatching {
+            val p = bioFile.toPath()
+            if (Files.isSymbolicLink(p) || Files.isRegularFile(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                Files.deleteIfExists(p)
+            }
+        }
+        runCatching {
+            enrollmentCoordinator.quarantineOrUnlinkPathNoFollow(
+                enrollmentCoordinator.activeAliasFile,
+                gen,
+                "revoked_active_alias"
+            )
+        }
         enrolledBiometricPubkeyHex = null
         enrolledBiometricDeviceId = null
         enrolledBiometricProvenance = null
@@ -3853,7 +4815,7 @@ class SelfwareSubstrateClient private constructor(
 
     /**
      * Reconciles a repair-latched or pending `android_enrollment_intent_wal.json` transaction back to
-     * verified pre-mutation state and clears `isEnrollmentRepairRequired` (`v0.9.28 P0-1`).
+     * verified pre-mutation state and clears `isEnrollmentRepairRequired` (`v0.9.28 P0-1`, `P2` fail-closed).
      */
     fun repairEnrollmentState(
         faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
@@ -3864,12 +4826,207 @@ class SelfwareSubstrateClient private constructor(
         return enrollmentCoordinator.repairEnrollmentState(
             keystoreProvider = keystoreBackend.hardwareBiometricKeystoreProvider,
             faultInjector = faultInjector
-        ) { prevPub, prevDev, prevProv, prevGoogle ->
-            enrolledBiometricPubkeyHex = prevPub
-            enrolledBiometricDeviceId = prevDev
-            enrolledBiometricProvenance = prevProv
-            enrolledBiometricGoogleChainVerified = prevGoogle
+        ) { prevPub, prevDev, prevProv, prevGoogle, prevAlias ->
+            restoreInMemoryBiometricEnrollmentState(
+                prevPub = prevPub,
+                prevDev = prevDev,
+                prevProv = prevProv,
+                prevGoogle = prevGoogle,
+                prevAlias = prevAlias
+            )
         }
+    }
+
+    /**
+     * Clearly scoped, explicitly confirmation-gated recovery reset (`P3: Reset != Retry`).
+     * Refuses fail-closed unless `confirmedByUser == true`, and preserves ALL committed user workspace
+     * files and editor drafts across every scope:
+     * 1. Revoked hardware biometric key -> retires revoked alias + vault biometric binding + durable revocation lock.
+     * 2. Enrollment repair required (or unsafe/corrupt WAL / active-alias pointer) -> safely unlinks/quarantines
+     *    unsafe or unrecoverable enrollment metadata, deletes orphan staging alias, clears repair latch, advances `op_generation`.
+     * 3. Pending workspace rollback recovery -> reconciles or quarantines unrecoverable `_rollback_wal.enc` with
+     *    `confirmedReset = true`, clears rollback fence, advances `op_generation`, preserves user workspace files & drafts.
+     */
+    fun confirmScopedRecoveryReset(confirmedByUser: Boolean): AndroidScopedRecoveryResetResult {
+        if (!confirmedByUser) {
+            throw SecurityException(
+                "confirmed_recovery_reset_required: explicit user confirmation (confirmedByUser=true) is required before executing scoped recovery reset."
+            )
+        }
+
+        val revOutcome = enrollmentCoordinator.readRevocationLockOutcome()
+        if (isBiometricKeyRevokedLocked ||
+            revOutcome is AndroidRevocationLockReadOutcome.Present ||
+            revOutcome is AndroidRevocationLockReadOutcome.UnsafeOrCorrupt
+        ) {
+            val retired = linkedSetOf<String>().apply {
+                enrollmentCoordinator.revocationState.revokedAlias?.takeIf { it.isNotBlank() }?.let { add(it) }
+                enrolledBiometricAlias?.takeIf { it.isNotBlank() }?.let { add(it) }
+                when (val activeOut = enrollmentCoordinator.readActiveAliasOutcome()) {
+                    is AndroidActiveAliasReadOutcome.Present -> add(activeOut.record.activeAlias)
+                    else -> Unit
+                }
+            }.toList()
+            val gen = resetRevokedBiometricEnrollment(confirmedByUser = true)
+            return AndroidScopedRecoveryResetResult(
+                ok = true,
+                scope = AndroidRecoveryResetScope.REVOKED_BIOMETRIC_KEY,
+                confirmedByUser = true,
+                opGeneration = gen,
+                protectedStateChanged = true,
+                userWorkspaceDataPreserved = true,
+                retiredAliases = retired,
+                detail = "Reset revoked hardware biometric lock after explicit confirmation (gen $gen); retired revoked alias, re-enrollment ready, workspace files & drafts preserved."
+            )
+        }
+
+        val walOutcome = enrollmentCoordinator.readWalOutcome()
+        val aliasOutcome = enrollmentCoordinator.readActiveAliasOutcome()
+        if (isEnrollmentRepairRequired ||
+            walOutcome !is AndroidWalReadOutcome.Absent ||
+            aliasOutcome is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt
+        ) {
+            val resetRes = enrollmentCoordinator.confirmedResetEnrollmentState(
+                confirmedByUser = true,
+                keystoreProvider = keystoreBackend.hardwareBiometricKeystoreProvider
+            ) { prevPub, prevDev, prevProv, prevGoogle, prevAlias ->
+                restoreInMemoryBiometricEnrollmentState(
+                    prevPub = prevPub,
+                    prevDev = prevDev,
+                    prevProv = prevProv,
+                    prevGoogle = prevGoogle,
+                    prevAlias = prevAlias
+                )
+            }
+            observeOpGeneration(resetRes.opGeneration)
+            // Re-adopt any valid persisted hardware biometric key still intact on disk.
+            if (!isEnrollmentRepairRequired && !isBiometricKeyRevokedLocked) {
+                runCatching {
+                    val provisioned = keystoreBackend.loadOrCreateVaultKey32()
+                    try {
+                        tryAutoAdoptPersistedHardwareBiometricKeyAtOpen(provisioned.key32)
+                    } finally {
+                        provisioned.zeroize()
+                    }
+                }
+            }
+            return resetRes
+        }
+
+        val workspacesRoot = File(vaultDir, "workspaces")
+        val pendingRollbackWals = collectPendingWorkspaceRollbackWalsNoFollow(workspacesRoot)
+        if (isRollbackRecoveryPending || pendingRollbackWals.isNotEmpty()) {
+            // First try clean recovery in case the rollback WAL is intact; only quarantine if recovery fails.
+            val firstTry = runCatching { recoverPendingRollbacks() }.getOrNull()
+            if (firstTry != null && firstTry.ok && !firstTry.recoveryPending) {
+                return AndroidScopedRecoveryResetResult(
+                    ok = true,
+                    scope = AndroidRecoveryResetScope.PENDING_ROLLBACK_RECOVERY,
+                    confirmedByUser = true,
+                    opGeneration = firstTry.opGeneration,
+                    protectedStateChanged = firstTry.recoveredWorkspaces > 0,
+                    userWorkspaceDataPreserved = true,
+                    detail = "Completed confirmed rollback reconciliation (gen ${firstTry.opGeneration}); workspace files & drafts preserved."
+                )
+            }
+
+            return enrollmentCoordinator.withExclusiveOperationGeneration("confirmed_reset_pending_rollback") { ownerGen ->
+                val quarantined = mutableListOf<String>()
+                val currentWals = collectPendingWorkspaceRollbackWalsNoFollow(workspacesRoot)
+                for (walFile in currentWals) {
+                    val wsId = walFile.parentFile?.name ?: "unknown_ws"
+                    enrollmentCoordinator.quarantineOrUnlinkPathNoFollow(
+                        targetFile = walFile,
+                        opGeneration = ownerGen,
+                        label = "rollback_wal_$wsId"
+                    )?.let { quarantined.add(it) }
+                }
+
+                // Re-verify with native/JVM rollback recovery engine now that unrecoverable WAL(s) are quarantined.
+                val verifyRes = ensureVaultProvisionedForWriteLocked(isSuccess = { it.ok && !it.recoveryPending }) { h ->
+                    val raw = if (usingJvmFallbackCore) {
+                        jvmFallbackLock.withLock {
+                            jvmFallbackOpGeneration += 1L
+                            JSONObject()
+                                .put("ok", true)
+                                .put("recovered_workspaces", quarantined.size)
+                                .put("recovery_pending", false)
+                                .put("op_generation", jvmFallbackOpGeneration)
+                                .put("cloud_egress_bytes", 0L)
+                                .toString()
+                        }
+                    } else {
+                        SelfwareCoreJni.nativeRecoverPendingRollbacksJson(h)
+                            ?: error("sw_mobile_recover_pending_rollbacks_json returned null")
+                    }
+                    recordKnownOpGenerationFromRawJson(raw)
+                    WorkspaceAndCompatibilityJsonParser.parseWorkspaceRollbackRecoveryResult(raw)
+                }
+
+                val effectiveGen = maxOf(
+                    ownerGen,
+                    verifyRes.opGeneration,
+                    lastObservedOpGeneration + 1L
+                )
+                observeOpGeneration(effectiveGen)
+                enrollmentCoordinator.syncGenerationAtLeast(effectiveGen)
+                isRollbackRecoveryPending = verifyRes.recoveryPending
+                invalidateCachedMicroAppState()
+                enrollmentCoordinator.verifyAndCommitGenerationOwnership(ownerGen, "confirmed_reset_pending_rollback")
+
+                AndroidScopedRecoveryResetResult(
+                    ok = verifyRes.ok && !verifyRes.recoveryPending,
+                    scope = AndroidRecoveryResetScope.PENDING_ROLLBACK_RECOVERY,
+                    confirmedByUser = true,
+                    opGeneration = effectiveGen,
+                    protectedStateChanged = quarantined.isNotEmpty(),
+                    userWorkspaceDataPreserved = true,
+                    quarantinedArtifacts = quarantined,
+                    detail = if (verifyRes.ok && !verifyRes.recoveryPending) {
+                        "Completed confirmed rollback-journal reset (gen $effectiveGen); quarantined=${quarantined.size} unrecoverable _rollback_wal.enc while preserving workspace files & drafts."
+                    } else {
+                        verifyRes.error ?: "Pending rollback state could not be cleared even after confirmed reset."
+                    },
+                    errorCode = if (verifyRes.ok && !verifyRes.recoveryPending) null else (verifyRes.errorCode ?: "rollback_reset_failed")
+                )
+            }
+        }
+
+        val cleanGen = enrollmentCoordinator.withExclusiveOperationGeneration("confirmed_reset_clean_noop") { ownerGen ->
+            enrollmentCoordinator.verifyAndCommitGenerationOwnership(ownerGen, "confirmed_reset_clean_noop")
+            observeOpGeneration(ownerGen)
+            ownerGen
+        }
+        return AndroidScopedRecoveryResetResult(
+            ok = true,
+            scope = AndroidRecoveryResetScope.CLEAN_NOOP,
+            confirmedByUser = true,
+            opGeneration = cleanGen,
+            protectedStateChanged = false,
+            userWorkspaceDataPreserved = true,
+            detail = "Recovery state already clean after confirmation (gen $cleanGen); workspace files & drafts preserved."
+        )
+    }
+
+    private fun collectPendingWorkspaceRollbackWalsNoFollow(workspacesRoot: File): List<File> {
+        val rootPath = workspacesRoot.toPath()
+        if (Files.isSymbolicLink(rootPath) || !Files.isDirectory(rootPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return emptyList()
+        }
+        val out = mutableListOf<File>()
+        val children = workspacesRoot.listFiles() ?: return emptyList()
+        for (wsDir in children) {
+            val wsPath = wsDir.toPath()
+            if (Files.isSymbolicLink(wsPath) || !Files.isDirectory(wsPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                continue
+            }
+            val wal = File(wsDir, "_rollback_wal.enc")
+            val walPath = wal.toPath()
+            if (Files.isSymbolicLink(walPath) || Files.exists(walPath, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                out.add(wal)
+            }
+        }
+        return out
     }
 
     fun registerBiometricIntentSigner(signer: BiometricIntentSigner?) {
@@ -3877,10 +5034,361 @@ class SelfwareSubstrateClient private constructor(
     }
 
     /**
-     * Production enrollment path (`P0 #2`, `P1 #11`, `v0.9.28 P0-1/P0-2`): accepts ONLY an Android
-     * Key Attestation X.509 certificate chain verified against Google's official pinned Hardware
-     * Attestation Root CAs, protected by a durable pre-mutation WAL, exclusive generation ownership,
-     * deterministic compensation across every boundary stage, repair-latch fencing, and idempotent retry.
+     * Begins a versioned-staging hardware biometric enrollment/rotation transaction BEFORE AndroidKeyStore
+     * is touched: allocates monotonic `ownerGen` + distinct `stagingAlias` (`B != A`), persists the
+     * pre-mutation WAL (`previousActiveAlias = A`, `stagingAlias = B`), and returns the WAL record so
+     * key generation and interactive `BiometricPrompt` can execute without holding `txLock` across suspension.
+     */
+    internal fun beginPreKeygenStagedEnrollmentWal(
+        deviceId: String,
+        preferredBaseAlias: String = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+        keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider? = keystoreBackend.hardwareBiometricKeystoreProvider,
+        faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
+    ): AndroidEnrollmentWalRecord {
+        if (faultInjector != null) {
+            enforceDebugOnlyTestEnrollmentGuard("beginPreKeygenStagedEnrollmentWal.faultInjector")
+        }
+        enrollmentCoordinator.ensureProtectedOperationAllowed("enroll_google_attested_biometric_key")
+        val previousActiveAlias = enrollmentCoordinator.resolveActiveBiometricAliasOrThrow()
+        val ownerGen = enrollmentCoordinator.allocateStagedOperationGeneration()
+        val txId = UUID.randomUUID().toString()
+        val avoid = linkedSetOf(
+            previousActiveAlias,
+            StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+            StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+        ).apply {
+            enrolledBiometricAlias?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+        val stagingAlias = AndroidEnrollmentTransactionCoordinator.allocateVersionedStagingAlias(
+            baseAlias = preferredBaseAlias,
+            ownerGeneration = ownerGen,
+            txId = txId,
+            avoidAliases = avoid
+        )
+
+        enrollmentCoordinator.lastTransactionStage = AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT
+        faultInjector?.invoke(AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT)
+
+        val walRecord = enrollmentCoordinator.capturePreMutationWal(
+            txId = txId,
+            ownerGeneration = ownerGen,
+            targetAlias = stagingAlias,
+            targetPubkeyHex = "",
+            targetDeviceId = deviceId.trim(),
+            keystoreProvider = keystoreProvider,
+            currentEnrolledPubkeyHex = enrolledBiometricPubkeyHex,
+            currentEnrolledDeviceId = enrolledBiometricDeviceId,
+            currentEnrolledProvenance = enrolledBiometricProvenance,
+            currentGoogleChainVerified = enrolledBiometricGoogleChainVerified,
+            previousActiveAlias = previousActiveAlias,
+            stagingAlias = stagingAlias
+        )
+        enrollmentCoordinator.writeWalRecordAtomically(walRecord)
+        enrollmentCoordinator.lastTransactionStage = AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT
+        try {
+            faultInjector?.invoke(AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT)
+        } catch (err: Throwable) {
+            compensateStagedEnrollmentWalOnFailure(walRecord, err, keystoreProvider, faultInjector)
+        }
+        return walRecord
+    }
+
+    internal fun markStagedEnrollmentWalKeyCreated(
+        walRecord: AndroidEnrollmentWalRecord,
+        keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider? = keystoreBackend.hardwareBiometricKeystoreProvider,
+        faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
+    ): AndroidEnrollmentWalRecord {
+        val updated = walRecord.copy(
+            stage = AndroidEnrollmentTransactionStage.AFTER_KEY_CREATION,
+            keyCreatedOrMutated = true,
+            updatedAtMs = System.currentTimeMillis()
+        )
+        enrollmentCoordinator.lastTransactionStage = AndroidEnrollmentTransactionStage.AFTER_KEY_CREATION
+        enrollmentCoordinator.writeWalRecordAtomically(updated)
+        try {
+            faultInjector?.invoke(AndroidEnrollmentTransactionStage.AFTER_KEY_CREATION)
+        } catch (err: Throwable) {
+            compensateStagedEnrollmentWalOnFailure(updated, err, keystoreProvider, faultInjector)
+        }
+        return updated
+    }
+
+    internal fun compensateStagedEnrollmentWalOnFailure(
+        walRecord: AndroidEnrollmentWalRecord,
+        forwardErr: Throwable,
+        keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider? = keystoreBackend.hardwareBiometricKeystoreProvider,
+        faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
+    ): Nothing {
+        enrollmentCoordinator.lastFailureDetail = forwardErr.message ?: forwardErr.javaClass.simpleName
+        try {
+            val compWal = walRecord.copy(
+                stage = AndroidEnrollmentTransactionStage.DURING_COMPENSATION,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            enrollmentCoordinator.lastTransactionStage = AndroidEnrollmentTransactionStage.DURING_COMPENSATION
+            enrollmentCoordinator.writeWalRecordAtomically(compWal)
+            faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_COMPENSATION)
+            enrollmentCoordinator.restoreFilesFromWalRecord(
+                wal = compWal,
+                keystoreProvider = keystoreProvider
+            ) { prevPub, prevDev, prevProv, prevGoogle, prevAlias ->
+                restoreInMemoryBiometricEnrollmentState(
+                    prevPub = prevPub,
+                    prevDev = prevDev,
+                    prevProv = prevProv,
+                    prevGoogle = prevGoogle,
+                    prevAlias = prevAlias
+                )
+            }
+            enrollmentCoordinator.deleteWalIfExists()
+            enrollmentCoordinator.clearRepairLatchAfterCompensation()
+        } catch (compErr: Throwable) {
+            val reason = "Enrollment compensation failed after '${forwardErr.message}': ${compErr.message}"
+            enrollmentCoordinator.latchRepairRequired(walRecord, reason)
+            throw SecurityException("enrollment_repair_required: $reason", compErr)
+        }
+        if (AndroidEnrollmentTransactionCoordinator.isKeyPermanentlyInvalidatedThrowable(forwardErr)) {
+            enrollmentCoordinator.latchRevocationLock(
+                reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
+                detail = forwardErr.message ?: AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED.userSummary,
+                revokedAlias = walRecord.previousActiveAlias
+            )
+        }
+        throw forwardErr
+    }
+
+    /**
+     * Completes a versioned-staging enrollment whose pre-mutation WAL (`previousActiveAlias = A`,
+     * `stagingAlias = B`) was persisted BEFORE Keystore mutation. Switches `mesh_biometric_active_alias.json`
+     * atomically to `B` (`AFTER_ALIAS_SWITCH`) and deletes old alias `A` ONLY AFTER vault commit + readback +
+     * pointer switch + final reconciliation all succeed!
+     */
+    internal fun commitStagedHardwareBiometricMaterial(
+        preMutationWal: AndroidEnrollmentWalRecord,
+        material: StrongBoxKeystoreManager.MeshBiometricKeyMaterial,
+        validationTime: java.util.Date = java.util.Date(),
+        keystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider? = keystoreBackend.hardwareBiometricKeystoreProvider,
+        faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
+    ): JSONObject {
+        if (faultInjector != null) {
+            enforceDebugOnlyTestEnrollmentGuard("commitStagedHardwareBiometricMaterial.faultInjector")
+        }
+        var walRecord = preMutationWal
+        val ownerGen = preMutationWal.enrollmentOpGeneration
+        val stagingAlias = preMutationWal.stagingAlias.trim().ifEmpty {
+            material.alias.trim().ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
+        }
+        val previousActiveAlias = preMutationWal.previousActiveAlias.trim()
+            .ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
+        val candidateDev = material.deviceId.ifBlank { preMutationWal.targetDeviceId.ifBlank { "android-sovereign-device" } }.trim()
+
+        fun advanceWalStage(
+            nextStage: AndroidEnrollmentTransactionStage,
+            transform: (AndroidEnrollmentWalRecord) -> AndroidEnrollmentWalRecord = { it }
+        ) {
+            walRecord = transform(walRecord).copy(
+                stage = nextStage,
+                updatedAtMs = System.currentTimeMillis()
+            )
+            enrollmentCoordinator.lastTransactionStage = nextStage
+            enrollmentCoordinator.writeWalRecordAtomically(walRecord)
+        }
+
+        try {
+            enrollmentCoordinator.ensureProtectedOperationAllowed("enroll_google_attested_biometric_key")
+            enrollmentCoordinator.rejectIfStaleCompletion(ownerGen, "commit_staged_hardware_biometric_material")
+            if (material.biometricEnrollmentSignatureHex.isNullOrBlank()) {
+                throw SecurityException(
+                    "Missing biometric_enrollment_signature_hex: hardware biometric enrollment requires a live ECDSA signature."
+                )
+            }
+
+            // Stage 4: AFTER_ATTESTATION
+            val allowedRoots = allowedTrustedAttestationRootSpkiSha256Hex(
+                customOverride = keystoreProvider?.trustedAttestationRootSpkiSha256Hex
+            )
+            val verified = StrongBoxKeystoreManager.validateHexDerCertificateChain(
+                x509ChainDerHex = material.x509ChainDerHex,
+                expectedEnrolledP256UncompressedHex = material.publicKeyUncompressedHex,
+                deviceId = candidateDev,
+                challengeNonceHex = material.challengeNonceHex,
+                biometricEnrollmentSignatureHex = material.biometricEnrollmentSignatureHex,
+                requireEnrollmentSignature = true,
+                trustedRootSpkiSha256Hex = allowedRoots,
+                validationTime = validationTime
+            )
+            if (verified.biometricEnrollmentSignatureHex.isBlank()) {
+                throw SecurityException(
+                    "Missing verified biometric_enrollment_signature_hex after Android Key Attestation validation."
+                )
+            }
+            val mappedProvenance = HonestKeystoreKeyProvenance.fromKeyProvenance(verified.provenance)
+            mappedProvenance.requireTrustedHardwareOrThrow("enroll_hardware_biometric")
+            val cleanBioPub = verified.leafPublicKeyUncompressedHex.trim().lowercase(Locale.US)
+            val verifiedGoogleRootSpkiSha256Hex = MeshWireValidator.sha256Hex(
+                StrongBoxKeystoreManager.decodeLowerHexStrict(
+                    verified.rootSubjectPublicKeySpkiDerHex.trim().lowercase(Locale.US)
+                )
+            ).lowercase(Locale.US)
+            if (verifiedGoogleRootSpkiSha256Hex !in allowedRoots) {
+                throw SecurityException(
+                    "Android Key Attestation root SPKI SHA-256 '$verifiedGoogleRootSpkiSha256Hex' is not in official pinned Google Hardware Attestation Root CAs."
+                )
+            }
+            advanceWalStage(AndroidEnrollmentTransactionStage.AFTER_ATTESTATION) { rec ->
+                rec.copy(targetPubkeyHex = cleanBioPub, targetDeviceId = verified.deviceId)
+            }
+            faultInjector?.invoke(AndroidEnrollmentTransactionStage.AFTER_ATTESTATION)
+
+            // Stage 5: AFTER_KEYSTORE_PERSIST
+            keystoreProvider?.savePersistedAttestationReceipt(
+                StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt.fromMaterial(
+                    material.copy(
+                        alias = stagingAlias,
+                        publicKeyUncompressedHex = cleanBioPub,
+                        deviceId = verified.deviceId,
+                        provenance = verified.provenance,
+                        securityLevel = verified.securityLevel,
+                        attestationSecurityLevel = verified.attestationSecurityLevel,
+                        biometricEnrollmentSignatureHex = verified.biometricEnrollmentSignatureHex
+                    )
+                )
+            )
+            advanceWalStage(AndroidEnrollmentTransactionStage.AFTER_KEYSTORE_PERSIST)
+            faultInjector?.invoke(AndroidEnrollmentTransactionStage.AFTER_KEYSTORE_PERSIST)
+
+            // Stage 6: DURING_VAULT_ROOT_ENROLL
+            advanceWalStage(AndroidEnrollmentTransactionStage.DURING_VAULT_ROOT_ENROLL)
+            val provisioned = keystoreBackend.loadOrCreateVaultKey32()
+            try {
+                enrollTrustedRootSpkiPinInSwmvVault(
+                    vaultDir = vaultDir,
+                    key32 = provisioned.key32,
+                    verifiedRootSpkiSha256Hex = verifiedGoogleRootSpkiSha256Hex,
+                    allowedRoots = allowedRoots
+                )
+                faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_VAULT_ROOT_ENROLL)
+
+                // Stage 7: DURING_VAULT_BIOMETRIC_CONFIRM
+                advanceWalStage(AndroidEnrollmentTransactionStage.DURING_VAULT_BIOMETRIC_CONFIRM)
+                val resp: JSONObject = if (usingJvmFallbackCore) {
+                    val rootIdForRecord = verified.rootPublicKeyUncompressedHex?.takeIf { it.isNotBlank() }
+                        ?.lowercase(Locale.US)
+                        ?: verifiedGoogleRootSpkiSha256Hex
+                    persistEnrolledHardwareBiometricInSwmvVaultIfChanged(
+                        key32 = provisioned.key32,
+                        deviceId = verified.deviceId,
+                        platform = "android",
+                        provenance = mappedProvenance,
+                        biometricPubkeyHex = cleanBioPub,
+                        rootIdentifierHex = rootIdForRecord,
+                        enrolledAtMs = validationTime.time
+                    )
+                    JSONObject()
+                        .put("ok", true)
+                        .put("enrolled", true)
+                        .put("biometric_pubkey_hex", cleanBioPub)
+                        .put("root_spki_sha256_hex", verifiedGoogleRootSpkiSha256Hex)
+                        .put("biometric_enrollment_signature_hex", verified.biometricEnrollmentSignatureHex)
+                        .put("key_provenance", mappedProvenance.rustHsmPosture)
+                        .put("honest_key_provenance", mappedProvenance.wireLabel)
+                        .put("cloud_egress_bytes", 0)
+                } else {
+                    val enrollPayload = JSONObject().apply {
+                        put("device_id", verified.deviceId)
+                        put("platform", "android")
+                        put(
+                            "hardware_attestation",
+                            JSONObject().apply {
+                                put("algorithm", HardwareBiometricIntentProofBuilder.BIOMETRIC_ALG_P256_ECDSA_SHA256)
+                                put("biometric_pubkey_hex", cleanBioPub)
+                                put("x509_chain_der_hex", JSONArray(verified.x509ChainDerHex))
+                                put("attestation_chain_der_base64", JSONArray(verified.attestationChainDerBase64))
+                                put("challenge_nonce_hex", verified.challengeNonceHex)
+                                put("biometric_enrollment_signature_hex", verified.biometricEnrollmentSignatureHex)
+                                put("key_provenance", mappedProvenance.rustHsmPosture)
+                                put("hardware_backed", true)
+                                put("attestation_format", StrongBoxKeystoreManager.ANDROID_KEY_ATTESTATION_FORMAT_V1)
+                            }
+                        )
+                    }.toString()
+                    val confirmResp = withHandle { h ->
+                        confirmBiometricIntentOnHandleLocked(h, "enroll_hardware_biometric", null, enrollPayload)
+                    }
+                    if (!confirmResp.optBoolean("ok", false)) {
+                        throw SecurityException(
+                            "Google-attested hardware biometric enrollment rejected (${confirmResp.optString("error_code")}): ${confirmResp.optString("error")}"
+                        )
+                    }
+                    confirmResp
+                }
+                faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_VAULT_BIOMETRIC_CONFIRM)
+
+                // Stage 8: DURING_VAULT_READBACK
+                advanceWalStage(AndroidEnrollmentTransactionStage.DURING_VAULT_READBACK)
+                val readback = readPersistedVaultBiometricEnrollmentOrNull(key32Override = provisioned.key32)
+                    ?: throw SecurityException("vault_readback_failed: persisted mesh_biometric.enc failed decryption or root verification")
+                if (!readback.biometricPubkeyHex.equals(cleanBioPub, ignoreCase = true)) {
+                    throw SecurityException(
+                        "vault_readback_mismatch: expected enrolled pubkey $cleanBioPub, read back ${readback.biometricPubkeyHex}"
+                    )
+                }
+                faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_VAULT_READBACK)
+
+                // Stage 9: AFTER_ALIAS_SWITCH — atomically switch active-alias pointer to stagingAlias B!
+                enrollmentCoordinator.writeActiveAliasAtomically(
+                    AndroidBiometricActiveAliasRecord(
+                        schemaVersion = 1,
+                        activeAlias = stagingAlias,
+                        publicKeyUncompressedHex = cleanBioPub,
+                        opGeneration = ownerGen,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+                advanceWalStage(AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH)
+                faultInjector?.invoke(AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH)
+
+                // Stage 10: DURING_FINAL_RECONCILIATION
+                advanceWalStage(AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION)
+                faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION)
+                enrollmentCoordinator.verifyAndCommitGenerationOwnership(ownerGen, "enroll_google_attested_biometric_key")
+
+                enrolledBiometricPubkeyHex = cleanBioPub
+                enrolledBiometricDeviceId = verified.deviceId
+                enrolledBiometricGoogleChainVerified = true
+                enrolledBiometricProvenance = mappedProvenance
+                enrolledBiometricAlias = stagingAlias
+                enrolledAliasWasPresentInProvider = keystoreProvider
+                    ?.let { runCatching { it.containsAlias(stagingAlias) }.getOrDefault(false) } == true
+
+                // P0 invariant: delete old alias A ONLY AFTER commit + read-back + pointer switch all succeed!
+                if (previousActiveAlias.isNotBlank() && previousActiveAlias != stagingAlias) {
+                    runCatching { keystoreProvider?.deleteKeyEntryQuietly(previousActiveAlias) }
+                }
+                enrollmentCoordinator.deleteWalIfExists()
+
+                resp.put("active_alias", stagingAlias)
+                resp.put("root_spki_sha256_hex", verifiedGoogleRootSpkiSha256Hex)
+                resp.put("honest_key_provenance", mappedProvenance.wireLabel)
+                resp.put("op_generation", ownerGen)
+                resp.put("idempotent_replay", false)
+                resp.put("key_minted", walRecord.keyCreatedOrMutated)
+                return resp
+            } finally {
+                provisioned.zeroize()
+            }
+        } catch (forwardErr: Throwable) {
+            compensateStagedEnrollmentWalOnFailure(walRecord, forwardErr, keystoreProvider, faultInjector)
+        }
+    }
+
+    /**
+     * Production enrollment path (`P0 #2`, `P1 #11`, `v0.9.28 P0-1/P0-2`, P0 versioned staging aliases):
+     * accepts ONLY an Android Key Attestation X.509 certificate chain verified against Google's official
+     * pinned Hardware Attestation Root CAs, protected by a durable pre-mutation WAL (`previousActiveAlias = A`,
+     * `stagingAlias = B`), atomic active-alias pointer switch (`AFTER_ALIAS_SWITCH`), old-alias deletion ONLY
+     * after commit + read-back + pointer switch, exclusive generation ownership, deterministic compensation
+     * across every boundary stage, repair-latch fencing, and idempotent retry.
      */
     fun enrollGoogleAttestedHardwareBiometricKey(
         material: StrongBoxKeystoreManager.MeshBiometricKeyMaterial,
@@ -3909,7 +5417,8 @@ class SelfwareSubstrateClient private constructor(
                 )
             }
 
-            val targetAlias = material.alias.trim().ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
+            val previousActiveAlias = enrollmentCoordinator.resolveActiveBiometricAliasOrThrow()
+            val stagingAlias = material.alias.trim().ifEmpty { StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS }
             val candidatePub = material.publicKeyUncompressedHex.trim().lowercase(Locale.US)
             val candidateDev = material.deviceId.ifBlank { "android-sovereign-device" }.trim()
 
@@ -3947,6 +5456,7 @@ class SelfwareSubstrateClient private constructor(
                         .put("enrolled", true)
                         .put("idempotent_replay", true)
                         .put("key_minted", false)
+                        .put("active_alias", previousActiveAlias)
                         .put("op_generation", ownerGen)
                         .put("biometric_pubkey_hex", candidatePub)
                         .put("root_spki_sha256_hex", rootSpkiHex)
@@ -3961,17 +5471,19 @@ class SelfwareSubstrateClient private constructor(
             enrollmentCoordinator.lastTransactionStage = AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT
             faultInjector?.invoke(AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT)
 
-            // Persist durable pre-mutation WAL BEFORE touching Keystore receipt or vault files!
+            // Persist durable pre-mutation WAL (previousActiveAlias = A, stagingAlias = B) BEFORE touching Keystore receipt or vault files!
             var walRecord = enrollmentCoordinator.capturePreMutationWal(
                 ownerGeneration = ownerGen,
-                targetAlias = targetAlias,
+                targetAlias = stagingAlias,
                 targetPubkeyHex = candidatePub,
                 targetDeviceId = candidateDev,
                 keystoreProvider = keystoreBackend.hardwareBiometricKeystoreProvider,
                 currentEnrolledPubkeyHex = enrolledBiometricPubkeyHex,
                 currentEnrolledDeviceId = enrolledBiometricDeviceId,
                 currentEnrolledProvenance = enrolledBiometricProvenance,
-                currentGoogleChainVerified = enrolledBiometricGoogleChainVerified
+                currentGoogleChainVerified = enrolledBiometricGoogleChainVerified,
+                previousActiveAlias = previousActiveAlias,
+                stagingAlias = stagingAlias
             )
             enrollmentCoordinator.writeWalRecordAtomically(walRecord)
 
@@ -4039,7 +5551,7 @@ class SelfwareSubstrateClient private constructor(
                 keystoreBackend.hardwareBiometricKeystoreProvider?.savePersistedAttestationReceipt(
                     StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt.fromMaterial(
                         material.copy(
-                            alias = targetAlias,
+                            alias = stagingAlias,
                             publicKeyUncompressedHex = cleanBioPub,
                             deviceId = verified.deviceId,
                             provenance = verified.provenance,
@@ -4130,7 +5642,20 @@ class SelfwareSubstrateClient private constructor(
                     }
                     faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_VAULT_READBACK)
 
-                    // Stage 9: DURING_FINAL_RECONCILIATION
+                    // Stage 9: AFTER_ALIAS_SWITCH — atomically switch active-alias pointer to stagingAlias B!
+                    enrollmentCoordinator.writeActiveAliasAtomically(
+                        AndroidBiometricActiveAliasRecord(
+                            schemaVersion = 1,
+                            activeAlias = stagingAlias,
+                            publicKeyUncompressedHex = cleanBioPub,
+                            opGeneration = ownerGen,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    advanceWalStage(AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH)
+                    faultInjector?.invoke(AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH)
+
+                    // Stage 10: DURING_FINAL_RECONCILIATION
                     advanceWalStage(AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION)
                     faultInjector?.invoke(AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION)
                     enrollmentCoordinator.verifyAndCommitGenerationOwnership(ownerGen, "enroll_google_attested_biometric_key")
@@ -4139,11 +5664,19 @@ class SelfwareSubstrateClient private constructor(
                     enrolledBiometricDeviceId = verified.deviceId
                     enrolledBiometricGoogleChainVerified = true
                     enrolledBiometricProvenance = mappedProvenance
-                    enrolledBiometricAlias = targetAlias
+                    enrolledBiometricAlias = stagingAlias
                     enrolledAliasWasPresentInProvider = keystoreBackend.hardwareBiometricKeystoreProvider
-                        ?.let { runCatching { it.containsAlias(targetAlias) }.getOrDefault(false) } == true
+                        ?.let { runCatching { it.containsAlias(stagingAlias) }.getOrDefault(false) } == true
+
+                    // P0 invariant: delete old alias A ONLY AFTER commit + read-back + pointer switch all succeed!
+                    if (previousActiveAlias.isNotBlank() && previousActiveAlias != stagingAlias) {
+                        runCatching {
+                            keystoreBackend.hardwareBiometricKeystoreProvider?.deleteKeyEntryQuietly(previousActiveAlias)
+                        }
+                    }
                     enrollmentCoordinator.deleteWalIfExists()
 
+                    resp.put("active_alias", stagingAlias)
                     resp.put("root_spki_sha256_hex", verifiedGoogleRootSpkiSha256Hex)
                     resp.put("honest_key_provenance", mappedProvenance.wireLabel)
                     resp.put("op_generation", ownerGen)
@@ -4161,11 +5694,14 @@ class SelfwareSubstrateClient private constructor(
                     enrollmentCoordinator.restoreFilesFromWalRecord(
                         wal = walRecord,
                         keystoreProvider = keystoreBackend.hardwareBiometricKeystoreProvider
-                    ) { prevPub, prevDev, prevProv, prevGoogle ->
-                        enrolledBiometricPubkeyHex = prevPub
-                        enrolledBiometricDeviceId = prevDev
-                        enrolledBiometricProvenance = prevProv
-                        enrolledBiometricGoogleChainVerified = prevGoogle
+                    ) { prevPub, prevDev, prevProv, prevGoogle, prevAlias ->
+                        restoreInMemoryBiometricEnrollmentState(
+                            prevPub = prevPub,
+                            prevDev = prevDev,
+                            prevProv = prevProv,
+                            prevGoogle = prevGoogle,
+                            prevAlias = prevAlias
+                        )
                     }
                     enrollmentCoordinator.deleteWalIfExists()
                     enrollmentCoordinator.clearRepairLatchAfterCompensation()
@@ -4177,7 +5713,8 @@ class SelfwareSubstrateClient private constructor(
                 if (AndroidEnrollmentTransactionCoordinator.isKeyPermanentlyInvalidatedThrowable(forwardErr)) {
                     enrollmentCoordinator.latchRevocationLock(
                         reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
-                        detail = forwardErr.message ?: AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED.userSummary
+                        detail = forwardErr.message ?: AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED.userSummary,
+                        revokedAlias = walRecord.previousActiveAlias
                     )
                 }
                 throw forwardErr
@@ -6072,15 +7609,6 @@ class SelfwareSubstrateClient private constructor(
                 } finally {
                     provisioned.zeroize()
                 }
-                keystoreBackend.hardwareBiometricKeystoreProvider?.savePersistedAttestationReceipt(
-                    StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt.fromMaterial(
-                        biometricKeyMaterial.copy(
-                            deviceId = deviceId.trim(),
-                            challengeNonceHex = effectiveNonce,
-                            biometricEnrollmentSignatureHex = verified.biometricEnrollmentSignatureHex
-                        )
-                    )
-                )
             }
         }
         if (usingJvmFallbackCore) {
@@ -6166,10 +7694,43 @@ class SelfwareSubstrateClient private constructor(
         if (biometricKeyMaterial != null) {
             val mappedHonestProv = HonestKeystoreKeyProvenance.fromKeyProvenance(biometricKeyMaterial.provenance)
             if (mappedHonestProv.isTrustedHardware) {
+                val prevActive = runCatching { enrollmentCoordinator.resolveActiveBiometricAliasOrThrow() }
+                    .getOrDefault(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+                val committedAlias = biometricKeyMaterial.alias.trim().ifEmpty { prevActive }
+                if (committedAlias.isNotBlank()) {
+                    enrollmentCoordinator.writeActiveAliasAtomically(
+                        AndroidBiometricActiveAliasRecord(
+                            schemaVersion = 1,
+                            activeAlias = committedAlias,
+                            publicKeyUncompressedHex = biometricKeyMaterial.publicKeySec1UncompressedHex.trim().lowercase(Locale.US),
+                            opGeneration = enrollmentOpGeneration,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    if (biometricKeyMaterial.x509ChainDerHex.isNotEmpty() &&
+                        !biometricKeyMaterial.biometricEnrollmentSignatureHex.isNullOrBlank()
+                    ) {
+                        keystoreBackend.hardwareBiometricKeystoreProvider?.savePersistedAttestationReceipt(
+                            StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt.fromMaterial(
+                                biometricKeyMaterial.copy(
+                                    alias = committedAlias,
+                                    deviceId = deviceId.trim(),
+                                    challengeNonceHex = biometricKeyMaterial.challengeNonceHex.trim().lowercase(Locale.US)
+                                )
+                            )
+                        )
+                    }
+                    if (prevActive.isNotBlank() && prevActive != committedAlias) {
+                        runCatching {
+                            keystoreBackend.hardwareBiometricKeystoreProvider?.deleteKeyEntryQuietly(prevActive)
+                        }
+                    }
+                }
                 adoptPersistedGoogleAttestedBiometricEnrollment(
                     pubkeyHex = biometricKeyMaterial.publicKeySec1UncompressedHex,
                     provenance = mappedHonestProv,
-                    deviceId = deviceId.trim()
+                    deviceId = deviceId.trim(),
+                    alias = committedAlias
                 )
             }
         }
@@ -6944,6 +8505,8 @@ class SelfwareSubstrateClient private constructor(
             enrolledBiometricDeviceId = null
             enrolledBiometricProvenance = null
             enrolledBiometricGoogleChainVerified = false
+            enrolledBiometricAlias = null
+            enrolledAliasWasPresentInProvider = false
             invalidateCachedMicroAppState()
             latestKnownOpGeneration.set(1L)
             ledgerDegraded = false
@@ -6965,15 +8528,20 @@ class SelfwareSubstrateClient private constructor(
                     jvmFallbackOpGeneration = 1L
                 }
             }
+            enrollmentCoordinator.restoreDurableRevocationLockOnStartup()
             startupEnrollmentWalConvergence = enrollmentCoordinator.reconcileStartupWalIfPresent(
                 keystoreProvider = keystoreBackend.hardwareBiometricKeystoreProvider
-            ) { prevPub, prevDev, prevProv, prevGoogle ->
-                enrolledBiometricPubkeyHex = prevPub
-                enrolledBiometricDeviceId = prevDev
-                enrolledBiometricProvenance = prevProv
-                enrolledBiometricGoogleChainVerified = prevGoogle
+            ) { prevPub, prevDev, prevProv, prevGoogle, prevAlias ->
+                restoreInMemoryBiometricEnrollmentState(
+                    prevPub = prevPub,
+                    prevDev = prevDev,
+                    prevProv = prevProv,
+                    prevGoogle = prevGoogle,
+                    prevAlias = prevAlias
+                )
             }
-            if (!isEnrollmentRepairRequired) {
+            enrollmentCoordinator.reconcileStartupActiveAliasPointerIfUnsafe()
+            if (!isEnrollmentRepairRequired && !isBiometricKeyRevokedLocked) {
                 tryAutoAdoptPersistedHardwareBiometricKeyAtOpen(provisioned.key32)
             }
             if (!usingJvmFallbackCore) {
@@ -7564,7 +9132,8 @@ class SelfwareSubstrateClient private constructor(
             if (AndroidEnrollmentTransactionCoordinator.isKeyPermanentlyInvalidatedThrowable(signErr)) {
                 enrollmentCoordinator.latchRevocationLock(
                     reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
-                    detail = signErr.message ?: AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED.userSummary
+                    detail = signErr.message ?: AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED.userSummary,
+                    revokedAlias = enrolledBiometricAlias
                 )
                 throw SecurityException(
                     "biometric_key_revoked_locked: hardware biometric key permanently invalidated during '$intentKind'; zero protected tool effects executed.",
@@ -8886,11 +10455,19 @@ class SelfwareSubstrateClient private constructor(
         }
         val persistedBio = readPersistedVaultBiometricEnrollmentOrNull() ?: return null
         if (persistedBio.deviceId != sess.deviceId) return null
+        val activeAlias = when (val aliasOut = enrollmentCoordinator.readActiveAliasOutcome()) {
+            is AndroidActiveAliasReadOutcome.Present -> aliasOut.record.activeAlias
+            is AndroidActiveAliasReadOutcome.Absent -> StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS
+            is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt -> {
+                enrollmentCoordinator.reconcileStartupActiveAliasPointerIfUnsafe()
+                return null
+            }
+        }
         val provider = keystoreBackend.hardwareBiometricKeystoreProvider
         val inspected = provider?.let {
             StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
                 provider = it,
-                primaryAlias = StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
+                primaryAlias = activeAlias,
                 expectedPubkeyHex = persistedBio.biometricPubkeyHex
             )
         }
@@ -9045,7 +10622,31 @@ class SelfwareSubstrateClient private constructor(
             } finally {
                 provisioned.zeroize()
             }
-            adoptPersistedGoogleAttestedBiometricEnrollment(cleanBioPub, mappedHonestProv, cleanDev)
+            val prevActive = runCatching { enrollmentCoordinator.resolveActiveBiometricAliasOrThrow() }
+                .getOrDefault(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
+            val committedAlias = biometricKeyMaterial.alias.trim().ifEmpty { prevActive }
+            if (committedAlias.isNotBlank()) {
+                enrollmentCoordinator.writeActiveAliasAtomically(
+                    AndroidBiometricActiveAliasRecord(
+                        schemaVersion = 1,
+                        activeAlias = committedAlias,
+                        publicKeyUncompressedHex = cleanBioPub,
+                        opGeneration = enrollmentOpGeneration,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+                if (prevActive.isNotBlank() && prevActive != committedAlias) {
+                    runCatching {
+                        keystoreBackend.hardwareBiometricKeystoreProvider?.deleteKeyEntryQuietly(prevActive)
+                    }
+                }
+            }
+            adoptPersistedGoogleAttestedBiometricEnrollment(
+                pubkeyHex = cleanBioPub,
+                provenance = mappedHonestProv,
+                deviceId = cleanDev,
+                alias = committedAlias
+            )
         }
 
         val resolvedDesktopFpHex = preflight.desktopFingerprintPrefixHex?.takeIf { it.isNotBlank() }?.lowercase(Locale.US)

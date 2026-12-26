@@ -451,7 +451,10 @@ class StrongBoxKeystoreManager(
         challengeNonceHex: String = generateFreshChallengeNonceHex(),
         activity: FragmentActivity? = null,
         targetClient: SelfwareSubstrateClient? = null,
-        keystoreProvider: HardwareBiometricKeystoreProvider = asHardwareBiometricKeystoreProvider()
+        keystoreProvider: HardwareBiometricKeystoreProvider = asHardwareBiometricKeystoreProvider(),
+        forceRotate: Boolean = false,
+        vaultDir: File? = null,
+        faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
     ): MeshBiometricKeyMaterial {
         val usingCustomProvider = keystoreProvider !is AndroidHardwareBiometricKeystoreProvider
         if (usingCustomProvider) {
@@ -464,35 +467,77 @@ class StrongBoxKeystoreManager(
                 "enrollHardwareAttestedMeshBiometricKey.customAttestationRoots"
             )
         }
+        if (faultInjector != null) {
+            SelfwareSubstrateClient.enforceDebugOnlyTestEnrollmentGuard(
+                "enrollHardwareAttestedMeshBiometricKey.faultInjector"
+            )
+        }
         if (!usingCustomProvider && DeviceConditionBridge.isAndroidEmulatorBuild()) {
             throw SecurityException("Emulator runtime lacks genuine StrongBox/TEE hardware X.509 key attestation.")
         }
         val cleanDeviceId = deviceId.trim()
         val cleanNonceHex = challengeNonceHex.trim().lowercase(Locale.US)
+        val effectiveVaultDir = targetClient?.vaultDir ?: vaultDir
         targetClient?.ensureEnrollmentAndKeyNotLockedOrThrow("enrollHardwareAttestedMeshBiometricKey")
 
-        // Reuse an already-enrolled Google-hardware-attested EC P-256 key (`MESH_BIOMETRIC_KEY_ALIAS`
-        // or legacy `LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS`) when it matches the persisted vault
-        // enrollment (`mesh_biometric.enc` + `trusted_attestation_roots.enc`) or saved attestation
-        // receipt for `cleanDeviceId`, preventing mesh pairing from clobbering PQ enrollment across restarts!
-        val reusableExisting = withProvisioningLock(lockDir) {
-            inspectReusableEnrolledBiometricKeyMaterialLocked(
-                cleanDeviceId = cleanDeviceId,
-                targetClient = targetClient,
-                keystoreProvider = keystoreProvider
-            )
-        }
-        if (reusableExisting != null) {
-            val honestProv = HonestKeystoreKeyProvenance.fromKeyProvenance(reusableExisting.provenance)
-            if (honestProv.isTrustedHardware) {
-                targetClient?.adoptPersistedGoogleAttestedBiometricEnrollment(
-                    pubkeyHex = reusableExisting.publicKeyUncompressedHex,
-                    provenance = honestProv,
-                    deviceId = cleanDeviceId
+        // Reuse an already-enrolled Google-hardware-attested EC P-256 key at the active pointer alias
+        // when not explicitly rotating (`!forceRotate`) and it matches the persisted vault enrollment
+        // (`mesh_biometric.enc` + `trusted_attestation_roots.enc`) + attestation receipt for `cleanDeviceId`.
+        if (!forceRotate) {
+            val reusableExisting = withProvisioningLock(lockDir) {
+                inspectReusableEnrolledBiometricKeyMaterialLocked(
+                    cleanDeviceId = cleanDeviceId,
+                    targetClient = targetClient,
+                    vaultDir = effectiveVaultDir,
+                    keystoreProvider = keystoreProvider
                 )
             }
-            return reusableExisting
+            if (reusableExisting != null) {
+                val honestProv = HonestKeystoreKeyProvenance.fromKeyProvenance(reusableExisting.provenance)
+                if (honestProv.isTrustedHardware) {
+                    targetClient?.adoptPersistedGoogleAttestedBiometricEnrollment(
+                        pubkeyHex = reusableExisting.publicKeyUncompressedHex,
+                        provenance = honestProv,
+                        deviceId = cleanDeviceId,
+                        alias = reusableExisting.alias
+                    )
+                }
+                return reusableExisting
+            }
         }
+
+        // P0 Versioned Staging Aliases:
+        // 1. Resolve current active alias A fail-closed (defaulting to MESH_BIOMETRIC_KEY_ALIAS when absent).
+        // 2. Persist pre-mutation WAL (recording previousActiveAlias = A AND distinct stagingAlias = B) BEFORE touching AndroidKeyStore!
+        // 3. Generate key B under distinct stagingAlias B — NEVER delete active alias A before B commits!
+        var preMutationWal: AndroidEnrollmentWalRecord? = if (targetClient != null) {
+            targetClient.beginPreKeygenStagedEnrollmentWal(
+                deviceId = cleanDeviceId,
+                preferredBaseAlias = MESH_BIOMETRIC_KEY_ALIAS,
+                keystoreProvider = keystoreProvider,
+                faultInjector = faultInjector
+            )
+        } else {
+            null
+        }
+
+        val previousActiveAlias: String = preMutationWal?.previousActiveAlias
+            ?: resolveActiveBiometricAliasOrThrow(
+                targetClient = null,
+                vaultDir = effectiveVaultDir,
+                keystoreProvider = keystoreProvider
+            ).first
+
+        val stagingAlias: String = preMutationWal?.stagingAlias
+            ?: AndroidEnrollmentTransactionCoordinator.allocateVersionedStagingAlias(
+                baseAlias = MESH_BIOMETRIC_KEY_ALIAS,
+                ownerGeneration = 1L,
+                avoidAliases = setOf(
+                    previousActiveAlias,
+                    MESH_BIOMETRIC_KEY_ALIAS,
+                    LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+                )
+            )
 
         val canonicalTranscript = buildCanonicalHardwareAttestationTranscript(
             deviceId = cleanDeviceId,
@@ -511,130 +556,155 @@ class StrongBoxKeystoreManager(
             val preSignedHex: String?
         )
 
-        fun cleanupBiometricAliasesQuietly() {
-            keystoreProvider.deleteKeyEntryQuietly(MESH_BIOMETRIC_KEY_ALIAS)
-            keystoreProvider.deleteKeyEntryQuietly(LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
-            keystoreProvider.clearPersistedAttestationReceipt()
+        fun cleanupStagingAliasOnlyQuietly() {
+            // NEVER delete previousActiveAlias (key A) or clear key A's persisted attestation receipt!
+            if (stagingAlias.isNotBlank() && stagingAlias != previousActiveAlias) {
+                keystoreProvider.deleteKeyEntryQuietly(stagingAlias)
+            }
         }
 
-        val staged = withProvisioningLock(lockDir) {
-            cleanupBiometricAliasesQuietly()
-            if (keystoreProvider.isStrongBoxSupported) {
+        fun failWithCompensation(err: Throwable): Nothing {
+            val activeWal = preMutationWal
+            if (targetClient != null && activeWal != null) {
+                targetClient.compensateStagedEnrollmentWalOnFailure(
+                    walRecord = activeWal,
+                    forwardErr = err,
+                    keystoreProvider = keystoreProvider,
+                    faultInjector = faultInjector
+                )
+            }
+            withProvisioningLock(lockDir) { cleanupStagingAliasOnlyQuietly() }
+            throw err
+        }
+
+        val staged = try {
+            withProvisioningLock(lockDir) {
+                // Only clear an unexpected stale entry at the brand-new stagingAlias B (NEVER touching active alias A!).
+                cleanupStagingAliasOnlyQuietly()
+                if (keystoreProvider.isStrongBoxSupported) {
+                    try {
+                        keystoreProvider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = true)
+                    } catch (_: StrongBoxUnavailableException) {
+                        cleanupStagingAliasOnlyQuietly()
+                        keystoreProvider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = false)
+                    } catch (_: ProviderException) {
+                        cleanupStagingAliasOnlyQuietly()
+                        keystoreProvider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = false)
+                    } catch (_: GeneralSecurityException) {
+                        cleanupStagingAliasOnlyQuietly()
+                        keystoreProvider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = false)
+                    }
+                } else {
+                    keystoreProvider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = false)
+                }
+
+                if (targetClient != null && preMutationWal != null) {
+                    preMutationWal = targetClient.markStagedEnrollmentWalKeyCreated(
+                        walRecord = preMutationWal!!,
+                        keystoreProvider = keystoreProvider,
+                        faultInjector = faultInjector
+                    )
+                }
+
+                val loadedEntry = keystoreProvider.loadKeyEntryOrNull(stagingAlias)
+                    ?: throw SecurityException("AndroidKeyStore failed to return enrolled EC P-256 private key handle for '$stagingAlias'.")
+                val privateKey = loadedEntry.privateKey
+                val x509Chain = loadedEntry.x509Chain
+                val enrolledPub = x509Chain.firstOrNull()?.publicKey as? ECPublicKey
+                    ?: throw SecurityException("Enrolled AndroidKeyStore key is not an EC P-256 public key.")
+                val enrolledUncompressedHex = encodeEcPublicKeyUncompressedHex(enrolledPub)
+
+                val verifiedChain = try {
+                    validateAndroidKeyAttestationChain(
+                        x509Chain = x509Chain,
+                        expectedEnrolledP256UncompressedHex = enrolledUncompressedHex,
+                        deviceId = cleanDeviceId,
+                        challengeNonceHex = cleanNonceHex,
+                        biometricEnrollmentSignatureHex = null,
+                        requireEnrollmentSignature = false,
+                        trustedRootSpkiSha256Hex = keystoreProvider.trustedAttestationRootSpkiSha256Hex
+                    )
+                } catch (err: Throwable) {
+                    if (err is SecurityException) throw err
+                    throw SecurityException("Local Android X.509 Key Attestation validation failed: ${err.message}", err)
+                }
+
+                val probedLevel = loadedEntry.keystoreSecurityLevel
+                val hwUserAuth = loadedEntry.userAuthEnforcedByHardware
+                if (!hwUserAuth || (probedLevel != KeystoreSecurityLevel.STRONGBOX && probedLevel != KeystoreSecurityLevel.TRUSTED_ENVIRONMENT)) {
+                    throw SecurityException(
+                        "Enrolled biometric key lacks verified StrongBox/TEE hardware-enforced user authentication (level=$probedLevel, hwAuth=$hwUserAuth)."
+                    )
+                }
+
+                val leafCertSigHex = x509Chain.firstOrNull()?.signature?.let { sig ->
+                    runCatching { canonicalizeP256DerSignatureHex(sig) }.getOrElse { bytesToLowerHex(sig) }
+                }
+
+                val sigInstance = Signature.getInstance(ECDSA_SHA256_ALGORITHM)
+                var preSigned: String? = null
+                var needsPromptSignature: Signature? = null
                 try {
-                    keystoreProvider.generateBiometricEcP256Key(MESH_BIOMETRIC_KEY_ALIAS, challengeSha256, useStrongBox = true)
-                } catch (_: StrongBoxUnavailableException) {
-                    cleanupBiometricAliasesQuietly()
-                    keystoreProvider.generateBiometricEcP256Key(MESH_BIOMETRIC_KEY_ALIAS, challengeSha256, useStrongBox = false)
-                } catch (_: ProviderException) {
-                    cleanupBiometricAliasesQuietly()
-                    keystoreProvider.generateBiometricEcP256Key(MESH_BIOMETRIC_KEY_ALIAS, challengeSha256, useStrongBox = false)
-                } catch (_: GeneralSecurityException) {
-                    cleanupBiometricAliasesQuietly()
-                    keystoreProvider.generateBiometricEcP256Key(MESH_BIOMETRIC_KEY_ALIAS, challengeSha256, useStrongBox = false)
-                }
-            } else {
-                keystoreProvider.generateBiometricEcP256Key(MESH_BIOMETRIC_KEY_ALIAS, challengeSha256, useStrongBox = false)
-            }
-
-            val loadedEntry = keystoreProvider.loadKeyEntryOrNull(MESH_BIOMETRIC_KEY_ALIAS)
-                ?: run {
-                    cleanupBiometricAliasesQuietly()
-                    throw SecurityException("AndroidKeyStore failed to return enrolled EC P-256 private key handle.")
-                }
-            val privateKey = loadedEntry.privateKey
-            val x509Chain = loadedEntry.x509Chain
-            val enrolledPub = x509Chain.firstOrNull()?.publicKey as? ECPublicKey
-                ?: run {
-                    cleanupBiometricAliasesQuietly()
-                    throw SecurityException("Enrolled AndroidKeyStore key is not an EC P-256 public key.")
-                }
-            val enrolledUncompressedHex = encodeEcPublicKeyUncompressedHex(enrolledPub)
-
-            val verifiedChain = try {
-                validateAndroidKeyAttestationChain(
-                    x509Chain = x509Chain,
-                    expectedEnrolledP256UncompressedHex = enrolledUncompressedHex,
-                    deviceId = cleanDeviceId,
-                    challengeNonceHex = cleanNonceHex,
-                    biometricEnrollmentSignatureHex = null,
-                    requireEnrollmentSignature = false,
-                    trustedRootSpkiSha256Hex = keystoreProvider.trustedAttestationRootSpkiSha256Hex
-                )
-            } catch (err: Throwable) {
-                cleanupBiometricAliasesQuietly()
-                if (err is SecurityException) throw err
-                throw SecurityException("Local Android X.509 Key Attestation validation failed: ${err.message}", err)
-            }
-
-            val probedLevel = loadedEntry.keystoreSecurityLevel
-            val hwUserAuth = loadedEntry.userAuthEnforcedByHardware
-            if (!hwUserAuth || (probedLevel != KeystoreSecurityLevel.STRONGBOX && probedLevel != KeystoreSecurityLevel.TRUSTED_ENVIRONMENT)) {
-                cleanupBiometricAliasesQuietly()
-                throw SecurityException(
-                    "Enrolled biometric key lacks verified StrongBox/TEE hardware-enforced user authentication (level=$probedLevel, hwAuth=$hwUserAuth)."
-                )
-            }
-
-            val leafCertSigHex = x509Chain.firstOrNull()?.signature?.let { sig ->
-                runCatching { canonicalizeP256DerSignatureHex(sig) }.getOrElse { bytesToLowerHex(sig) }
-            }
-
-            val sigInstance = Signature.getInstance(ECDSA_SHA256_ALGORITHM)
-            var preSigned: String? = null
-            var needsPromptSignature: Signature? = null
-            try {
-                sigInstance.initSign(privateKey)
-                preSigned = signWithUnlockedEcdsaSignature(sigInstance, canonicalTranscript)
-            } catch (invErr: KeyPermanentlyInvalidatedException) {
-                cleanupBiometricAliasesQuietly()
-                throw SecurityException(
-                    "Biometric key permanently invalidated by new biometric enrollment; re-enrollment required.",
-                    invErr
-                )
-            } catch (_: UserNotAuthenticatedException) {
-                needsPromptSignature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
-                    initSign(privateKey)
-                }
-            } catch (provErr: ProviderException) {
-                if (provErr.cause is KeyPermanentlyInvalidatedException) {
-                    cleanupBiometricAliasesQuietly()
+                    sigInstance.initSign(privateKey)
+                    preSigned = signWithUnlockedEcdsaSignature(sigInstance, canonicalTranscript)
+                } catch (invErr: KeyPermanentlyInvalidatedException) {
                     throw SecurityException(
                         "Biometric key permanently invalidated by new biometric enrollment; re-enrollment required.",
-                        provErr
+                        invErr
                     )
-                } else if (provErr.cause is UserNotAuthenticatedException) {
+                } catch (_: UserNotAuthenticatedException) {
                     needsPromptSignature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
                         initSign(privateKey)
                     }
-                } else {
-                    cleanupBiometricAliasesQuietly()
-                    throw SecurityException("Hardware ECDSA enrollment signing failed: ${provErr.message}", provErr)
+                } catch (provErr: ProviderException) {
+                    if (provErr.cause is KeyPermanentlyInvalidatedException) {
+                        throw SecurityException(
+                            "Biometric key permanently invalidated by new biometric enrollment; re-enrollment required.",
+                            provErr
+                        )
+                    } else if (provErr.cause is UserNotAuthenticatedException) {
+                        needsPromptSignature = Signature.getInstance(ECDSA_SHA256_ALGORITHM).apply {
+                            initSign(privateKey)
+                        }
+                    } else {
+                        throw SecurityException("Hardware ECDSA enrollment signing failed: ${provErr.message}", provErr)
+                    }
                 }
-            }
 
-            ProvisionedEnrollmentStage(
-                verifiedChain = verifiedChain,
-                leafCertSigHex = leafCertSigHex,
-                hwUserAuth = hwUserAuth,
-                pendingSignature = needsPromptSignature ?: sigInstance,
-                preSignedHex = preSigned
-            )
+                ProvisionedEnrollmentStage(
+                    verifiedChain = verifiedChain,
+                    leafCertSigHex = leafCertSigHex,
+                    hwUserAuth = hwUserAuth,
+                    pendingSignature = needsPromptSignature ?: sigInstance,
+                    preSignedHex = preSigned
+                )
+            }
+        } catch (err: Throwable) {
+            // If markStagedEnrollmentWalKeyCreated already compensated & threw, avoid double compensation.
+            if (targetClient != null && preMutationWal != null &&
+                targetClient.enrollmentCoordinator.readWalOutcome() is AndroidWalReadOutcome.Present
+            ) {
+                failWithCompensation(err)
+            } else {
+                withProvisioningLock(lockDir) { cleanupStagingAliasOnlyQuietly() }
+                throw err
+            }
         }
 
         val enrollmentSigHex = if (!staged.preSignedHex.isNullOrBlank()) {
             staged.preSignedHex
         } else {
-            val hostActivity = activity ?: run {
-                withProvisioningLock(lockDir) { cleanupBiometricAliasesQuietly() }
-                throw SecurityException(
+            val hostActivity = activity ?: failWithCompensation(
+                SecurityException(
                     "Class 3 BIOMETRIC_STRONG confirmation is required to sign the hardware key enrollment transcript."
                 )
-            }
+            )
             val status = BiometricManager.from(context)
                 .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             if (status != BiometricManager.BIOMETRIC_SUCCESS) {
-                withProvisioningLock(lockDir) { cleanupBiometricAliasesQuietly() }
-                throw SecurityException("Class 3 BIOMETRIC_STRONG hardware authenticator unavailable (code=$status).")
+                failWithCompensation(
+                    SecurityException("Class 3 BIOMETRIC_STRONG hardware authenticator unavailable (code=$status).")
+                )
             }
             val unlocked = try {
                 unlockSignatureViaBiometricPrompt(
@@ -644,18 +714,16 @@ class StrongBoxKeystoreManager(
                     pendingSignature = staged.pendingSignature
                 )
             } catch (err: Throwable) {
-                withProvisioningLock(lockDir) { cleanupBiometricAliasesQuietly() }
-                throw err
+                failWithCompensation(err)
             }
             try {
                 signWithUnlockedEcdsaSignature(unlocked, canonicalTranscript)
             } catch (err: Throwable) {
-                withProvisioningLock(lockDir) { cleanupBiometricAliasesQuietly() }
-                throw err
+                failWithCompensation(err)
             }
         }
 
-        // Re-verify full chain + enrollment signature together fail-closed before returning!
+        // Re-verify full chain + enrollment signature together fail-closed before committing!
         val finalVerified = try {
             validateHexDerCertificateChain(
                 x509ChainDerHex = staged.verifiedChain.x509ChainDerHex,
@@ -667,13 +735,12 @@ class StrongBoxKeystoreManager(
                 trustedRootSpkiSha256Hex = keystoreProvider.trustedAttestationRootSpkiSha256Hex
             )
         } catch (err: Throwable) {
-            withProvisioningLock(lockDir) { cleanupBiometricAliasesQuietly() }
-            throw err
+            failWithCompensation(err)
         }
 
         val spkiB64 = Base64.getEncoder().encodeToString(decodeLowerHexStrict(finalVerified.leafPublicKeySpkiDerHex))
         val material = MeshBiometricKeyMaterial(
-            alias = MESH_BIOMETRIC_KEY_ALIAS,
+            alias = stagingAlias,
             publicKeyUncompressedHex = finalVerified.leafPublicKeyUncompressedHex,
             publicKeySpkiDerBase64 = spkiB64,
             attestationChallengeSha256Hex = challengeSha256Hex,
@@ -691,10 +758,38 @@ class StrongBoxKeystoreManager(
             deviceId = cleanDeviceId,
             attestationSecurityLevel = finalVerified.attestationSecurityLevel
         )
-        withProvisioningLock(lockDir) {
-            keystoreProvider.savePersistedAttestationReceipt(
-                PersistedBiometricAttestationReceipt.fromMaterial(material)
+
+        if (targetClient != null && preMutationWal != null) {
+            // Commits receipt + trusted roots + mesh_biometric.enc + decrypted read-back + atomic
+            // active-alias pointer switch (AFTER_ALIAS_SWITCH), and deletes old alias A ONLY AFTER
+            // everything succeeds! On any fault, deletes ONLY stagingAlias B and restores key A!
+            targetClient.commitStagedHardwareBiometricMaterial(
+                preMutationWal = preMutationWal!!,
+                material = material,
+                keystoreProvider = keystoreProvider,
+                faultInjector = faultInjector
             )
+        } else {
+            withProvisioningLock(lockDir) {
+                keystoreProvider.savePersistedAttestationReceipt(
+                    PersistedBiometricAttestationReceipt.fromMaterial(material)
+                )
+                if (effectiveVaultDir != null) {
+                    AndroidEnrollmentTransactionCoordinator.writeActiveAliasAtomically(
+                        vaultDir = effectiveVaultDir,
+                        record = AndroidBiometricActiveAliasRecord(
+                            schemaVersion = 1,
+                            activeAlias = stagingAlias,
+                            publicKeyUncompressedHex = material.publicKeyUncompressedHex,
+                            opGeneration = 1L,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    )
+                    if (previousActiveAlias.isNotBlank() && previousActiveAlias != stagingAlias) {
+                        keystoreProvider.deleteKeyEntryQuietly(previousActiveAlias)
+                    }
+                }
+            }
         }
         return material
     }
@@ -702,6 +797,7 @@ class StrongBoxKeystoreManager(
     private fun inspectReusableEnrolledBiometricKeyMaterialLocked(
         cleanDeviceId: String,
         targetClient: SelfwareSubstrateClient?,
+        vaultDir: File? = targetClient?.vaultDir,
         keystoreProvider: HardwareBiometricKeystoreProvider
     ): MeshBiometricKeyMaterial? {
         val persistedVaultRecord = targetClient?.readPersistedVaultBiometricEnrollmentOrNull()
@@ -721,10 +817,16 @@ class StrongBoxKeystoreManager(
                 return null
             }
         }
+        val (activeAlias, pointerExplicit) = resolveActiveBiometricAliasOrThrow(
+            targetClient = targetClient,
+            vaultDir = vaultDir,
+            keystoreProvider = keystoreProvider
+        )
         val inspected = inspectMatchingHardwareAttestedKeyOrNull(
             provider = keystoreProvider,
-            primaryAlias = MESH_BIOMETRIC_KEY_ALIAS,
-            expectedPubkeyHex = expectedPubHex
+            primaryAlias = activeAlias,
+            expectedPubkeyHex = expectedPubHex,
+            allowLegacyFallback = !pointerExplicit || expectedPubHex != null
         ) ?: return null
 
         val savedReceipt = keystoreProvider.loadPersistedAttestationReceiptOrNull()
@@ -820,78 +922,124 @@ class StrongBoxKeystoreManager(
     fun loadOrCreateMeshBiometricKey(
         challengeContext: String,
         forceRotate: Boolean = false,
-        requireHardwareProvenance: Boolean = true
+        requireHardwareProvenance: Boolean = true,
+        vaultDir: File? = null
     ): MeshBiometricKeyMaterial = withProvisioningLock(lockDir) {
         val challengeDigest = MessageDigest.getInstance("SHA-256")
             .digest(challengeContext.toByteArray(StandardCharsets.UTF_8))
         val challengeHex = bytesToLowerHex(challengeDigest)
 
+        val (currentActiveAlias, pointerExplicit) = resolveActiveBiometricAliasOrThrow(
+            targetClient = null,
+            vaultDir = vaultDir,
+            keystoreProvider = asHardwareBiometricKeystoreProvider()
+        )
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (forceRotate && keyStore.containsAlias(MESH_BIOMETRIC_KEY_ALIAS)) {
-            keyStore.deleteEntry(MESH_BIOMETRIC_KEY_ALIAS)
+
+        if (!forceRotate) {
+            val existingMaterial = inspectExistingMeshBiometricKeyLocked(
+                keyStore = keyStore,
+                challengeHexFallback = challengeHex,
+                expectedChallengeBytes = null,
+                primaryAlias = currentActiveAlias,
+                allowLegacyFallback = !pointerExplicit
+            )
+            if (existingMaterial != null) {
+                if (requireHardwareProvenance) {
+                    requireHardwareApprovalProvenance(
+                        provenance = existingMaterial.provenance,
+                        userAuthEnforcedByHardware = existingMaterial.userAuthEnforcedByHardware,
+                        attestationChainSize = existingMaterial.attestationChainDerBase64.size,
+                        attestationSecurityLevel = existingMaterial.attestationSecurityLevel
+                    )
+                }
+                return@withProvisioningLock existingMaterial
+            }
         }
 
-        val existingMaterial = inspectExistingMeshBiometricKeyLocked(
-            keyStore = keyStore,
-            challengeHexFallback = challengeHex,
-            expectedChallengeBytes = if (forceRotate) challengeDigest else null
+        // P0 Versioned Staging Alias: NEVER delete currentActiveAlias BEFORE replacement key B is generated & validated!
+        val stagingAlias = AndroidEnrollmentTransactionCoordinator.allocateVersionedStagingAlias(
+            baseAlias = MESH_BIOMETRIC_KEY_ALIAS,
+            ownerGeneration = 1L,
+            avoidAliases = setOf(
+                currentActiveAlias,
+                MESH_BIOMETRIC_KEY_ALIAS,
+                LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
+            )
         )
-        if (existingMaterial != null) {
-            if (requireHardwareProvenance) {
-                requireHardwareApprovalProvenance(
-                    provenance = existingMaterial.provenance,
-                    userAuthEnforcedByHardware = existingMaterial.userAuthEnforcedByHardware,
-                    attestationChainSize = existingMaterial.attestationChainDerBase64.size,
-                    attestationSecurityLevel = existingMaterial.attestationSecurityLevel
-                )
-            }
-            return@withProvisioningLock existingMaterial
-        }
 
         if (isStrongBoxSupportedByDevice) {
             try {
-                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = true)
+                generateBiometricEcKeyForAliasLocked(stagingAlias, challengeDigest, useStrongBox = true)
             } catch (_: StrongBoxUnavailableException) {
-                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
-                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+                deleteKeyAliasQuietly(stagingAlias)
+                generateBiometricEcKeyForAliasLocked(stagingAlias, challengeDigest, useStrongBox = false)
             } catch (_: ProviderException) {
-                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
-                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+                deleteKeyAliasQuietly(stagingAlias)
+                generateBiometricEcKeyForAliasLocked(stagingAlias, challengeDigest, useStrongBox = false)
             } catch (_: GeneralSecurityException) {
-                deleteKeyAliasQuietly(MESH_BIOMETRIC_KEY_ALIAS)
-                generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+                deleteKeyAliasQuietly(stagingAlias)
+                generateBiometricEcKeyForAliasLocked(stagingAlias, challengeDigest, useStrongBox = false)
             }
         } else {
-            generateMeshBiometricEcKeyLocked(challengeDigest, useStrongBox = false)
+            generateBiometricEcKeyForAliasLocked(stagingAlias, challengeDigest, useStrongBox = false)
         }
 
         val reloaded = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val provisioned = inspectExistingMeshBiometricKeyLocked(
             keyStore = reloaded,
             challengeHexFallback = challengeHex,
-            expectedChallengeBytes = challengeDigest
-        ) ?: throw SecurityException("Failed to inspect provisioned AndroidKeyStore EC P-256 biometric key.")
+            expectedChallengeBytes = challengeDigest,
+            primaryAlias = stagingAlias,
+            allowLegacyFallback = false
+        ) ?: run {
+            deleteKeyAliasQuietly(stagingAlias)
+            throw SecurityException("Failed to inspect provisioned AndroidKeyStore EC P-256 biometric key at '$stagingAlias'.")
+        }
 
         if (requireHardwareProvenance) {
-            if (!provisioned.isHardwareAttested) {
-                runCatching { reloaded.deleteEntry(MESH_BIOMETRIC_KEY_ALIAS) }
+            try {
+                requireHardwareApprovalProvenance(
+                    provenance = provisioned.provenance,
+                    userAuthEnforcedByHardware = provisioned.userAuthEnforcedByHardware,
+                    attestationChainSize = provisioned.attestationChainDerBase64.size,
+                    attestationSecurityLevel = provisioned.attestationSecurityLevel
+                )
+            } catch (err: Throwable) {
+                deleteKeyAliasQuietly(stagingAlias)
+                throw err
             }
-            requireHardwareApprovalProvenance(
-                provenance = provisioned.provenance,
-                userAuthEnforcedByHardware = provisioned.userAuthEnforcedByHardware,
-                attestationChainSize = provisioned.attestationChainDerBase64.size,
-                attestationSecurityLevel = provisioned.attestationSecurityLevel
+        }
+
+        if (vaultDir != null) {
+            AndroidEnrollmentTransactionCoordinator.writeActiveAliasAtomically(
+                vaultDir = vaultDir,
+                record = AndroidBiometricActiveAliasRecord(
+                    schemaVersion = 1,
+                    activeAlias = stagingAlias,
+                    publicKeyUncompressedHex = provisioned.publicKeyUncompressedHex,
+                    opGeneration = 1L,
+                    updatedAtMs = System.currentTimeMillis()
+                )
             )
+        }
+        // Delete old active alias ONLY AFTER replacement key B is verified and active pointer switched!
+        if (currentActiveAlias.isNotBlank() && currentActiveAlias != stagingAlias) {
+            deleteKeyAliasQuietly(currentActiveAlias)
         }
         provisioned
     }
 
     /**
-     * Prepares a fresh `SHA256withECDSA` [Signature] bound to the hardware-backed EC P-256
-     * biometric key, refusing unattested/legacy software keys before `BiometricPrompt` unlock.
+     * Prepares a fresh `SHA256withECDSA` [Signature] bound to the current active hardware-backed EC P-256
+     * biometric key resolved from `<vaultDir>/mesh_biometric_active_alias.json` (falling back to
+     * `MESH_BIOMETRIC_KEY_ALIAS` when absent), refusing unattested/legacy software keys before
+     * `BiometricPrompt` unlock.
      */
     fun prepareBiometricApprovalSignature(
-        keystoreProvider: HardwareBiometricKeystoreProvider = asHardwareBiometricKeystoreProvider()
+        keystoreProvider: HardwareBiometricKeystoreProvider = asHardwareBiometricKeystoreProvider(),
+        targetClient: SelfwareSubstrateClient? = null,
+        vaultDir: File? = targetClient?.vaultDir
     ): Pair<Signature, MeshBiometricKeyMaterial> =
         withProvisioningLock(lockDir) {
             if (keystoreProvider !is AndroidHardwareBiometricKeystoreProvider) {
@@ -899,12 +1047,19 @@ class StrongBoxKeystoreManager(
                     "prepareBiometricApprovalSignature.customKeystoreProvider"
                 )
             }
+            targetClient?.ensureEnrollmentAndKeyNotLockedOrThrow("prepareBiometricApprovalSignature")
+            val (activeAlias, pointerExplicit) = resolveActiveBiometricAliasOrThrow(
+                targetClient = targetClient,
+                vaultDir = vaultDir,
+                keystoreProvider = keystoreProvider
+            )
             val inspected = inspectMatchingHardwareAttestedKeyOrNull(
                 provider = keystoreProvider,
-                primaryAlias = MESH_BIOMETRIC_KEY_ALIAS,
-                expectedPubkeyHex = null
+                primaryAlias = activeAlias,
+                expectedPubkeyHex = targetClient?.enrolledBiometricPubkeyHex,
+                allowLegacyFallback = !pointerExplicit
             ) ?: throw SecurityException(
-                "No enrolled hardware-backed mesh biometric key; complete POST /api/mesh/pair first."
+                "No enrolled hardware-backed mesh biometric key at active alias '$activeAlias'; complete POST /api/mesh/pair first."
             )
             val material = inspected.material
             requireHardwareApprovalProvenance(
@@ -919,11 +1074,15 @@ class StrongBoxKeystoreManager(
                     initSign(privateKey)
                 }
             } catch (invErr: KeyPermanentlyInvalidatedException) {
-                keystoreProvider.deleteKeyEntryQuietly(MESH_BIOMETRIC_KEY_ALIAS)
-                keystoreProvider.deleteKeyEntryQuietly(LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+                keystoreProvider.deleteKeyEntryQuietly(material.alias)
                 keystoreProvider.clearPersistedAttestationReceipt()
+                targetClient?.latchBiometricRevocationLock(
+                    reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
+                    detail = "Enrolled mesh biometric key '${material.alias}' permanently invalidated by new biometric enrollment; explicit reset & re-pair required.",
+                    revokedAlias = material.alias
+                )
                 throw SecurityException(
-                    "Enrolled mesh biometric key permanently invalidated by new biometric enrollment; re-pair device.",
+                    "biometric_key_revoked_locked: Enrolled mesh biometric key permanently invalidated by new biometric enrollment; re-pair device.",
                     invErr
                 )
             }
@@ -932,12 +1091,14 @@ class StrongBoxKeystoreManager(
 
     /**
      * Prompts the user with a Class 3 Strong Biometric `BiometricPrompt.CryptoObject(Signature)`
-     * and signs [assertionTranscript] inside StrongBox / Hardware TEE.
+     * and signs [assertionTranscript] inside StrongBox / Hardware TEE using the current active alias.
      */
     suspend fun authenticateAndSignBiometricAssertion(
         activity: FragmentActivity,
         approvalSummary: String,
-        assertionTranscript: String
+        assertionTranscript: String,
+        targetClient: SelfwareSubstrateClient? = null,
+        vaultDir: File? = targetClient?.vaultDir
     ): Pair<String, MeshBiometricKeyMaterial> {
         if (DeviceConditionBridge.isAndroidEmulatorBuild()) {
             throw SecurityException("Simulated emulator biometrics cannot sign hardware-backed remote approvals.")
@@ -948,7 +1109,10 @@ class StrongBoxKeystoreManager(
             throw SecurityException("Class 3 BIOMETRIC_STRONG hardware authenticator unavailable (code=$status).")
         }
 
-        val (pendingSignature, material) = prepareBiometricApprovalSignature()
+        val (pendingSignature, material) = prepareBiometricApprovalSignature(
+            targetClient = targetClient,
+            vaultDir = vaultDir
+        )
         val unlockedSignature: Signature = suspendCancellableCoroutine { cont ->
             val executor = ContextCompat.getMainExecutor(activity)
             val prompt = BiometricPrompt(
@@ -1457,13 +1621,17 @@ class StrongBoxKeystoreManager(
     private fun inspectExistingMeshBiometricKeyLocked(
         keyStore: KeyStore,
         challengeHexFallback: String,
-        expectedChallengeBytes: ByteArray? = null
+        expectedChallengeBytes: ByteArray? = null,
+        primaryAlias: String = MESH_BIOMETRIC_KEY_ALIAS,
+        allowLegacyFallback: Boolean = true
     ): MeshBiometricKeyMaterial? {
-        val targetAlias = when {
-            keyStore.containsAlias(MESH_BIOMETRIC_KEY_ALIAS) -> MESH_BIOMETRIC_KEY_ALIAS
-            keyStore.containsAlias(LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS) -> LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
-            else -> return null
+        val candidates = if (allowLegacyFallback) {
+            linkedSetOf(primaryAlias, MESH_BIOMETRIC_KEY_ALIAS, LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+        } else {
+            linkedSetOf(primaryAlias)
         }
+        val targetAlias = candidates.firstOrNull { it.isNotBlank() && keyStore.containsAlias(it) }
+            ?: return null
         val privateKey = keyStore.getKey(targetAlias, null) as? PrivateKey ?: return null
         val certChain = keyStore.getCertificateChain(targetAlias)?.toList().orEmpty()
         val x509Chain = certChain.mapNotNull { it as? X509Certificate }
@@ -1525,7 +1693,7 @@ class StrongBoxKeystoreManager(
             ?: challengeHexFallback
 
         return MeshBiometricKeyMaterial(
-            alias = MESH_BIOMETRIC_KEY_ALIAS,
+            alias = targetAlias,
             publicKeyUncompressedHex = uncompressedHex,
             publicKeySpkiDerBase64 = spkiB64,
             attestationChallengeSha256Hex = measuredChallengeHex,
@@ -1540,29 +1708,6 @@ class StrongBoxKeystoreManager(
             attestationFormat = ANDROID_KEY_ATTESTATION_FORMAT_V1,
             attestationSecurityLevel = effectiveAttestLevel
         )
-    }
-
-    private fun generateMeshBiometricEcKeyLocked(challengeBytes: ByteArray, useStrongBox: Boolean) {
-        val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
-        val builder = KeyGenParameterSpec.Builder(
-            MESH_BIOMETRIC_KEY_ALIAS,
-            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
-        )
-            .setAlgorithmParameterSpec(ECGenParameterSpec(SECP256R1_CURVE))
-            .setDigests(KeyProperties.DIGEST_SHA256)
-            .setUserAuthenticationRequired(true)
-            .setInvalidatedByBiometricEnrollment(true)
-            .setAttestationChallenge(challengeBytes)
-            .setIsStrongBoxBacked(useStrongBox)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
-        } else {
-            @Suppress("DEPRECATION")
-            builder.setUserAuthenticationValidityDurationSeconds(-1)
-        }
-        kpg.initialize(builder.build())
-        kpg.generateKeyPair()
     }
 
     private fun getOrCreateWrappingKeyLocked(isLegacyExistingBlob: Boolean): WrappingKeyQuad {
@@ -1683,10 +1828,11 @@ class StrongBoxKeystoreManager(
     internal fun loadPersistedBiometricAttestationReceiptLocked(): PersistedBiometricAttestationReceipt? {
         val baseDir = wrappedKeyFile.parentFile ?: context.noBackupFilesDir
         val file = File(baseDir, BIOMETRIC_ATTESTATION_RECEIPT_FILENAME)
-        if (!file.isFile || Files.isSymbolicLink(file.toPath())) return null
+        val path = file.toPath()
+        if (Files.isSymbolicLink(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return null
         return runCatching {
             PersistedBiometricAttestationReceipt.fromJson(
-                org.json.JSONObject(file.readText(StandardCharsets.UTF_8))
+                org.json.JSONObject(String(Files.readAllBytes(path), StandardCharsets.UTF_8))
             )
         }.getOrNull()
     }
@@ -1698,10 +1844,22 @@ class StrongBoxKeystoreManager(
             if (Files.isSymbolicLink(baseDir.toPath())) return@runCatching
             val file = File(baseDir, BIOMETRIC_ATTESTATION_RECEIPT_FILENAME)
             val tmp = File(baseDir, "$BIOMETRIC_ATTESTATION_RECEIPT_FILENAME.tmp")
-            if (Files.isSymbolicLink(file.toPath()) || Files.isSymbolicLink(tmp.toPath())) return@runCatching
-            FileOutputStream(tmp, false).use { fos ->
-                fos.write(receipt.toJson().toString().toByteArray(StandardCharsets.UTF_8))
-                fos.fd.sync()
+            val filePath = file.toPath()
+            val tmpPath = tmp.toPath()
+            if (Files.isSymbolicLink(filePath) || Files.isSymbolicLink(tmpPath)) return@runCatching
+            val bytes = receipt.toJson().toString().toByteArray(StandardCharsets.UTF_8)
+            FileChannel.open(
+                tmpPath,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS
+            ).use { ch ->
+                val buf = ByteBuffer.wrap(bytes)
+                while (buf.hasRemaining()) {
+                    ch.write(buf)
+                }
+                ch.force(true)
             }
             atomicReplaceFile(tmp, file)
         }
@@ -2725,17 +2883,71 @@ class StrongBoxKeystoreManager(
         internal fun bytesToLowerHex(bytes: ByteArray): String =
             bytes.joinToString("") { b -> String.format(Locale.US, "%02x", b.toInt() and 0xFF) }
 
+        internal fun resolveActiveBiometricAliasOrThrow(
+            targetClient: SelfwareSubstrateClient?,
+            vaultDir: File?,
+            keystoreProvider: HardwareBiometricKeystoreProvider? = null
+        ): Pair<String, Boolean> {
+            if (targetClient != null) {
+                return when (val outcome = targetClient.enrollmentCoordinator.readActiveAliasOutcome()) {
+                    is AndroidActiveAliasReadOutcome.Present -> outcome.record.activeAlias to true
+                    is AndroidActiveAliasReadOutcome.Absent -> {
+                        val fallback = targetClient.enrolledBiometricAlias?.takeIf { it.isNotBlank() }
+                            ?: keystoreProvider?.loadPersistedAttestationReceiptOrNull()?.alias?.takeIf { it.isNotBlank() }
+                            ?: MESH_BIOMETRIC_KEY_ALIAS
+                        fallback to false
+                    }
+                    is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt -> {
+                        // Delegates to fail-closed latching resolver.
+                        targetClient.resolveActiveBiometricAliasOrThrow() to true
+                    }
+                }
+            }
+            if (vaultDir != null) {
+                return when (val outcome = AndroidEnrollmentTransactionCoordinator.readActiveAliasOutcome(vaultDir)) {
+                    is AndroidActiveAliasReadOutcome.Present -> outcome.record.activeAlias to true
+                    is AndroidActiveAliasReadOutcome.Absent -> {
+                        val fallback = keystoreProvider?.loadPersistedAttestationReceiptOrNull()?.alias?.takeIf { it.isNotBlank() }
+                            ?: MESH_BIOMETRIC_KEY_ALIAS
+                        fallback to false
+                    }
+                    is AndroidActiveAliasReadOutcome.UnsafeOrCorrupt -> {
+                        throw SecurityException("${outcome.errorCode}: ${outcome.detail}")
+                    }
+                }
+            }
+            val fallback = keystoreProvider?.loadPersistedAttestationReceiptOrNull()?.alias?.takeIf { it.isNotBlank() }
+                ?: MESH_BIOMETRIC_KEY_ALIAS
+            return fallback to false
+        }
+
         internal fun inspectMatchingHardwareAttestedKeyOrNull(
             provider: HardwareBiometricKeystoreProvider,
             primaryAlias: String = MESH_BIOMETRIC_KEY_ALIAS,
-            expectedPubkeyHex: String? = null
+            expectedPubkeyHex: String? = null,
+            allowLegacyFallback: Boolean = true
         ): InspectedHardwareBiometricKey? {
             if (provider.trustedAttestationRootSpkiSha256Hex != OFFICIAL_GOOGLE_ATTESTATION_ROOT_SPKI_SHA256_HEX) {
                 SelfwareSubstrateClient.enforceDebugOnlyTestEnrollmentGuard(
                     "inspectMatchingHardwareAttestedKeyOrNull.customAttestationRoots"
                 )
             }
-            val candidateAliases = linkedSetOf(primaryAlias, MESH_BIOMETRIC_KEY_ALIAS, LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+            val receiptAlias = runCatching { provider.loadPersistedAttestationReceiptOrNull()?.alias }
+                .getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            val candidateAliases = if (allowLegacyFallback) {
+                linkedSetOf<String>().apply {
+                    if (primaryAlias.isNotBlank()) add(primaryAlias)
+                    if (receiptAlias != null) add(receiptAlias)
+                    add(MESH_BIOMETRIC_KEY_ALIAS)
+                    add(LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+                }
+            } else {
+                linkedSetOf<String>().apply {
+                    if (primaryAlias.isNotBlank()) add(primaryAlias)
+                }
+            }
             val cleanExpectedPub = expectedPubkeyHex?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
             for (alias in candidateAliases) {
                 val entry = provider.loadKeyEntryOrNull(alias) ?: continue
@@ -2927,7 +3139,7 @@ class AndroidKeystoreBiometricIntentSigner(
             ?: throw SecurityException("No active SelfwareSubstrateClient bound to AndroidKeystoreBiometricIntentSigner")
         targetClient.ensureEnrollmentAndKeyNotLockedOrThrow(challenge.intentKind)
 
-        val (privateKey, pubUncompressedHex, honestProvenance) = ensureEnrolledHardwareBiometricKey(
+        val (privateKey, pubUncompressedHex, honestProvenance, activeSigningAlias) = ensureEnrolledHardwareBiometricKey(
             activity = activity,
             targetClient = targetClient
         )
@@ -2938,10 +3150,11 @@ class AndroidKeystoreBiometricIntentSigner(
                 initSign(privateKey)
             }
         } catch (invErr: KeyPermanentlyInvalidatedException) {
-            deleteAliasQuietly()
+            deleteSpecificAliasQuietly(activeSigningAlias)
             targetClient.latchBiometricRevocationLock(
                 reason = AndroidBiometricRevocationReason.KEY_PERMANENTLY_INVALIDATED,
-                detail = "Hardware biometric key permanently invalidated by OS biometric enrollment change; zero protected tool effects executed."
+                detail = "Hardware biometric key '$activeSigningAlias' permanently invalidated by OS biometric enrollment change; zero protected tool effects executed.",
+                revokedAlias = activeSigningAlias
             )
             throw SecurityException(
                 "biometric_key_revoked_locked: Hardware biometric key invalidated by OS biometric enrollment change; explicit reset & re-enrollment required",
@@ -3006,10 +3219,17 @@ class AndroidKeystoreBiometricIntentSigner(
         )
     }
 
+    private data class EnrolledHardwareKeyHandle(
+        val privateKey: PrivateKey,
+        val publicKeyUncompressedHex: String,
+        val honestProvenance: HonestKeystoreKeyProvenance,
+        val activeAlias: String
+    )
+
     private fun ensureEnrolledHardwareBiometricKey(
         activity: FragmentActivity?,
         targetClient: SelfwareSubstrateClient
-    ): Triple<PrivateKey, String, HonestKeystoreKeyProvenance> {
+    ): EnrolledHardwareKeyHandle {
         targetClient.ensureEnrollmentAndKeyNotLockedOrThrow("ensureEnrolledHardwareBiometricKey")
         val lockDir = resolveLockDir(targetClient)
         val provider = effectiveKeystoreProvider
@@ -3030,6 +3250,23 @@ class AndroidKeystoreBiometricIntentSigner(
         val challengeSha256 = MessageDigest.getInstance("SHA-256")
             .digest(canonicalEnrollTranscript.toByteArray(StandardCharsets.UTF_8))
 
+        // P0 Versioned Staging Aliases (Rule-5 sweep):
+        // Persist pre-mutation WAL (previousActiveAlias = A, distinct stagingAlias = B) BEFORE touching Keystore!
+        // NEVER delete active alias A before B commits!
+        var preMutationWal = targetClient.beginPreKeygenStagedEnrollmentWal(
+            deviceId = cleanDeviceId,
+            preferredBaseAlias = keyAlias,
+            keystoreProvider = provider
+        )
+        val stagingAlias = preMutationWal.stagingAlias
+        val previousActiveAlias = preMutationWal.previousActiveAlias
+
+        fun cleanupStagingAliasOnlyQuietly() {
+            if (stagingAlias.isNotBlank() && stagingAlias != previousActiveAlias) {
+                provider.deleteKeyEntryQuietly(stagingAlias)
+            }
+        }
+
         data class StagedKey(
             val privateKey: PrivateKey,
             val verifiedChain: StrongBoxKeystoreManager.VerifiedAndroidKeyAttestation,
@@ -3037,81 +3274,87 @@ class AndroidKeystoreBiometricIntentSigner(
             val pendingEnrollSig: Signature
         )
 
-        val staged = StrongBoxKeystoreManager.withProvisioningLock(lockDir) {
-            deleteAliasQuietly(provider)
-            val strongBoxSupported = provider.isStrongBoxSupported
-            if (strongBoxSupported) {
-                try {
-                    provider.generateBiometricEcP256Key(keyAlias, challengeSha256, useStrongBox = true)
-                } catch (err: Throwable) {
-                    if (!StrongBoxKeystoreManager.shouldFallbackFromStrongBoxError(err, initialStrongBox = true)) {
-                        deleteAliasQuietly(provider)
-                        throw err
+        val staged = try {
+            StrongBoxKeystoreManager.withProvisioningLock(lockDir) {
+                cleanupStagingAliasOnlyQuietly()
+                val strongBoxSupported = provider.isStrongBoxSupported
+                if (strongBoxSupported) {
+                    try {
+                        provider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = true)
+                    } catch (err: Throwable) {
+                        if (!StrongBoxKeystoreManager.shouldFallbackFromStrongBoxError(err, initialStrongBox = true)) {
+                            cleanupStagingAliasOnlyQuietly()
+                            throw err
+                        }
+                        cleanupStagingAliasOnlyQuietly()
+                        provider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = false)
                     }
-                    deleteAliasQuietly(provider)
-                    provider.generateBiometricEcP256Key(keyAlias, challengeSha256, useStrongBox = false)
+                } else {
+                    provider.generateBiometricEcP256Key(stagingAlias, challengeSha256, useStrongBox = false)
                 }
-            } else {
-                provider.generateBiometricEcP256Key(keyAlias, challengeSha256, useStrongBox = false)
-            }
 
-            val loadedEntry = provider.loadKeyEntryOrNull(keyAlias) ?: run {
-                deleteAliasQuietly(provider)
-                throw SecurityException("AndroidKeyStore did not return generated EC P-256 private key for '$keyAlias'")
-            }
-            val priv = loadedEntry.privateKey
-            val x509Chain = loadedEntry.x509Chain
-            val leafPub = x509Chain.firstOrNull()?.publicKey as? ECPublicKey ?: run {
-                deleteAliasQuietly(provider)
-                throw SecurityException("AndroidKeyStore leaf certificate missing EC P-256 public key")
-            }
-            val pubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(leafPub)
-            val verifiedChain = try {
-                StrongBoxKeystoreManager.validateAndroidKeyAttestationChain(
-                    x509Chain = x509Chain,
-                    expectedEnrolledP256UncompressedHex = pubHex,
-                    deviceId = cleanDeviceId,
-                    challengeNonceHex = challengeNonceHex,
-                    biometricEnrollmentSignatureHex = null,
-                    requireEnrollmentSignature = false,
-                    trustedRootSpkiSha256Hex = provider.trustedAttestationRootSpkiSha256Hex
+                preMutationWal = targetClient.markStagedEnrollmentWalKeyCreated(
+                    walRecord = preMutationWal,
+                    keystoreProvider = provider
                 )
-            } catch (err: Throwable) {
-                deleteAliasQuietly(provider)
-                if (err is SecurityException) throw err
-                throw SecurityException("Android Key Attestation validation failed: ${err.message}", err)
+
+                val loadedEntry = provider.loadKeyEntryOrNull(stagingAlias)
+                    ?: throw SecurityException("AndroidKeyStore did not return generated EC P-256 private key for '$stagingAlias'")
+                val priv = loadedEntry.privateKey
+                val x509Chain = loadedEntry.x509Chain
+                val leafPub = x509Chain.firstOrNull()?.publicKey as? ECPublicKey
+                    ?: throw SecurityException("AndroidKeyStore leaf certificate missing EC P-256 public key")
+                val pubHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(leafPub)
+                val verifiedChain = try {
+                    StrongBoxKeystoreManager.validateAndroidKeyAttestationChain(
+                        x509Chain = x509Chain,
+                        expectedEnrolledP256UncompressedHex = pubHex,
+                        deviceId = cleanDeviceId,
+                        challengeNonceHex = challengeNonceHex,
+                        biometricEnrollmentSignatureHex = null,
+                        requireEnrollmentSignature = false,
+                        trustedRootSpkiSha256Hex = provider.trustedAttestationRootSpkiSha256Hex
+                    )
+                } catch (err: Throwable) {
+                    if (err is SecurityException) throw err
+                    throw SecurityException("Android Key Attestation validation failed: ${err.message}", err)
+                }
+                val probedLevel = loadedEntry.keystoreSecurityLevel
+                val hwUserAuth = loadedEntry.userAuthEnforcedByHardware
+                if (!hwUserAuth) {
+                    throw SecurityException("Generated biometric key lacks hardware-enforced user authentication")
+                }
+                val effectiveProvenance = if (
+                    verifiedChain.provenance == StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX &&
+                    probedLevel == StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX
+                ) {
+                    StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX
+                } else {
+                    StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE
+                }
+                val honestProv = HonestKeystoreKeyProvenance.fromKeyProvenance(effectiveProvenance)
+                if (!honestProv.isTrustedHardware ||
+                    (probedLevel != StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX &&
+                        probedLevel != StrongBoxKeystoreManager.KeystoreSecurityLevel.TRUSTED_ENVIRONMENT)
+                ) {
+                    throw SecurityException("Generated biometric key is not backed by StrongBox or Hardware TEE (level=$probedLevel)")
+                }
+                val enrollSig = Signature.getInstance(StrongBoxKeystoreManager.ECDSA_SHA256_ALGORITHM).apply {
+                    initSign(priv)
+                }
+                StagedKey(
+                    privateKey = priv,
+                    verifiedChain = verifiedChain,
+                    honestProvenance = honestProv,
+                    pendingEnrollSig = enrollSig
+                )
             }
-            val probedLevel = loadedEntry.keystoreSecurityLevel
-            val hwUserAuth = loadedEntry.userAuthEnforcedByHardware
-            if (!hwUserAuth) {
-                deleteAliasQuietly(provider)
-                throw SecurityException("Generated biometric key lacks hardware-enforced user authentication")
+        } catch (err: Throwable) {
+            if (targetClient.enrollmentCoordinator.readWalOutcome() is AndroidWalReadOutcome.Present) {
+                targetClient.compensateStagedEnrollmentWalOnFailure(preMutationWal, err, provider)
             }
-            val effectiveProvenance = if (
-                verifiedChain.provenance == StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX &&
-                probedLevel == StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX
-            ) {
-                StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX
-            } else {
-                StrongBoxKeystoreManager.KeyProvenance.HARDWARE_TEE
-            }
-            val honestProv = HonestKeystoreKeyProvenance.fromKeyProvenance(effectiveProvenance)
-            if (!honestProv.isTrustedHardware ||
-                (probedLevel != StrongBoxKeystoreManager.KeystoreSecurityLevel.STRONGBOX &&
-                    probedLevel != StrongBoxKeystoreManager.KeystoreSecurityLevel.TRUSTED_ENVIRONMENT)
-            ) {
-                deleteAliasQuietly(provider)
-                throw SecurityException("Generated biometric key is not backed by StrongBox or Hardware TEE (level=$probedLevel)")
-            }
-            val enrollSig = Signature.getInstance(StrongBoxKeystoreManager.ECDSA_SHA256_ALGORITHM).apply {
-                initSign(priv)
-            }
-            StagedKey(
-                privateKey = priv,
-                verifiedChain = verifiedChain,
-                honestProvenance = honestProv,
-                pendingEnrollSig = enrollSig
-            )
+            StrongBoxKeystoreManager.withProvisioningLock(lockDir) { cleanupStagingAliasOnlyQuietly() }
+            throw err
         }
 
         val unlockedEnrollSig = try {
@@ -3122,15 +3365,13 @@ class AndroidKeystoreBiometricIntentSigner(
                 pendingSignature = staged.pendingEnrollSig
             )
         } catch (err: Throwable) {
-            StrongBoxKeystoreManager.withProvisioningLock(lockDir) { deleteAliasQuietly(provider) }
-            throw err
+            targetClient.compensateStagedEnrollmentWalOnFailure(preMutationWal, err, provider)
         }
 
         val enrollSigHex = try {
             StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(unlockedEnrollSig, canonicalEnrollTranscript)
         } catch (err: Throwable) {
-            StrongBoxKeystoreManager.withProvisioningLock(lockDir) { deleteAliasQuietly(provider) }
-            throw err
+            targetClient.compensateStagedEnrollmentWalOnFailure(preMutationWal, err, provider)
         }
 
         val spkiB64 = Base64.getEncoder().encodeToString(
@@ -3152,7 +3393,7 @@ class AndroidKeystoreBiometricIntentSigner(
             StrongBoxKeystoreManager.ATTESTATION_SECURITY_LEVEL_TRUSTED_ENVIRONMENT
         }
         val material = StrongBoxKeystoreManager.MeshBiometricKeyMaterial(
-            alias = keyAlias,
+            alias = stagingAlias,
             publicKeyUncompressedHex = staged.verifiedChain.leafPublicKeyUncompressedHex,
             publicKeySpkiDerBase64 = spkiB64,
             attestationChallengeSha256Hex = staged.verifiedChain.attestationChallengeSha256Hex,
@@ -3169,28 +3410,25 @@ class AndroidKeystoreBiometricIntentSigner(
             deviceId = cleanDeviceId,
             attestationSecurityLevel = effectiveAttestLevel
         )
-        try {
-            targetClient.enrollGoogleAttestedHardwareBiometricKey(material)
-            StrongBoxKeystoreManager.withProvisioningLock(lockDir) {
-                provider.savePersistedAttestationReceipt(
-                    StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt.fromMaterial(material)
-                )
-            }
-        } catch (err: Throwable) {
-            StrongBoxKeystoreManager.withProvisioningLock(lockDir) { deleteAliasQuietly(provider) }
-            throw err
-        }
-        return Triple(
-            staged.privateKey,
-            staged.verifiedChain.leafPublicKeyUncompressedHex,
-            staged.honestProvenance
+        // Commits receipt + trusted roots + mesh_biometric.enc + decrypted read-back + atomic
+        // active-alias pointer switch (AFTER_ALIAS_SWITCH), and deletes old alias A ONLY AFTER commit!
+        targetClient.commitStagedHardwareBiometricMaterial(
+            preMutationWal = preMutationWal,
+            material = material,
+            keystoreProvider = provider
+        )
+        return EnrolledHardwareKeyHandle(
+            privateKey = staged.privateKey,
+            publicKeyUncompressedHex = staged.verifiedChain.leafPublicKeyUncompressedHex,
+            honestProvenance = staged.honestProvenance,
+            activeAlias = stagingAlias
         )
     }
 
     private fun inspectExistingGoogleAttestedKeyOrNull(
         targetClient: SelfwareSubstrateClient,
         provider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider = effectiveKeystoreProvider
-    ): Triple<PrivateKey, String, HonestKeystoreKeyProvenance>? {
+    ): EnrolledHardwareKeyHandle? {
         val vaultEnrollFile = File(targetClient.vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
         val vaultRootsFile = File(targetClient.vaultDir, StrongBoxKeystoreManager.VAULT_TRUSTED_ATTESTATION_ROOTS_FILENAME)
         if (!vaultEnrollFile.isFile || !vaultRootsFile.isFile) {
@@ -3206,18 +3444,31 @@ class AndroidKeystoreBiometricIntentSigner(
             return null
         }
 
+        val (activeAlias, pointerExplicit) = StrongBoxKeystoreManager.resolveActiveBiometricAliasOrThrow(
+            targetClient = targetClient,
+            vaultDir = targetClient.vaultDir,
+            keystoreProvider = provider
+        )
+        val primaryLookupAlias = if (pointerExplicit) activeAlias else activeAlias.ifBlank { keyAlias }
         val inspected = StrongBoxKeystoreManager.inspectMatchingHardwareAttestedKeyOrNull(
             provider = provider,
-            primaryAlias = keyAlias,
-            expectedPubkeyHex = expectedPubHex
+            primaryAlias = primaryLookupAlias,
+            expectedPubkeyHex = expectedPubHex,
+            allowLegacyFallback = !pointerExplicit
         ) ?: return null
 
         targetClient.adoptPersistedGoogleAttestedBiometricEnrollment(
             pubkeyHex = inspected.publicKeyUncompressedHex,
             provenance = inspected.honestProvenance,
-            deviceId = persistedRecord?.deviceId
+            deviceId = persistedRecord?.deviceId,
+            alias = inspected.entry.alias
         )
-        return Triple(inspected.entry.privateKey, inspected.publicKeyUncompressedHex, inspected.honestProvenance)
+        return EnrolledHardwareKeyHandle(
+            privateKey = inspected.entry.privateKey,
+            publicKeyUncompressedHex = inspected.publicKeyUncompressedHex,
+            honestProvenance = inspected.honestProvenance,
+            activeAlias = inspected.entry.alias
+        )
     }
 
     private fun promptCryptoBiometricUnlockOnMain(
@@ -3302,26 +3553,20 @@ class AndroidKeystoreBiometricIntentSigner(
         }
     }
 
-    private fun deleteAliasQuietly(
+    private fun deleteSpecificAliasQuietly(
+        aliasToDelete: String,
         provider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider? = runCatching { effectiveKeystoreProvider }.getOrNull()
     ) {
+        if (aliasToDelete.isBlank()) return
         if (provider != null) {
-            provider.deleteKeyEntryQuietly(keyAlias)
-            provider.deleteKeyEntryQuietly(StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS)
-            provider.deleteKeyEntryQuietly(StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS)
+            provider.deleteKeyEntryQuietly(aliasToDelete)
             provider.clearPersistedAttestationReceipt()
             return
         }
         runCatching {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            for (alias in linkedSetOf(
-                keyAlias,
-                StrongBoxKeystoreManager.MESH_BIOMETRIC_KEY_ALIAS,
-                StrongBoxKeystoreManager.LEGACY_PQ_BIOMETRIC_INTENT_KEY_ALIAS
-            )) {
-                if (ks.containsAlias(alias)) {
-                    ks.deleteEntry(alias)
-                }
+            if (ks.containsAlias(aliasToDelete)) {
+                ks.deleteEntry(aliasToDelete)
             }
         }
     }

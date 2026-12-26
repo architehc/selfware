@@ -67,6 +67,60 @@ pub const DATA_STORE_SCHEMA_VERSION: u32 = 1;
 /// Advisory lockfile name inside `<vault_root>/` coordinated via `libc::flock`.
 const VAULT_FLOCK_FILENAME: &str = ".vault.lock";
 
+/// Pair-level encrypted rollback WAL inside `<vault_root>/apps/<app_id>/` (`P1-2`).
+pub const MICROAPP_ROLLBACK_WAL_FILENAME: &str = "microapp_rollback_wal.enc";
+
+/// Schema version for [`MicroAppRollbackWal`].
+const MICROAPP_ROLLBACK_WAL_SCHEMA_VERSION: u32 = 1;
+
+/// App-scoped AES-256-GCM AAD artifact kind for [`MicroAppRollbackWal`].
+const MICROAPP_ROLLBACK_WAL_AAD_KIND: &str = "microapp_rollback_wal";
+
+#[cfg(test)]
+fn microapp_rollback_mid_pair_fault_slot() -> &'static Mutex<Option<String>> {
+    static HOOK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn microapp_rollback_unlink_fault_slot() -> &'static Mutex<Option<String>> {
+    static HOOK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+fn microapp_rollback_recovery_fault_slot() -> &'static Mutex<Option<String>> {
+    static HOOK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Install or clear a fault-injection seam interrupting micro-app pair rollback RIGHT BETWEEN
+/// the `bundle.enc` write and the `data.enc` write (`P1-2`).
+#[cfg(test)]
+pub fn set_microapp_rollback_mid_pair_fault_hook(target_app_id: Option<String>) {
+    *microapp_rollback_mid_pair_fault_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = target_app_id;
+}
+
+/// Install or clear a fault-injection seam interrupting micro-app pair rollback right before
+/// unlinking `microapp_rollback_wal.enc` after both `bundle.enc` and `data.enc` are verified (`P1-2`).
+#[cfg(test)]
+pub fn set_microapp_rollback_unlink_fault_hook(target_app_id: Option<String>) {
+    *microapp_rollback_unlink_fault_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = target_app_id;
+}
+
+/// Install or clear a fault-injection seam interrupting [`EncryptedVault::recover_incomplete_microapp_rollbacks`]
+/// for a specific `app_id` (or `"*"` for any app) (`P1-2`).
+#[cfg(test)]
+pub fn set_microapp_rollback_recovery_fault_hook(target_app_id: Option<String>) {
+    *microapp_rollback_recovery_fault_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = target_app_id;
+}
+
 /// Non-secret salted HMAC-SHA256 key-verification tag (`SWKC\x01 || 16B salt || 32B tag`).
 pub(crate) const VAULT_KEY_CHECK_FILENAME: &str = ".vault_key_check";
 const VAULT_KEY_CHECK_MAGIC: &[u8; 4] = b"SWKC";
@@ -335,6 +389,12 @@ pub enum VaultError {
         /// Path to the contended `.migration.lock` file.
         lock_path: String,
     },
+    /// An incomplete micro-app pair rollback WAL (`microapp_rollback_wal.enc`) requires recovery before further mutations (`P1-2`).
+    #[error("micro-app '{app_id}' has an incomplete rollback WAL requiring recovery before mutations can proceed")]
+    RollbackRecoveryPending {
+        /// Micro-app ID with an unrecovered pair rollback WAL.
+        app_id: String,
+    },
     /// JSON serialization or deserialization failure.
     #[error("vault JSON codec error: {0}")]
     Json(#[from] serde_json::Error),
@@ -413,6 +473,67 @@ impl MicroAppDataStore {
             revision: 0,
         }
     }
+}
+
+/// Durable stage recorded inside `microapp_rollback_wal.enc` for failure-atomic `(bundle.enc, data.enc)` pair rollback (`P1-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicroAppRollbackWalStage {
+    /// Encrypted WAL persisted durably before either `bundle.enc` or `data.enc` has been mutated.
+    Prepared,
+    /// `bundle.enc` has been written; `data.enc` write and pair verification have not finished yet.
+    BundleWritten,
+    /// Both `bundle.enc` and `data.enc` have been written and verified; WAL unlink is pending.
+    PairWritten,
+}
+
+/// Authenticated pair-level rollback WAL persisted at `apps/<app_id>/microapp_rollback_wal.enc` (`P1-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MicroAppRollbackWal {
+    /// WAL schema version (`1`).
+    pub schema_version: u32,
+    /// Owning Micro-App ID (must match app directory and AES-GCM AAD).
+    pub app_id: String,
+    /// Target snapshot version being restored.
+    pub target_version: u64,
+    /// Monotonic CAS revision embedded in `target_bundle`.
+    pub target_revision: u64,
+    /// Current durable commit stage.
+    pub stage: MicroAppRollbackWalStage,
+    /// Pre-rollback raw encrypted `bundle.enc` ciphertext (if present prior to rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_bundle: Option<Vec<u8>>,
+    /// Lowercase hex SHA-256 digest of `prev_bundle`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_bundle_sha256: Option<String>,
+    /// Pre-rollback raw encrypted `data.enc` ciphertext (if present prior to rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_data: Option<Vec<u8>>,
+    /// Lowercase hex SHA-256 digest of `prev_data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_data_sha256: Option<String>,
+    /// Target raw encrypted `bundle.enc` ciphertext to install.
+    pub target_bundle: Vec<u8>,
+    /// Lowercase hex SHA-256 digest of `target_bundle`.
+    pub target_bundle_sha256: String,
+    /// Target raw encrypted `data.enc` ciphertext to install (`None` if snapshot had no data snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_data: Option<Vec<u8>>,
+    /// Lowercase hex SHA-256 digest of `target_data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_data_sha256: Option<String>,
+}
+
+/// Structured outcome of a micro-app pair rollback attempt carrying post-WAL fencing status (`P1-2` / `P1-3`).
+#[derive(Debug)]
+pub struct MicroAppRollbackAttemptReport {
+    /// `true` once `microapp_rollback_wal.enc` was durably written on disk (requiring callers
+    /// to advance `op_generation` even when `result` is `Err(...)`).
+    pub wal_persisted: bool,
+    /// `true` if `microapp_rollback_wal.enc` remains on disk after this attempt and requires recovery.
+    pub recovery_pending: bool,
+    /// Final rollback outcome or typed error.
+    pub result: Result<MicroAppBundle, VaultError>,
 }
 
 /// Summary receipt returned by [`EncryptedVault::rotate_vault_key`].
@@ -636,12 +757,16 @@ impl EncryptedVault {
         ensure_private_dir_confined(&root_dir, &root_dir.join("apps"))?;
         let coordinator = coordinator_for_root(&root_dir);
         let initial_epoch = resolve_initial_handle_key_epoch(&root_dir, &key, &coordinator);
-        Ok(Self {
+        let vault = Self {
             root_dir,
             key,
             handle_key_epoch: AtomicU64::new(initial_epoch),
             coordinator,
-        })
+        };
+        if vault.has_pending_microapp_rollback_wal()? {
+            let _ = vault.recover_incomplete_microapp_rollbacks()?;
+        }
+        Ok(vault)
     }
 
     /// Generate a cryptographically random 32-byte key wrapped in [`Zeroizing`].
@@ -1913,9 +2038,14 @@ impl EncryptedVault {
         let data_plain = Zeroizing::new(serde_json::to_vec(data)?);
         let data_cipher = self.encrypt_bytes(app_id, "data", &data_plain)?;
 
-        atomic_write_file_confined(&self.root_dir, &bundle_path, &bundle_cipher)?;
-        atomic_write_file_confined(&self.root_dir, &app_dir.join("data.enc"), &data_cipher)?;
-        Ok(())
+        let (_, res) = self.commit_microapp_pair_with_wal_unlocked(
+            app_id,
+            restored_env.version,
+            restored_env.revision,
+            bundle_cipher,
+            Some(data_cipher),
+        );
+        res
     }
 
     /// Cryptographically wipe all encrypted Micro-App bundles, data files, immutable
@@ -2259,26 +2389,95 @@ impl EncryptedVault {
     /// missing or corrupted, scans all snapshot pairs in strictly descending order via
     /// [`Self::recover_newest_intact_bundle`].
     pub fn rollback_latest(&self, app_id: &str) -> Result<MicroAppBundle, VaultError> {
+        self.rollback_latest_with_wal_status(app_id).result
+    }
+
+    /// Atomically roll back `app_id` to its previous known-good snapshot version using the
+    /// pair-level encrypted WAL (`microapp_rollback_wal.enc`) and return full post-WAL fencing
+    /// telemetry (`wal_persisted` + `recovery_pending`) (`P1-2` / `P1-3`).
+    pub fn rollback_latest_with_wal_status(&self, app_id: &str) -> MicroAppRollbackAttemptReport {
         if self.is_key_zeroized() {
-            return Err(VaultError::WeakKey);
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: false,
+                result: Err(VaultError::WeakKey),
+            };
         }
-        validate_app_id(app_id)?;
-        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
-        let app_dir = self.app_dir(app_id)?;
-        if !confined_path_exists(&self.root_dir, &app_dir)? {
-            return Err(VaultError::NoSnapshotAvailable {
-                app_id: app_id.to_string(),
-            });
+        if let Err(err) = validate_app_id(app_id) {
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: false,
+                result: Err(err.into()),
+            };
         }
-        let versions = self.list_all_snapshot_candidate_versions_unlocked(app_id)?;
+        let _guard = match self.acquire_flock(VaultLockMode::Exclusive) {
+            Ok(g) => g,
+            Err(err) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: self.has_pending_microapp_rollback_wal().unwrap_or(false),
+                    result: Err(err),
+                };
+            }
+        };
+        let app_dir = match self.app_dir(app_id) {
+            Ok(d) => d,
+            Err(err) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: false,
+                    result: Err(err),
+                };
+            }
+        };
+        match confined_path_exists(&self.root_dir, &app_dir) {
+            Ok(true) => {}
+            Ok(false) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: false,
+                    result: Err(VaultError::NoSnapshotAvailable {
+                        app_id: app_id.to_string(),
+                    }),
+                };
+            }
+            Err(err) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: false,
+                    result: Err(err),
+                };
+            }
+        }
+        if let Err(err) = self.ensure_no_pending_microapp_wal_for_app_unlocked(app_id) {
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: true,
+                result: Err(err),
+            };
+        }
+        let versions = match self.list_all_snapshot_candidate_versions_unlocked(app_id) {
+            Ok(v) => v,
+            Err(err) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: false,
+                    result: Err(err),
+                };
+            }
+        };
         if versions.is_empty() {
-            return Err(VaultError::NoSnapshotAvailable {
-                app_id: app_id.to_string(),
-            });
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: false,
+                result: Err(VaultError::NoSnapshotAvailable {
+                    app_id: app_id.to_string(),
+                }),
+            };
         }
 
-        match self.is_active_pair_intact_unlocked(app_id)? {
-            Some(current) => {
+        match self.is_active_pair_intact_unlocked(app_id) {
+            Ok(Some(current)) => {
                 let mut last_err: Option<VaultError> = None;
                 for target_version in versions
                     .iter()
@@ -2286,20 +2485,48 @@ impl EncryptedVault {
                     .rev()
                     .filter(|&v| v < current.version)
                 {
-                    match self.rollback_to_version_unlocked(app_id, target_version) {
-                        Ok(bundle) => return Ok(bundle),
+                    let rep = self.rollback_to_version_unlocked_report(app_id, target_version);
+                    if rep.wal_persisted || rep.result.is_ok() {
+                        return rep;
+                    }
+                    match rep.result {
+                        Ok(bundle) => {
+                            return MicroAppRollbackAttemptReport {
+                                wal_persisted: rep.wal_persisted,
+                                recovery_pending: rep.recovery_pending,
+                                result: Ok(bundle),
+                            };
+                        }
                         Err(err @ VaultError::Io { .. })
-                        | Err(err @ VaultError::DowngradeUnsupported { .. }) => return Err(err),
+                        | Err(err @ VaultError::DowngradeUnsupported { .. })
+                        | Err(err @ VaultError::RollbackRecoveryPending { .. }) => {
+                            return MicroAppRollbackAttemptReport {
+                                wal_persisted: rep.wal_persisted,
+                                recovery_pending: rep.recovery_pending,
+                                result: Err(err),
+                            };
+                        }
                         Err(err) => last_err = Some(err),
                     }
                 }
-                Err(last_err.unwrap_or_else(|| VaultError::NoSnapshotAvailable {
-                    app_id: app_id.to_string(),
-                }))
+                MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: self
+                        .has_pending_microapp_rollback_wal_unlocked()
+                        .unwrap_or(false),
+                    result: Err(last_err.unwrap_or_else(|| VaultError::NoSnapshotAvailable {
+                        app_id: app_id.to_string(),
+                    })),
+                }
             }
-            None => self
-                .recover_newest_intact_bundle_unlocked(app_id)
-                .map(|(bundle, _ver)| bundle),
+            Ok(None) => self.recover_newest_intact_bundle_unlocked_report(app_id),
+            Err(err) => MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: self
+                    .has_pending_microapp_rollback_wal_unlocked()
+                    .unwrap_or(false),
+                result: Err(err),
+            },
         }
     }
 
@@ -2322,9 +2549,36 @@ impl EncryptedVault {
         self.recover_newest_intact_bundle_unlocked(app_id)
     }
 
+    fn recover_newest_intact_bundle_unlocked_report(
+        &self,
+        app_id: &str,
+    ) -> MicroAppRollbackAttemptReport {
+        let mut wal_persisted = false;
+        let res = self
+            .recover_newest_intact_bundle_unlocked_with_wal_flag(app_id, &mut wal_persisted)
+            .map(|(bundle, _ver)| bundle);
+        let recovery_pending = self
+            .has_pending_microapp_rollback_wal_unlocked()
+            .unwrap_or(wal_persisted);
+        MicroAppRollbackAttemptReport {
+            wal_persisted,
+            recovery_pending,
+            result: res,
+        }
+    }
+
     fn recover_newest_intact_bundle_unlocked(
         &self,
         app_id: &str,
+    ) -> Result<(MicroAppBundle, u64), VaultError> {
+        let mut wal_persisted = false;
+        self.recover_newest_intact_bundle_unlocked_with_wal_flag(app_id, &mut wal_persisted)
+    }
+
+    fn recover_newest_intact_bundle_unlocked_with_wal_flag(
+        &self,
+        app_id: &str,
+        wal_persisted_out: &mut bool,
     ) -> Result<(MicroAppBundle, u64), VaultError> {
         let app_dir = self.app_dir(app_id)?;
         if !confined_path_exists(&self.root_dir, &app_dir)? {
@@ -2332,13 +2586,12 @@ impl EncryptedVault {
                 app_id: app_id.to_string(),
             });
         }
+        self.ensure_no_pending_microapp_wal_for_app_unlocked(app_id)?;
 
         if let Some(env) = self.is_active_pair_intact_unlocked(app_id)? {
             return Ok((env.bundle, env.version));
         }
 
-        let bundle_path = app_dir.join("bundle.enc");
-        let data_path = app_dir.join("data.enc");
         let mut versions = self.list_all_snapshot_candidate_versions_unlocked(app_id)?;
         if versions.is_empty() {
             return Err(VaultError::NoSnapshotAvailable {
@@ -2358,7 +2611,6 @@ impl EncryptedVault {
                     env.revision = next_rev;
                     let restored_plain = Zeroizing::new(serde_json::to_vec(&env)?);
                     let restored_cipher = self.encrypt_bytes(app_id, "bundle", &restored_plain)?;
-                    atomic_write_file_confined(&self.root_dir, &bundle_path, &restored_cipher)?;
                     let data_cipher_to_write = match restored_data_cipher {
                         Some(c) => c,
                         None => {
@@ -2367,7 +2619,15 @@ impl EncryptedVault {
                             self.encrypt_bytes(app_id, "data", &fresh_plain)?
                         }
                     };
-                    atomic_write_file_confined(&self.root_dir, &data_path, &data_cipher_to_write)?;
+                    let (wal_persisted, commit_res) = self.commit_microapp_pair_with_wal_unlocked(
+                        app_id,
+                        candidate_ver,
+                        env.revision,
+                        restored_cipher,
+                        Some(data_cipher_to_write),
+                    );
+                    *wal_persisted_out |= wal_persisted;
+                    commit_res?;
                     return Ok((env.bundle, candidate_ver));
                 }
                 Err(err @ VaultError::Io { .. })
@@ -2468,61 +2728,635 @@ impl EncryptedVault {
     /// Atomically roll back `app_id` to a specific immutable snapshot `version`.
     ///
     /// Decrypts and verifies the target snapshot pair `(v<version>.enc, v<version>.data.enc)`
-    /// BEFORE touching `bundle.enc` or `data.enc`. If either half is missing or tampered,
-    /// active files remain untouched.
+    /// AND writes an encrypted app-scoped pair WAL (`microapp_rollback_wal.enc`) BEFORE touching
+    /// `bundle.enc` or `data.enc`. If either half is missing or tampered, active files remain
+    /// untouched; if interrupted mid-pair, startup or explicit recovery reconciles atomically.
     pub fn rollback_to_version(
         &self,
         app_id: &str,
         version: u64,
     ) -> Result<MicroAppBundle, VaultError> {
-        if self.is_key_zeroized() {
-            return Err(VaultError::WeakKey);
-        }
-        validate_app_id(app_id)?;
-        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
-        self.rollback_to_version_unlocked(app_id, version)
+        self.rollback_to_version_with_wal_status(app_id, version)
+            .result
     }
 
-    fn rollback_to_version_unlocked(
+    /// Roll back `app_id` to `version` using the pair-level encrypted rollback WAL and return
+    /// full post-WAL fencing telemetry (`wal_persisted` + `recovery_pending`) (`P1-2` / `P1-3`).
+    pub fn rollback_to_version_with_wal_status(
         &self,
         app_id: &str,
         version: u64,
-    ) -> Result<MicroAppBundle, VaultError> {
-        let app_dir = self.app_dir(app_id)?;
-        let (mut env, restored_data_cipher) =
-            self.load_verified_snapshot_pair_unlocked(app_id, version)?;
-        env.has_data_snapshot = false;
+    ) -> MicroAppRollbackAttemptReport {
+        if self.is_key_zeroized() {
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: false,
+                result: Err(VaultError::WeakKey),
+            };
+        }
+        if let Err(err) = validate_app_id(app_id) {
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: false,
+                result: Err(err.into()),
+            };
+        }
+        let _guard = match self.acquire_flock(VaultLockMode::Exclusive) {
+            Ok(g) => g,
+            Err(err) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: self.has_pending_microapp_rollback_wal().unwrap_or(false),
+                    result: Err(err),
+                };
+            }
+        };
+        self.rollback_to_version_unlocked_report(app_id, version)
+    }
 
-        // Preserve current intact active pair as immutable snapshots before rolling back,
-        // enabling non-destructive forward/backward navigation without snapshotting half-corrupt state.
-        let mut active_rev = Some(env.effective_revision());
-        if let Some(current) = self.is_active_pair_intact_unlocked(app_id)? {
-            active_rev = Some(current.effective_revision().max(env.effective_revision()));
-            if current.version != version {
-                self.archive_snapshot_pair_unlocked(
-                    app_id,
-                    &current,
-                    restored_data_cipher.is_some(),
-                )?;
+    fn rollback_to_version_unlocked_report(
+        &self,
+        app_id: &str,
+        version: u64,
+    ) -> MicroAppRollbackAttemptReport {
+        if let Err(err) = self.ensure_no_pending_microapp_wal_for_app_unlocked(app_id) {
+            return MicroAppRollbackAttemptReport {
+                wal_persisted: false,
+                recovery_pending: true,
+                result: Err(err),
+            };
+        }
+        let prep = (|| -> Result<(MicroAppBundle, u64, Vec<u8>, Option<Vec<u8>>), VaultError> {
+            let (mut env, restored_data_cipher) =
+                self.load_verified_snapshot_pair_unlocked(app_id, version)?;
+            env.has_data_snapshot = false;
+
+            // Preserve current intact active pair as immutable snapshots before rolling back,
+            // enabling non-destructive forward/backward navigation without snapshotting half-corrupt state.
+            let mut active_rev = Some(env.effective_revision());
+            if let Some(current) = self.is_active_pair_intact_unlocked(app_id)? {
+                active_rev = Some(current.effective_revision().max(env.effective_revision()));
+                if current.version != version {
+                    self.archive_snapshot_pair_unlocked(
+                        app_id,
+                        &current,
+                        restored_data_cipher.is_some(),
+                    )?;
+                }
+            }
+
+            // Advance monotonic CAS revision across rollbacks to prevent ABA conflicts.
+            env.revision = self.compute_next_monotonic_revision_unlocked(app_id, active_rev);
+
+            // Re-encrypt with a fresh 96-bit nonce bound to the "bundle" AAD before WAL commit.
+            let restored_plain = Zeroizing::new(serde_json::to_vec(&env)?);
+            let restored_cipher = self.encrypt_bytes(app_id, "bundle", &restored_plain)?;
+            let target_revision = env.revision;
+            Ok((
+                env.bundle,
+                target_revision,
+                restored_cipher,
+                restored_data_cipher,
+            ))
+        })();
+
+        let (bundle, target_revision, restored_cipher, restored_data_cipher) = match prep {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                return MicroAppRollbackAttemptReport {
+                    wal_persisted: false,
+                    recovery_pending: self
+                        .has_pending_microapp_rollback_wal_unlocked()
+                        .unwrap_or(false),
+                    result: Err(err),
+                };
+            }
+        };
+
+        let (wal_persisted, commit_res) = self.commit_microapp_pair_with_wal_unlocked(
+            app_id,
+            version,
+            target_revision,
+            restored_cipher,
+            restored_data_cipher,
+        );
+        let recovery_pending = self
+            .has_pending_microapp_rollback_wal_unlocked()
+            .unwrap_or(wal_persisted);
+        MicroAppRollbackAttemptReport {
+            wal_persisted,
+            recovery_pending,
+            result: commit_res.map(|()| bundle),
+        }
+    }
+
+    fn microapp_rollback_wal_path(&self, app_id: &str) -> Result<PathBuf, VaultError> {
+        Ok(self.app_dir(app_id)?.join(MICROAPP_ROLLBACK_WAL_FILENAME))
+    }
+
+    fn ensure_no_pending_microapp_wal_for_app_unlocked(
+        &self,
+        app_id: &str,
+    ) -> Result<(), VaultError> {
+        let wal_path = self.microapp_rollback_wal_path(app_id)?;
+        if confined_path_exists(&self.root_dir, &wal_path)? {
+            return Err(VaultError::RollbackRecoveryPending {
+                app_id: app_id.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn write_microapp_rollback_wal_unlocked(
+        &self,
+        app_id: &str,
+        wal: &MicroAppRollbackWal,
+    ) -> Result<(), VaultError> {
+        let wal_path = self.microapp_rollback_wal_path(app_id)?;
+        verify_confined_path_no_symlinks(&self.root_dir, &wal_path, true)?;
+        let wal_plain = Zeroizing::new(serde_json::to_vec(wal)?);
+        let wal_cipher = self.encrypt_bytes(app_id, MICROAPP_ROLLBACK_WAL_AAD_KIND, &wal_plain)?;
+        atomic_write_file_confined(&self.root_dir, &wal_path, &wal_cipher)?;
+        Ok(())
+    }
+
+    fn unlink_microapp_rollback_wal_unlocked(&self, app_id: &str) -> Result<(), VaultError> {
+        let app_dir = self.app_dir(app_id)?;
+        let wal_path = app_dir.join(MICROAPP_ROLLBACK_WAL_FILENAME);
+        verify_confined_path_no_symlinks(&self.root_dir, &wal_path, false)?;
+        match fs::remove_file(&wal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(VaultError::Io {
+                    path: wal_path.display().to_string(),
+                    reason: format!("failed unlinking micro-app rollback WAL: {e}"),
+                });
+            }
+        }
+        sync_dir_path_nofollow(&app_dir)?;
+        Ok(())
+    }
+
+    fn verify_microapp_pair_digests_unlocked(
+        &self,
+        app_id: &str,
+        expected_bundle_sha256: &str,
+        expected_data_sha256: Option<&str>,
+        require_data_absent_when_none: bool,
+    ) -> Result<(), VaultError> {
+        let app_dir = self.app_dir(app_id)?;
+        let bundle_path = app_dir.join("bundle.enc");
+        let disk_bundle = read_regular_file_confined(&self.root_dir, &bundle_path)?;
+        let disk_bundle_sha = hex::encode(Sha256::digest(&disk_bundle));
+        if !crate::ed25519_mesh::ct_eq(
+            disk_bundle_sha.as_bytes(),
+            expected_bundle_sha256.as_bytes(),
+        ) {
+            return Err(VaultError::TamperDetected {
+                artifact: format!("apps/{app_id}/bundle.enc"),
+                reason: format!(
+                    "post-write bundle.enc SHA-256 mismatch (expected {expected_bundle_sha256}, got {disk_bundle_sha})"
+                ),
+            });
+        }
+        let data_path = app_dir.join("data.enc");
+        match expected_data_sha256 {
+            Some(exp_data_sha) => {
+                let disk_data = read_regular_file_confined(&self.root_dir, &data_path)?;
+                let disk_data_sha = hex::encode(Sha256::digest(&disk_data));
+                if !crate::ed25519_mesh::ct_eq(disk_data_sha.as_bytes(), exp_data_sha.as_bytes()) {
+                    return Err(VaultError::TamperDetected {
+                        artifact: format!("apps/{app_id}/data.enc"),
+                        reason: format!(
+                            "post-write data.enc SHA-256 mismatch (expected {exp_data_sha}, got {disk_data_sha})"
+                        ),
+                    });
+                }
+            }
+            None if require_data_absent_when_none
+                && confined_path_exists(&self.root_dir, &data_path)? =>
+            {
+                return Err(VaultError::Io {
+                    path: data_path.display().to_string(),
+                    reason: format!(
+                        "unexpected data.enc remained on disk for '{app_id}' after pair reconciliation"
+                    ),
+                });
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Failure-atomic `(bundle.enc, data.enc)` pair commit protected by app-scoped AES-256-GCM
+    /// `microapp_rollback_wal.enc` (`P1-2`). Returns `(wal_persisted, result)`.
+    fn commit_microapp_pair_with_wal_unlocked(
+        &self,
+        app_id: &str,
+        target_version: u64,
+        target_revision: u64,
+        target_bundle: Vec<u8>,
+        target_data: Option<Vec<u8>>,
+    ) -> (bool, Result<(), VaultError>) {
+        let mut wal_persisted = false;
+        let res: Result<(), VaultError> = (|| {
+            self.ensure_no_pending_microapp_wal_for_app_unlocked(app_id)?;
+            let app_dir = self.app_dir(app_id)?;
+            ensure_private_dir_confined(&self.root_dir, &app_dir)?;
+            let bundle_path = app_dir.join("bundle.enc");
+            let data_path = app_dir.join("data.enc");
+            let wal_path = app_dir.join(MICROAPP_ROLLBACK_WAL_FILENAME);
+            verify_confined_path_no_symlinks(&self.root_dir, &bundle_path, true)?;
+            verify_confined_path_no_symlinks(&self.root_dir, &data_path, true)?;
+            verify_confined_path_no_symlinks(&self.root_dir, &wal_path, true)?;
+
+            let prev_bundle = if confined_path_exists(&self.root_dir, &bundle_path)? {
+                Some(read_regular_file_confined(&self.root_dir, &bundle_path)?)
+            } else {
+                None
+            };
+            let prev_bundle_sha256 = prev_bundle
+                .as_deref()
+                .map(|b| hex::encode(Sha256::digest(b)));
+            let prev_data = if confined_path_exists(&self.root_dir, &data_path)? {
+                Some(read_regular_file_confined(&self.root_dir, &data_path)?)
+            } else {
+                None
+            };
+            let prev_data_sha256 = prev_data.as_deref().map(|d| hex::encode(Sha256::digest(d)));
+
+            let target_bundle_sha256 = hex::encode(Sha256::digest(&target_bundle));
+            let target_data_sha256 = target_data
+                .as_deref()
+                .map(|d| hex::encode(Sha256::digest(d)));
+
+            // Phase 1: Persist encrypted app-scoped WAL BEFORE mutating either `bundle.enc` or `data.enc`.
+            let mut wal = MicroAppRollbackWal {
+                schema_version: MICROAPP_ROLLBACK_WAL_SCHEMA_VERSION,
+                app_id: app_id.to_string(),
+                target_version,
+                target_revision,
+                stage: MicroAppRollbackWalStage::Prepared,
+                prev_bundle,
+                prev_bundle_sha256: prev_bundle_sha256.clone(),
+                prev_data,
+                prev_data_sha256: prev_data_sha256.clone(),
+                target_bundle: target_bundle.clone(),
+                target_bundle_sha256: target_bundle_sha256.clone(),
+                target_data: target_data.clone(),
+                target_data_sha256: target_data_sha256.clone(),
+            };
+            self.write_microapp_rollback_wal_unlocked(app_id, &wal)?;
+            wal_persisted = true;
+
+            // Phase 2a: Write `bundle.enc` and advance WAL stage to `BundleWritten`.
+            atomic_write_file_confined(&self.root_dir, &bundle_path, &target_bundle)?;
+            wal.stage = MicroAppRollbackWalStage::BundleWritten;
+            self.write_microapp_rollback_wal_unlocked(app_id, &wal)?;
+
+            // Test/seam fault-injection hook strictly between `bundle.enc` write and `data.enc` write.
+            #[cfg(test)]
+            {
+                let fault_match = microapp_rollback_mid_pair_fault_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .is_some_and(|t| t == app_id || t == "*");
+                if fault_match {
+                    return Err(VaultError::Io {
+                        path: data_path.display().to_string(),
+                        reason:
+                            "simulated crash/fault injected between bundle.enc and data.enc writes"
+                                .to_string(),
+                    });
+                }
+            }
+
+            // Phase 2b: Write `data.enc` (when target snapshot includes paired data).
+            if let Some(ref data_cipher) = target_data {
+                atomic_write_file_confined(&self.root_dir, &data_path, data_cipher)?;
+            }
+
+            // Phase 3a: Verify BOTH on-disk digests match the expected target pair BEFORE marking PairWritten/unlinking WAL.
+            let expected_final_data_sha = target_data_sha256
+                .as_deref()
+                .or(prev_data_sha256.as_deref());
+            self.verify_microapp_pair_digests_unlocked(
+                app_id,
+                &target_bundle_sha256,
+                expected_final_data_sha,
+                expected_final_data_sha.is_none(),
+            )?;
+
+            wal.stage = MicroAppRollbackWalStage::PairWritten;
+            self.write_microapp_rollback_wal_unlocked(app_id, &wal)?;
+
+            #[cfg(test)]
+            {
+                let unlink_fault = microapp_rollback_unlink_fault_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    .is_some_and(|t| t == app_id || t == "*");
+                if unlink_fault {
+                    return Err(VaultError::Io {
+                        path: wal_path.display().to_string(),
+                        reason: "simulated micro-app rollback WAL unlink failure".to_string(),
+                    });
+                }
+            }
+
+            // Phase 3b: Both files verified on disk; unlink WAL cleanly.
+            self.unlink_microapp_rollback_wal_unlocked(app_id)?;
+            Ok(())
+        })();
+
+        (wal_persisted, res)
+    }
+
+    /// Returns `true` when one or more installed Micro-Apps have an unrecovered
+    /// `microapp_rollback_wal.enc` journal on disk (`P1-2`).
+    pub fn has_pending_microapp_rollback_wal(&self) -> Result<bool, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        self.has_pending_microapp_rollback_wal_unlocked()
+    }
+
+    fn has_pending_microapp_rollback_wal_unlocked(&self) -> Result<bool, VaultError> {
+        let apps_dir = self.root_dir.join("apps");
+        if !confined_path_exists(&self.root_dir, &apps_dir)? {
+            return Ok(false);
+        }
+        for entry in read_dir_confined(&self.root_dir, &apps_dir)? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: apps_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            let Some(app_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if validate_app_id(&app_id).is_err() {
+                continue;
+            }
+            let wal_path = apps_dir.join(&app_id).join(MICROAPP_ROLLBACK_WAL_FILENAME);
+            if confined_path_exists(&self.root_dir, &wal_path)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Scan `<vault_root>/apps/*/microapp_rollback_wal.enc` under an exclusive vault flock and
+    /// atomically reconcile every incomplete micro-app `(bundle.enc, data.enc)` pair rollback so
+    /// the on-disk pair is ALWAYS a verified matched pair (either the complete verified target
+    /// pair when `stage == PairWritten`, or the intact pre-rollback pair — NEVER old bundle +
+    /// newer data) before unlinking the WAL (`P1-2`).
+    ///
+    /// Returns the number of micro-apps recovered.
+    pub fn recover_incomplete_microapp_rollbacks(&self) -> Result<usize, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        self.recover_incomplete_microapp_rollbacks_unlocked()
+    }
+
+    fn recover_incomplete_microapp_rollbacks_unlocked(&self) -> Result<usize, VaultError> {
+        let apps_dir = self.root_dir.join("apps");
+        if !confined_path_exists(&self.root_dir, &apps_dir)? {
+            return Ok(0);
+        }
+
+        let mut app_ids = Vec::new();
+        for entry in read_dir_confined(&self.root_dir, &apps_dir)? {
+            let entry = entry.map_err(|e| VaultError::Io {
+                path: apps_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+            let Some(app_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if validate_app_id(&app_id).is_err() {
+                continue;
+            }
+            let wal_path = apps_dir.join(&app_id).join(MICROAPP_ROLLBACK_WAL_FILENAME);
+            if confined_path_exists(&self.root_dir, &wal_path)? {
+                app_ids.push(app_id);
+            }
+        }
+        app_ids.sort();
+
+        let mut recovered = 0usize;
+        for app_id in app_ids {
+            self.reconcile_single_microapp_rollback_wal_unlocked(&app_id)?;
+            recovered = recovered.saturating_add(1);
+        }
+        Ok(recovered)
+    }
+
+    fn reconcile_single_microapp_rollback_wal_unlocked(
+        &self,
+        app_id: &str,
+    ) -> Result<(), VaultError> {
+        let app_dir = self.app_dir(app_id)?;
+        let wal_path = app_dir.join(MICROAPP_ROLLBACK_WAL_FILENAME);
+        let wal_artifact = format!("apps/{app_id}/{MICROAPP_ROLLBACK_WAL_FILENAME}");
+
+        #[cfg(test)]
+        {
+            let fault_match = microapp_rollback_recovery_fault_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                .is_some_and(|t| t == app_id || t == "*");
+            if fault_match {
+                return Err(VaultError::Io {
+                    path: wal_path.display().to_string(),
+                    reason: "simulated micro-app rollback WAL recovery failure".to_string(),
+                });
             }
         }
 
-        // Advance monotonic CAS revision across rollbacks to prevent ABA conflicts.
-        env.revision = self.compute_next_monotonic_revision_unlocked(app_id, active_rev);
-
-        // Re-encrypt with a fresh 96-bit nonce bound to the "bundle" AAD and swap atomically.
-        let restored_plain = Zeroizing::new(serde_json::to_vec(&env)?);
-        let restored_cipher = self.encrypt_bytes(app_id, "bundle", &restored_plain)?;
-        atomic_write_file_confined(
-            &self.root_dir,
-            &app_dir.join("bundle.enc"),
-            &restored_cipher,
+        let raw_wal = read_regular_file_confined(&self.root_dir, &wal_path)?;
+        let plain_wal = Zeroizing::new(self.decrypt_bytes(
+            app_id,
+            MICROAPP_ROLLBACK_WAL_AAD_KIND,
+            &raw_wal,
+            &wal_artifact,
+        )?);
+        check_json_schema_version(
+            &plain_wal,
+            &wal_artifact,
+            MICROAPP_ROLLBACK_WAL_SCHEMA_VERSION,
         )?;
-        if let Some(data_cipher) = restored_data_cipher {
-            atomic_write_file_confined(&self.root_dir, &app_dir.join("data.enc"), &data_cipher)?;
+        let wal: MicroAppRollbackWal =
+            serde_json::from_slice(&plain_wal).map_err(|e| VaultError::TamperDetected {
+                artifact: wal_artifact.clone(),
+                reason: format!("corrupt micro-app rollback WAL JSON: {e}"),
+            })?;
+
+        if wal.app_id != app_id {
+            return Err(VaultError::TamperDetected {
+                artifact: wal_artifact,
+                reason: format!(
+                    "micro-app rollback WAL app_id '{}' disagrees with directory '{app_id}'",
+                    wal.app_id
+                ),
+            });
+        }
+        let actual_target_b_sha = hex::encode(Sha256::digest(&wal.target_bundle));
+        if !crate::ed25519_mesh::ct_eq(
+            actual_target_b_sha.as_bytes(),
+            wal.target_bundle_sha256.as_bytes(),
+        ) {
+            return Err(VaultError::TamperDetected {
+                artifact: wal_artifact,
+                reason: "micro-app rollback WAL target_bundle SHA-256 mismatch".to_string(),
+            });
+        }
+        match (&wal.target_data, &wal.target_data_sha256) {
+            (Some(bytes), Some(exp)) => {
+                let actual = hex::encode(Sha256::digest(bytes));
+                if !crate::ed25519_mesh::ct_eq(actual.as_bytes(), exp.as_bytes()) {
+                    return Err(VaultError::TamperDetected {
+                        artifact: wal_artifact,
+                        reason: "micro-app rollback WAL target_data SHA-256 mismatch".to_string(),
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(VaultError::TamperDetected {
+                    artifact: wal_artifact,
+                    reason: "micro-app rollback WAL target_data / digest presence mismatch"
+                        .to_string(),
+                });
+            }
+        }
+        match (&wal.prev_bundle, &wal.prev_bundle_sha256) {
+            (Some(bytes), Some(exp)) => {
+                let actual = hex::encode(Sha256::digest(bytes));
+                if !crate::ed25519_mesh::ct_eq(actual.as_bytes(), exp.as_bytes()) {
+                    return Err(VaultError::TamperDetected {
+                        artifact: wal_artifact,
+                        reason: "micro-app rollback WAL prev_bundle SHA-256 mismatch".to_string(),
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(VaultError::TamperDetected {
+                    artifact: wal_artifact,
+                    reason: "micro-app rollback WAL prev_bundle / digest presence mismatch"
+                        .to_string(),
+                });
+            }
+        }
+        match (&wal.prev_data, &wal.prev_data_sha256) {
+            (Some(bytes), Some(exp)) => {
+                let actual = hex::encode(Sha256::digest(bytes));
+                if !crate::ed25519_mesh::ct_eq(actual.as_bytes(), exp.as_bytes()) {
+                    return Err(VaultError::TamperDetected {
+                        artifact: wal_artifact,
+                        reason: "micro-app rollback WAL prev_data SHA-256 mismatch".to_string(),
+                    });
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(VaultError::TamperDetected {
+                    artifact: wal_artifact,
+                    reason: "micro-app rollback WAL prev_data / digest presence mismatch"
+                        .to_string(),
+                });
+            }
         }
 
-        Ok(env.bundle)
+        let bundle_path = app_dir.join("bundle.enc");
+        let data_path = app_dir.join("data.enc");
+        verify_confined_path_no_symlinks(&self.root_dir, &bundle_path, true)?;
+        verify_confined_path_no_symlinks(&self.root_dir, &data_path, true)?;
+
+        let expected_target_data_sha = wal
+            .target_data_sha256
+            .as_deref()
+            .or(wal.prev_data_sha256.as_deref());
+
+        // Case 1: Both files were already written & verified (`stage == PairWritten`) and still
+        // match the complete verified target pair on disk -> simply unlink the WAL cleanly!
+        if wal.stage == MicroAppRollbackWalStage::PairWritten
+            && self
+                .verify_microapp_pair_digests_unlocked(
+                    app_id,
+                    &wal.target_bundle_sha256,
+                    expected_target_data_sha,
+                    expected_target_data_sha.is_none(),
+                )
+                .is_ok()
+        {
+            self.unlink_microapp_rollback_wal_unlocked(app_id)?;
+            return Ok(());
+        }
+
+        // Case 2: Interrupted before both files completed (e.g., `Prepared` or `BundleWritten`
+        // between `bundle.enc` and `data.enc` writes!). When an intact, decryptable pre-rollback
+        // pair exists, restore the intact pre-rollback `(prev_bundle, prev_data)` pair atomically
+        // and verify BOTH digests on disk before unlinking the WAL. Otherwise (no intact pre-rollback
+        // pair existed), complete the verified target pair `(target_bundle, target_data)` and verify
+        // both digests.
+        let prev_pair_intact = match (&wal.prev_bundle, &wal.prev_bundle_sha256) {
+            (Some(pb), Some(_)) => {
+                let bundle_ok = self
+                    .decrypt_bytes(app_id, "bundle", pb, "wal/prev_bundle")
+                    .is_ok();
+                let data_ok = match &wal.prev_data {
+                    Some(pd) => self
+                        .decrypt_bytes(app_id, "data", pd, "wal/prev_data")
+                        .is_ok(),
+                    None => true,
+                };
+                bundle_ok && data_ok
+            }
+            _ => false,
+        };
+        if prev_pair_intact {
+            let prev_bundle = wal.prev_bundle.as_ref().unwrap();
+            let prev_bundle_sha = wal.prev_bundle_sha256.as_ref().unwrap();
+            atomic_write_file_confined(&self.root_dir, &bundle_path, prev_bundle)?;
+            if let Some(ref prev_data) = wal.prev_data {
+                atomic_write_file_confined(&self.root_dir, &data_path, prev_data)?;
+            } else if confined_path_exists(&self.root_dir, &data_path)? {
+                verify_confined_path_no_symlinks(&self.root_dir, &data_path, false)?;
+                fs::remove_file(&data_path).map_err(|e| VaultError::Io {
+                    path: data_path.display().to_string(),
+                    reason: format!("failed removing post-crash data.enc during WAL undo: {e}"),
+                })?;
+                sync_dir_path_nofollow(&app_dir)?;
+            }
+            self.verify_microapp_pair_digests_unlocked(
+                app_id,
+                prev_bundle_sha,
+                wal.prev_data_sha256.as_deref(),
+                wal.prev_data_sha256.is_none(),
+            )?;
+        } else {
+            atomic_write_file_confined(&self.root_dir, &bundle_path, &wal.target_bundle)?;
+            if let Some(ref target_data) = wal.target_data {
+                atomic_write_file_confined(&self.root_dir, &data_path, target_data)?;
+            }
+            self.verify_microapp_pair_digests_unlocked(
+                app_id,
+                &wal.target_bundle_sha256,
+                expected_target_data_sha,
+                expected_target_data_sha.is_none(),
+            )?;
+        }
+
+        // Only unlink the WAL AFTER post-reconciliation digest verification of BOTH files succeeded.
+        self.unlink_microapp_rollback_wal_unlocked(app_id)?;
+        Ok(())
     }
 
     /// Delete an installed Micro-App and its snapshots from the encrypted vault.
@@ -5398,5 +6232,281 @@ mod tests {
         let wipe = vault.cryptographic_wipe_all().expect("wipe");
         assert!(wipe.key_zeroized);
         assert!(vault.is_key_zeroized());
+    }
+
+    #[test]
+    fn p1_2_microapp_pair_rollback_wal_mid_pair_fault_startup_and_explicit_recovery() {
+        use std::sync::{Mutex, OnceLock};
+        static VAULT_WAL_HOOK_MU: OnceLock<Mutex<()>> = OnceLock::new();
+        let _hook_lock = VAULT_WAL_HOOK_MU
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct ResetWalHooks;
+        impl Drop for ResetWalHooks {
+            fn drop(&mut self) {
+                set_microapp_rollback_mid_pair_fault_hook(None);
+                set_microapp_rollback_unlink_fault_hook(None);
+                set_microapp_rollback_recovery_fault_hook(None);
+            }
+        }
+        let _reset = ResetWalHooks;
+
+        let sample_bundle = |id: &str, version: u64, title: &str| {
+            let mut b =
+                synthesize_micro_app("Build a private note tracker", None, TIER2_BUILDER_MODEL_ID);
+            b.id = id.to_string();
+            b.version = version;
+            b.title = title.to_string();
+            b
+        };
+
+        let tmp = VaultTempDir::new("p1_2_microapp_wal_faults");
+        let key = [0x6du8; 32];
+        let vault = EncryptedVault::open(&tmp.0, key).expect("open vault");
+
+        // --- Scenario 1: Normal WAL-protected rollback deletes WAL after both digests verify ---
+        let app_startup = "p1_2_mid_startup";
+        vault
+            .put_or_upgrade_bundle(
+                sample_bundle(app_startup, 1, "Startup V1"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("v1");
+        let mut d1 = vault.load_data(app_startup).expect("d1");
+        d1.kv.insert("tag".into(), serde_json::json!("v1_data"));
+        vault.save_data(app_startup, &d1).expect("save d1");
+
+        vault
+            .put_or_upgrade_bundle(
+                sample_bundle(app_startup, 2, "Startup V2"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("v2");
+        let mut d2 = vault.load_data(app_startup).expect("d2");
+        d2.kv.insert("tag".into(), serde_json::json!("v2_data"));
+        vault.save_data(app_startup, &d2).expect("save d2");
+
+        let clean_rep = vault.rollback_to_version_with_wal_status(app_startup, 1);
+        assert!(clean_rep.wal_persisted);
+        assert!(!clean_rep.recovery_pending);
+        let clean_bundle = clean_rep.result.expect("clean rollback to v1");
+        assert_eq!(clean_bundle.version, 1);
+        assert_eq!(
+            vault.load_data(app_startup).unwrap().kv.get("tag"),
+            Some(&serde_json::json!("v1_data"))
+        );
+        let wal_startup_path = tmp
+            .0
+            .join("apps")
+            .join(app_startup)
+            .join(MICROAPP_ROLLBACK_WAL_FILENAME);
+        assert!(
+            !wal_startup_path.exists(),
+            "WAL must be deleted once both bundle.enc and data.enc verify"
+        );
+        assert!(!vault.has_pending_microapp_rollback_wal().unwrap());
+
+        // --- Scenario 2: Mid-pair crash strictly between `bundle.enc` and `data.enc` writes + startup recovery ---
+        let saved_v_next = vault
+            .put_or_upgrade_bundle(
+                sample_bundle(app_startup, 3, "Startup V3"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("v_next");
+        let mut d3 = vault.load_data(app_startup).expect("d3");
+        d3.kv.insert("tag".into(), serde_json::json!("v3_data"));
+        vault.save_data(app_startup, &d3).expect("save d3");
+
+        set_microapp_rollback_mid_pair_fault_hook(Some(app_startup.to_string()));
+        let fault_rep = vault.rollback_to_version_with_wal_status(app_startup, 1);
+        set_microapp_rollback_mid_pair_fault_hook(None);
+
+        assert!(fault_rep.result.is_err(), "mid-pair fault must return Err");
+        assert!(
+            fault_rep.wal_persisted,
+            "WAL must have been persisted first"
+        );
+        assert!(
+            fault_rep.recovery_pending,
+            "WAL must remain pending on mid-pair crash"
+        );
+        assert!(
+            wal_startup_path.exists(),
+            "microapp_rollback_wal.enc must exist on disk after mid-pair interruption"
+        );
+        assert!(vault.has_pending_microapp_rollback_wal().unwrap());
+
+        // Prove the torn-pair state existed before recovery (`bundle.enc` already v1, `data.enc` still v3).
+        assert_eq!(vault.load_bundle(app_startup).unwrap().version, 1);
+        assert_eq!(
+            vault.load_data(app_startup).unwrap().kv.get("tag"),
+            Some(&serde_json::json!("v3_data"))
+        );
+
+        // Further rollback attempts on the pending app MUST fail closed with `RollbackRecoveryPending`!
+        let blocked = vault.rollback_to_version(app_startup, 1);
+        assert!(
+            matches!(blocked, Err(VaultError::RollbackRecoveryPending { .. })),
+            "expected RollbackRecoveryPending, got {blocked:?}"
+        );
+
+        // Simulate process restart (`EncryptedVault::open`) -> startup reconciles atomically back to
+        // matched pre-rollback pair `(v3 bundle, v3_data)` — NEVER old bundle + newer data!
+        let reopened = EncryptedVault::open(&tmp.0, key).expect("reopen vault with startup WAL");
+        assert!(!wal_startup_path.exists());
+        assert!(!reopened.has_pending_microapp_rollback_wal().unwrap());
+        let after_startup_bundle = reopened.load_bundle(app_startup).expect("bundle intact");
+        let after_startup_data = reopened.load_data(app_startup).expect("data intact");
+        assert_eq!(after_startup_bundle.version, saved_v_next.version);
+        assert_eq!(after_startup_bundle.title, "Startup V3");
+        assert_eq!(
+            after_startup_data.kv.get("tag"),
+            Some(&serde_json::json!("v3_data"))
+        );
+
+        // --- Scenario 3: Mid-pair crash on `rollback_latest` + explicit `recover_incomplete_microapp_rollbacks` ---
+        let app_explicit = "p1_2_mid_explicit";
+        reopened
+            .put_or_upgrade_bundle(
+                sample_bundle(app_explicit, 1, "Explicit V1"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("ev1");
+        let mut ed1 = reopened.load_data(app_explicit).expect("ed1");
+        ed1.kv.insert("tag".into(), serde_json::json!("ev1_data"));
+        reopened.save_data(app_explicit, &ed1).expect("save ed1");
+        reopened
+            .put_or_upgrade_bundle(
+                sample_bundle(app_explicit, 2, "Explicit V2"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("ev2");
+        let mut ed2 = reopened.load_data(app_explicit).expect("ed2");
+        ed2.kv.insert("tag".into(), serde_json::json!("ev2_data"));
+        reopened.save_data(app_explicit, &ed2).expect("save ed2");
+
+        set_microapp_rollback_mid_pair_fault_hook(Some(app_explicit.to_string()));
+        let latest_fault = reopened.rollback_latest_with_wal_status(app_explicit);
+        set_microapp_rollback_mid_pair_fault_hook(None);
+        assert!(latest_fault.result.is_err());
+        assert!(latest_fault.wal_persisted);
+        assert!(latest_fault.recovery_pending);
+        assert!(reopened.has_pending_microapp_rollback_wal().unwrap());
+
+        let recovered_cnt = reopened
+            .recover_incomplete_microapp_rollbacks()
+            .expect("explicit WAL recovery");
+        assert_eq!(recovered_cnt, 1);
+        assert!(!reopened.has_pending_microapp_rollback_wal().unwrap());
+        assert_eq!(reopened.load_bundle(app_explicit).unwrap().version, 2);
+        assert_eq!(
+            reopened.load_data(app_explicit).unwrap().kv.get("tag"),
+            Some(&serde_json::json!("ev2_data"))
+        );
+        // Repeat explicit recovery is idempotent no-op.
+        assert_eq!(reopened.recover_incomplete_microapp_rollbacks().unwrap(), 0);
+
+        // --- Scenario 4: Post-pair WAL unlink fault preserves verified complete target pair ---
+        let app_unlink = "p1_2_unlink_fault";
+        reopened
+            .put_or_upgrade_bundle(
+                sample_bundle(app_unlink, 1, "Unlink V1"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("uv1");
+        let mut ud1 = reopened.load_data(app_unlink).expect("ud1");
+        ud1.kv.insert("tag".into(), serde_json::json!("uv1_data"));
+        reopened.save_data(app_unlink, &ud1).expect("save ud1");
+        reopened
+            .put_or_upgrade_bundle(
+                sample_bundle(app_unlink, 2, "Unlink V2"),
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .expect("uv2");
+        let mut ud2 = reopened.load_data(app_unlink).expect("ud2");
+        ud2.kv.insert("tag".into(), serde_json::json!("uv2_data"));
+        reopened.save_data(app_unlink, &ud2).expect("save ud2");
+
+        set_microapp_rollback_unlink_fault_hook(Some(app_unlink.to_string()));
+        let unlink_fault = reopened.rollback_to_version_with_wal_status(app_unlink, 1);
+        set_microapp_rollback_unlink_fault_hook(None);
+        assert!(unlink_fault.result.is_err());
+        assert!(unlink_fault.wal_persisted);
+        assert!(unlink_fault.recovery_pending);
+
+        let forward_recovered = reopened
+            .recover_incomplete_microapp_rollbacks()
+            .expect("forward-complete recovery when both target digests match");
+        assert_eq!(forward_recovered, 1);
+        assert!(!reopened.has_pending_microapp_rollback_wal().unwrap());
+        assert_eq!(reopened.load_bundle(app_unlink).unwrap().version, 1);
+        assert_eq!(
+            reopened.load_data(app_unlink).unwrap().kv.get("tag"),
+            Some(&serde_json::json!("uv1_data"))
+        );
+
+        // --- Scenario 5: Cross-app AAD substitution & symlink WAL rejection ---
+        set_microapp_rollback_mid_pair_fault_hook(Some(app_explicit.to_string()));
+        let _ = reopened.rollback_to_version_with_wal_status(app_explicit, 1);
+        set_microapp_rollback_mid_pair_fault_hook(None);
+
+        let src_wal = tmp
+            .0
+            .join("apps")
+            .join(app_explicit)
+            .join(MICROAPP_ROLLBACK_WAL_FILENAME);
+        let dst_wal = tmp
+            .0
+            .join("apps")
+            .join(app_startup)
+            .join(MICROAPP_ROLLBACK_WAL_FILENAME);
+        let wal_bytes = fs::read(&src_wal).expect("read src wal");
+        assert_eq!(
+            reopened.recover_incomplete_microapp_rollbacks().unwrap(),
+            1,
+            "recover original app_explicit WAL cleanly before cross-app tamper probe"
+        );
+        fs::write(&dst_wal, &wal_bytes).expect("copy wal to another app dir");
+        let aad_err = reopened
+            .recover_incomplete_microapp_rollbacks()
+            .expect_err("cross-app WAL copy must fail AES-GCM AAD verification");
+        assert!(
+            matches!(aad_err, VaultError::TamperDetected { .. }),
+            "expected TamperDetected for cross-app AAD WAL copy, got {aad_err:?}"
+        );
+        let _ = fs::remove_file(&dst_wal);
+        assert_eq!(reopened.recover_incomplete_microapp_rollbacks().unwrap(), 0);
+
+        #[cfg(unix)]
+        {
+            let outside_wal = tmp.0.join("outside_wal.enc");
+            fs::write(&outside_wal, b"dummy").expect("write outside");
+            std::os::unix::fs::symlink(&outside_wal, &dst_wal).expect("create symlink WAL");
+            let sym_rb_err = reopened
+                .rollback_to_version(app_startup, 1)
+                .expect_err("symlink WAL must fail rollback closed");
+            assert!(
+                matches!(
+                    sym_rb_err,
+                    VaultError::Io { .. }
+                        | VaultError::TamperDetected { .. }
+                        | VaultError::RollbackRecoveryPending { .. }
+                ),
+                "unexpected symlink rollback error: {sym_rb_err:?}"
+            );
+            let sym_rec_err = reopened
+                .recover_incomplete_microapp_rollbacks()
+                .expect_err("symlink WAL must fail recovery closed");
+            assert!(
+                matches!(
+                    sym_rec_err,
+                    VaultError::Io { .. } | VaultError::TamperDetected { .. }
+                ),
+                "unexpected symlink recovery error: {sym_rec_err:?}"
+            );
+            let _ = fs::remove_file(&dst_wal);
+        }
     }
 }

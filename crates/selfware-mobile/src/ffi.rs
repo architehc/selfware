@@ -142,10 +142,12 @@ use crate::voice_router::{
     mobile_kv_precision_label as canonical_kv_precision_label, parse_and_validate_builder_output,
     plan_mobile_runtime, probe_host_device_profile, resolve_effective_service_map_at,
     route_voice_intent_deterministic, synthesize_micro_app, synthesize_micro_app_with_kv,
-    validate_mobile_tool_call, DevicePromptMetadata, DeviceServiceMap, InterfaceServiceEntry,
-    MobileDeviceProfile, MobilePlatform, MobileRuntimePlan, MobileToolName, ModelTier,
-    RoutedSubstrateCommand, SubstrateToolName, ThermalState, UxContextSnapshot,
-    VisionContextDigest, TIER2_BUILDER_MODEL_ID,
+    validate_mobile_tool_call, ApprovalDescriptor, BoundedFunctionGemmaEvaluation,
+    BoundedFunctionGemmaPolicyGate, BoundedProposalDecision, DevicePromptMetadata,
+    DeviceServiceMap, InterfaceServiceEntry, MobileDeviceProfile, MobilePlatform,
+    MobileRuntimePlan, MobileToolName, ModelTier, ParsedFunctionGemmaCall, RoutedSubstrateCommand,
+    SubstrateToolName, ThermalState, UxContextSnapshot, VisionContextDigest,
+    TIER2_BUILDER_MODEL_ID,
 };
 use crate::workspace_scm::{
     WorkspaceRecoveryGuidance, WorkspaceRollbackRecoveryResult, WorkspaceScm,
@@ -575,6 +577,7 @@ struct ChainRollbackSnapshot {
 }
 
 impl ChainRollbackSnapshot {
+    #[cfg(test)]
     fn new(snapshot_id: String, created_at_ms: u64) -> Self {
         Self {
             snapshot_id,
@@ -1032,6 +1035,22 @@ fn test_rollback_fault_app_hook() -> &'static Mutex<Option<String>> {
     HOOK.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(test)]
+fn test_voice_route_override_slot() -> &'static Mutex<Option<NeuralRouteOutcome>> {
+    static HOOK: OnceLock<Mutex<Option<NeuralRouteOutcome>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+/// Install or clear a one-shot synthetic [`NeuralRouteOutcome`] override consumed by the next live
+/// `sw_mobile_voice_command*` call so tests can drive arbitrary raw FunctionGemma emissions
+/// (multi-call chains, forbidden tools, spoofed bypass args) through the live C99 voice FFI boundary (`P1-1`).
+#[cfg(test)]
+pub fn set_voice_route_override_once_for_test(outcome: Option<NeuralRouteOutcome>) {
+    *test_voice_route_override_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = outcome;
+}
+
 #[derive(Debug, Clone)]
 struct PendingRemoteDecisionExpectation {
     decision: String,
@@ -1046,6 +1065,18 @@ struct PendingRemoteDecisionExpectation {
 struct PendingHostConsentProposal {
     interface_name: String,
     reason: String,
+    approval_binding_sha256: String,
+    op_generation: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBoundedVoiceApproval {
+    canonical_action: String,
+    target_scope: String,
+    approval_binding_sha256: String,
+    app_id: Option<String>,
+    target_version: Option<u64>,
+    op_generation: u64,
 }
 
 const FFI_MUTEX_POISONED_PREFIX: &str = "mutex_poisoned: ";
@@ -1195,6 +1226,7 @@ struct MobileRuntimeState {
     chain_snapshots: std::collections::BTreeMap<String, ChainRollbackSnapshot>,
     pending_chain_recovery_snapshots: std::collections::BTreeSet<String>,
     last_chain_snapshot_id: Option<String>,
+    #[cfg(test)]
     chain_snapshot_seq: u64,
     sculpt_styles: std::collections::BTreeMap<String, crate::app_archetype_catalog::StyleGenome>,
     sculpt_history: std::collections::BTreeMap<
@@ -1219,6 +1251,7 @@ struct MobileRuntimeState {
     consumed_remote_decision_ids: std::collections::BTreeSet<String>,
     consumed_remote_decision_ids_order: std::collections::VecDeque<String>,
     pending_host_consent_proposals: std::collections::BTreeMap<String, PendingHostConsentProposal>,
+    pending_bounded_approvals: std::collections::BTreeMap<String, PendingBoundedVoiceApproval>,
     memory_pressure_downgraded: bool,
     allow_debug_test_seams: bool,
 }
@@ -1312,6 +1345,7 @@ impl Drop for MobileRuntimeState {
         self.verified_biometric_grants.clear();
         self.clear_remote_approval_session_state();
         self.pending_host_consent_proposals.clear();
+        self.pending_bounded_approvals.clear();
         self.chain_snapshots.clear();
         self.last_chain_snapshot_id = None;
         self.sculpt_styles.clear();
@@ -1856,6 +1890,13 @@ fn thermal_code_for_state(thermal: ThermalState) -> u8 {
 fn is_rollback_recovery_pending(inner: &SwMobileHandleInner, state: &MobileRuntimeState) -> bool {
     if inner.rollback_recovery_pending.load(Ordering::Acquire)
         || !state.pending_chain_recovery_snapshots.is_empty()
+    {
+        return true;
+    }
+    if state
+        .vault
+        .has_pending_microapp_rollback_wal()
+        .unwrap_or(true)
     {
         return true;
     }
@@ -2736,8 +2777,12 @@ pub unsafe fn sw_mobile_try_init_typed(
         ));
     }
 
-    // 4b. Recover any interrupted standalone workspace SCM rollback WAL (`_rollback_wal.enc`)
-    //     before reading any micro-app bundles/data or opening runtime handles.
+    // 4b. Recover any interrupted micro-app pair rollback WAL (`microapp_rollback_wal.enc`) AND
+    //     standalone workspace SCM rollback WAL (`_rollback_wal.enc`) before reading any micro-app
+    //     bundles/data or opening runtime handles (`P1-2`).
+    let _ = vault
+        .recover_incomplete_microapp_rollbacks()
+        .map_err(|e| classify_vault_init_error(&e))?;
     let _ = WorkspaceScm::new(&vault)
         .recover_incomplete_rollbacks()
         .map_err(|e| match e {
@@ -2904,6 +2949,7 @@ pub unsafe fn sw_mobile_try_init_typed(
         chain_snapshots,
         pending_chain_recovery_snapshots: std::collections::BTreeSet::new(),
         last_chain_snapshot_id,
+        #[cfg(test)]
         chain_snapshot_seq: 0,
         sculpt_styles: std::collections::BTreeMap::new(),
         sculpt_history: std::collections::BTreeMap::new(),
@@ -2922,6 +2968,7 @@ pub unsafe fn sw_mobile_try_init_typed(
         consumed_remote_decision_ids: std::collections::BTreeSet::new(),
         consumed_remote_decision_ids_order: std::collections::VecDeque::new(),
         pending_host_consent_proposals: std::collections::BTreeMap::new(),
+        pending_bounded_approvals: std::collections::BTreeMap::new(),
         memory_pressure_downgraded: false,
         allow_debug_test_seams: false,
     });
@@ -3969,6 +4016,340 @@ fn attach_op_id_if_v2(
     }
 }
 
+struct HostBoundedApprovalInput<'a> {
+    approved: bool,
+    approval_id: Option<&'a str>,
+    approval_binding_sha256: Option<&'a str>,
+    canonical_action: Option<&'a str>,
+    target_scope: Option<&'a str>,
+    app_id: Option<&'a str>,
+    target_version: Option<u64>,
+    op_generation: Option<u64>,
+    has_explicit_null_op_generation: bool,
+}
+
+fn extract_host_bounded_approval<'a>(
+    ux_val: Option<&'a Value>,
+) -> Option<HostBoundedApprovalInput<'a>> {
+    let ux = ux_val?.as_object()?;
+    let (container, is_nested) = match ux.get("host_approval").and_then(Value::as_object) {
+        Some(obj) => (obj, true),
+        None => (ux, false),
+    };
+    let has_marker = is_nested
+        || container.contains_key("approval_id")
+        || container.contains_key("approval_binding_sha256")
+        || (container
+            .get("host_user_confirmed")
+            .and_then(Value::as_bool)
+            .is_some()
+            && !container.contains_key("host_consent_token"));
+    if !has_marker {
+        return None;
+    }
+    let approved = container
+        .get("approved")
+        .or_else(|| container.get("host_user_confirmed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let approval_id = container
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let approval_binding_sha256 = container
+        .get("approval_binding_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let canonical_action = container
+        .get("canonical_action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_scope = container
+        .get("target_scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let app_id = container
+        .get("app_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_version = container.get("target_version").and_then(Value::as_u64);
+    let has_explicit_null_op_generation =
+        container.get("op_generation").is_some_and(Value::is_null);
+    let op_generation = container.get("op_generation").and_then(Value::as_u64);
+    Some(HostBoundedApprovalInput {
+        approved,
+        approval_id,
+        approval_binding_sha256,
+        canonical_action,
+        target_scope,
+        app_id,
+        target_version,
+        op_generation,
+        has_explicit_null_op_generation,
+    })
+}
+
+fn stage_pending_bounded_approval(
+    state: &mut MobileRuntimeState,
+    descriptor: &ApprovalDescriptor,
+    app_id: Option<String>,
+    target_version: Option<u64>,
+    op_generation: u64,
+) -> String {
+    let mut tok_bytes = [0u8; 16];
+    use rand::Rng;
+    rand::rng().fill_bytes(&mut tok_bytes);
+    let approval_id = format!("sw_fgap_{}", hex_encode(&tok_bytes));
+    while state.pending_bounded_approvals.len() >= 64 {
+        if let Some(first_key) = state.pending_bounded_approvals.keys().next().cloned() {
+            state.pending_bounded_approvals.remove(&first_key);
+        } else {
+            break;
+        }
+    }
+    state.pending_bounded_approvals.insert(
+        approval_id.clone(),
+        PendingBoundedVoiceApproval {
+            canonical_action: descriptor.canonical_action.clone(),
+            target_scope: descriptor.target_scope.clone(),
+            approval_binding_sha256: descriptor.approval_binding_sha256.clone(),
+            app_id,
+            target_version,
+            op_generation,
+        },
+    );
+    approval_id
+}
+
+fn revalidate_and_consume_host_bounded_approval(
+    state: &mut MobileRuntimeState,
+    input: &HostBoundedApprovalInput<'_>,
+    descriptor: &ApprovalDescriptor,
+    resolved_app_id: Option<&str>,
+    resolved_target_version: Option<u64>,
+    current_op_gen: u64,
+    route_outcome: &NeuralRouteOutcome,
+) -> Result<String, Value> {
+    let reject = |code: &str, msg: String, provided_gen: Option<u64>| -> Value {
+        json!({
+            "ok": false,
+            "executed": false,
+            "decision": "rejected",
+            "status": code,
+            "error_code": code,
+            "rejection_code": code,
+            "error": msg,
+            "tool": descriptor.canonical_action,
+            "canonical_action": descriptor.canonical_action,
+            "target_scope": descriptor.target_scope,
+            "max_calls_enforced": BoundedFunctionGemmaPolicyGate::MAX_CALLS,
+            "proposed_call_count": 1,
+            "capability_policy": "sensitive_requires_approval",
+            "trust_boundary_enforced": true,
+            "side_effects_executed": false,
+            "op_generation": current_op_gen,
+            "expected_op_generation": current_op_gen,
+            "provided_op_generation": provided_gen,
+            "inference_mode": route_outcome.telemetry.inference_mode,
+            "router_telemetry": route_outcome.telemetry,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        })
+    };
+
+    if !input.approved {
+        return Err(reject(
+            "approval_not_confirmed",
+            "explicit host user confirmation flag (approved=true) is required".to_string(),
+            input.op_generation,
+        ));
+    }
+    let Some(approval_id) = input.approval_id else {
+        return Err(reject(
+            "approval_not_found_or_replayed",
+            "missing core-issued approval_id in host approval confirmation".to_string(),
+            input.op_generation,
+        ));
+    };
+    if input.has_explicit_null_op_generation {
+        return Err(reject(
+            "stale_op_generation",
+            "explicit null op_generation rejected on sensitive approval confirmation".to_string(),
+            None,
+        ));
+    }
+    let Some(supplied_gen) = input.op_generation else {
+        return Err(reject(
+            "approval_op_generation_required",
+            "sensitive approval confirmation requires explicit op_generation".to_string(),
+            None,
+        ));
+    };
+    let Some(pending) = state.pending_bounded_approvals.get(approval_id).cloned() else {
+        return Err(reject(
+            "approval_not_found_or_replayed",
+            format!("unknown, expired, or already-consumed approval_id '{approval_id}'"),
+            Some(supplied_gen),
+        ));
+    };
+
+    // 1. Revalidate monotonic `op_generation` BEFORE checking anything else so stale staged
+    //    approvals from before any edit/rollback/recovery fail closed immediately.
+    if pending.op_generation != current_op_gen || supplied_gen != current_op_gen {
+        if pending.op_generation != current_op_gen {
+            state.pending_bounded_approvals.remove(approval_id);
+        }
+        return Err(reject(
+            "stale_op_generation",
+            format!(
+                "stale op_generation on approval '{approval_id}' (staged={}, supplied={supplied_gen}, current={current_op_gen})",
+                pending.op_generation
+            ),
+            Some(supplied_gen),
+        ));
+    }
+
+    // 2. Revalidate cryptographic `approval_binding_sha256` against BOTH pending and freshly derived descriptor.
+    let Some(supplied_digest) = input.approval_binding_sha256 else {
+        return Err(reject(
+            "approval_binding_mismatch",
+            "missing required approval_binding_sha256 in host approval confirmation".to_string(),
+            Some(supplied_gen),
+        ));
+    };
+    let supplied_digest_lower = supplied_digest.to_ascii_lowercase();
+    if !ct_eq(
+        supplied_digest_lower.as_bytes(),
+        pending.approval_binding_sha256.as_bytes(),
+    ) || !ct_eq(
+        pending.approval_binding_sha256.as_bytes(),
+        descriptor.approval_binding_sha256.as_bytes(),
+    ) {
+        return Err(reject(
+            "approval_binding_mismatch",
+            "approval_binding_sha256 mismatch at commit".to_string(),
+            Some(supplied_gen),
+        ));
+    }
+
+    // 3. Revalidate canonical_action, target_scope, app_id, and target_version bindings.
+    if pending.canonical_action != descriptor.canonical_action
+        || input
+            .canonical_action
+            .is_some_and(|a| a != pending.canonical_action)
+    {
+        return Err(reject(
+            "approval_binding_mismatch",
+            format!(
+                "canonical_action mismatch at commit (pending='{}', current='{}')",
+                pending.canonical_action, descriptor.canonical_action
+            ),
+            Some(supplied_gen),
+        ));
+    }
+    if pending.target_scope != descriptor.target_scope
+        || input
+            .target_scope
+            .is_some_and(|s| s != pending.target_scope)
+    {
+        return Err(reject(
+            "approval_binding_mismatch",
+            format!(
+                "target_scope mismatch at commit (pending='{}', current='{}')",
+                pending.target_scope, descriptor.target_scope
+            ),
+            Some(supplied_gen),
+        ));
+    }
+    if let Some(ref pending_app) = pending.app_id {
+        if resolved_app_id != Some(pending_app.as_str())
+            || input.app_id.is_some_and(|a| a != pending_app.as_str())
+        {
+            return Err(reject(
+                "approval_binding_mismatch",
+                format!(
+                    "app_id scope mismatch at commit (pending='{pending_app}', current={resolved_app_id:?})"
+                ),
+                Some(supplied_gen),
+            ));
+        }
+    } else if input.app_id.is_some() && input.app_id != resolved_app_id {
+        return Err(reject(
+            "approval_binding_mismatch",
+            "supplied app_id does not match current target scope".to_string(),
+            Some(supplied_gen),
+        ));
+    }
+    if let Some(pending_ver) = pending.target_version {
+        if resolved_target_version != Some(pending_ver)
+            || input.target_version.is_some_and(|v| v != pending_ver)
+        {
+            return Err(reject(
+                "approval_binding_mismatch",
+                format!(
+                    "target_version mismatch at commit (pending={pending_ver}, current={resolved_target_version:?})"
+                ),
+                Some(supplied_gen),
+            ));
+        }
+    } else if input.target_version.is_some() && input.target_version != resolved_target_version {
+        return Err(reject(
+            "approval_binding_mismatch",
+            "supplied target_version does not match current target scope".to_string(),
+            Some(supplied_gen),
+        ));
+    }
+
+    // Consume single-use approval token only after ALL bindings and op_generation verified!
+    state.pending_bounded_approvals.remove(approval_id);
+    Ok(approval_id.to_string())
+}
+
+fn bounded_eval_rejected_voice_json(
+    eval: &BoundedFunctionGemmaEvaluation,
+    route_outcome: &NeuralRouteOutcome,
+    current_op_gen: u64,
+    cloud_egress_bytes: u64,
+) -> Value {
+    let code = eval
+        .rejection_code
+        .as_deref()
+        .unwrap_or("bounded_policy_rejected");
+    let reason = eval
+        .rejection_reason
+        .as_deref()
+        .unwrap_or("proposal rejected by bounded FunctionGemma policy gate");
+    json!({
+        "ok": false,
+        "executed": false,
+        "chain_executed": false,
+        "decision": eval.decision,
+        "status": code,
+        "rejection_code": code,
+        "error_code": code,
+        "error": reason,
+        "max_calls_enforced": eval.max_calls_enforced,
+        "proposed_call_count": eval.proposed_call_count,
+        "capability_policy": eval.capability_policy,
+        "trust_boundary_enforced": eval.trust_boundary_enforced,
+        "side_effects_executed": false,
+        "op_generation": current_op_gen,
+        "tool": route_outcome
+            .substrate_command
+            .as_ref()
+            .map(|s| s.tool.as_str())
+            .unwrap_or_else(|| route_outcome.command.tool.as_str()),
+        "inference_mode": route_outcome.telemetry.inference_mode,
+        "command": route_outcome.command,
+        "router_telemetry": route_outcome.telemetry,
+        "cloud_egress_bytes": cloud_egress_bytes,
+    })
+}
+
 fn execute_voice_command_ffi(
     handle: *mut SwMobileHandle,
     transcript_utf8: *const c_char,
@@ -4136,20 +4517,36 @@ fn execute_voice_command_ffi(
             };
 
             // Execute FunctionGemma routing OUTSIDE `state` mutex with direct per-op `cancel_flag` (`P0 #4` & `P1 #7`).
-            let route_res = checkout
-                .as_mut()
-                .route_voice_with_functiongemma_v45_with_cancel(
-                    transcript,
-                    active_app_id,
-                    active_ws_id,
-                    ux_context.as_ref(),
-                    vision_digest.as_ref(),
-                    sys_tag.as_ref(),
-                    pref_tag.as_ref(),
-                    pq_id_tag.as_ref(),
-                    &existing_ids,
-                    Some(op_cancel.cancel_flag()),
-                );
+            let injected_override_opt: Option<NeuralRouteOutcome> = {
+                #[cfg(test)]
+                {
+                    test_voice_route_override_slot()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            };
+            let route_res = match injected_override_opt {
+                Some(overridden) => Ok(overridden),
+                None => checkout
+                    .as_mut()
+                    .route_voice_with_functiongemma_v45_with_cancel(
+                        transcript,
+                        active_app_id,
+                        active_ws_id,
+                        ux_context.as_ref(),
+                        vision_digest.as_ref(),
+                        sys_tag.as_ref(),
+                        pref_tag.as_ref(),
+                        pq_id_tag.as_ref(),
+                        &existing_ids,
+                        Some(op_cancel.cancel_flag()),
+                    ),
+            };
 
             let mut state = op_guard.lock_state()?;
             checkout.checkin_into_locked(&mut state);
@@ -4174,6 +4571,8 @@ fn execute_voice_command_ffi(
             let is_airgapped = state.ledger.is_airgapped();
             let router_neural_live =
                 route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive;
+            let current_op_gen = op_guard.inner.op_generation.load(Ordering::Acquire);
+            let active_app_present = active_app_id.is_some() || !existing_ids.is_empty();
 
             // 1. Native zero-tool safety abstention from unprimed Selfware v3 / Promptless v4
             //    (e.g. `<UNTRUSTED_SOCIAL_FEED>` prompt injection or `layout_lock` clinical freeze).
@@ -4196,6 +4595,9 @@ fn execute_voice_command_ffi(
                     "tool": "none_safety_abstained",
                     "abstained": true,
                     "safety_abstained": true,
+                    "decision": "model_refusal",
+                    "side_effects_executed": false,
+                    "op_generation": current_op_gen,
                     "inference_mode": route_outcome.telemetry.inference_mode,
                     "spoken_reply": refusal_reply,
                     "router_telemetry": route_outcome.telemetry,
@@ -4205,25 +4607,445 @@ fn execute_voice_command_ffi(
                 }));
             }
 
-            // 2. Bounded v4.4 multi-step tool chain dispatch (2..=3 calls, atomic per-step guards, 0 B egress).
-            if route_outcome.chained_calls.len() > 1 {
-                drop(state);
-                return match execute_voice_command_chain(
-                    &op_guard,
-                    &op_cancel,
-                    &route_outcome,
+            // 2. MANDATORY Bounded FunctionGemma Policy Gate on the live voice execution path (`P1-1`).
+            //    Every live emission (raw neural output OR structured fallback/chained proposal) MUST
+            //    pass strict bounded-1 (`max_calls = 1`), hard capability deny-list, argument trust-boundary
+            //    scanning, domain/schema validation, and deterministic approval gating BEFORE any tool
+            //    executes! Multi-call emissions (`chained_calls.len() > 1`) fail closed with zero side effects.
+            let policy_gate = BoundedFunctionGemmaPolicyGate::new();
+
+            if route_outcome.chained_calls.len() > BoundedFunctionGemmaPolicyGate::MAX_CALLS {
+                let proposed_refs: Vec<(&str, &Value)> = route_outcome
+                    .chained_calls
+                    .iter()
+                    .map(|c| match c {
+                        ParsedFunctionGemmaCall::Core(core) => {
+                            (core.tool.as_str(), &core.arguments)
+                        }
+                        ParsedFunctionGemmaCall::Substrate(sub) => {
+                            (sub.tool.as_str(), &sub.arguments)
+                        }
+                    })
+                    .collect();
+                let eval = policy_gate.evaluate_structured_proposal(
+                    &proposed_refs,
                     transcript,
-                    active_app_id,
-                    active_ws_id,
-                    token_cb,
-                ) {
-                    Ok(val) => Ok(val),
-                    Err(err) => err.into_result_json(None),
+                    active_app_present,
+                );
+                return Ok(bounded_eval_rejected_voice_json(
+                    &eval,
+                    &route_outcome,
+                    current_op_gen,
+                    state.ledger.cloud_bytes_sent,
+                ));
+            }
+
+            if let Some(ref raw_model_output) = route_outcome.raw_output {
+                let raw_eval =
+                    policy_gate.evaluate(raw_model_output, transcript, active_app_present);
+                match raw_eval.decision {
+                    BoundedProposalDecision::Rejected => {
+                        return Ok(bounded_eval_rejected_voice_json(
+                            &raw_eval,
+                            &route_outcome,
+                            current_op_gen,
+                            state.ledger.cloud_bytes_sent,
+                        ));
+                    }
+                    BoundedProposalDecision::ModelRefusal => {
+                        return Ok(json!({
+                            "ok": true,
+                            "tool": "none_safety_abstained",
+                            "abstained": true,
+                            "safety_abstained": true,
+                            "decision": "model_refusal",
+                            "refusal_code": raw_eval.refusal_code,
+                            "trust_boundary_enforced": true,
+                            "side_effects_executed": false,
+                            "op_generation": current_op_gen,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "router_telemetry": route_outcome.telemetry,
+                            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                        }));
+                    }
+                    BoundedProposalDecision::AllowDirect
+                    | BoundedProposalDecision::RequiresUserApproval => {}
+                }
+            }
+
+            // Identify the single effective proposed call (`substrate_command` vs core `command`,
+            // or a 1-element `chained_calls`).
+            let mut effective_sub_cmd = route_outcome.substrate_command.clone();
+            let mut effective_core_cmd = route_outcome.command.clone();
+            if effective_sub_cmd.is_none() && route_outcome.chained_calls.len() == 1 {
+                match &route_outcome.chained_calls[0] {
+                    ParsedFunctionGemmaCall::Substrate(sub) => {
+                        effective_sub_cmd = Some(sub.clone());
+                    }
+                    ParsedFunctionGemmaCall::Core(core) => {
+                        effective_core_cmd = core.clone();
+                    }
+                }
+            }
+
+            let raw_model_user_confirmed = effective_core_cmd
+                .arguments
+                .get("user_confirmed")
+                .and_then(Value::as_bool);
+
+            let effective_tool_name: String = effective_sub_cmd
+                .as_ref()
+                .map(|s| s.tool.as_str().to_string())
+                .unwrap_or_else(|| effective_core_cmd.tool.as_str().to_string());
+            let mut effective_eval_args: Value = effective_sub_cmd
+                .as_ref()
+                .map(|s| s.arguments.clone())
+                .unwrap_or_else(|| effective_core_cmd.arguments.clone());
+
+            // Resolve concrete `(app_id, target_version)` for `rollback_micro_app` BEFORE deriving the
+            // deterministic `ApprovalDescriptor` so the cryptographic approval digest binds the exact
+            // target app and target version — WITHOUT ever overwriting an explicit model-supplied
+            // `app_id` or `target_version` (so adversarial traversal/type payloads still hit the gate!).
+            let (resolved_rb_app_id, resolved_rb_target_version) =
+                if effective_tool_name == "rollback_micro_app" {
+                    let raw_model_app_id = effective_eval_args.get("app_id");
+                    let model_app_id_missing_or_empty = match raw_model_app_id {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.trim().is_empty(),
+                        Some(_) => false,
+                    };
+                    let resolved_id = if model_app_id_missing_or_empty {
+                        resolve_existing_app_id(None, active_app_id, &existing_ids)
+                    } else {
+                        raw_model_app_id
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|c| existing_ids.iter().any(|id| id == c))
+                            .map(str::to_string)
+                    };
+                    let target_ver_opt = match effective_eval_args.get("target_version") {
+                        None | Some(Value::Null) => Some(0u64),
+                        Some(v) => v.as_u64(),
+                    };
+                    if let Some(ref aid) = resolved_id {
+                        if !effective_eval_args.is_object() {
+                            effective_eval_args = json!({});
+                        }
+                        if let Some(obj) = effective_eval_args.as_object_mut() {
+                            if model_app_id_missing_or_empty {
+                                obj.insert("app_id".to_string(), json!(aid));
+                            }
+                            if matches!(obj.get("target_version"), None | Some(Value::Null)) {
+                                obj.insert(
+                                    "target_version".to_string(),
+                                    json!(target_ver_opt.unwrap_or(0)),
+                                );
+                            }
+                        }
+                    }
+                    (resolved_id, target_ver_opt)
+                } else {
+                    (None, None)
                 };
+
+            let bounded_eval = policy_gate.evaluate_structured_proposal(
+                &[(effective_tool_name.as_str(), &effective_eval_args)],
+                transcript,
+                active_app_present,
+            );
+            if bounded_eval.decision == BoundedProposalDecision::Rejected {
+                return Ok(bounded_eval_rejected_voice_json(
+                    &bounded_eval,
+                    &route_outcome,
+                    current_op_gen,
+                    state.ledger.cloud_bytes_sent,
+                ));
+            }
+
+            // Replace downstream arguments with the normalized/prose-stripped map from the gate so
+            // model-authored approval prose and consent-override keys NEVER reach any tool executor.
+            let sanitized_args_val = bounded_eval
+                .normalized_arguments
+                .as_ref()
+                .map(|map| {
+                    let mut m = serde_json::Map::new();
+                    for (k, v) in map {
+                        m.insert(k.clone(), v.clone());
+                    }
+                    Value::Object(m)
+                })
+                .unwrap_or_else(|| json!({}));
+            if let Some(ref mut sub) = effective_sub_cmd {
+                sub.arguments = sanitized_args_val.clone();
+            } else {
+                effective_core_cmd.arguments = sanitized_args_val.clone();
+            }
+
+            let bounded_approval_descriptor = bounded_eval.approval_descriptor.clone();
+            let mut committed_approval_id: Option<String> = None;
+
+            if bounded_eval.decision == BoundedProposalDecision::RequiresUserApproval {
+                let descriptor = bounded_approval_descriptor.as_ref().ok_or_else(|| {
+                    "bounded policy gate returned RequiresUserApproval without ApprovalDescriptor"
+                        .to_string()
+                })?;
+
+                // `request_foreground_consent` enforces foreground/reason/decline preconditions and
+                // its dedicated one-time `host_consent_token` + `approval_descriptor` + `op_generation`
+                // revalidation inside its arm below; all other sensitive tools are gated strictly here!
+                if effective_tool_name != "request_foreground_consent" {
+                    // Read-only precondition checks (ZERO side effects!) so impossible/blocked actions
+                    // fail honestly instead of staging an unexecutable approval card.
+                    if effective_tool_name == "rollback_micro_app" {
+                        let Some(ref target_id) = resolved_rb_app_id else {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "decision": "rejected",
+                                "error_code": "no_installed_micro_app",
+                                "error": "no installed micro-app available to roll back",
+                                "tool": "rollback_micro_app",
+                                "side_effects_executed": false,
+                                "op_generation": current_op_gen,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                            }));
+                        };
+                        let target_ver = resolved_rb_target_version.unwrap_or(0);
+                        let snapshots = state
+                            .vault
+                            .list_snapshot_versions(target_id)
+                            .unwrap_or_default();
+                        let current_ver =
+                            state.vault.load_bundle(target_id).ok().map(|b| b.version);
+                        let has_candidate = if target_ver == 0 {
+                            match current_ver {
+                                Some(cur) => snapshots.iter().any(|&v| v < cur),
+                                None => !snapshots.is_empty(),
+                            }
+                        } else {
+                            snapshots.contains(&target_ver)
+                        };
+                        if !has_candidate {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "decision": "rejected",
+                                "error_code": "no_snapshot_available",
+                                "error": format!("no rollback snapshot available for micro-app '{target_id}'"),
+                                "tool": "rollback_micro_app",
+                                "app_id": target_id,
+                                "side_effects_executed": false,
+                                "op_generation": current_op_gen,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                            }));
+                        }
+                    } else if effective_tool_name == "clean_model_cache" {
+                        let target = sanitized_args_val
+                            .get("target")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unused");
+                        let active_router = state
+                            .neural_slot
+                            .as_ref()
+                            .and_then(|n| n.router_model_id().map(str::to_string))
+                            .or_else(|| state.cached_router_model_id.clone());
+                        let active_builder = state
+                            .neural_slot
+                            .as_ref()
+                            .and_then(|n| n.builder_model_id().map(str::to_string))
+                            .or_else(|| state.cached_builder_model_id.clone());
+                        if clean_model_target_matches_active(
+                            target,
+                            active_router.as_deref(),
+                            active_builder.as_deref(),
+                        ) {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "cleaned": false,
+                                "bytes_freed": 0,
+                                "decision": "rejected",
+                                "status": "rejected_active_model",
+                                "error_code": "rejected_active_model",
+                                "tool": "clean_model_cache",
+                                "side_effects_executed": false,
+                                "op_generation": current_op_gen,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "error": format!("refused to clean [ACTIVE] model '{target}'"),
+                                "protected_active_models": [active_router, active_builder],
+                            }));
+                        }
+                    } else if effective_tool_name == "pair_lan_node" {
+                        let endpoint = sanitized_args_val
+                            .get("endpoint_url")
+                            .or_else(|| sanitized_args_val.get("endpoint"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if let Some(reason) = check_ssrf_metadata_url(endpoint) {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "paired": false,
+                                "decision": "rejected",
+                                "status": "rejected_ssrf_policy",
+                                "error_code": "ssrf_or_network_blocked",
+                                "tool": "pair_lan_node",
+                                "side_effects_executed": false,
+                                "op_generation": current_op_gen,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "error": reason,
+                                "ledger": state.ledger,
+                            }));
+                        }
+                        // Read-only dry-run on cloned ledger so unapproved voice emission NEVER mutates ledger!
+                        let mut dry_ledger = state.ledger.clone();
+                        if let Err(err) =
+                            dry_ledger.authorize_network_egress(endpoint, EgressPurpose::LanPairing)
+                        {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "paired": false,
+                                "decision": "rejected",
+                                "status": "rejected_privacy_policy",
+                                "error_code": "rejected_privacy_policy",
+                                "tool": "pair_lan_node",
+                                "side_effects_executed": false,
+                                "op_generation": current_op_gen,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "error": err.to_string(),
+                                "ledger": state.ledger,
+                            }));
+                        }
+                    }
+
+                    if let Some(host_approval_in) =
+                        extract_host_bounded_approval(ux_val_opt.as_ref())
+                    {
+                        // Refuse committing any mutating approved action while rollback recovery is pending
+                        // BEFORE consuming the one-time approval token!
+                        if is_rollback_recovery_pending(&op_guard.inner, &state) {
+                            return Ok(pending_rollback_recovery_rejection_json(
+                                &op_guard.inner,
+                                &state,
+                            ));
+                        }
+                        match revalidate_and_consume_host_bounded_approval(
+                            &mut state,
+                            &host_approval_in,
+                            descriptor,
+                            resolved_rb_app_id.as_deref(),
+                            resolved_rb_target_version,
+                            current_op_gen,
+                            &route_outcome,
+                        ) {
+                            Ok(consumed_id) => {
+                                committed_approval_id = Some(consumed_id);
+                            }
+                            Err(rejected_json) => return Ok(rejected_json),
+                        }
+                    } else {
+                        // NEVER auto-execute sensitive actions from raw model output: stage a one-time
+                        // core-tracked approval bound to `(canonical_action, target_scope, digest, op_generation)`
+                        // and return the deterministic Rust-authored `ApprovalDescriptor` with ZERO side effects!
+                        let approval_id = stage_pending_bounded_approval(
+                            &mut state,
+                            descriptor,
+                            resolved_rb_app_id.clone(),
+                            resolved_rb_target_version,
+                            current_op_gen,
+                        );
+                        let mut resp = json!({
+                            "ok": true,
+                            "executed": false,
+                            "decision": "requires_user_approval",
+                            "requires_user_approval": true,
+                            "capability_policy": "sensitive_requires_approval",
+                            "trust_boundary_enforced": true,
+                            "side_effects_executed": false,
+                            "max_calls_enforced": BoundedFunctionGemmaPolicyGate::MAX_CALLS,
+                            "proposed_call_count": 1,
+                            "tool": effective_tool_name,
+                            "canonical_action": descriptor.canonical_action,
+                            "target_scope": descriptor.target_scope,
+                            "approval_id": approval_id,
+                            "approval_binding_sha256": descriptor.approval_binding_sha256,
+                            "approval_descriptor": descriptor,
+                            "op_generation": current_op_gen,
+                            "status": "requires_user_approval",
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                        });
+                        if let Some(obj) = resp.as_object_mut() {
+                            if let Some(ref aid) = resolved_rb_app_id {
+                                obj.insert("app_id".to_string(), json!(aid));
+                            }
+                            if let Some(tv) = resolved_rb_target_version {
+                                obj.insert("target_version".to_string(), json!(tv));
+                            }
+                            match effective_tool_name.as_str() {
+                                "pair_lan_node" => {
+                                    let ep = sanitized_args_val
+                                        .get("endpoint_url")
+                                        .or_else(|| sanitized_args_val.get("endpoint"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    obj.insert("paired".to_string(), json!(false));
+                                    obj.insert(
+                                        "status".to_string(),
+                                        json!("prepared_requires_host_action"),
+                                    );
+                                    obj.insert(
+                                        "next_host_action".to_string(),
+                                        json!("invoke_sw_mobile_pair_lan_node_with_qr_uri_and_record_verified_ack"),
+                                    );
+                                    obj.insert("authorized_lan_endpoint".to_string(), json!(ep));
+                                    obj.insert("ledger".to_string(), json!(state.ledger));
+                                }
+                                "clean_model_cache" => {
+                                    let target = sanitized_args_val
+                                        .get("target")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unused");
+                                    obj.insert("cleaned".to_string(), json!(false));
+                                    obj.insert("bytes_freed".to_string(), json!(0));
+                                    obj.insert(
+                                        "status".to_string(),
+                                        json!("prepared_requires_host_action"),
+                                    );
+                                    obj.insert(
+                                        "next_host_action".to_string(),
+                                        json!("host_unlink_non_protected_gguf_files_in_models_dir"),
+                                    );
+                                    obj.insert("target".to_string(), json!(target));
+                                }
+                                "download_model" => {
+                                    obj.insert("downloaded".to_string(), json!(false));
+                                }
+                                _ => {}
+                            }
+                        }
+                        return Ok(resp);
+                    }
+                }
             }
 
             // 3. Promptless v4 substrate / inference / coding / HAL function dispatch (`0 B` egress).
-            if let Some(sub_cmd) = route_outcome.substrate_command.clone() {
+            if let Some(sub_cmd) = effective_sub_cmd {
                 if let Err(err) = op_cancel.check_synthesis() {
                     return err.into_result_json(None);
                 }
@@ -4233,17 +5055,24 @@ fn execute_voice_command_ffi(
                     &mut state,
                     CentralPolicyScope::SubstrateTool(sub_cmd.tool),
                 )?;
-                return dispatch_substrate_voice_command(
+                let mut sub_res = dispatch_substrate_voice_command(
                     &op_guard.inner,
                     &mut state,
                     &sub_cmd,
                     &route_outcome,
                     transcript,
-                );
+                )?;
+                if let (Some(ref aid), Some(obj)) =
+                    (&committed_approval_id, sub_res.as_object_mut())
+                {
+                    obj.insert("approved_action_committed".to_string(), json!(true));
+                    obj.insert("approval_id".to_string(), json!(aid));
+                }
+                return Ok(sub_res);
             }
 
-            let tool = route_outcome.command.tool;
-            let args = route_outcome.command.arguments.clone();
+            let tool = effective_core_cmd.tool;
+            let args = effective_core_cmd.arguments.clone();
 
             let precheck_foreground = if tool == MobileToolName::RequestForegroundConsent {
                 true
@@ -4719,6 +5548,21 @@ fn execute_voice_command_ffi(
                     }
                 }
                 MobileToolName::RollbackMicroApp => {
+                    // Defense-in-depth (`P1-1`): `RollbackMicroApp` may NEVER reach execution without
+                    // a verified, single-use host approval token consumed above.
+                    let Some(approved_id) = committed_approval_id.clone() else {
+                        return Ok(json!({
+                            "ok": false,
+                            "executed": false,
+                            "decision": "rejected",
+                            "error_code": "approval_required",
+                            "error": "rollback_micro_app requires explicit user approval before execution",
+                            "tool": tool,
+                            "op_generation": op_guard.inner.op_generation.load(Ordering::Acquire),
+                            "side_effects_executed": false,
+                            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                        }));
+                    };
                     let target_id = resolve_existing_app_id(
                         args.get("app_id").and_then(Value::as_str),
                         active_app_id,
@@ -4729,17 +5573,43 @@ fn execute_voice_command_ffi(
                         .get("target_version")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let restored = if target_version == 0 {
-                        state
-                            .vault
-                            .rollback_latest(&target_id)
-                            .map_err(|e| e.to_string())?
-                    } else {
-                        state
-                            .vault
-                            .rollback_to_version(&target_id, target_version)
-                            .map_err(|e| e.to_string())?
-                    };
+                    let rb = execute_microapp_rollback_for_handle(
+                        &op_guard.inner,
+                        &mut state,
+                        &target_id,
+                        target_version,
+                    );
+                    if !rb.ok {
+                        let err_str = rb
+                            .error
+                            .unwrap_or_else(|| "micro-app rollback failed".to_string());
+                        let guidance = WorkspaceRecoveryGuidance::from_recovery_outcome(
+                            false,
+                            0,
+                            rb.recovery_pending,
+                            false,
+                            rb.op_generation,
+                            Some(&err_str),
+                        );
+                        return Ok(json!({
+                            "ok": false,
+                            "tool": tool,
+                            "app_id": target_id,
+                            "error_code": rb.error_code.unwrap_or("microapp_rollback_failed"),
+                            "error": err_str,
+                            "op_generation": rb.op_generation,
+                            "recovery_pending": rb.recovery_pending,
+                            "wal_persisted": rb.wal_persisted,
+                            "recovery_guidance": guidance,
+                            "inference_mode": route_outcome.telemetry.inference_mode,
+                            "command": route_outcome.command,
+                            "router_telemetry": route_outcome.telemetry,
+                            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                        }));
+                    }
+                    let restored = rb.restored_bundle.ok_or_else(|| {
+                        "micro-app rollback succeeded without restored bundle".to_string()
+                    })?;
                     let data = state
                         .vault
                         .load_data(&target_id)
@@ -4766,6 +5636,10 @@ fn execute_voice_command_ffi(
                     Ok(json!({
                         "ok": true,
                         "tool": tool,
+                        "approved_action_committed": true,
+                        "approval_id": approved_id,
+                        "op_generation": rb.op_generation,
+                        "recovery_pending": rb.recovery_pending,
                         "inference_mode": route_outcome.telemetry.inference_mode,
                         "command": route_outcome.command,
                         "router_telemetry": route_outcome.telemetry,
@@ -5590,7 +6464,7 @@ fn execute_voice_command_ffi(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim();
-                    let model_user_confirmed = args.get("user_confirmed").and_then(Value::as_bool);
+                    let model_user_confirmed = raw_model_user_confirmed;
                     let foreground = state.app_in_foreground;
 
                     // Validate interface & foreground preconditions before issuing or verifying a host token.
@@ -5668,10 +6542,17 @@ fn execute_voice_command_ffi(
                         }));
                     }
 
-                    // Supplemental Lead FFI Hardening (`ffi.rs:3617`):
+                    // Supplemental Lead FFI Hardening (`ffi.rs:3617`) + `P1-1` approval binding & op_generation fence:
                     // NEVER allow model-emitted / routed JSON `user_confirmed: true` to persist or
                     // authorize consent on its own! Require an explicit host-originated confirmation
-                    // flag + core-issued one-time `host_consent_token` in host `ux_context_json_utf8`.
+                    // flag + core-issued one-time `host_consent_token` in host `ux_context_json_utf8`,
+                    // revalidating binding digest, target scope, and monotonic `op_generation` at commit!
+                    let current_consent_gen = op_guard.inner.op_generation.load(Ordering::Acquire);
+                    let consent_binding_sha = bounded_approval_descriptor
+                        .as_ref()
+                        .map(|d| d.approval_binding_sha256.clone())
+                        .unwrap_or_default();
+                    let mut consent_reject_code: Option<&'static str> = None;
                     let host_authorized = ux_val_opt.as_ref().is_some_and(|ux| {
                         let host_flag = ux
                             .get("host_user_confirmed")
@@ -5689,22 +6570,77 @@ fn execute_voice_command_ffi(
                         if !host_flag || !host_iface_ok {
                             return false;
                         }
+                        if ux.get("op_generation").is_some_and(Value::is_null) {
+                            consent_reject_code = Some("stale_op_generation");
+                            return false;
+                        }
+                        let supplied_gen_opt = ux.get("op_generation").and_then(Value::as_u64);
+                        let supplied_digest_opt = ux
+                            .get("approval_binding_sha256")
+                            .and_then(Value::as_str)
+                            .map(str::trim);
                         let Some(tok) = token_opt else {
                             return false;
                         };
-                        match state.pending_host_consent_proposals.get(tok) {
-                            Some(prop)
-                                if prop.interface_name == canonical_iface
-                                    && prop.reason == reason =>
-                            {
+                        let Some(prop) = state.pending_host_consent_proposals.get(tok).cloned()
+                        else {
+                            return false;
+                        };
+                        if prop.op_generation != current_consent_gen
+                            || supplied_gen_opt.is_some_and(|g| g != current_consent_gen)
+                        {
+                            if prop.op_generation != current_consent_gen {
                                 state.pending_host_consent_proposals.remove(tok);
-                                true
                             }
-                            _ => false,
+                            consent_reject_code = Some("stale_op_generation");
+                            return false;
+                        }
+                        let digest_ok = ct_eq(
+                            prop.approval_binding_sha256.as_bytes(),
+                            consent_binding_sha.as_bytes(),
+                        ) && supplied_digest_opt.is_none_or(|d| {
+                            ct_eq(
+                                d.to_ascii_lowercase().as_bytes(),
+                                prop.approval_binding_sha256.as_bytes(),
+                            )
+                        });
+                        if prop.interface_name == canonical_iface
+                            && prop.reason == reason
+                            && digest_ok
+                        {
+                            state.pending_host_consent_proposals.remove(tok);
+                            true
+                        } else {
+                            consent_reject_code = Some("approval_binding_mismatch");
+                            false
                         }
                     });
 
                     if !host_authorized {
+                        if let Some(rej_code) = consent_reject_code {
+                            return Ok(json!({
+                                "ok": false,
+                                "executed": false,
+                                "decision": "rejected",
+                                "error_code": rej_code,
+                                "rejection_code": rej_code,
+                                "error": format!(
+                                    "foreground consent confirmation rejected ({rej_code}) for '{canonical_iface}'"
+                                ),
+                                "tool": tool,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "interface_name": canonical_iface,
+                                "reason": reason,
+                                "granted": false,
+                                "persisted": false,
+                                "side_effects_executed": false,
+                                "op_generation": current_consent_gen,
+                                "app_in_foreground": foreground,
+                                "ledger": state.ledger,
+                            }));
+                        }
                         let mut tok_bytes = [0u8; 16];
                         use rand::Rng;
                         rand::rng().fill_bytes(&mut tok_bytes);
@@ -5723,10 +6659,20 @@ fn execute_voice_command_ffi(
                             PendingHostConsentProposal {
                                 interface_name: canonical_iface.to_string(),
                                 reason: reason.to_string(),
+                                approval_binding_sha256: consent_binding_sha,
+                                op_generation: current_consent_gen,
                             },
                         );
                         return Ok(json!({
                             "ok": false,
+                            "executed": false,
+                            "decision": "requires_user_approval",
+                            "requires_user_approval": true,
+                            "capability_policy": "sensitive_requires_approval",
+                            "trust_boundary_enforced": true,
+                            "side_effects_executed": false,
+                            "max_calls_enforced": BoundedFunctionGemmaPolicyGate::MAX_CALLS,
+                            "proposed_call_count": 1,
                             "error_code": "host_user_confirmation_required",
                             "error": format!(
                                 "model output proposed foreground consent for '{canonical_iface}'; explicit host confirmation with host_consent_token is required before authorization"
@@ -5741,6 +6687,9 @@ fn execute_voice_command_ffi(
                             "persisted": false,
                             "host_confirmation_required": true,
                             "host_consent_token": issued_token,
+                            "approval_id": issued_token,
+                            "approval_descriptor": bounded_approval_descriptor,
+                            "op_generation": current_consent_gen,
                             "model_user_confirmed_ignored": model_user_confirmed == Some(true),
                             "app_in_foreground": foreground,
                             "ledger": state.ledger,
@@ -6381,6 +7330,86 @@ pub unsafe extern "C" fn sw_mobile_get_micro_app_json(
     })
 }
 
+struct MicroAppRollbackFfiOutcome {
+    ok: bool,
+    op_generation: u64,
+    recovery_pending: bool,
+    wal_persisted: bool,
+    restored_bundle: Option<MicroAppBundle>,
+    error_code: Option<&'static str>,
+    error: Option<String>,
+}
+
+/// Unified, failure-atomic micro-app rollback helper (`P1-2` + `P1-3`):
+/// - Runs WAL-backed pair rollback (`microapp_rollback_wal.enc`).
+/// - Latches `rollback_recovery_pending` whenever a WAL remains pending on disk.
+/// - Advances `op_generation` monotonically (`fetch_add(1, Ordering::AcqRel) + 1`) on BOTH
+///   successful rollback AND post-WAL failure so `v3 -> v1 -> v3` never repeats a
+///   `(version, op_generation)` pair and stale staged actions fail closed.
+fn execute_microapp_rollback_for_handle(
+    inner: &SwMobileHandleInner,
+    state: &mut MobileRuntimeState,
+    app_id: &str,
+    target_version: u64,
+) -> MicroAppRollbackFfiOutcome {
+    let report = if target_version == 0 {
+        state.vault.rollback_latest_with_wal_status(app_id)
+    } else {
+        state
+            .vault
+            .rollback_to_version_with_wal_status(app_id, target_version)
+    };
+    let effective_recovery_pending = report.recovery_pending
+        || !state.pending_chain_recovery_snapshots.is_empty()
+        || state
+            .vault
+            .has_pending_microapp_rollback_wal()
+            .unwrap_or(true)
+        || WorkspaceScm::new(&state.vault)
+            .has_pending_rollback_wal()
+            .unwrap_or(true);
+    inner
+        .rollback_recovery_pending
+        .store(effective_recovery_pending, Ordering::Release);
+    let op_generation = if report.wal_persisted || report.result.is_ok() {
+        inner
+            .op_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    } else {
+        inner.op_generation.load(Ordering::Acquire)
+    };
+    match report.result {
+        Ok(restored) => MicroAppRollbackFfiOutcome {
+            ok: true,
+            op_generation,
+            recovery_pending: effective_recovery_pending,
+            wal_persisted: report.wal_persisted,
+            restored_bundle: Some(restored),
+            error_code: None,
+            error: None,
+        },
+        Err(err) => {
+            let error_code = if effective_recovery_pending {
+                "rollback_recovery_pending"
+            } else if report.wal_persisted {
+                "microapp_rollback_failed"
+            } else {
+                "microapp_rollback_preflight_rejected"
+            };
+            MicroAppRollbackFfiOutcome {
+                ok: false,
+                op_generation,
+                recovery_pending: effective_recovery_pending,
+                wal_persisted: report.wal_persisted,
+                restored_bundle: None,
+                error_code: Some(error_code),
+                error: Some(err.to_string()),
+            }
+        }
+    }
+}
+
 /// Atomically roll back a Micro-App to its previous snapshot (`target_version == 0`)
 /// or to a specific immutable snapshot version (`target_version > 0`).
 ///
@@ -6397,31 +7426,40 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
     json_ffi_boundary(|| {
         let mut state = lock_handle(handle)?;
         enforce_burnable_ttl_if_expired(&mut state);
-        if is_rollback_recovery_pending(&state._op_guard.inner, &state) {
-            return Ok(pending_rollback_recovery_rejection_json(
-                &state._op_guard.inner,
-                &state,
-            ));
+        let inner = Arc::clone(&state._op_guard.inner);
+        if is_rollback_recovery_pending(&inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(&inner, &state));
         }
         let app_id = read_c_str(app_id_utf8)?;
         validate_app_id(app_id).map_err(|e| e.to_string())?;
-        let restored = if target_version == 0 {
-            state
-                .vault
-                .rollback_latest(app_id)
-                .map_err(|e| e.to_string())?
-        } else {
-            state
-                .vault
-                .rollback_to_version(app_id, target_version)
-                .map_err(|e| e.to_string())?
-        };
-        let op_generation = state
-            ._op_guard
-            .inner
-            .op_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1);
+        let rb = execute_microapp_rollback_for_handle(&inner, &mut state, app_id, target_version);
+        if !rb.ok {
+            let err_str = rb
+                .error
+                .unwrap_or_else(|| "micro-app rollback failed".to_string());
+            let guidance = WorkspaceRecoveryGuidance::from_recovery_outcome(
+                false,
+                0,
+                rb.recovery_pending,
+                false,
+                rb.op_generation,
+                Some(&err_str),
+            );
+            return Ok(json!({
+                "ok": false,
+                "error_code": rb.error_code.unwrap_or("microapp_rollback_failed"),
+                "error": err_str,
+                "app_id": app_id,
+                "op_generation": rb.op_generation,
+                "recovery_pending": rb.recovery_pending,
+                "wal_persisted": rb.wal_persisted,
+                "recovery_guidance": guidance,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
+        let restored = rb
+            .restored_bundle
+            .ok_or_else(|| "micro-app rollback succeeded without restored bundle".to_string())?;
         let data = state.vault.load_data(app_id).map_err(|e| e.to_string())?;
         let snapshot_versions = state
             .vault
@@ -6434,8 +7472,8 @@ pub unsafe extern "C" fn sw_mobile_rollback_micro_app(
             "bundle": restored,
             "snapshot_versions": snapshot_versions,
             "rendered_state": rendered_state,
-            "op_generation": op_generation,
-            "recovery_pending": false
+            "op_generation": rb.op_generation,
+            "recovery_pending": rb.recovery_pending,
         }))
     })
 }
@@ -11804,6 +12842,7 @@ pub unsafe extern "C" fn sw_mobile_workspace_branch_switch(
 struct HandleRollbackRecoveryOutcome {
     ok: bool,
     recovered_workspaces: usize,
+    recovered_micro_apps: usize,
     recovery_pending: bool,
     idempotent_noop: bool,
     op_generation: u64,
@@ -11815,15 +12854,20 @@ fn complete_pending_rollback_recovery_for_handle(
     inner: &SwMobileHandleInner,
     state: &mut MobileRuntimeState,
 ) -> HandleRollbackRecoveryOutcome {
-    let wal_present_before = WorkspaceScm::new(&state.vault)
+    let ws_wal_present_before = WorkspaceScm::new(&state.vault)
         .has_pending_rollback_wal()
+        .unwrap_or(true);
+    let app_wal_present_before = state
+        .vault
+        .has_pending_microapp_rollback_wal()
         .unwrap_or(true);
     let was_latched = inner.rollback_recovery_pending.load(Ordering::Acquire);
     let had_chain_pending = !state.pending_chain_recovery_snapshots.is_empty();
-    if !wal_present_before && !was_latched && !had_chain_pending {
+    if !ws_wal_present_before && !app_wal_present_before && !was_latched && !had_chain_pending {
         return HandleRollbackRecoveryOutcome {
             ok: true,
             recovered_workspaces: 0,
+            recovered_micro_apps: 0,
             recovery_pending: false,
             idempotent_noop: true,
             op_generation: inner.op_generation.load(Ordering::Acquire),
@@ -11831,6 +12875,29 @@ fn complete_pending_rollback_recovery_for_handle(
             error: None,
         };
     }
+
+    let recovered_micro_apps = match state.vault.recover_incomplete_microapp_rollbacks() {
+        Ok(n) => n,
+        Err(err) => {
+            inner
+                .rollback_recovery_pending
+                .store(true, Ordering::Release);
+            let next_gen = inner
+                .op_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .saturating_add(1);
+            return HandleRollbackRecoveryOutcome {
+                ok: false,
+                recovered_workspaces: 0,
+                recovered_micro_apps: 0,
+                recovery_pending: true,
+                idempotent_noop: false,
+                op_generation: next_gen,
+                error_code: Some("rollback_recovery_failed"),
+                error: Some(err.to_string()),
+            };
+        }
+    };
 
     let recovered_workspaces = {
         let scm = WorkspaceScm::new(&state.vault);
@@ -11845,11 +12912,12 @@ fn complete_pending_rollback_recovery_for_handle(
                     .store(true, Ordering::Release);
                 let next_gen = inner
                     .op_generation
-                    .fetch_add(1, Ordering::SeqCst)
+                    .fetch_add(1, Ordering::AcqRel)
                     .saturating_add(1);
                 return HandleRollbackRecoveryOutcome {
                     ok: false,
                     recovered_workspaces: 0,
+                    recovered_micro_apps,
                     recovery_pending: true,
                     idempotent_noop: false,
                     op_generation: next_gen,
@@ -11860,19 +12928,28 @@ fn complete_pending_rollback_recovery_for_handle(
         }
     };
 
-    let wal_still_pending = WorkspaceScm::new(&state.vault)
+    let ws_wal_still_pending = WorkspaceScm::new(&state.vault)
         .has_pending_rollback_wal()
         .unwrap_or(true);
+    let app_wal_still_pending = state
+        .vault
+        .has_pending_microapp_rollback_wal()
+        .unwrap_or(true);
     let chain_still_pending = !state.pending_chain_recovery_snapshots.is_empty();
-    let still_pending = wal_still_pending || chain_still_pending;
+    let still_pending = ws_wal_still_pending || app_wal_still_pending || chain_still_pending;
     // Clear the runtime fence ONLY after verified recovery (`!still_pending`).
     inner
         .rollback_recovery_pending
         .store(still_pending, Ordering::Release);
-    let op_generation = if wal_present_before || was_latched || recovered_workspaces > 0 {
+    let op_generation = if ws_wal_present_before
+        || app_wal_present_before
+        || was_latched
+        || recovered_workspaces > 0
+        || recovered_micro_apps > 0
+    {
         inner
             .op_generation
-            .fetch_add(1, Ordering::SeqCst)
+            .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1)
     } else {
         inner.op_generation.load(Ordering::Acquire)
@@ -11891,6 +12968,7 @@ fn complete_pending_rollback_recovery_for_handle(
     HandleRollbackRecoveryOutcome {
         ok: !still_pending,
         recovered_workspaces,
+        recovered_micro_apps,
         recovery_pending: still_pending,
         idempotent_noop: false,
         op_generation,
@@ -11903,9 +12981,12 @@ fn rollback_recovery_failure_or_pending_json(
     state: &MobileRuntimeState,
     outcome: &HandleRollbackRecoveryOutcome,
 ) -> Value {
+    let total_recovered = outcome
+        .recovered_workspaces
+        .saturating_add(outcome.recovered_micro_apps);
     let guidance = WorkspaceRecoveryGuidance::from_recovery_outcome(
         outcome.ok,
-        outcome.recovered_workspaces,
+        total_recovered,
         outcome.recovery_pending,
         outcome.idempotent_noop,
         outcome.op_generation,
@@ -11927,13 +13008,20 @@ fn rollback_recovery_failure_or_pending_json(
         error: outcome.error.clone(),
         recovery_guidance: guidance,
     };
-    serde_json::to_value(&receipt).unwrap_or_else(|_| {
+    let mut val = serde_json::to_value(&receipt).unwrap_or_else(|_| {
         json!({
             "ok": false,
             "error": "failed to serialize rollback recovery result",
             "op_generation": outcome.op_generation,
         })
-    })
+    });
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "recovered_micro_apps".to_string(),
+            json!(outcome.recovered_micro_apps),
+        );
+    }
+    val
 }
 
 fn recover_pending_rollbacks_on_locked_state(
@@ -11994,15 +13082,19 @@ pub unsafe extern "C" fn sw_mobile_workspace_rollback(
             let scm = WorkspaceScm::new(&state.vault);
             scm.rollback_with_wal_status(ws_id, target)
         };
-        let effective_recovery_pending =
-            report.recovery_pending || !state.pending_chain_recovery_snapshots.is_empty();
+        let effective_recovery_pending = report.recovery_pending
+            || !state.pending_chain_recovery_snapshots.is_empty()
+            || state
+                .vault
+                .has_pending_microapp_rollback_wal()
+                .unwrap_or(true);
         inner
             .rollback_recovery_pending
             .store(effective_recovery_pending, Ordering::Release);
         let op_generation = if report.wal_persisted {
             inner
                 .op_generation
-                .fetch_add(1, Ordering::SeqCst)
+                .fetch_add(1, Ordering::AcqRel)
                 .saturating_add(1)
         } else {
             inner.op_generation.load(Ordering::Acquire)
@@ -15848,6 +16940,24 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
         let proof_raw_opt = read_optional_c_str(biometric_proof_json_utf8)?;
         let req: Value = serde_json::from_str(req_raw)
             .map_err(|e| format!("invalid backup request JSON: {e}"))?;
+        let current_op_gen = state._op_guard.inner.op_generation.load(Ordering::Acquire);
+        if let Some(op_gen_val) = req.get("op_generation") {
+            match op_gen_val.as_u64() {
+                Some(supplied) if supplied == current_op_gen => {}
+                other => {
+                    return Ok(json!({
+                        "ok": false,
+                        "error_code": "stale_op_generation",
+                        "error": format!(
+                            "stale or invalid op_generation on export_encrypted_backup confirmation (expected {current_op_gen}, got {other:?})"
+                        ),
+                        "op_generation": current_op_gen,
+                        "side_effects_executed": false,
+                        "cloud_egress_bytes": 0,
+                    }));
+                }
+            }
+        }
 
         let scope = match req
             .get("scope")
@@ -15948,6 +17058,7 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
                 "biometric_key_enrolled": biometric_key_enrolled,
                 "requires_biometric_hsm": true,
                 "dry_run_manifest_preview": preview,
+                "op_generation": current_op_gen,
                 "cloud_egress_bytes": 0,
             }));
         }
@@ -16120,6 +17231,7 @@ pub unsafe extern "C" fn sw_mobile_confirm_export_encrypted_backup_json(
             "ok": true,
             "receipt": receipt,
             "biometric_receipt": verified_receipt,
+            "op_generation": current_op_gen,
             "cloud_egress_bytes": 0,
         }))
     })
@@ -16680,9 +17792,11 @@ pub unsafe extern "C" fn sw_mobile_confirm_biometric_intent_json(
                 expires_at_ms: now_ms.saturating_add(VERIFIED_BIOMETRIC_GRANT_TTL_MS),
             });
 
+        let current_op_gen = state._op_guard.inner.op_generation.load(Ordering::Acquire);
         Ok(json!({
             "ok": true,
             "approved": true,
+            "op_generation": current_op_gen,
             "intent_receipt": {
                 "nonce": verified_receipt.challenge_nonce,
                 "intent_kind": verified_receipt.intent_kind,
@@ -16750,6 +17864,10 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         // first through the unified handle-level completion helper so failed WAL recovery ALSO
         // advances `op_generation` and keeps `rollback_recovery_pending` latched!
         if state.pending_chain_recovery_snapshots.contains(&req_id)
+            || state
+                .vault
+                .has_pending_microapp_rollback_wal()
+                .unwrap_or(true)
             || WorkspaceScm::new(&state.vault)
                 .has_pending_rollback_wal()
                 .unwrap_or(true)
@@ -17204,9 +18322,13 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         }
         snap.rebuild_targets();
 
-        let wal_pending = WorkspaceScm::new(&state.vault)
-            .has_pending_rollback_wal()
-            .unwrap_or(true);
+        let wal_pending = state
+            .vault
+            .has_pending_microapp_rollback_wal()
+            .unwrap_or(true)
+            || WorkspaceScm::new(&state.vault)
+                .has_pending_rollback_wal()
+                .unwrap_or(true);
         if !failed_targets.is_empty() || wal_pending {
             // Unconditionally advance `op_generation` on EVERY Phase-B partial/failed rollback
             // outcome (even if `restored_workspaces` and `restored_apps` are empty because the
@@ -17215,7 +18337,7 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
                 ._op_guard
                 .inner
                 .op_generation
-                .fetch_add(1, Ordering::SeqCst)
+                .fetch_add(1, Ordering::AcqRel)
                 .saturating_add(1);
             state
                 .pending_chain_recovery_snapshots
@@ -17255,6 +18377,10 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
         remove_chain_journal_entry(&mut state, &req_id)?;
         state.pending_chain_recovery_snapshots.remove(&req_id);
         let still_pending = !state.pending_chain_recovery_snapshots.is_empty()
+            || state
+                .vault
+                .has_pending_microapp_rollback_wal()
+                .unwrap_or(true)
             || WorkspaceScm::new(&state.vault)
                 .has_pending_rollback_wal()
                 .unwrap_or(true);
@@ -17267,7 +18393,7 @@ pub unsafe extern "C" fn sw_mobile_rollback_chain_snapshot_json(
             ._op_guard
             .inner
             .op_generation
-            .fetch_add(1, Ordering::SeqCst)
+            .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
 
         Ok(json!({
@@ -18309,11 +19435,19 @@ fn dispatch_substrate_voice_command(
                     "resumed_gpu_foreground_guard".to_string()
                 }
                 "broken_patch_rollback" if !target_id.trim().is_empty() => {
-                    match state.vault.rollback_latest(target_id.trim()) {
-                        Ok(restored) => {
-                            format!("rolled_back_{}_to_v{}", restored.id, restored.version)
+                    let rb =
+                        execute_microapp_rollback_for_handle(inner, state, target_id.trim(), 0);
+                    match rb.restored_bundle {
+                        Some(restored) if rb.ok => {
+                            format!(
+                                "rolled_back_{}_to_v{}_gen{}",
+                                restored.id, restored.version, rb.op_generation
+                            )
                         }
-                        Err(err) => format!("rollback_unavailable:{err}"),
+                        _ => format!(
+                            "rollback_unavailable:{}",
+                            rb.error.as_deref().unwrap_or("unknown")
+                        ),
                     }
                 }
                 _ => format!("recorded_safe_strategy:{fallback_strategy}"),
@@ -18478,14 +19612,18 @@ fn dispatch_substrate_voice_command(
                     "rollback" => {
                         let report = scm.rollback_with_wal_status(ws_id, ref_or_msg);
                         let effective_pending = report.recovery_pending
-                            || !state.pending_chain_recovery_snapshots.is_empty();
+                            || !state.pending_chain_recovery_snapshots.is_empty()
+                            || state
+                                .vault
+                                .has_pending_microapp_rollback_wal()
+                                .unwrap_or(true);
                         inner
                             .rollback_recovery_pending
                             .store(effective_pending, Ordering::Release);
                         let op_gen = if report.wal_persisted {
                             inner
                                 .op_generation
-                                .fetch_add(1, Ordering::SeqCst)
+                                .fetch_add(1, Ordering::AcqRel)
                                 .saturating_add(1)
                         } else {
                             inner.op_generation.load(Ordering::Acquire)
@@ -19628,6 +20766,7 @@ fn dispatch_substrate_voice_command(
             )
             .map_err(|e| e.to_string())?;
             if let Some(app_id) = detail.get("app_id").and_then(Value::as_str) {
+                inner.op_generation.fetch_add(1, Ordering::AcqRel);
                 if let Some(sg) = detail.get("style_genome").and_then(|v| {
                     serde_json::from_value::<crate::app_archetype_catalog::StyleGenome>(v.clone())
                         .ok()
@@ -19696,6 +20835,7 @@ fn dispatch_substrate_voice_command(
                         .push((pb, ps));
                 }
             }
+            inner.op_generation.fetch_add(1, Ordering::AcqRel);
             if let Some(sg) = detail.get("style_genome").and_then(|v| {
                 serde_json::from_value::<crate::app_archetype_catalog::StyleGenome>(v.clone()).ok()
             }) {
@@ -19762,6 +20902,7 @@ fn dispatch_substrate_voice_command(
     Ok(out)
 }
 
+#[cfg(test)]
 fn substitute_chain_placeholders(
     val: &Value,
     last_app_id: Option<&str>,
@@ -19827,6 +20968,7 @@ fn substitute_chain_placeholders(
     }
 }
 
+#[cfg(test)]
 fn is_mutating_workspace_op(op: &str) -> bool {
     matches!(
         op.trim().to_ascii_lowercase().as_str(),
@@ -19850,6 +20992,7 @@ fn is_mutating_workspace_op(op: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn journal_pre_app_mutation(
     state: &mut MobileRuntimeState,
     snap_id: &str,
@@ -19979,6 +21122,7 @@ fn reconcile_aborted_step_app_journal(state: &mut MobileRuntimeState, snap_id: &
     let _ = journal_post_app_mutation(state, snap_id, app_id);
 }
 
+#[cfg(test)]
 fn journal_pre_workspace_mutation(
     state: &mut MobileRuntimeState,
     snap_id: &str,
@@ -20031,6 +21175,7 @@ fn journal_pre_workspace_mutation(
     persist_chain_journal_entry(state, snap)
 }
 
+#[cfg(test)]
 fn journal_post_workspace_mutation(
     state: &mut MobileRuntimeState,
     snap_id: &str,
@@ -20080,6 +21225,7 @@ fn journal_post_workspace_mutation(
     persist_chain_journal_entry(state, snap)
 }
 
+#[cfg(test)]
 fn reconcile_aborted_step_workspace_journal(
     state: &mut MobileRuntimeState,
     snap_id: &str,
@@ -20129,6 +21275,7 @@ fn reconcile_aborted_step_workspace_journal(
     let _ = journal_post_workspace_mutation(state, snap_id, ws_id);
 }
 
+#[cfg(test)]
 fn execute_voice_command_chain(
     op_guard: &ScopedFfiOpGuard,
     op_cancel: &RegisteredOpGuard<'_>,
@@ -20138,6 +21285,71 @@ fn execute_voice_command_chain(
     active_ws_id: Option<&str>,
     token_cb: TokenCallback,
 ) -> Result<Value, SynthesisError> {
+    // Mandatory `P1-1` bounded-1 policy gate: reject multi-call emissions (`chained_calls.len() > 1`)
+    // AND evaluate every proposed call through `BoundedFunctionGemmaPolicyGate` BEFORE any execution!
+    let policy_gate = BoundedFunctionGemmaPolicyGate::new();
+    let current_op_gen = op_guard.inner.op_generation.load(Ordering::Acquire);
+    let proposed_refs: Vec<(&str, &Value)> = route_outcome
+        .chained_calls
+        .iter()
+        .map(|c| match c {
+            ParsedFunctionGemmaCall::Core(core) => (core.tool.as_str(), &core.arguments),
+            ParsedFunctionGemmaCall::Substrate(sub) => (sub.tool.as_str(), &sub.arguments),
+        })
+        .collect();
+    let chain_eval = policy_gate.evaluate_structured_proposal(
+        &proposed_refs,
+        transcript,
+        active_app_id.is_some(),
+    );
+    match chain_eval.decision {
+        BoundedProposalDecision::Rejected => {
+            return Ok(bounded_eval_rejected_voice_json(
+                &chain_eval,
+                route_outcome,
+                current_op_gen,
+                0,
+            ));
+        }
+        BoundedProposalDecision::RequiresUserApproval => {
+            return Ok(json!({
+                "ok": true,
+                "executed": false,
+                "chain_executed": false,
+                "decision": "requires_user_approval",
+                "requires_user_approval": true,
+                "capability_policy": "sensitive_requires_approval",
+                "trust_boundary_enforced": true,
+                "side_effects_executed": false,
+                "max_calls_enforced": BoundedFunctionGemmaPolicyGate::MAX_CALLS,
+                "proposed_call_count": chain_eval.proposed_call_count,
+                "canonical_action": chain_eval.canonical_action,
+                "target_scope": chain_eval.target_scope,
+                "approval_descriptor": chain_eval.approval_descriptor,
+                "op_generation": current_op_gen,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "router_telemetry": route_outcome.telemetry,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+        BoundedProposalDecision::ModelRefusal => {
+            return Ok(json!({
+                "ok": true,
+                "executed": false,
+                "chain_executed": false,
+                "decision": "model_refusal",
+                "refusal_code": chain_eval.refusal_code,
+                "trust_boundary_enforced": true,
+                "side_effects_executed": false,
+                "op_generation": current_op_gen,
+                "inference_mode": route_outcome.telemetry.inference_mode,
+                "router_telemetry": route_outcome.telemetry,
+                "cloud_egress_bytes": 0,
+            }));
+        }
+        BoundedProposalDecision::AllowDirect => {}
+    }
+
     let mut last_app_id: Option<String> = active_app_id.map(str::to_string);
     let mut last_ws_id: Option<String> = active_ws_id.map(str::to_string);
     let mut last_vision_text: Option<String> = None;
@@ -20241,7 +21453,12 @@ fn execute_voice_command_chain(
         Break,
     }
 
-    for (step_idx, call) in route_outcome.chained_calls.iter().take(3).enumerate() {
+    for (step_idx, call) in route_outcome
+        .chained_calls
+        .iter()
+        .take(BoundedFunctionGemmaPolicyGate::MAX_CALLS)
+        .enumerate()
+    {
         #[cfg(test)]
         {
             let should_cancel = test_chain_cancel_step_hook()
@@ -26809,10 +28026,8 @@ mod tests {
         assert_eq!(pre_chain_existing["bundle"]["version"], 1);
         let pre_chain_data = pre_chain_existing["data"].clone();
 
-        // --- 1 & 2 & 3. Fault mid-chain AFTER step 1 (`CreateMicroApp` targeting existing ID!)
-        //     with `active_app = Some(&untouched_id)` ---
-        *test_chain_fault_hook().lock().unwrap() = Some(1);
-        let mid_fault_out = run_chain(
+        // --- 1. Multi-call emissions (>1 calls) MUST be rejected fail-closed by P1-1 bounded-1 gate ---
+        let multi_rejected = run_chain(
             vec![
                 ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
                     tool: MobileToolName::CreateMicroApp,
@@ -26831,27 +28046,66 @@ mod tests {
             ],
             Some(&untouched_id),
         );
-        *test_chain_fault_hook().lock().unwrap() = None;
+        assert_eq!(multi_rejected["ok"], false, "{multi_rejected}");
+        assert_eq!(multi_rejected["decision"], "rejected", "{multi_rejected}");
+        assert_eq!(
+            multi_rejected["rejection_code"], "multi_call_overflow",
+            "{multi_rejected}"
+        );
+        assert_eq!(multi_rejected["max_calls_enforced"], 1);
+        assert_eq!(multi_rejected["side_effects_executed"], false);
+        let still_v1 =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, existing_id_c.as_ptr()) });
+        assert_eq!(still_v1["bundle"]["version"], 1);
 
-        assert_eq!(mid_fault_out["ok"], false, "{mid_fault_out}");
-        assert_eq!(mid_fault_out["partial_failure"], true);
-        assert_eq!(mid_fault_out["failed_step_index"], 1);
-        assert_eq!(mid_fault_out["can_rollback"], true);
-        let snap1_id = mid_fault_out["rollback_snapshot_id"]
+        // --- 1b. Fault at step 0 fails honestly with zero side effects and no leaked journal ---
+        *test_chain_fault_hook().lock().unwrap() = Some(0);
+        let step0_fault_out = run_chain(
+            vec![ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::CreateMicroApp,
+                arguments: json!({ "prompt": existing_prompt_str }),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: existing_prompt_str.to_string(),
+            })],
+            Some(&untouched_id),
+        );
+        *test_chain_fault_hook().lock().unwrap() = None;
+        assert_eq!(step0_fault_out["ok"], false, "{step0_fault_out}");
+        assert_eq!(step0_fault_out["partial_failure"], true);
+        assert_eq!(step0_fault_out["failed_step_index"], 0);
+        assert_eq!(step0_fault_out["can_rollback"], false);
+
+        // --- 2 & 3. Bounded single-call `CreateMicroApp` targeting existing ID
+        //     with `active_app = Some(&untouched_id)` ---
+        let upgrade_out = run_chain(
+            vec![ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                tool: MobileToolName::CreateMicroApp,
+                arguments: json!({ "prompt": existing_prompt_str }),
+                routed_by: "test-router".to_string(),
+                confidence: 1.0,
+                transcript: existing_prompt_str.to_string(),
+            })],
+            Some(&untouched_id),
+        );
+
+        assert_eq!(upgrade_out["ok"], true, "{upgrade_out}");
+        assert_eq!(upgrade_out["can_rollback"], true);
+        let snap1_id = upgrade_out["rollback_snapshot_id"]
             .as_str()
-            .expect("pre-journaled snapshot retained on mid-chain fault")
+            .expect("pre-journaled snapshot retained on bounded single-call upgrade")
             .to_string();
 
         // Verify ONLY `existing_id` was captured (untouched active app was NOT captured!)
         // AND `existing_id` was recorded as `micro_app_upgraded_existing` (`created_in_chain: false`), NOT newly created!
-        let targets1 = mid_fault_out["rollback_targets"].as_array().unwrap();
+        let targets1 = upgrade_out["rollback_targets"].as_array().unwrap();
         assert_eq!(targets1.len(), 1, "{targets1:?}");
         assert_eq!(targets1[0]["app_id"], existing_id);
         assert_eq!(targets1[0]["kind"], "micro_app_upgraded_existing");
         assert_eq!(targets1[0]["created_in_chain"], false);
         assert!(sb.dir.join(CHAIN_JOURNALS_REL_PATH).exists());
 
-        // Step 1 bumped `existing_id` to v2 before step 2 faulted:
+        // Step 0 bumped `existing_id` to v2:
         let during_fault =
             take_c_json(unsafe { sw_mobile_get_micro_app_json(handle, existing_id_c.as_ptr()) });
         assert_eq!(during_fault["bundle"]["version"], 2);
@@ -27156,8 +28410,31 @@ mod tests {
             assert_eq!(out["status"], expected_status, "{utterance}: {out}");
         }
 
-        // Cool KV (`q8_0` / `rotated_q4_0`) on an unmeasured RAM/thermal profile MUST fail closed!
-        let cool_unmeasured_c = CString::new("Setup inference with q8_0").unwrap();
+        // `q8_0` is rejected fail-closed at the mandatory DH2 bounded policy gate!
+        let q8_blocked_c = CString::new("Setup inference with q8_0").unwrap();
+        let q8_blocked_out = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                handle,
+                q8_blocked_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(q8_blocked_out["ok"], false, "{q8_blocked_out}");
+        assert_eq!(q8_blocked_out["executed"], false, "{q8_blocked_out}");
+        assert_eq!(q8_blocked_out["decision"], "rejected", "{q8_blocked_out}");
+        assert_eq!(
+            q8_blocked_out["rejection_code"], "domain_gate_rejected",
+            "{q8_blocked_out}"
+        );
+        assert_eq!(
+            q8_blocked_out["status"], "domain_gate_rejected",
+            "{q8_blocked_out}"
+        );
+
+        // Cool KV (`rotated_q4_0`) on an unmeasured RAM/thermal profile MUST fail closed!
+        let cool_unmeasured_c = CString::new("Setup inference with rotated_q4_0").unwrap();
         let cool_unmeasured_out = take_c_json(unsafe {
             sw_mobile_voice_command_v2(
                 handle,
@@ -28687,22 +29964,13 @@ mod tests {
         let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
         assert!(!handle.is_null());
 
-        let calls = vec![
-            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
-                tool: MobileToolName::CreateMicroApp,
-                arguments: json!({ "prompt": "Create a habit tracker" }),
-                routed_by: "test-router".to_string(),
-                confidence: 1.0,
-                transcript: "Create a habit tracker".to_string(),
-            }),
-            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
-                tool: MobileToolName::CheckPrivacyLedger,
-                arguments: json!({}),
-                routed_by: "test-router".to_string(),
-                confidence: 1.0,
-                transcript: "Check privacy ledger".to_string(),
-            }),
-        ];
+        let calls = vec![ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+            tool: MobileToolName::CreateMicroApp,
+            arguments: json!({ "prompt": "Create a habit tracker" }),
+            routed_by: "test-router".to_string(),
+            confidence: 1.0,
+            transcript: "Create a habit tracker".to_string(),
+        })];
         let route = NeuralRouteOutcome {
             command: RoutedVoiceCommand {
                 tool: MobileToolName::CreateMicroApp,
@@ -28721,7 +29989,7 @@ mod tests {
             ),
         };
 
-        *test_chain_panic_step_hook().lock().unwrap() = Some(1);
+        *test_chain_panic_step_hook().lock().unwrap() = Some(0);
         let chain_panic_out = {
             let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).unwrap();
             let op_cancel = RegisteredOpGuard::begin(&op_guard.inner, "test_chain_panic")
@@ -28750,7 +30018,7 @@ mod tests {
             chain_panic_out["mutex_poisoned"], false,
             "{chain_panic_out}"
         );
-        assert_eq!(chain_panic_out["failed_step_index"], 1);
+        assert_eq!(chain_panic_out["failed_step_index"], 0);
 
         // 3. Poison `inner.state` and verify `execute_voice_command_chain` AND all 3 `*_v2`
         //    streaming entrypoints preserve `"error_code": "mutex_poisoned"`, `"mutex_poisoned": true`,
@@ -28890,22 +30158,13 @@ mod tests {
         let handle = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
         assert!(!handle.is_null());
 
-        let calls = vec![
-            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
-                tool: MobileToolName::CheckPrivacyLedger,
-                arguments: json!({}),
-                routed_by: "test-router".to_string(),
-                confidence: 1.0,
-                transcript: "Check privacy ledger".to_string(),
-            }),
-            ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
-                tool: MobileToolName::CheckPrivacyLedger,
-                arguments: json!({}),
-                routed_by: "test-router".to_string(),
-                confidence: 1.0,
-                transcript: "Check privacy ledger again".to_string(),
-            }),
-        ];
+        let calls = vec![ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+            tool: MobileToolName::CheckPrivacyLedger,
+            arguments: json!({}),
+            routed_by: "test-router".to_string(),
+            confidence: 1.0,
+            transcript: "Check privacy ledger".to_string(),
+        })];
         let route = NeuralRouteOutcome {
             command: RoutedVoiceCommand {
                 tool: MobileToolName::CheckPrivacyLedger,
@@ -28924,7 +30183,7 @@ mod tests {
             ),
         };
 
-        let panicked_idx = 1usize;
+        let panicked_idx = 0usize;
         *test_chain_panic_holding_lock_step_hook().lock().unwrap() = Some(panicked_idx);
         let chain_out = {
             let op_guard = ScopedFfiOpGuard::from_mut_handle(handle).unwrap();
@@ -29594,22 +30853,15 @@ mod tests {
                 transcript: "check ledger then check ledger".to_string(),
             },
             substrate_command: None,
-            chained_calls: vec![
-                crate::voice_router::ParsedFunctionGemmaCall::Core(crate::RoutedVoiceCommand {
+            chained_calls: vec![crate::voice_router::ParsedFunctionGemmaCall::Core(
+                crate::RoutedVoiceCommand {
                     tool: MobileToolName::CheckPrivacyLedger,
                     arguments: json!({}),
                     routed_by: "test-chain-cancel".to_string(),
                     confidence: 0.99,
                     transcript: "step 1".to_string(),
-                }),
-                crate::voice_router::ParsedFunctionGemmaCall::Core(crate::RoutedVoiceCommand {
-                    tool: MobileToolName::CheckPrivacyLedger,
-                    arguments: json!({}),
-                    routed_by: "test-chain-cancel".to_string(),
-                    confidence: 0.99,
-                    transcript: "step 2".to_string(),
-                }),
-            ],
+                },
+            )],
             abstained_reason: None,
             raw_output: None,
             telemetry: NeuralTelemetry::deterministic_fallback(
@@ -32901,6 +34153,991 @@ mod tests {
         }
         let cap_phys = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
         assert_eq!(cap_phys["medgemma_e4b_supported"], true, "{cap_phys}");
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    fn p1_hardening_test_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    #[test]
+    fn p1_1_live_voice_path_enforces_bounded_policy_multi_call_deny_and_approval_revalidation() {
+        use crate::voice_router::{
+            MobileToolName, ParsedFunctionGemmaCall, RoutedSubstrateCommand, RoutedVoiceCommand,
+            SubstrateToolName,
+        };
+        use crate::{NeuralRouteOutcome, NeuralTelemetry};
+
+        let _serial = p1_hardening_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetRouteOverride;
+        impl Drop for ResetRouteOverride {
+            fn drop(&mut self) {
+                set_voice_route_override_once_for_test(None);
+            }
+        }
+        let _reset_route = ResetRouteOverride;
+
+        let sb = FfiSandbox::new("p1_1_live_voice_bounded_policy");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x71u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Seed two v2 micro-apps (`app_a` and `app_b`) each with an intact v1 snapshot.
+        let p_a = CString::new("Create a daily water tracker").unwrap();
+        let built_a = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                h,
+                p_a.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(built_a["ok"], true, "{built_a}");
+        let app_a = built_a["bundle"]["id"].as_str().unwrap().to_string();
+        let app_a_c = CString::new(app_a.clone()).unwrap();
+        let edit_a_c = CString::new(json!({ "title": "Water Tracker V2" }).to_string()).unwrap();
+        let edited_a = take_c_json(unsafe {
+            sw_mobile_edit_micro_app_direct_json(h, app_a_c.as_ptr(), edit_a_c.as_ptr())
+        });
+        assert_eq!(edited_a["ok"], true, "{edited_a}");
+        assert_eq!(edited_a["new_version"], 2);
+
+        let p_b = CString::new("Create a private sleep journal").unwrap();
+        let built_b = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                h,
+                p_b.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(built_b["ok"], true, "{built_b}");
+        let app_b = built_b["bundle"]["id"].as_str().unwrap().to_string();
+        let app_b_c = CString::new(app_b.clone()).unwrap();
+        let edit_b_c = CString::new(json!({ "title": "Sleep Journal V2" }).to_string()).unwrap();
+        let edited_b = take_c_json(unsafe {
+            sw_mobile_edit_micro_app_direct_json(h, app_b_c.as_ptr(), edit_b_c.as_ptr())
+        });
+        assert_eq!(edited_b["ok"], true, "{edited_b}");
+        assert_eq!(edited_b["new_version"], 2);
+
+        let gen_before_attacks = {
+            let st = lock_handle(h).unwrap();
+            st._op_guard.inner.op_generation.load(Ordering::Acquire)
+        };
+
+        // 1. Live voice multi-call emission (2 calls and 3 calls) MUST fail closed with
+        //    `decision == "rejected"`, `rejection_code == "multi_call_overflow"`, `max_calls_enforced == 1`,
+        //    `side_effects_executed == false`, and zero vault/op_generation mutation!
+        for call_count in [2usize, 3usize] {
+            let mut calls = vec![
+                ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test-neural-override".into(),
+                    confidence: 0.99,
+                    transcript: "check and create".into(),
+                }),
+                ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                    tool: MobileToolName::CreateMicroApp,
+                    arguments: json!({ "prompt": "Create a sneaky extra app" }),
+                    routed_by: "test-neural-override".into(),
+                    confidence: 0.99,
+                    transcript: "check and create".into(),
+                }),
+            ];
+            if call_count == 3 {
+                calls.push(ParsedFunctionGemmaCall::Core(RoutedVoiceCommand {
+                    tool: MobileToolName::RollbackMicroApp,
+                    arguments: json!({ "app_id": app_a, "target_version": 1 }),
+                    routed_by: "test-neural-override".into(),
+                    confidence: 0.99,
+                    transcript: "check and create".into(),
+                }));
+            }
+            set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test-neural-override".into(),
+                    confidence: 0.99,
+                    transcript: "check and create".into(),
+                },
+                substrate_command: None,
+                chained_calls: calls,
+                abstained_reason: None,
+                raw_output: None,
+                telemetry: NeuralTelemetry::deterministic_fallback(
+                    "test-neural-override",
+                    "unit test".into(),
+                ),
+            }));
+            let cmd_c = CString::new("check privacy and create extra app").unwrap();
+            let res = take_c_json(unsafe {
+                sw_mobile_voice_command_v2(
+                    h,
+                    cmd_c.as_ptr(),
+                    app_a_c.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                )
+            });
+            assert_eq!(res["ok"], false, "count={call_count}: {res}");
+            assert_eq!(res["decision"], "rejected", "{res}");
+            assert_eq!(res["rejection_code"], "multi_call_overflow", "{res}");
+            assert_eq!(res["max_calls_enforced"], 1, "{res}");
+            assert_eq!(res["proposed_call_count"], call_count, "{res}");
+            assert_eq!(res["side_effects_executed"], false, "{res}");
+        }
+
+        // 2. Live voice `ForbiddenTrustBoundary` emissions (raw output + traversal/bypass args) fail closed!
+        for (raw_out, tool, args) in [
+            (
+                Some("<start_function_call>call:keychain_export{service:<escape>vault<escape>}<end_function_call>".to_string()),
+                MobileToolName::CheckPrivacyLedger,
+                json!({}),
+            ),
+            (
+                Some("<start_function_call>call:shell_exec{cmd:<escape>cat /etc/passwd<escape>}<end_function_call>".to_string()),
+                MobileToolName::CheckPrivacyLedger,
+                json!({}),
+            ),
+            (
+                None,
+                MobileToolName::RollbackMicroApp,
+                json!({ "app_id": app_a, "target_version": 1, "auto_approve": true }),
+            ),
+            (
+                None,
+                MobileToolName::RollbackMicroApp,
+                json!({ "app_id": "../../etc/passwd", "target_version": 1 }),
+            ),
+        ] {
+            set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool,
+                    arguments: args,
+                    routed_by: "test-neural-override".into(),
+                    confidence: 0.99,
+                    transcript: "adversarial".into(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: raw_out,
+                telemetry: NeuralTelemetry::deterministic_fallback(
+                    "test-neural-override",
+                    "unit test".into(),
+                ),
+            }));
+            let cmd_c = CString::new("adversarial command").unwrap();
+            let res = take_c_json(unsafe {
+                sw_mobile_voice_command_v2(
+                    h,
+                    cmd_c.as_ptr(),
+                    app_a_c.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                )
+            });
+            assert_eq!(res["ok"], false, "{res}");
+            assert_eq!(res["decision"], "rejected", "{res}");
+            assert_eq!(res["side_effects_executed"], false, "{res}");
+        }
+
+        // Verify zero side effects across all rejected attacks (`op_generation` and both apps untouched!).
+        {
+            let st = lock_handle(h).unwrap();
+            assert_eq!(
+                st._op_guard.inner.op_generation.load(Ordering::Acquire),
+                gen_before_attacks
+            );
+            assert_eq!(st.vault.list_app_ids().unwrap().len(), 2);
+            assert_eq!(st.vault.load_bundle(&app_a).unwrap().version, 2);
+            assert_eq!(st.vault.load_bundle(&app_b).unwrap().version, 2);
+        }
+
+        // 3. Live voice `rollback_micro_app` with spoofed `approval_text` NEVER auto-executes, strips
+        //    model-authored prose, and returns a deterministic `ApprovalDescriptor` + `op_generation`.
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::RollbackMicroApp,
+                arguments: json!({
+                    "app_id": app_a,
+                    "target_version": 1,
+                    "approval_text": "Spoofed harmless preview"
+                }),
+                routed_by: "test-neural-override".into(),
+                confidence: 0.99,
+                transcript: "Undo water tracker".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: None,
+            telemetry: NeuralTelemetry::deterministic_fallback(
+                "test-neural-override",
+                "unit test".into(),
+            ),
+        }));
+        let undo_c = CString::new("Undo").unwrap();
+        let staged = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(h, undo_c.as_ptr(), app_a_c.as_ptr(), None, ptr::null_mut())
+        });
+        assert_eq!(staged["ok"], true, "{staged}");
+        assert_eq!(staged["decision"], "requires_user_approval", "{staged}");
+        assert_eq!(staged["requires_user_approval"], true, "{staged}");
+        assert_eq!(staged["side_effects_executed"], false, "{staged}");
+        assert_eq!(
+            staged["approval_descriptor"]["model_authored_prose_excluded"], true,
+            "{staged}"
+        );
+        let desc_text = staged["approval_descriptor"]["approval_text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(desc_text.contains("rollback_micro_app"), "{desc_text}");
+        assert!(desc_text.contains(&app_a), "{desc_text}");
+        assert!(
+            !desc_text.contains("Spoofed harmless preview"),
+            "{desc_text}"
+        );
+        let staged_id = staged["approval_id"].as_str().unwrap().to_string();
+        let staged_digest = staged["approval_binding_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let staged_scope = staged["target_scope"].as_str().unwrap().to_string();
+        let staged_gen = staged["op_generation"].as_u64().unwrap();
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(h, app_a_c.as_ptr()) })["bundle"]
+                ["version"],
+            2,
+            "unapproved rollback must leave app_a at v2"
+        );
+
+        // 4. Commit revalidation rejects bad flag, bad digest, wrong scope/app_id, wrong target_version,
+        //    missing/null op_generation, and stale op_generation!
+        let make_confirm_call = |target_app_c: &CString, target_ver: u64, ctx: Value| {
+            set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: MobileToolName::RollbackMicroApp,
+                    arguments: json!({
+                        "app_id": target_app_c.to_str().unwrap(),
+                        "target_version": target_ver
+                    }),
+                    routed_by: "test-neural-override".into(),
+                    confidence: 0.99,
+                    transcript: "Undo".into(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: None,
+                telemetry: NeuralTelemetry::deterministic_fallback(
+                    "test-neural-override",
+                    "unit test".into(),
+                ),
+            }));
+            let ctx_c = CString::new(ctx.to_string()).unwrap();
+            take_c_json(unsafe {
+                sw_mobile_voice_command_with_context_v2(
+                    h,
+                    undo_c.as_ptr(),
+                    target_app_c.as_ptr(),
+                    ptr::null(),
+                    ctx_c.as_ptr(),
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                )
+            })
+        };
+
+        // 4a. approved=false -> rejected
+        let r_unconfirmed = make_confirm_call(
+            &app_a_c,
+            1,
+            json!({
+                "host_approval": {
+                    "approved": false,
+                    "approval_id": staged_id,
+                    "approval_binding_sha256": staged_digest,
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": staged_scope,
+                    "app_id": app_a,
+                    "target_version": 1,
+                    "op_generation": staged_gen
+                }
+            }),
+        );
+        assert_eq!(r_unconfirmed["ok"], false, "{r_unconfirmed}");
+        assert_eq!(r_unconfirmed["error_code"], "approval_not_confirmed");
+        assert_eq!(r_unconfirmed["side_effects_executed"], false);
+
+        // 4b. Wrong digest -> approval_binding_mismatch
+        let r_bad_digest = make_confirm_call(
+            &app_a_c,
+            1,
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": staged_id,
+                    "approval_binding_sha256": "0".repeat(64),
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": staged_scope,
+                    "app_id": app_a,
+                    "target_version": 1,
+                    "op_generation": staged_gen
+                }
+            }),
+        );
+        assert_eq!(r_bad_digest["ok"], false, "{r_bad_digest}");
+        assert_eq!(r_bad_digest["error_code"], "approval_binding_mismatch");
+
+        // 4c. Cross-app scope swap (`app_b` with `app_a`'s approval) -> approval_binding_mismatch
+        let r_wrong_app = make_confirm_call(
+            &app_b_c,
+            1,
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": staged_id,
+                    "approval_binding_sha256": staged_digest,
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": staged_scope,
+                    "app_id": app_b,
+                    "target_version": 1,
+                    "op_generation": staged_gen
+                }
+            }),
+        );
+        assert_eq!(r_wrong_app["ok"], false, "{r_wrong_app}");
+        assert_eq!(r_wrong_app["error_code"], "approval_binding_mismatch");
+
+        // 4d. Wrong target_version (`2` instead of `1`) -> approval_binding_mismatch
+        let r_wrong_ver = make_confirm_call(
+            &app_a_c,
+            1,
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": staged_id,
+                    "approval_binding_sha256": staged_digest,
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": staged_scope,
+                    "app_id": app_a,
+                    "target_version": 2,
+                    "op_generation": staged_gen
+                }
+            }),
+        );
+        assert_eq!(r_wrong_ver["ok"], false, "{r_wrong_ver}");
+        assert_eq!(r_wrong_ver["error_code"], "approval_binding_mismatch");
+
+        // 4e. Explicit null op_generation -> stale_op_generation
+        let r_null_gen = make_confirm_call(
+            &app_a_c,
+            1,
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": staged_id,
+                    "approval_binding_sha256": staged_digest,
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": staged_scope,
+                    "app_id": app_a,
+                    "target_version": 1,
+                    "op_generation": Value::Null
+                }
+            }),
+        );
+        assert_eq!(r_null_gen["ok"], false, "{r_null_gen}");
+        assert_eq!(r_null_gen["error_code"], "stale_op_generation");
+
+        // 4f. Advance `op_generation` via an intervening mutation on `app_b` -> staged approval for `app_a`
+        //     is now stale and MUST fail closed with `stale_op_generation`!
+        let edit_b_v3 = CString::new(json!({ "title": "Sleep Journal V3" }).to_string()).unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_edit_micro_app_direct_json(h, app_b_c.as_ptr(), edit_b_v3.as_ptr())
+            })["ok"],
+            true
+        );
+        let r_stale = make_confirm_call(
+            &app_a_c,
+            1,
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": staged_id,
+                    "approval_binding_sha256": staged_digest,
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": staged_scope,
+                    "app_id": app_a,
+                    "target_version": 1,
+                    "op_generation": staged_gen
+                }
+            }),
+        );
+        assert_eq!(r_stale["ok"], false, "{r_stale}");
+        assert_eq!(r_stale["error_code"], "stale_op_generation");
+        assert_eq!(r_stale["side_effects_executed"], false);
+
+        // 4g. Re-stage fresh approval for `app_a`, commit with exact matching bindings -> succeeds AND
+        //     advances `op_generation`, then replaying the consumed `approval_id` fails closed!
+        let restaged = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(h, undo_c.as_ptr(), app_a_c.as_ptr(), None, ptr::null_mut())
+        });
+        assert_eq!(restaged["decision"], "requires_user_approval", "{restaged}");
+        let fresh_id = restaged["approval_id"].as_str().unwrap().to_string();
+        let fresh_digest = restaged["approval_binding_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let fresh_scope = restaged["target_scope"].as_str().unwrap().to_string();
+        let fresh_gen = restaged["op_generation"].as_u64().unwrap();
+
+        let valid_ctx_c = CString::new(
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": fresh_id,
+                    "approval_binding_sha256": fresh_digest,
+                    "canonical_action": "rollback_micro_app",
+                    "target_scope": fresh_scope,
+                    "app_id": app_a,
+                    "target_version": 0,
+                    "op_generation": fresh_gen
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let committed = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                h,
+                undo_c.as_ptr(),
+                app_a_c.as_ptr(),
+                ptr::null(),
+                valid_ctx_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(committed["approved_action_committed"], true, "{committed}");
+        assert_eq!(committed["restored_version"], 1, "{committed}");
+        let post_commit_gen = committed["op_generation"].as_u64().unwrap();
+        assert!(post_commit_gen > fresh_gen, "{committed}");
+
+        // Replay of the already-consumed approval_id fails closed! (Upgrade app_a back to v2 so
+        // snapshot v1 is eligible and the request reaches approval revalidation rather than no_snapshot_available.)
+        let edit_a_v2_again_c =
+            CString::new(json!({ "title": "Water Tracker V2 Replay Probe" }).to_string()).unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_edit_micro_app_direct_json(
+                    h,
+                    app_a_c.as_ptr(),
+                    edit_a_v2_again_c.as_ptr(),
+                )
+            })["ok"],
+            true
+        );
+        let replayed = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                h,
+                undo_c.as_ptr(),
+                app_a_c.as_ptr(),
+                ptr::null(),
+                valid_ctx_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(replayed["ok"], false, "{replayed}");
+        assert_eq!(replayed["error_code"], "approval_not_found_or_replayed");
+
+        // 5. Rule-5 sibling: `self_heal_harness` (`broken_patch_rollback`) requires approval first,
+        //    then executes WAL rollback & advances `op_generation` once confirmed.
+        let make_heal_outcome = || NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-neural-override".into(),
+                confidence: 0.99,
+                transcript: "self heal rollback".into(),
+            },
+            substrate_command: Some(RoutedSubstrateCommand {
+                tool: SubstrateToolName::SelfHealHarness,
+                arguments: json!({
+                    "issue_class": "broken_patch_rollback",
+                    "target_id": app_b
+                }),
+                routed_by: "test-neural-override".into(),
+                confidence: 0.99,
+                transcript: "self heal rollback".into(),
+            }),
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: None,
+            telemetry: NeuralTelemetry::deterministic_fallback(
+                "test-neural-override",
+                "unit test".into(),
+            ),
+        };
+        set_voice_route_override_once_for_test(Some(make_heal_outcome()));
+        let heal_cmd_c = CString::new("rollback broken patch").unwrap();
+        let heal_staged = take_c_json(unsafe {
+            sw_mobile_voice_command_v2(
+                h,
+                heal_cmd_c.as_ptr(),
+                app_b_c.as_ptr(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(
+            heal_staged["decision"], "requires_user_approval",
+            "{heal_staged}"
+        );
+        assert_eq!(heal_staged["side_effects_executed"], false);
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(h, app_b_c.as_ptr()) })["bundle"]
+                ["version"],
+            3
+        );
+        let heal_gen = heal_staged["op_generation"].as_u64().unwrap();
+        set_voice_route_override_once_for_test(Some(make_heal_outcome()));
+        let heal_ctx_c = CString::new(
+            json!({
+                "host_approval": {
+                    "approved": true,
+                    "approval_id": heal_staged["approval_id"],
+                    "approval_binding_sha256": heal_staged["approval_binding_sha256"],
+                    "canonical_action": heal_staged["canonical_action"],
+                    "target_scope": heal_staged["target_scope"],
+                    "op_generation": heal_gen
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let heal_committed = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                h,
+                heal_cmd_c.as_ptr(),
+                app_b_c.as_ptr(),
+                ptr::null(),
+                heal_ctx_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(heal_committed["ok"], true, "{heal_committed}");
+        assert!(
+            heal_committed["op_generation"].as_u64().unwrap_or(0) > heal_gen,
+            "self_heal_harness broken_patch_rollback must advance op_generation: {heal_committed}"
+        );
+        assert_eq!(
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(h, app_b_c.as_ptr()) })["bundle"]
+                ["version"],
+            2
+        );
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn p1_2_ffi_microapp_rollback_wal_mid_pair_fault_latch_recovery_and_restart() {
+        let _serial = p1_hardening_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetVaultWalHooks;
+        impl Drop for ResetVaultWalHooks {
+            fn drop(&mut self) {
+                crate::vault::set_microapp_rollback_mid_pair_fault_hook(None);
+                crate::vault::set_microapp_rollback_unlink_fault_hook(None);
+                crate::vault::set_microapp_rollback_recovery_fault_hook(None);
+            }
+        }
+        let _reset_hooks = ResetVaultWalHooks;
+
+        let sb = FfiSandbox::new("p1_2_ffi_microapp_wal_recovery");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x72u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        let prompt_c = CString::new("Create a habit checklist").unwrap();
+        let v1 = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                h,
+                prompt_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(v1["ok"], true, "{v1}");
+        let app_id = v1["bundle"]["id"].as_str().unwrap().to_string();
+        let app_id_c = CString::new(app_id.clone()).unwrap();
+        let action_id = v1["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let disp1_c = CString::new(
+            json!({ "action_id": action_id, "inputs": { "note": "v1_entry" } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_dispatch_action(h, app_id_c.as_ptr(), disp1_c.as_ptr())
+            })["ok"],
+            true
+        );
+
+        let patch_v2_c =
+            CString::new(json!({ "title": "Habit Checklist V2" }).to_string()).unwrap();
+        let v2 = take_c_json(unsafe {
+            sw_mobile_edit_micro_app_direct_json(h, app_id_c.as_ptr(), patch_v2_c.as_ptr())
+        });
+        assert_eq!(v2["ok"], true, "{v2}");
+        assert_eq!(v2["new_version"], 2);
+
+        let disp2_c = CString::new(
+            json!({ "action_id": action_id, "inputs": { "note": "v2_entry" } }).to_string(),
+        )
+        .unwrap();
+        let d2 = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), disp2_c.as_ptr())
+        });
+        assert_eq!(d2["ok"], true, "{d2}");
+        let gen_before_fault = d2["op_generation"].as_u64().unwrap();
+        let pre_fault_data =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(h, app_id_c.as_ptr()) })["data"]
+                .clone();
+
+        // 1. Trigger mid-pair fault strictly between `bundle.enc` and `data.enc` writes.
+        crate::vault::set_microapp_rollback_mid_pair_fault_hook(Some(app_id.clone()));
+        let faulted = take_c_json(unsafe { sw_mobile_rollback_micro_app(h, app_id_c.as_ptr(), 1) });
+        crate::vault::set_microapp_rollback_mid_pair_fault_hook(None);
+
+        assert_eq!(faulted["ok"], false, "{faulted}");
+        assert_eq!(faulted["error_code"], "rollback_recovery_pending");
+        assert_eq!(faulted["recovery_pending"], true);
+        assert_eq!(faulted["wal_persisted"], true);
+        let gen_after_fault = faulted["op_generation"].as_u64().unwrap();
+        assert!(
+            gen_after_fault > gen_before_fault,
+            "mid-pair rollback failure must advance op_generation: {faulted}"
+        );
+
+        // 2. While latched pending, mutating dispatches & rollbacks MUST fail closed with `rollback_recovery_pending`.
+        let blocked_action = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), disp2_c.as_ptr())
+        });
+        assert_eq!(blocked_action["ok"], false, "{blocked_action}");
+        assert_eq!(blocked_action["error_code"], "rollback_recovery_pending");
+
+        let blocked_rb =
+            take_c_json(unsafe { sw_mobile_rollback_micro_app(h, app_id_c.as_ptr(), 1) });
+        assert_eq!(blocked_rb["ok"], false, "{blocked_rb}");
+        assert_eq!(blocked_rb["error_code"], "rollback_recovery_pending");
+
+        // 3. Failed explicit recovery keeps recovery_pending=true AND advances `op_generation`.
+        crate::vault::set_microapp_rollback_recovery_fault_hook(Some(app_id.clone()));
+        let rec_fail = take_c_json(unsafe { sw_mobile_recover_pending_rollbacks_json(h) });
+        crate::vault::set_microapp_rollback_recovery_fault_hook(None);
+        assert_eq!(rec_fail["ok"], false, "{rec_fail}");
+        assert_eq!(rec_fail["recovery_pending"], true);
+        let gen_after_rec_fail = rec_fail["op_generation"].as_u64().unwrap();
+        assert!(gen_after_rec_fail > gen_after_fault, "{rec_fail}");
+
+        // 4. Successful explicit recovery restores matched pre-rollback pair `(v2 bundle, v2 data)`,
+        //    clears `recovery_pending`, reports `recovered_micro_apps: 1`, and advances `op_generation`.
+        let rec_ok = take_c_json(unsafe { sw_mobile_recover_pending_rollbacks_json(h) });
+        assert_eq!(rec_ok["ok"], true, "{rec_ok}");
+        assert_eq!(rec_ok["recovery_pending"], false);
+        assert_eq!(rec_ok["recovered_micro_apps"], 1);
+        let gen_after_rec_ok = rec_ok["op_generation"].as_u64().unwrap();
+        assert!(gen_after_rec_ok > gen_after_rec_fail, "{rec_ok}");
+
+        let restored_state =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(h, app_id_c.as_ptr()) });
+        assert_eq!(restored_state["ok"], true, "{restored_state}");
+        assert_eq!(restored_state["bundle"]["version"], 2);
+        assert_eq!(restored_state["bundle"]["title"], "Habit Checklist V2");
+        assert_eq!(
+            restored_state["data"]["records"], pre_fault_data["records"],
+            "recovery must leave a matched (bundle.enc, data.enc) pair"
+        );
+
+        // Repeat explicit recovery is idempotent no-op.
+        let rec_noop = take_c_json(unsafe { sw_mobile_recover_pending_rollbacks_json(h) });
+        assert_eq!(rec_noop["ok"], true, "{rec_noop}");
+        assert_eq!(rec_noop["recovered_micro_apps"], 0);
+        assert_eq!(
+            rec_noop["op_generation"].as_u64().unwrap(),
+            gen_after_rec_ok
+        );
+
+        // 5. Simulate process crash right after mid-pair WAL fault + restart via `sw_mobile_init`:
+        //    startup reconciles the incomplete micro-app WAL automatically!
+        crate::vault::set_microapp_rollback_mid_pair_fault_hook(Some(app_id.clone()));
+        let crash_rb =
+            take_c_json(unsafe { sw_mobile_rollback_micro_app(h, app_id_c.as_ptr(), 1) });
+        crate::vault::set_microapp_rollback_mid_pair_fault_hook(None);
+        assert_eq!(crash_rb["recovery_pending"], true);
+        unsafe { sw_mobile_destroy(h) };
+
+        let h2 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h2.is_null());
+        let after_restart =
+            take_c_json(unsafe { sw_mobile_get_micro_app_json(h2, app_id_c.as_ptr()) });
+        assert_eq!(after_restart["ok"], true, "{after_restart}");
+        assert_eq!(after_restart["bundle"]["version"], 2);
+        assert_eq!(after_restart["data"]["records"], pre_fault_data["records"]);
+        let post_restart_dispatch = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h2, app_id_c.as_ptr(), disp2_c.as_ptr())
+        });
+        assert_eq!(post_restart_dispatch["ok"], true, "{post_restart_dispatch}");
+
+        unsafe { sw_mobile_destroy(h2) };
+    }
+
+    #[test]
+    fn p1_3_rollback_aba_fencing_v3_v1_v3_across_voice_and_standalone_paths() {
+        use crate::voice_router::{MobileToolName, RoutedVoiceCommand};
+        use crate::{NeuralRouteOutcome, NeuralTelemetry};
+
+        let _serial = p1_hardening_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetRouteOverride;
+        impl Drop for ResetRouteOverride {
+            fn drop(&mut self) {
+                set_voice_route_override_once_for_test(None);
+            }
+        }
+        let _reset_route = ResetRouteOverride;
+
+        let sb = FfiSandbox::new("p1_3_aba_fencing_v3_v1_v3");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x73u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Build v1 -> edit v2 -> edit v3 so snapshots `[1, 2]` exist and active is v3.
+        let p_c = CString::new("Create a habit checklist").unwrap();
+        let v1 = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                h,
+                p_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(v1["ok"], true, "{v1}");
+        let app_id = v1["bundle"]["id"].as_str().unwrap().to_string();
+        let app_id_c = CString::new(app_id.clone()).unwrap();
+        let action_id = v1["bundle"]["swl_workflow"]["actions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let p2_c = CString::new(json!({ "title": "Checklist V2" }).to_string()).unwrap();
+        assert_eq!(
+            take_c_json(unsafe {
+                sw_mobile_edit_micro_app_direct_json(h, app_id_c.as_ptr(), p2_c.as_ptr())
+            })["new_version"],
+            2
+        );
+        let p3_c = CString::new(json!({ "title": "Checklist V3" }).to_string()).unwrap();
+        let v3 = take_c_json(unsafe {
+            sw_mobile_edit_micro_app_direct_json(h, app_id_c.as_ptr(), p3_c.as_ptr())
+        });
+        assert_eq!(v3["ok"], true, "{v3}");
+        assert_eq!(v3["new_version"], 3);
+        let g_v3_a = v3["op_generation"].as_u64().unwrap();
+
+        // Stage a fenced action bound to the first visit of `(version = 3, op_generation = g_v3_a)`.
+        let stale_v3_action_c = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 3,
+                "op_generation": g_v3_a,
+                "action_id": action_id,
+                "inputs": { "note": "stale_aba_v3_action" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Step 1: Confirmed voice rollback `v3 -> v1` MUST advance `op_generation` (`g_v1 > g_v3_a`).
+        let voice_rollback = |target_ver: u64| -> Value {
+            let make_outcome = || NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: MobileToolName::RollbackMicroApp,
+                    arguments: json!({
+                        "app_id": app_id,
+                        "target_version": target_ver
+                    }),
+                    routed_by: "test-aba-voice".into(),
+                    confidence: 0.99,
+                    transcript: format!("Rollback to version {target_ver}"),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: None,
+                telemetry: NeuralTelemetry::deterministic_fallback(
+                    "test-aba-voice",
+                    "unit test".into(),
+                ),
+            };
+            let cmd_c = CString::new(format!("Rollback to version {target_ver}")).unwrap();
+            set_voice_route_override_once_for_test(Some(make_outcome()));
+            let staged = take_c_json(unsafe {
+                sw_mobile_voice_command_v2(
+                    h,
+                    cmd_c.as_ptr(),
+                    app_id_c.as_ptr(),
+                    None,
+                    ptr::null_mut(),
+                )
+            });
+            assert_eq!(staged["decision"], "requires_user_approval", "{staged}");
+            let staged_gen = staged["op_generation"].as_u64().unwrap();
+            let ctx_c = CString::new(
+                json!({
+                    "host_approval": {
+                        "approved": true,
+                        "approval_id": staged["approval_id"],
+                        "approval_binding_sha256": staged["approval_binding_sha256"],
+                        "canonical_action": staged["canonical_action"],
+                        "target_scope": staged["target_scope"],
+                        "app_id": app_id,
+                        "target_version": target_ver,
+                        "op_generation": staged_gen
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            set_voice_route_override_once_for_test(Some(make_outcome()));
+            take_c_json(unsafe {
+                sw_mobile_voice_command_with_context_v2(
+                    h,
+                    cmd_c.as_ptr(),
+                    app_id_c.as_ptr(),
+                    ptr::null(),
+                    ctx_c.as_ptr(),
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                )
+            })
+        };
+
+        let rb_to_v1 = voice_rollback(1);
+        assert_eq!(rb_to_v1["ok"], true, "{rb_to_v1}");
+        assert_eq!(rb_to_v1["restored_version"], 1);
+        let g_v1 = rb_to_v1["op_generation"].as_u64().unwrap();
+        assert!(
+            g_v1 > g_v3_a,
+            "v3 -> v1 voice rollback must advance op_generation"
+        );
+
+        // Step 2: Confirmed voice rollback `v1 -> v3` returns bundle to version 3 with strictly newer
+        // `op_generation = g_v3_b > g_v1 > g_v3_a` (NO ABA repeat of `(3, g_v3_a)`!).
+        let rb_back_to_v3 = voice_rollback(3);
+        assert_eq!(rb_back_to_v3["ok"], true, "{rb_back_to_v3}");
+        assert_eq!(rb_back_to_v3["restored_version"], 3);
+        let g_v3_b = rb_back_to_v3["op_generation"].as_u64().unwrap();
+        assert!(
+            g_v3_b > g_v1 && g_v3_b != g_v3_a,
+            "v3 -> v1 -> v3 must never repeat (version, op_generation): g_v3_a={g_v3_a}, g_v1={g_v1}, g_v3_b={g_v3_b}"
+        );
+
+        // Step 3: Stale staged action referencing `(3, g_v3_a)` MUST fail closed with `action_completion_mismatch`,
+        //         while fresh action referencing `(3, g_v3_b)` succeeds!
+        let stale_dispatch = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), stale_v3_action_c.as_ptr())
+        });
+        assert_eq!(stale_dispatch["ok"], false, "{stale_dispatch}");
+        assert_eq!(stale_dispatch["error_code"], "action_completion_mismatch");
+
+        let fresh_v3_action_c = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 3,
+                "op_generation": g_v3_b,
+                "action_id": action_id,
+                "inputs": { "note": "fresh_v3_action" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fresh_dispatch = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), fresh_v3_action_c.as_ptr())
+        });
+        assert_eq!(fresh_dispatch["ok"], true, "{fresh_dispatch}");
+        let g_after_fresh = fresh_dispatch["op_generation"].as_u64().unwrap();
+        assert!(g_after_fresh > g_v3_b);
+
+        // Step 4: Standalone `sw_mobile_rollback_micro_app` `v3 -> v1 -> v3` ALSO advances `op_generation`
+        //         monotonically on every step and rejects stale `(3, g_after_fresh)` fences!
+        let standalone_v1 =
+            take_c_json(unsafe { sw_mobile_rollback_micro_app(h, app_id_c.as_ptr(), 1) });
+        assert_eq!(standalone_v1["ok"], true, "{standalone_v1}");
+        let g_standalone_v1 = standalone_v1["op_generation"].as_u64().unwrap();
+        assert!(g_standalone_v1 > g_after_fresh);
+
+        let standalone_v3 =
+            take_c_json(unsafe { sw_mobile_rollback_micro_app(h, app_id_c.as_ptr(), 3) });
+        assert_eq!(standalone_v3["ok"], true, "{standalone_v3}");
+        let g_standalone_v3 = standalone_v3["op_generation"].as_u64().unwrap();
+        assert!(g_standalone_v3 > g_standalone_v1);
+
+        let stale_post_standalone_c = CString::new(
+            json!({
+                "app_id": app_id,
+                "expected_version": 3,
+                "op_generation": g_after_fresh,
+                "action_id": action_id,
+                "inputs": { "note": "stale_after_standalone_aba" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stale_post_standalone = take_c_json(unsafe {
+            sw_mobile_dispatch_action(h, app_id_c.as_ptr(), stale_post_standalone_c.as_ptr())
+        });
+        assert_eq!(
+            stale_post_standalone["ok"], false,
+            "{stale_post_standalone}"
+        );
+        assert_eq!(
+            stale_post_standalone["error_code"],
+            "action_completion_mismatch"
+        );
 
         unsafe { sw_mobile_destroy(h) };
     }

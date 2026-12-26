@@ -3574,7 +3574,8 @@ public final class ControlPlaneStore: ObservableObject {
         }
     }
 
-    /// Clears a latched credential-revocation lock ONLY after explicit 2-step UI confirmation (`P0-2` & `P1-5`).
+    /// Clears a latched credential-revocation lock ONLY after explicit 2-step UI confirmation (`P0-2` & `P1-5`),
+    /// always retiring/clearing the revoked canonical record + encrypted vault files so re-enrollment mints a fresh key.
     @discardableResult
     public func resetLockedCredentialAfterTwoStepConfirmation(
         userConfirmed: Bool
@@ -3584,12 +3585,13 @@ public final class ControlPlaneStore: ObservableObject {
         do {
             try await coord.resetRevokedCredentialLatchAfterConfirmation(
                 userConfirmedReset: userConfirmed,
-                coreClient: coreClient
+                coreClient: coreClient,
+                clearStoredCanonicalRecord: true
             )
             activeRecoveryGuidance = nil
             lastDecisionError = nil
             lastApprovalErrorBanner = nil
-            meshStatusNote = "Locked credential state reset after 2-step confirmation (opGen #\(coord.enrollmentOpGeneration)); ready for fresh hardware enrollment."
+            meshStatusNote = "Locked credential retired and reset after 2-step confirmation (opGen #\(coord.enrollmentOpGeneration)); ready for fresh hardware enrollment."
             SelfwareHaptics.milestoneVerified()
             return .success(())
         } catch {

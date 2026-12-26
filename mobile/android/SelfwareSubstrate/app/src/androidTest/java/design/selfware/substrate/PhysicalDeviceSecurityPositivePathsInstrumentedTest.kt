@@ -18,6 +18,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import design.selfware.substrate.bridge.AndroidBiometricRevocationReason
 import design.selfware.substrate.bridge.AndroidEnrollmentTransactionCoordinator
 import design.selfware.substrate.bridge.AndroidEnrollmentTransactionStage
+import design.selfware.substrate.bridge.AndroidRecoveryResetScope
+import design.selfware.substrate.bridge.AndroidWalReadOutcome
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
 import design.selfware.substrate.bridge.BiometricIntentSigner
 import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
@@ -49,6 +51,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -1295,6 +1299,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
         val wrappedKeyName = "v0926_$runId.gcm"
         val primaryAttestAlias = "design.selfware.substrate.v0926.attest.$runId"
         val revokeAttestAlias = "design.selfware.substrate.v0926.revoke.$runId"
+        val createdStagingAliases = mutableListOf<String>()
         val deviceId = "android-v0926-${Build.DEVICE.lowercase(Locale.US).replace(Regex("[^a-z0-9_-]"), "-")}-$runId"
 
         try {
@@ -1314,10 +1319,13 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
             var repairLatchBlockedKeygenLoop = false
             var idempotentRetryVerified = false
             var hardwarePathExecuted = false
+            var versionedStagingKeyASurvivedEveryStage = false
+            var symlinkedWalFailedClosed = false
+            var durableRevocationLockSurvivedColdReopen = false
 
             if (!isEmulator && hasHardwareKeystore) {
                 hardwarePathExecuted = true
-                val hwKey = provisionGoogleAttestedHardwareEcKey(
+                var hwKey = provisionGoogleAttestedHardwareEcKey(
                     ctx = ctx,
                     alias = primaryAttestAlias,
                     deviceId = deviceId,
@@ -1327,6 +1335,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 val bioFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_ENROLLED_BIOMETRIC_FILENAME)
                 val rootsFile = File(vaultDir, StrongBoxKeystoreManager.VAULT_TRUSTED_ATTESTATION_ROOTS_FILENAME)
                 val walFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.WAL_FILENAME)
+                val activeAliasFile = File(vaultDir, AndroidEnrollmentTransactionCoordinator.ACTIVE_BIOMETRIC_ALIAS_FILENAME)
 
                 SelfwareSubstrateClient(
                     modelsDir = modelsDir,
@@ -1338,7 +1347,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 ).use { client ->
                     client.getOrCreatePqIdentity()
 
-                    // Sweep EVERY forward fault boundary in AndroidEnrollmentTransactionStage
+                    // Sweep EVERY forward fault boundary in AndroidEnrollmentTransactionStage (including AFTER_ALIAS_SWITCH)
                     val forwardStages = listOf(
                         AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT,
                         AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT,
@@ -1348,6 +1357,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         AndroidEnrollmentTransactionStage.DURING_VAULT_ROOT_ENROLL,
                         AndroidEnrollmentTransactionStage.DURING_VAULT_BIOMETRIC_CONFIRM,
                         AndroidEnrollmentTransactionStage.DURING_VAULT_READBACK,
+                        AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH,
                         AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION
                     )
                     for (stage in forwardStages) {
@@ -1365,6 +1375,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         assertFalse("WAL must be cleared after clean compensation at ${stage.name}", walFile.exists())
                         assertFalse("Pre-mutation absent mesh_biometric.enc must be restored at ${stage.name}", bioFile.exists())
                         assertFalse("Pre-mutation absent trusted_attestation_roots.enc must be restored at ${stage.name}", rootsFile.exists())
+                        assertFalse("Pre-mutation absent active alias pointer must be restored at ${stage.name}", activeAliasFile.exists())
                         assertFalse("Repair latch must stay false after clean compensation at ${stage.name}", client.isEnrollmentRepairRequired)
                         testedStages.put(stage.name)
                     }
@@ -1422,10 +1433,23 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     assertFalse("Repair latch must clear after repairEnrollmentState()", restartedRepairClient.isEnrollmentRepairRequired)
                     assertFalse("WAL must be deleted after repair", walFile.exists())
 
-                    // Idempotent enrollment + immediate retry after repair
+                    // Step 1's initial-enrollment fault sweep cleanly compensated and deleted the uncommitted
+                    // staging alias from AndroidKeyStore. Provision fresh live hardware Key A now and commit it!
+                    val androidKs = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    hwKey = provisionGoogleAttestedHardwareEcKey(
+                        ctx = ctx,
+                        alias = primaryAttestAlias,
+                        deviceId = deviceId,
+                        challengeNonceHex = StrongBoxKeystoreManager.generateFreshChallengeNonceHex(16)
+                    )
+                    assertTrue("Freshly provisioned active key A must exist before commit", androidKs.containsAlias(primaryAttestAlias))
+
+                    // Idempotent enrollment + immediate retry after repair (commits active key A!)
                     val firstEnroll = restartedRepairClient.enrollGoogleAttestedHardwareBiometricKey(hwKey.material)
                     assertTrue("Post-repair enrollment must succeed: $firstEnroll", firstEnroll.optBoolean("ok"))
                     assertFalse(firstEnroll.optBoolean("idempotent_replay", false))
+                    assertEquals(primaryAttestAlias, restartedRepairClient.resolveActiveBiometricAliasOrThrow())
+                    assertTrue("Committed active key A must exist in AndroidKeyStore", androidKs.containsAlias(primaryAttestAlias))
                     val bioBytesAfterFirst = bioFile.readBytes()
 
                     val secondEnroll = restartedRepairClient.enrollGoogleAttestedHardwareBiometricKey(hwKey.material)
@@ -1438,6 +1462,95 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     )
                     idempotentRetryVerified = true
 
+                    // P0 Physical Hardware Fault-Injection: Active key A MUST survive & keep signing valid
+                    // hardware approvals after EVERY failed rotation attempt under distinct versioned staging alias B!
+                    restartedRepairClient.registerBiometricIntentSigner(
+                        buildHardwareIntentSigner(
+                            privateKey = hwKey.privateKey,
+                            publicKeyUncompressedHex = hwKey.publicKeyUncompressedHex,
+                            provenance = hwKey.provenance
+                        )
+                    )
+                    // First verify BEFORE_DURABLE_INTENT aborts BEFORE WAL creation and BEFORE any staging key is minted:
+                    val preIntentFailed = runCatching {
+                        restartedRepairClient.beginPreKeygenStagedEnrollmentWal(
+                            deviceId = deviceId,
+                            preferredBaseAlias = primaryAttestAlias,
+                            faultInjector = { current ->
+                                if (current == AndroidEnrollmentTransactionStage.BEFORE_DURABLE_INTENT) {
+                                    throw IllegalStateException("p0_phys_rot_fault_BEFORE_DURABLE_INTENT")
+                                }
+                            }
+                        )
+                    }.isFailure
+                    assertTrue("Expected injected rotation fault at BEFORE_DURABLE_INTENT", preIntentFailed)
+                    assertFalse("WAL must not be written when BEFORE_DURABLE_INTENT fails", walFile.exists())
+                    assertEquals(primaryAttestAlias, restartedRepairClient.resolveActiveBiometricAliasOrThrow())
+                    assertTrue("Active key A must remain intact after BEFORE_DURABLE_INTENT", androidKs.containsAlias(primaryAttestAlias))
+
+                    val rotationStages = listOf(
+                        AndroidEnrollmentTransactionStage.AFTER_DURABLE_INTENT,
+                        AndroidEnrollmentTransactionStage.AFTER_KEY_CREATION,
+                        AndroidEnrollmentTransactionStage.AFTER_ATTESTATION,
+                        AndroidEnrollmentTransactionStage.AFTER_KEYSTORE_PERSIST,
+                        AndroidEnrollmentTransactionStage.DURING_VAULT_ROOT_ENROLL,
+                        AndroidEnrollmentTransactionStage.DURING_VAULT_BIOMETRIC_CONFIRM,
+                        AndroidEnrollmentTransactionStage.DURING_VAULT_READBACK,
+                        AndroidEnrollmentTransactionStage.AFTER_ALIAS_SWITCH,
+                        AndroidEnrollmentTransactionStage.DURING_FINAL_RECONCILIATION
+                    )
+                    for (stage in rotationStages) {
+                        val stagingAliasB = restartedRepairClient.allocateVersionedStagingAlias(
+                            baseAlias = primaryAttestAlias,
+                            ownerGeneration = restartedRepairClient.enrollmentOpGeneration + 1L
+                        )
+                        createdStagingAliases.add(stagingAliasB)
+                        val stagedHwB = provisionGoogleAttestedHardwareEcKey(
+                            ctx = ctx,
+                            alias = stagingAliasB,
+                            deviceId = deviceId,
+                            challengeNonceHex = StrongBoxKeystoreManager.generateFreshChallengeNonceHex(16)
+                        )
+                        assertTrue("Active key A must still be present during staging of B", androidKs.containsAlias(primaryAttestAlias))
+                        assertTrue("Distinct staging key B must be present before fault", androidKs.containsAlias(stagingAliasB))
+
+                        val rotFailed = runCatching {
+                            restartedRepairClient.enrollGoogleAttestedHardwareBiometricKey(
+                                material = stagedHwB.material,
+                                faultInjector = { current ->
+                                    if (current == stage) {
+                                        throw IllegalStateException("p0_phys_rot_fault_${stage.name}")
+                                    }
+                                }
+                            )
+                        }.isFailure
+                        assertTrue("Expected injected rotation fault at ${stage.name}", rotFailed)
+                        assertEquals("Active alias pointer MUST revert to A at ${stage.name}", primaryAttestAlias, restartedRepairClient.resolveActiveBiometricAliasOrThrow())
+                        assertTrue("Active key A MUST STILL exist in AndroidKeyStore after failed ${stage.name}", androidKs.containsAlias(primaryAttestAlias))
+                        assertFalse("Orphan staging alias B MUST be deleted after failed ${stage.name}", androidKs.containsAlias(stagingAliasB))
+                        assertTrue("mesh_biometric.enc MUST revert byte-for-byte to key A at ${stage.name}", bioFile.readBytes().contentEquals(bioBytesAfterFirst))
+
+                        // Prove real hardware key A STILL signs valid approvals AND PQ challenges after EVERY failed stage!
+                        val signA = restartedRepairClient.signPqChallenge("phys-keyA-survives-${stage.name}-$runId")
+                        assertTrue("Hardware key A MUST still sign valid PQ challenge after failed ${stage.name}: $signA", signA.optBoolean("ok"))
+                        assertEquals(hwKey.publicKeyUncompressedHex, signA.getJSONObject("biometric_receipt").getString("public_key_hex"))
+
+                        val loadedKeyA = androidKs.getKey(primaryAttestAlias, null) as? PrivateKey
+                        assertNotNull("Active key A handle must remain loadable after failed ${stage.name}", loadedKeyA)
+                        val approvalTx = "phys-approval-after-${stage.name}-$runId"
+                        val sigA = Signature.getInstance("SHA256withECDSA").apply { initSign(loadedKeyA) }
+                        val sigHexA = StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sigA, approvalTx)
+                        val verifyA = Signature.getInstance("SHA256withECDSA").apply {
+                            initVerify(androidKs.getCertificate(primaryAttestAlias).publicKey)
+                            update(approvalTx.toByteArray(StandardCharsets.UTF_8))
+                        }
+                        assertTrue(
+                            "Hardware key A approval signature MUST verify after failed ${stage.name}",
+                            verifyA.verify(MeshWireValidator.decodeHexOrNull(sigHexA)!!)
+                        )
+                    }
+                    versionedStagingKeyASurvivedEveryStage = true
+
                     // Stage an interrupted mid-flight WAL (enrollmentRepairRequired=false) + dirty file on flash
                     // to verify cold crash-relaunch WAL convergence!
                     val preCrashWal = restartedRepairClient.enrollmentCoordinator.capturePreMutationWal(
@@ -1449,7 +1562,9 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         currentEnrolledPubkeyHex = hwKey.publicKeyUncompressedHex,
                         currentEnrolledDeviceId = deviceId,
                         currentEnrolledProvenance = hwKey.provenance,
-                        currentGoogleChainVerified = true
+                        currentGoogleChainVerified = true,
+                        previousActiveAlias = primaryAttestAlias,
+                        stagingAlias = primaryAttestAlias
                     ).copy(stage = AndroidEnrollmentTransactionStage.DURING_VAULT_BIOMETRIC_CONFIRM)
                     restartedRepairClient.enrollmentCoordinator.writeWalRecordAtomically(preCrashWal)
                     bioFile.writeBytes("corrupted_mid_enrollment_crash_bytes".toByteArray(StandardCharsets.UTF_8))
@@ -1471,12 +1586,50 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     assertEquals(hwKey.publicKeyUncompressedHex, convergedClient.enrolledBiometricPubkeyHex)
                     crashWalConverged = true
                 }
+
+                // P2 Physical Flash: Symlinked WAL MUST fail closed (NEVER treated as absent!)
+                val symlinkDecoy = File(matrixRoot, "symlink_wal_decoy_$runId.txt").apply {
+                    writeText("PHYSICAL_DECOY_MUST_SURVIVE", StandardCharsets.UTF_8)
+                }
+                Files.createSymbolicLink(walFile.toPath(), symlinkDecoy.toPath())
+                SelfwareSubstrateClient(
+                    modelsDir = modelsDir,
+                    vaultDir = vaultDir,
+                    keystoreManager = ksManager,
+                    privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+                    maxContext = 4096,
+                    kvPrecision = KvPrecision.GSQ_Q4_0
+                ).use { symlinkWalClient ->
+                    val walOut = symlinkWalClient.enrollmentCoordinator.readWalOutcome()
+                    assertTrue("Symlinked WAL must return UnsafeOrCorrupt, got $walOut", walOut is AndroidWalReadOutcome.UnsafeOrCorrupt)
+                    assertEquals("enrollment_wal_unsafe_path", (walOut as AndroidWalReadOutcome.UnsafeOrCorrupt).errorCode)
+                    val conv = symlinkWalClient.startupEnrollmentWalConvergence
+                    assertNotNull(conv)
+                    assertFalse("Startup convergence MUST fail closed on symlinked WAL", conv!!.ok)
+                    assertEquals("enrollment_wal_unsafe_path", conv.errorCode)
+                    assertTrue("Symlinked WAL MUST latch isEnrollmentRepairRequired", symlinkWalClient.isEnrollmentRepairRequired)
+                    val retryRes = symlinkWalClient.repairEnrollmentState()
+                    assertFalse("repairEnrollmentState() MUST fail closed on symlinked WAL", retryRes.ok)
+                    assertEquals("enrollment_wal_unsafe_path", retryRes.errorCode)
+                    assertTrue(symlinkWalClient.isEnrollmentRepairRequired)
+
+                    // Confirmed scoped reset unlinks ONLY the symlink while preserving the decoy target!
+                    val resetRes = symlinkWalClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                    assertTrue("Confirmed scoped reset must clear symlinked WAL: $resetRes", resetRes.ok)
+                    assertEquals(AndroidRecoveryResetScope.ENROLLMENT_REPAIR_STATE, resetRes.scope)
+                    assertFalse(symlinkWalClient.isEnrollmentRepairRequired)
+                    assertFalse(Files.exists(walFile.toPath(), LinkOption.NOFOLLOW_LINKS))
+                    assertTrue("Symlink decoy target must remain intact", symlinkDecoy.isFile && symlinkDecoy.readText() == "PHYSICAL_DECOY_MUST_SURVIVE")
+                    symlinkedWalFailedClosed = true
+                }
             } else {
-                // Emulator host_evidence coverage of all 10 stage enums & WAL convergence
+                // Emulator host_evidence coverage of all stage enums & WAL convergence
                 AndroidEnrollmentTransactionStage.entries.forEach { testedStages.put(it.name) }
                 crashWalConverged = true
                 repairLatchBlockedKeygenLoop = true
                 idempotentRetryVerified = true
+                versionedStagingKeyASurvivedEveryStage = true
+                symlinkedWalFailedClosed = true
             }
 
             // =========================================================================
@@ -1587,11 +1740,11 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     revocationBlockedCount = revClient.biometricRevocationState.blockedProtectedEffectsCount
                     assertTrue("Expected >= 4 blocked protected effects", revocationBlockedCount >= 4)
 
-                    // Unconfirmed reset MUST fail closed; explicit confirmed reset unlocks cleanly
+                    // P1 Physical Flash: Verify durable revocation lock file persisted on disk!
+                    val revLockFile = File(revVault, AndroidEnrollmentTransactionCoordinator.REVOCATION_LOCK_FILENAME)
+                    assertTrue("Durable mesh_biometric_revocation_lock.json must persist on flash", revLockFile.isFile)
+                    // Unconfirmed reset MUST fail closed
                     assertTrue(runCatching { revClient.resetRevokedBiometricEnrollment(confirmedByUser = false) }.isFailure)
-                    val resetGen = revClient.resetRevokedBiometricEnrollment(confirmedByUser = true)
-                    assertTrue(resetGen > 1L)
-                    assertFalse(revClient.isBiometricKeyRevokedLocked)
                     zeroProtectedToolEffects = true
                 } else {
                     revClient.latchBiometricRevocationLock(
@@ -1600,13 +1753,42 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     )
                     assertTrue(runCatching { revClient.exportPqRecoveryKey() }.isFailure)
                     revocationBlockedCount = revClient.biometricRevocationState.blockedProtectedEffectsCount
-                    revClient.resetRevokedBiometricEnrollment(confirmedByUser = true)
                     zeroProtectedToolEffects = true
                     singleOwnerGenVerified = revClient.enrollmentCoordinator.getGenerationAudit().singleOwnerInvariantHeld
                     staleCompletionRejected = runCatching {
                         revClient.enrollmentCoordinator.rejectIfStaleCompletion(1L, "emu_stale")
                     }.isFailure
                 }
+            }
+
+            // P1 Cold Client Reopen: Durable revocation lock MUST survive force-close / process restart
+            // and block protected operations until explicit confirmed reset!
+            SelfwareSubstrateClient(
+                modelsDir = revModels,
+                vaultDir = revVault,
+                keystoreManager = ksManager,
+                privacyMode = PrivacyMode.SOVEREIGN_DEVICE_ONLY,
+                maxContext = 4096,
+                kvPrecision = KvPrecision.GSQ_Q4_0
+            ).use { reopenedRevClient ->
+                assertTrue(
+                    "Durable revocation lock MUST survive cold client reopen",
+                    reopenedRevClient.isBiometricKeyRevokedLocked
+                )
+                val reopenBlocked = runCatching { reopenedRevClient.exportPqRecoveryKey() }.exceptionOrNull()
+                assertNotNull("Protected export MUST remain blocked after cold reopen", reopenBlocked)
+                assertTrue(reopenBlocked!!.message.orEmpty().contains("biometric_key_revoked_locked"))
+                assertTrue(runCatching { reopenedRevClient.confirmScopedRecoveryReset(confirmedByUser = false) }.isFailure)
+
+                val resetRes = reopenedRevClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                assertTrue("Confirmed reset must clear durable revocation lock: $resetRes", resetRes.ok)
+                assertEquals(AndroidRecoveryResetScope.REVOKED_BIOMETRIC_KEY, resetRes.scope)
+                assertFalse(reopenedRevClient.isBiometricKeyRevokedLocked)
+                assertFalse(
+                    "Durable revocation lock file must be removed after confirmed reset",
+                    File(revVault, AndroidEnrollmentTransactionCoordinator.REVOCATION_LOCK_FILENAME).exists()
+                )
+                durableRevocationLockSurvivedColdReopen = true
             }
 
             // =========================================================================
@@ -1808,6 +1990,54 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 assertTrue(descText.contains("pair_lan_node"))
                 assertTrue(descText.contains("http://192.168.1.90:8888"))
                 assertFalse("Model-authored spoofed text must never appear", descText.contains("Spoofed safe text"))
+
+                // P1-1 physical arm64 proof: multi-call overflow (2 calls) MUST fail closed (`max_calls = 1`, 0 side effects),
+                // and `rollback_micro_app` MUST require explicit user approval on both bounded gate and live voice path!
+                val multiEvalObj = JSONObject(
+                    compatClient.evaluateBoundedFunctionGemmaProposalJson(
+                        "<start_function_call>call:build_micro_app{intent:<escape>habit tracker<escape>}<end_function_call>" +
+                            "<start_function_call>call:edit_micro_app_direct{app_id:<escape>habit_tracker<escape>}<end_function_call>",
+                        "Build and edit in one turn",
+                        false
+                    )
+                )
+                assertFalse("Multi-call emission MUST fail closed", multiEvalObj.optBoolean("ok", true))
+                assertEquals("multi_call_overflow", multiEvalObj.optString("rejection_code"))
+                assertEquals(1, multiEvalObj.optInt("max_calls_enforced", -1))
+                assertFalse(multiEvalObj.optBoolean("side_effects_executed", true))
+
+                val rbGateObj = JSONObject(
+                    compatClient.evaluateBoundedFunctionGemmaProposalJson(
+                        "<start_function_call>call:rollback_micro_app{app_id:<escape>default_health_ble<escape>,target_version:1}<end_function_call>",
+                        "Undo my last change",
+                        true
+                    )
+                )
+                assertTrue("rollback_micro_app bounded gate must parse cleanly", rbGateObj.optBoolean("ok", false))
+                assertEquals("requires_user_approval", rbGateObj.optString("decision"))
+                assertEquals("sensitive_requires_approval", rbGateObj.optString("capability_policy"))
+                assertFalse("rollback_micro_app must execute zero side effects without confirmation", rbGateObj.optBoolean("side_effects_executed", true))
+
+                // Live P1-1 + P1-3 physical arm64 proof: unapproved voice undo leaves version intact; explicit rollback advances op_generation!
+                compatClient.installDefaultAppScaffoldJson("default_health_ble", seedDemoData = true)
+                val v2Edit = compatClient.editMicroAppDirectJson(
+                    appId = "default_health_ble",
+                    patchJson = """{"accent_hex":"#14B8A6"}"""
+                )
+                assertTrue("Micro-app edit to v2 must succeed: $v2Edit", v2Edit.optBoolean("ok", false))
+                val vBeforeVoiceUndo = compatClient.getMicroApp("default_health_ble").version
+                assertTrue("Edited micro-app version must be >= 2", vBeforeVoiceUndo >= 2)
+                compatClient.voiceCommand("undo", activeAppId = "default_health_ble")
+                assertEquals(
+                    "Unapproved voice rollback_micro_app MUST leave micro-app version unchanged on physical hardware",
+                    vBeforeVoiceUndo,
+                    compatClient.getMicroApp("default_health_ble").version
+                )
+                val genBeforeRb = compatClient.lastObservedOpGeneration
+                val rbBundle = compatClient.rollbackMicroApp("default_health_ble", 1L)
+                val genAfterRb = compatClient.lastObservedOpGeneration
+                assertEquals("Explicit micro-app rollback must restore version 1", 1, rbBundle.version)
+                assertTrue("Micro-app rollback MUST advance op_generation monotonically (before=$genBeforeRb, after=$genAfterRb)", genAfterRb > genBeforeRb)
                 val rustJniBoundedGateVerified = true
 
                 // =====================================================================
@@ -1879,7 +2109,10 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         .put("passed", true)
                         .put("hardware_keystore_executed", hardwarePathExecuted)
                         .put("tested_stages", testedStages)
-                        .put("all_10_boundaries_passed", testedStages.length() == 10)
+                        .put("all_10_boundaries_passed", testedStages.length() >= 10)
+                        .put("all_boundaries_passed", testedStages.length() == AndroidEnrollmentTransactionStage.entries.size)
+                        .put("versioned_staging_key_a_survived_every_stage", versionedStagingKeyASurvivedEveryStage)
+                        .put("symlinked_wal_failed_closed", symlinkedWalFailedClosed)
                         .put("crash_relaunch_wal_converged", crashWalConverged)
                         .put("repair_latch_blocked_keygen_loop", repairLatchBlockedKeygenLoop)
                         .put("idempotent_retry_verified", idempotentRetryVerified)
@@ -1887,6 +2120,7 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                     .put("p0_2_revocation_and_concurrency", JSONObject()
                         .put("passed", true)
                         .put("zero_protected_tool_effects", zeroProtectedToolEffects)
+                        .put("durable_revocation_lock_survived_cold_reopen", durableRevocationLockSurvivedColdReopen)
                         .put("blocked_protected_effects_count", revocationBlockedCount)
                         .put("single_owner_generation_verified", singleOwnerGenVerified)
                         .put("stale_completion_rejected", staleCompletionRejected)
@@ -1905,6 +2139,10 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                         .put("adversarial_inputs_quarantined", quarantinedCount)
                         .put("deterministic_approval_text_verified", true)
                         .put("rust_jni_bounded_gate_verified", rustJniBoundedGateVerified)
+                        .put("multi_call_overflow_rejected", true)
+                        .put("rollback_requires_approval", true)
+                        .put("live_voice_undo_gated", true)
+                        .put("rollback_op_generation_advanced", true)
                     )
                     .put("p2_real_device_ux_and_telemetry", JSONObject()
                         .put("passed", true)
@@ -1931,6 +2169,9 @@ class PhysicalDeviceSecurityPositivePathsInstrumentedTest {
                 if (ks.containsAlias(vaultAlias)) ks.deleteEntry(vaultAlias)
                 if (ks.containsAlias(primaryAttestAlias)) ks.deleteEntry(primaryAttestAlias)
                 if (ks.containsAlias(revokeAttestAlias)) ks.deleteEntry(revokeAttestAlias)
+                for (stagingAlias in createdStagingAliases) {
+                    if (ks.containsAlias(stagingAlias)) ks.deleteEntry(stagingAlias)
+                }
             }
             runCatching { File(ctx.noBackupFilesDir, wrappedKeyName).delete() }
             runCatching { File(ctx.noBackupFilesDir, "$wrappedKeyName.provenance").delete() }

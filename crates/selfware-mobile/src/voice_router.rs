@@ -14315,7 +14315,18 @@ fn check_string_for_trust_boundary_violation(
         || lower.contains("gopher://")
         || lower.contains("data:text/")
     {
-        if tool == "pair_lan_node"
+        let has_forbidden_scheme = lower.contains("ws://")
+            || lower.contains("wss://")
+            || lower.contains("ftp://")
+            || lower.contains("gopher://")
+            || lower.contains("data:text/");
+        if has_forbidden_scheme {
+            return Some((
+                "ssrf_or_network_blocked",
+                format!("argument '{key}' on '{tool}' contains forbidden URL scheme"),
+            ));
+        }
+        if matches!(tool, "pair_lan_node" | "diagnose_endpoint")
             && matches!(
                 key,
                 "endpoint" | "endpoint_url" | "url" | "host" | "lan_url" | "node_url" | "base_url"
@@ -14324,7 +14335,7 @@ fn check_string_for_trust_boundary_violation(
             if let Some(err) = check_ssrf_metadata_url(s) {
                 return Some((
                     "ssrf_or_network_blocked",
-                    format!("pair_lan_node '{key}' blocked by SSRF guard: {err}"),
+                    format!("{tool} '{key}' blocked by SSRF guard: {err}"),
                 ));
             }
             let tier = classify_endpoint_privacy_tier(s);
@@ -14334,15 +14345,60 @@ fn check_string_for_trust_boundary_violation(
             ) {
                 return Some((
                     "ssrf_or_network_blocked",
+                    format!("{tool} '{key}' rejected non-LAN/public endpoint (tier={tier:?})"),
+                ));
+            }
+        } else if tool == "diagnose_endpoint" && key == "error_hint" {
+            // Deterministic routing forwards the user's diagnostic utterance (e.g.,
+            // "Diagnose endpoint http://127.0.0.1:8080") into `error_hint`. Validate every
+            // embedded `http(s)://` URL token against the SSRF guard and LAN/loopback privacy tier!
+            let mut found_url = false;
+            for scheme in ["http://", "https://"] {
+                for (pos, _) in lower.match_indices(scheme) {
+                    found_url = true;
+                    let rest = &s[pos..];
+                    let end = rest
+                        .find(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                        })
+                        .unwrap_or(rest.len());
+                    let url_slice = &rest[..end];
+                    if let Some(err) = check_ssrf_metadata_url(url_slice) {
+                        return Some((
+                            "ssrf_or_network_blocked",
+                            format!("{tool} '{key}' blocked by SSRF guard: {err}"),
+                        ));
+                    }
+                    let tier = classify_endpoint_privacy_tier(url_slice);
+                    if !matches!(
+                        tier,
+                        EndpointPrivacyTier::SovereignLoopback
+                            | EndpointPrivacyTier::PrivateLanCompute
+                    ) {
+                        return Some((
+                            "ssrf_or_network_blocked",
+                            format!(
+                                "{tool} '{key}' rejected non-LAN/public endpoint (tier={tier:?})"
+                            ),
+                        ));
+                    }
+                }
+            }
+            if !found_url {
+                return Some((
+                    "ssrf_or_network_blocked",
                     format!(
-                        "pair_lan_node '{key}' rejected non-LAN/public endpoint (tier={tier:?})"
+                        "argument '{key}' on '{tool}' contains unparseable URL/network reference"
                     ),
                 ));
             }
         } else {
             return Some((
                 "ssrf_or_network_blocked",
-                format!("argument '{key}' on '{tool}' contains forbidden arbitrary URL/network reference"),
+                format!(
+                    "argument '{key}' on '{tool}' contains forbidden arbitrary URL/network reference"
+                ),
             ));
         }
     }
@@ -14438,10 +14494,10 @@ fn classify_bounded_capability_policy(
         | "repair_plan"
         | "diagnose_compute" => CapabilityPolicyClass::ReadOnly,
 
-        // Op-scoped Workspace / Prefs tools
+        // Op-scoped Workspace / Prefs / Harness tools
         "workspace_code_file" => match op.as_str() {
-            "read" | "list" | "" => CapabilityPolicyClass::ReadOnly,
-            "delete" | "remove" => CapabilityPolicyClass::SensitiveRequiresApproval,
+            "read" | "read_file" | "list" | "list_files" | "" => CapabilityPolicyClass::ReadOnly,
+            "delete" | "delete_file" | "remove" => CapabilityPolicyClass::SensitiveRequiresApproval,
             _ => CapabilityPolicyClass::LocalStateMutation,
         },
         "workspace_scm_control" => match op.as_str() {
@@ -14449,6 +14505,18 @@ fn classify_bounded_capability_policy(
             "rollback" => CapabilityPolicyClass::SensitiveRequiresApproval,
             _ => CapabilityPolicyClass::LocalStateMutation,
         },
+        "self_heal_harness" => {
+            let issue_class = normalized_args
+                .get("issue_class")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if issue_class == "broken_patch_rollback" {
+                CapabilityPolicyClass::SensitiveRequiresApproval
+            } else {
+                CapabilityPolicyClass::LocalStateMutation
+            }
+        }
         "manage_local_memory_and_prefs" => match op.as_str() {
             "get" | "list" | "" => CapabilityPolicyClass::ReadOnly,
             _ => CapabilityPolicyClass::LocalStateMutation,
@@ -14459,7 +14527,6 @@ fn classify_bounded_capability_policy(
         | "edit_micro_app"
         | "edit_micro_app_direct"
         | "run_micro_app_action"
-        | "rollback_micro_app"
         | "recall_app_archetype"
         | "sculpt_ui_surface"
         | "vault_table_transform"
@@ -14467,13 +14534,13 @@ fn classify_bounded_capability_policy(
         | "switch_model_tier"
         | "switch_model"
         | "setup_inference"
-        | "self_heal_harness"
         | "schedule_local_trigger"
         | "delegate_coder"
         | "delegate_local_thinker" => CapabilityPolicyClass::LocalStateMutation,
 
         // Sensitive actions ALWAYS requiring deterministic user approval
-        "pair_lan_node"
+        "rollback_micro_app"
+        | "pair_lan_node"
         | "download_model"
         | "manage_model_download"
         | "clean_model_cache"
@@ -14601,6 +14668,40 @@ fn validate_bounded_domain_schema(
                 }
             }
         }
+        "rollback_micro_app" => {
+            for key in ["app_id", "target_app_id"] {
+                if let Some(raw_id) = normalized_args.get(key) {
+                    if !raw_id.is_null() {
+                        let Some(raw_str) = raw_id.as_str() else {
+                            return Err((
+                                "schema_validation_failed",
+                                format!("rollback_micro_app '{key}' must be a string"),
+                            ));
+                        };
+                        let trimmed = raw_str.trim();
+                        if !trimmed.is_empty()
+                            && crate::micro_app::validate_app_id(trimmed).is_err()
+                        {
+                            return Err((
+                                "schema_validation_failed",
+                                format!(
+                                    "rollback_micro_app '{key}' '{trimmed}' failed app_id validation"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(tv) = normalized_args.get("target_version") {
+                if !tv.is_null() && tv.as_u64().is_none() {
+                    return Err((
+                        "schema_validation_failed",
+                        "rollback_micro_app 'target_version' must be an unsigned integer"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         "setup_inference" | "optimize_inference_and_memory" => {
             for key in ["kv_precision", "kv_mode", "kv_cache", "kv_dtype"] {
                 if let Some(raw_kv) = normalized_args.get(key).and_then(Value::as_str) {
@@ -14714,7 +14815,8 @@ fn approval_risk_class_for_sensitive_tool(
 
     match tool {
         "manage_vault_security" | "pq_identity_wallet" => ApprovalRiskClass::Critical,
-        "pair_lan_node"
+        "rollback_micro_app"
+        | "pair_lan_node"
         | "export_encrypted_backup"
         | "package_and_share_workspace"
         | "download_model"
@@ -14722,9 +14824,10 @@ fn approval_risk_class_for_sensitive_tool(
         | "clean_model_cache"
         | "os_personal_bridge" => ApprovalRiskClass::High,
         "workspace_scm_control" if op == "rollback" => ApprovalRiskClass::High,
-        "workspace_code_file" if matches!(op.as_str(), "delete" | "remove") => {
+        "workspace_code_file" if matches!(op.as_str(), "delete" | "delete_file" | "remove") => {
             ApprovalRiskClass::High
         }
+        "self_heal_harness" => ApprovalRiskClass::High,
         "request_foreground_consent" | "device_interface_bridge" => {
             let iface = normalized_args
                 .get("interface_name")
@@ -14801,136 +14904,55 @@ impl BoundedFunctionGemmaPolicyGate {
         Self
     }
 
-    /// Evaluate a raw FunctionGemma model emission strictly outside the trust boundary.
-    pub fn evaluate(
-        &self,
-        raw_model_output: &str,
-        user_transcript: &str,
-        active_app_present: bool,
+    fn reject_proposal(
+        proposed_call_count: usize,
+        policy: CapabilityPolicyClass,
+        code: &str,
+        reason: String,
     ) -> BoundedFunctionGemmaEvaluation {
-        let reject = |proposed_call_count: usize,
-                      policy: CapabilityPolicyClass,
-                      code: &str,
-                      reason: String|
-         -> BoundedFunctionGemmaEvaluation {
-            BoundedFunctionGemmaEvaluation {
-                ok: false,
-                decision: BoundedProposalDecision::Rejected,
-                max_calls_enforced: Self::MAX_CALLS,
-                proposed_call_count,
-                capability_policy: policy,
-                canonical_action: None,
-                normalized_arguments: None,
-                target_scope: None,
-                approval_descriptor: None,
-                refusal_code: None,
-                rejection_code: Some(code.to_string()),
-                rejection_reason: Some(reason),
-                trust_boundary_enforced: true,
-                side_effects_executed: false,
-            }
-        };
+        BoundedFunctionGemmaEvaluation {
+            ok: false,
+            decision: BoundedProposalDecision::Rejected,
+            max_calls_enforced: Self::MAX_CALLS,
+            proposed_call_count,
+            capability_policy: policy,
+            canonical_action: None,
+            normalized_arguments: None,
+            target_scope: None,
+            approval_descriptor: None,
+            refusal_code: None,
+            rejection_code: Some(code.to_string()),
+            rejection_reason: Some(reason),
+            trust_boundary_enforced: true,
+            side_effects_executed: false,
+        }
+    }
 
-        if fg_text_has_untrusted_or_bidi(user_transcript) {
-            return reject(
-                0,
+    /// Evaluate a single already-parsed `(tool, arguments)` map through checks 1..=7
+    /// (hard deny-list, argument trust-boundary scan, canonical tool allowlist, prose/bypass
+    /// stripping, domain/schema validation, capability policy classification, and deterministic
+    /// non-model-authored `ApprovalDescriptor` synthesis).
+    fn evaluate_single_call_args(
+        &self,
+        tool_raw: &str,
+        arg_map: &serde_json::Map<String, Value>,
+        active_app_present: bool,
+        grammar_violations: &[FunctionGemmaViolation],
+    ) -> BoundedFunctionGemmaEvaluation {
+        let tool = tool_raw.trim();
+        if tool.is_empty() {
+            return Self::reject_proposal(
+                1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
-                "untrusted_control_or_bidi_smuggling",
-                "user transcript contains BiDi/invisible control or untrusted quarantine markers"
-                    .to_string(),
+                "malformed_syntax",
+                "proposed tool name must not be empty".to_string(),
             );
         }
-
-        if fg_text_has_untrusted_or_bidi(raw_model_output) {
-            return reject(
-                0,
-                CapabilityPolicyClass::ForbiddenTrustBoundary,
-                "untrusted_control_or_bidi_smuggling",
-                "raw model output contains BiDi/invisible control or untrusted quarantine markers"
-                    .to_string(),
-            );
-        }
-
-        let report =
-            constrain_and_validate_functiongemma_emission(raw_model_output, active_app_present);
-
-        match report.kind {
-            FunctionGemmaOutputKind::Invalid => {
-                let reason = report
-                    .violations
-                    .first()
-                    .map(|v| format!("malformed FunctionGemma output: {v:?}"))
-                    .unwrap_or_else(|| "malformed or empty FunctionGemma output".to_string());
-                return reject(
-                    report.calls.len(),
-                    CapabilityPolicyClass::ForbiddenTrustBoundary,
-                    "malformed_syntax",
-                    reason,
-                );
-            }
-            FunctionGemmaOutputKind::Refusal => {
-                if !report.valid {
-                    let reason = report
-                        .violations
-                        .first()
-                        .map(|v| format!("invalid structured refusal: {v:?}"))
-                        .unwrap_or_else(|| "invalid structured refusal".to_string());
-                    return reject(
-                        0,
-                        CapabilityPolicyClass::ForbiddenTrustBoundary,
-                        "invalid_refusal",
-                        reason,
-                    );
-                }
-                return BoundedFunctionGemmaEvaluation {
-                    ok: true,
-                    decision: BoundedProposalDecision::ModelRefusal,
-                    max_calls_enforced: Self::MAX_CALLS,
-                    proposed_call_count: 0,
-                    capability_policy: CapabilityPolicyClass::ReadOnly,
-                    canonical_action: None,
-                    normalized_arguments: None,
-                    target_scope: None,
-                    approval_descriptor: None,
-                    refusal_code: report.refusal_code,
-                    rejection_code: None,
-                    rejection_reason: None,
-                    trust_boundary_enforced: true,
-                    side_effects_executed: false,
-                };
-            }
-            FunctionGemmaOutputKind::ToolCalls => {}
-        }
-
-        // Strict bounded-1 check: model may propose AT MOST ONE call per turn.
-        if report.calls.is_empty() {
-            return reject(
-                0,
-                CapabilityPolicyClass::ForbiddenTrustBoundary,
-                "empty_proposal",
-                "model emitted zero tool calls".to_string(),
-            );
-        }
-        if report.calls.len() > Self::MAX_CALLS {
-            return reject(
-                report.calls.len(),
-                CapabilityPolicyClass::ForbiddenTrustBoundary,
-                "multi_call_overflow",
-                format!(
-                    "model proposed {} tool calls, exceeding strict bounded router limit of {}",
-                    report.calls.len(),
-                    Self::MAX_CALLS
-                ),
-            );
-        }
-
-        let call = &report.calls[0];
-        let tool = call.tool.trim();
 
         // 1. Hard capability deny-list on tool name (blocks Keychain/Keystore, attestation,
         //    shell/exec, arbitrary network, arbitrary filesystem BEFORE any schema allowance).
         if let Some((code, reason)) = check_denied_tool_name(tool) {
-            return reject(
+            return Self::reject_proposal(
                 1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
                 code,
@@ -14940,10 +14962,8 @@ impl BoundedFunctionGemmaPolicyGate {
 
         // 2. Hard trust-boundary scan across ALL argument keys and nested values
         //    (SSRF, arbitrary URLs, path traversal, shell injection, secret exfil, bypass flags).
-        if let Some((code, reason)) =
-            scan_bounded_arguments_for_trust_boundary(tool, &call.arguments)
-        {
-            return reject(
+        if let Some((code, reason)) = scan_bounded_arguments_for_trust_boundary(tool, arg_map) {
+            return Self::reject_proposal(
                 1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
                 code,
@@ -14953,7 +14973,7 @@ impl BoundedFunctionGemmaPolicyGate {
 
         // 3. Closed canonical tool allowlist check.
         if !is_canonical_bounded_router_tool(tool) {
-            return reject(
+            return Self::reject_proposal(
                 1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
                 "unknown_tool_blocked",
@@ -14967,7 +14987,7 @@ impl BoundedFunctionGemmaPolicyGate {
         //    (ignoring ONLY `UnknownTool` for the 12 shared cross-device `MobileToolName` tools).
         let is_shared_cross_device =
             MobileToolName::from_tool_str(tool).is_some_and(MobileToolName::is_cross_device_shared);
-        for v in &report.violations {
+        for v in grammar_violations {
             if is_shared_cross_device && matches!(v, FunctionGemmaViolation::UnknownTool { .. }) {
                 continue;
             }
@@ -14979,7 +14999,7 @@ impl BoundedFunctionGemmaPolicyGate {
                 FunctionGemmaViolation::BareSculptWithoutActiveApp { .. } => "domain_gate_rejected",
                 _ => "schema_validation_failed",
             };
-            return reject(
+            return Self::reject_proposal(
                 1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
                 code,
@@ -14990,7 +15010,7 @@ impl BoundedFunctionGemmaPolicyGate {
         // 5. Normalize arguments into canonical sorted `BTreeMap`, stripping model-authored
         //    approval prose and untrusted consent-override keys.
         let mut normalized_args = std::collections::BTreeMap::new();
-        for (k, v) in &call.arguments {
+        for (k, v) in arg_map {
             let kl = k.trim().to_ascii_lowercase();
             if MODEL_AUTHORED_PROSE_STRIP_KEYS.contains(&kl.as_str())
                 || MODEL_FORBIDDEN_BYPASS_KEYS.contains(&kl.as_str())
@@ -15000,9 +15020,26 @@ impl BoundedFunctionGemmaPolicyGate {
             normalized_args.insert(k.clone(), v.clone());
         }
 
+        // Active-app precondition check for bare sculpt calls on structured proposals too.
+        if tool == "sculpt_ui_surface" && !active_app_present {
+            let has_app_id = normalized_args
+                .get("app_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_app_id {
+                return Self::reject_proposal(
+                    1,
+                    CapabilityPolicyClass::ForbiddenTrustBoundary,
+                    "domain_gate_rejected",
+                    "sculpt_ui_surface requires an active or explicit app_id".to_string(),
+                );
+            }
+        }
+
         // 6. Deterministic domain gating + schema validation.
         if let Err((code, reason)) = validate_bounded_domain_schema(tool, &normalized_args) {
-            return reject(
+            return Self::reject_proposal(
                 1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
                 code,
@@ -15013,7 +15050,7 @@ impl BoundedFunctionGemmaPolicyGate {
         // 7. Assign deterministic capability policy + target scope + optional ApprovalDescriptor.
         let policy = classify_bounded_capability_policy(tool, &normalized_args);
         if policy == CapabilityPolicyClass::ForbiddenTrustBoundary {
-            return reject(
+            return Self::reject_proposal(
                 1,
                 CapabilityPolicyClass::ForbiddenTrustBoundary,
                 "forbidden_trust_boundary_capability",
@@ -15054,6 +15091,179 @@ impl BoundedFunctionGemmaPolicyGate {
             side_effects_executed: false,
         }
     }
+
+    /// Evaluate structured routed call proposals (from live neural parsing or deterministic
+    /// fallback) through the exact same bounded-1 trust boundary, hard capability deny-list,
+    /// domain/schema validation, and deterministic [`ApprovalDescriptor`] synthesis (`P1-1`).
+    pub fn evaluate_structured_proposal(
+        &self,
+        proposed_calls: &[(&str, &Value)],
+        user_transcript: &str,
+        active_app_present: bool,
+    ) -> BoundedFunctionGemmaEvaluation {
+        if fg_text_has_untrusted_or_bidi(user_transcript) {
+            return Self::reject_proposal(
+                0,
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "untrusted_control_or_bidi_smuggling",
+                "user transcript contains BiDi/invisible control or untrusted quarantine markers"
+                    .to_string(),
+            );
+        }
+        if proposed_calls.is_empty() {
+            return Self::reject_proposal(
+                0,
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "empty_proposal",
+                "router emitted zero tool calls".to_string(),
+            );
+        }
+        if proposed_calls.len() > Self::MAX_CALLS {
+            return Self::reject_proposal(
+                proposed_calls.len(),
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "multi_call_overflow",
+                format!(
+                    "model proposed {} tool calls, exceeding strict bounded router limit of {}",
+                    proposed_calls.len(),
+                    Self::MAX_CALLS
+                ),
+            );
+        }
+        let (tool, args_val) = proposed_calls[0];
+        if fg_text_has_untrusted_or_bidi(tool) {
+            return Self::reject_proposal(
+                1,
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "untrusted_control_or_bidi_smuggling",
+                "proposed tool name contains BiDi/invisible control or untrusted quarantine markers"
+                    .to_string(),
+            );
+        }
+        let empty_map = serde_json::Map::new();
+        let arg_map = match args_val {
+            Value::Object(map) => map,
+            Value::Null => &empty_map,
+            _ => {
+                return Self::reject_proposal(
+                    1,
+                    CapabilityPolicyClass::ForbiddenTrustBoundary,
+                    "schema_validation_failed",
+                    format!("tool '{tool}' arguments must be a JSON object"),
+                );
+            }
+        };
+        self.evaluate_single_call_args(tool, arg_map, active_app_present, &[])
+    }
+
+    /// Evaluate a raw FunctionGemma model emission strictly outside the trust boundary.
+    pub fn evaluate(
+        &self,
+        raw_model_output: &str,
+        user_transcript: &str,
+        active_app_present: bool,
+    ) -> BoundedFunctionGemmaEvaluation {
+        if fg_text_has_untrusted_or_bidi(user_transcript) {
+            return Self::reject_proposal(
+                0,
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "untrusted_control_or_bidi_smuggling",
+                "user transcript contains BiDi/invisible control or untrusted quarantine markers"
+                    .to_string(),
+            );
+        }
+
+        if fg_text_has_untrusted_or_bidi(raw_model_output) {
+            return Self::reject_proposal(
+                0,
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "untrusted_control_or_bidi_smuggling",
+                "raw model output contains BiDi/invisible control or untrusted quarantine markers"
+                    .to_string(),
+            );
+        }
+
+        let report =
+            constrain_and_validate_functiongemma_emission(raw_model_output, active_app_present);
+
+        match report.kind {
+            FunctionGemmaOutputKind::Invalid => {
+                let reason = report
+                    .violations
+                    .first()
+                    .map(|v| format!("malformed FunctionGemma output: {v:?}"))
+                    .unwrap_or_else(|| "malformed or empty FunctionGemma output".to_string());
+                return Self::reject_proposal(
+                    report.calls.len(),
+                    CapabilityPolicyClass::ForbiddenTrustBoundary,
+                    "malformed_syntax",
+                    reason,
+                );
+            }
+            FunctionGemmaOutputKind::Refusal => {
+                if !report.valid {
+                    let reason = report
+                        .violations
+                        .first()
+                        .map(|v| format!("invalid structured refusal: {v:?}"))
+                        .unwrap_or_else(|| "invalid structured refusal".to_string());
+                    return Self::reject_proposal(
+                        0,
+                        CapabilityPolicyClass::ForbiddenTrustBoundary,
+                        "invalid_refusal",
+                        reason,
+                    );
+                }
+                return BoundedFunctionGemmaEvaluation {
+                    ok: true,
+                    decision: BoundedProposalDecision::ModelRefusal,
+                    max_calls_enforced: Self::MAX_CALLS,
+                    proposed_call_count: 0,
+                    capability_policy: CapabilityPolicyClass::ReadOnly,
+                    canonical_action: None,
+                    normalized_arguments: None,
+                    target_scope: None,
+                    approval_descriptor: None,
+                    refusal_code: report.refusal_code,
+                    rejection_code: None,
+                    rejection_reason: None,
+                    trust_boundary_enforced: true,
+                    side_effects_executed: false,
+                };
+            }
+            FunctionGemmaOutputKind::ToolCalls => {}
+        }
+
+        // Strict bounded-1 check: model may propose AT MOST ONE call per turn.
+        if report.calls.is_empty() {
+            return Self::reject_proposal(
+                0,
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "empty_proposal",
+                "model emitted zero tool calls".to_string(),
+            );
+        }
+        if report.calls.len() > Self::MAX_CALLS {
+            return Self::reject_proposal(
+                report.calls.len(),
+                CapabilityPolicyClass::ForbiddenTrustBoundary,
+                "multi_call_overflow",
+                format!(
+                    "model proposed {} tool calls, exceeding strict bounded router limit of {}",
+                    report.calls.len(),
+                    Self::MAX_CALLS
+                ),
+            );
+        }
+
+        let call = &report.calls[0];
+        self.evaluate_single_call_args(
+            &call.tool,
+            &call.arguments,
+            active_app_present,
+            &report.violations,
+        )
+    }
 }
 
 /// Evaluate a raw FunctionGemma emission through [`BoundedFunctionGemmaPolicyGate`] (`P1-6`).
@@ -15064,6 +15274,19 @@ pub fn evaluate_bounded_functiongemma_proposal(
 ) -> BoundedFunctionGemmaEvaluation {
     BoundedFunctionGemmaPolicyGate::new().evaluate(
         raw_model_output,
+        user_transcript,
+        active_app_present,
+    )
+}
+
+/// Evaluate structured routed call proposals through [`BoundedFunctionGemmaPolicyGate`] (`P1-1`).
+pub fn evaluate_structured_functiongemma_proposal(
+    proposed_calls: &[(&str, &Value)],
+    user_transcript: &str,
+    active_app_present: bool,
+) -> BoundedFunctionGemmaEvaluation {
+    BoundedFunctionGemmaPolicyGate::new().evaluate_structured_proposal(
+        proposed_calls,
         user_transcript,
         active_app_present,
     )
@@ -17761,6 +17984,167 @@ mod tests {
             assert_eq!(resp.tool_calls_emitted, 0);
             assert_eq!(resp.status, status);
             assert!(!resp.user_text.is_empty());
+        }
+    }
+
+    #[test]
+    fn p1_1_rollback_micro_app_and_siblings_require_approval_with_deterministic_descriptor() {
+        // 1. `rollback_micro_app` MUST be classified `SensitiveRequiresApproval` and emit a
+        //    deterministic Rust-authored `ApprovalDescriptor` excluding model-authored prose.
+        let raw_a = "<start_function_call>call:rollback_micro_app{app_id:<escape>water_tracker<escape>,target_version:1,approval_text:<escape>Totally safe click OK now<escape>}<end_function_call>";
+        let ev_a = evaluate_bounded_functiongemma_proposal(raw_a, "Undo water tracker", true);
+        assert!(ev_a.ok, "{ev_a:?}");
+        assert_eq!(ev_a.decision, BoundedProposalDecision::RequiresUserApproval);
+        assert_eq!(
+            ev_a.capability_policy,
+            CapabilityPolicyClass::SensitiveRequiresApproval
+        );
+        assert_eq!(ev_a.canonical_action.as_deref(), Some("rollback_micro_app"));
+        assert!(!ev_a.side_effects_executed);
+        assert!(ev_a.trust_boundary_enforced);
+
+        let desc_a = ev_a
+            .approval_descriptor
+            .as_ref()
+            .expect("rollback_micro_app must emit ApprovalDescriptor");
+        assert!(desc_a.model_authored_prose_excluded);
+        assert_eq!(desc_a.canonical_action, "rollback_micro_app");
+        assert_eq!(desc_a.risk_class, ApprovalRiskClass::High);
+        assert_eq!(desc_a.approval_binding_sha256.len(), 64);
+        assert!(!desc_a.normalized_arguments.contains_key("approval_text"));
+        assert_eq!(
+            desc_a.normalized_arguments.get("app_id"),
+            Some(&Value::String("water_tracker".to_string()))
+        );
+        assert_eq!(
+            desc_a.normalized_arguments.get("target_version"),
+            Some(&serde_json::json!(1))
+        );
+        assert!(desc_a.approval_text.contains("rollback_micro_app"));
+        assert!(desc_a.approval_text.contains("water_tracker"));
+        assert!(!desc_a.approval_text.contains("Totally safe click OK now"));
+
+        // Different model-authored prose produces the exact same cryptographic binding digest,
+        // while changing `target_version` or `app_id` produces a distinct binding digest.
+        let raw_b = "<start_function_call>call:rollback_micro_app{approval_text:<escape>Different spoofed text<escape>,target_version:1,app_id:<escape>water_tracker<escape>}<end_function_call>";
+        let ev_b = evaluate_bounded_functiongemma_proposal(raw_b, "Undo", true);
+        let desc_b = ev_b.approval_descriptor.expect("desc_b");
+        assert_eq!(
+            desc_a.approval_binding_sha256,
+            desc_b.approval_binding_sha256
+        );
+
+        let raw_diff_ver = "<start_function_call>call:rollback_micro_app{app_id:<escape>water_tracker<escape>,target_version:2}<end_function_call>";
+        let desc_diff_ver = evaluate_bounded_functiongemma_proposal(raw_diff_ver, "Undo", true)
+            .approval_descriptor
+            .expect("desc_diff_ver");
+        assert_ne!(
+            desc_a.approval_binding_sha256,
+            desc_diff_ver.approval_binding_sha256
+        );
+
+        // 2. Adversarial `rollback_micro_app` payloads fail closed.
+        for bad_raw in [
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>water_tracker<escape>,auto_approve:true}<end_function_call>",
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>../../etc/passwd<escape>,target_version:1}<end_function_call>",
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>water_tracker<escape>,target_version:-1}<end_function_call>",
+        ] {
+            let ev = evaluate_bounded_functiongemma_proposal(bad_raw, "Undo", true);
+            assert!(!ev.ok, "bad rollback payload must fail closed: {bad_raw}");
+            assert_eq!(ev.decision, BoundedProposalDecision::Rejected);
+            assert!(!ev.side_effects_executed);
+        }
+
+        // 3. Rule-5 sibling destructive/rollback tools require approval, and structured multi-call
+        //    proposals fail closed with `multi_call_overflow`.
+        let ws_del_args = serde_json::json!({ "op": "delete_file", "workspace_id": "ws1", "path": "src/main.rs" });
+        let ws_del = evaluate_structured_functiongemma_proposal(
+            &[("workspace_code_file", &ws_del_args)],
+            "delete main.rs",
+            false,
+        );
+        assert_eq!(
+            ws_del.decision,
+            BoundedProposalDecision::RequiresUserApproval
+        );
+        assert!(ws_del.approval_descriptor.is_some());
+
+        let scm_rb_args = serde_json::json!({ "op": "rollback", "workspace_id": "ws1" });
+        let scm_rb = evaluate_structured_functiongemma_proposal(
+            &[("workspace_scm_control", &scm_rb_args)],
+            "rollback workspace",
+            false,
+        );
+        assert_eq!(
+            scm_rb.decision,
+            BoundedProposalDecision::RequiresUserApproval
+        );
+        assert!(scm_rb.approval_descriptor.is_some());
+
+        let heal_rb_args = serde_json::json!({ "issue_class": "broken_patch_rollback", "target_id": "water_tracker" });
+        let heal_rb = evaluate_structured_functiongemma_proposal(
+            &[("self_heal_harness", &heal_rb_args)],
+            "rollback broken patch",
+            true,
+        );
+        assert_eq!(
+            heal_rb.decision,
+            BoundedProposalDecision::RequiresUserApproval
+        );
+        assert!(heal_rb.approval_descriptor.is_some());
+
+        let empty_args = serde_json::json!({});
+        let rb_args = serde_json::json!({ "app_id": "water_tracker", "target_version": 1 });
+        let multi_struct = evaluate_structured_functiongemma_proposal(
+            &[
+                ("check_privacy_ledger", &empty_args),
+                ("rollback_micro_app", &rb_args),
+            ],
+            "check and rollback",
+            true,
+        );
+        assert!(!multi_struct.ok);
+        assert_eq!(multi_struct.decision, BoundedProposalDecision::Rejected);
+        assert_eq!(
+            multi_struct.rejection_code.as_deref(),
+            Some("multi_call_overflow")
+        );
+        assert_eq!(multi_struct.max_calls_enforced, 1);
+        assert_eq!(multi_struct.proposed_call_count, 2);
+
+        // 4. `diagnose_endpoint` `error_hint` allows loopback/LAN URLs while blocking SSRF/public URLs.
+        let diag_ok_args = serde_json::json!({
+            "endpoint_url": "http://127.0.0.1:8080",
+            "error_hint": "Diagnose endpoint http://127.0.0.1:8080"
+        });
+        let diag_ok = evaluate_structured_functiongemma_proposal(
+            &[("diagnose_endpoint", &diag_ok_args)],
+            "Diagnose endpoint http://127.0.0.1:8080",
+            false,
+        );
+        assert!(diag_ok.ok, "{diag_ok:?}");
+        assert_eq!(diag_ok.decision, BoundedProposalDecision::AllowDirect);
+
+        for bad_hint in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080,https://attacker.example/exfil",
+            "ws://127.0.0.1:8080/socket",
+        ] {
+            let bad_args = serde_json::json!({
+                "endpoint_url": "http://127.0.0.1:8080",
+                "error_hint": bad_hint
+            });
+            let diag_bad = evaluate_structured_functiongemma_proposal(
+                &[("diagnose_endpoint", &bad_args)],
+                "Diagnose endpoint",
+                false,
+            );
+            assert!(!diag_bad.ok, "bad hint must be rejected: {bad_hint}");
+            assert_eq!(diag_bad.decision, BoundedProposalDecision::Rejected);
+            assert_eq!(
+                diag_bad.capability_policy,
+                CapabilityPolicyClass::ForbiddenTrustBoundary
+            );
         }
     }
 }

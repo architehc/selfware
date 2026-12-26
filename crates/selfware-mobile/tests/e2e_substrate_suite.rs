@@ -30,8 +30,9 @@ use selfware_mobile::ffi::{
     sw_mobile_privacy_ledger_json, sw_mobile_query_vault_records_json,
     sw_mobile_rollback_micro_app, sw_mobile_run_verified_device_probe_json,
     sw_mobile_set_debug_test_seams_json, sw_mobile_user_prefs_json, sw_mobile_voice_command,
-    sw_mobile_workspace_commit, sw_mobile_workspace_create,
-    sw_mobile_workspace_verify_pq_chain_json, sw_mobile_workspace_write_file,
+    sw_mobile_voice_command_with_context_v2, sw_mobile_workspace_commit,
+    sw_mobile_workspace_create, sw_mobile_workspace_verify_pq_chain_json,
+    sw_mobile_workspace_write_file,
 };
 use selfware_mobile::micro_app::measure_ui_tree;
 use selfware_mobile::peripherals::{
@@ -3627,8 +3628,10 @@ fn t1_f10_05_voice_command_create_grid_edit_and_rollback() {
     );
     assert_ne!(v2["bundle"]["ui_tree"], v1["bundle"]["ui_tree"]);
 
+    // P1-1: Voice "Undo" (`rollback_micro_app`) is SensitiveRequiresApproval and MUST NOT
+    // auto-execute from raw model output; it stages a deterministic approval descriptor first.
     let undo_c = CString::new("Undo").unwrap();
-    let rolled = take_ffi_json(
+    let staged = take_ffi_json(
         // SAFETY: Valid handle and CStrings.
         unsafe {
             sw_mobile_voice_command(
@@ -3640,8 +3643,60 @@ fn t1_f10_05_voice_command_create_grid_edit_and_rollback() {
             )
         },
     );
-    assert_eq!(rolled["ok"], true);
+    assert_eq!(staged["ok"], true, "{staged}");
+    assert_eq!(staged["decision"], "requires_user_approval", "{staged}");
+    assert_eq!(staged["requires_user_approval"], true, "{staged}");
+    assert_eq!(staged["side_effects_executed"], false, "{staged}");
+    assert_eq!(
+        staged["approval_descriptor"]["model_authored_prose_excluded"], true,
+        "{staged}"
+    );
+    let staged_op_gen = staged["op_generation"].as_u64().expect("op_generation");
+
+    // Verify zero side effects prior to explicit user approval: bundle remains at v2.
+    let still_v2 = take_ffi_json(
+        // SAFETY: Valid handle and CString.
+        unsafe { sw_mobile_get_micro_app_json(handle, app_id_c.as_ptr()) },
+    );
+    assert_eq!(still_v2["bundle"]["version"], 2);
+
+    // Explicit host approval with bound digest + op_generation commits the rollback.
+    let approval_ctx_c = CString::new(
+        json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": staged["approval_id"],
+                "approval_binding_sha256": staged["approval_binding_sha256"],
+                "canonical_action": staged["canonical_action"],
+                "target_scope": staged["target_scope"],
+                "app_id": app_id,
+                "op_generation": staged_op_gen
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rolled = take_ffi_json(
+        // SAFETY: Valid handle and CStrings.
+        unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                handle,
+                undo_c.as_ptr(),
+                app_id_c.as_ptr(),
+                ptr::null(),
+                approval_ctx_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        },
+    );
+    assert_eq!(rolled["ok"], true, "{rolled}");
     assert_eq!(rolled["restored_version"], 1);
+    assert!(
+        rolled["op_generation"].as_u64().unwrap_or(0) > staged_op_gen,
+        "confirmed voice rollback must advance op_generation: {rolled}"
+    );
     assert_eq!(rolled["bundle"]["version"], 1);
     assert_eq!(rolled["bundle"]["layout_template"], "dashboard_grid");
     assert_eq!(rolled["bundle"]["ui_tree"]["type"], "Grid");
@@ -4487,8 +4542,9 @@ fn t4_02_flagship_ble_heart_rate_coach_grid_peripherals_and_undo() {
     assert_eq!(d1["ok"], true);
     assert_eq!(d1["rendered_state"]["metrics"]["zone_goal_pct"], "74");
 
+    // P1-1: Voice "undo" (`rollback_micro_app`) requires explicit user approval before mutating.
     let undo_c = CString::new("undo").unwrap();
-    let rb = take_ffi_json(
+    let staged_rb = take_ffi_json(
         // SAFETY: Valid handle and CStrings.
         unsafe {
             sw_mobile_voice_command(
@@ -4500,8 +4556,51 @@ fn t4_02_flagship_ble_heart_rate_coach_grid_peripherals_and_undo() {
             )
         },
     );
-    assert_eq!(rb["ok"], true);
+    assert_eq!(staged_rb["ok"], true, "{staged_rb}");
+    assert_eq!(
+        staged_rb["decision"], "requires_user_approval",
+        "{staged_rb}"
+    );
+    assert_eq!(staged_rb["requires_user_approval"], true, "{staged_rb}");
+    assert_eq!(staged_rb["side_effects_executed"], false, "{staged_rb}");
+    let staged_rb_gen = staged_rb["op_generation"].as_u64().expect("op_generation");
+
+    let approval_ctx_c = CString::new(
+        json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": staged_rb["approval_id"],
+                "approval_binding_sha256": staged_rb["approval_binding_sha256"],
+                "canonical_action": staged_rb["canonical_action"],
+                "target_scope": staged_rb["target_scope"],
+                "app_id": "ble_hr_recovery_coach",
+                "op_generation": staged_rb_gen
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rb = take_ffi_json(
+        // SAFETY: Valid handle and CStrings.
+        unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                handle,
+                undo_c.as_ptr(),
+                app_id_c.as_ptr(),
+                ptr::null(),
+                approval_ctx_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        },
+    );
+    assert_eq!(rb["ok"], true, "{rb}");
     assert_eq!(rb["restored_version"], 1);
+    assert!(
+        rb["op_generation"].as_u64().unwrap_or(0) > staged_rb_gen,
+        "confirmed voice rollback must advance op_generation: {rb}"
+    );
     assert_eq!(rb["bundle"]["ui_tree"], b1["bundle"]["ui_tree"]);
     assert!(
         !ui_tree_contains_type(&rb["bundle"]["ui_tree"], "Timer"),

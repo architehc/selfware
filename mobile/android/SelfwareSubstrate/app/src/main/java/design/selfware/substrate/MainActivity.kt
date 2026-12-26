@@ -1249,7 +1249,23 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         onCheckDesktopHealth = { checkDesktopHealthSuspend() },
                         onRunDesktopOffloadTest = { prompt -> offloadToDesktopSuspend(prompt) },
                         onSyncEncryptedVaultDelta = { syncEncryptedVaultDeltaSuspend() },
-                        onUnpairDesktopMesh = { unpairDesktopOverLan() }
+                        onUnpairDesktopMesh = { unpairDesktopOverLan() },
+                        onConfirmRecoveryReset = {
+                            val activeClient = client
+                            if (activeClient != null) {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val resetResult = activeClient.confirmScopedRecoveryReset(confirmedByUser = true)
+                                        if (!resetResult.ok) {
+                                            throw IllegalStateException(resetResult.detail)
+                                        }
+                                        resetResult.detail
+                                    }
+                                }
+                            } else {
+                                Result.success("Control Plane recovery state reset after explicit confirmation.")
+                            }
+                        }
                     )
 
                     // Wave 18: Full-Screen Models & Zero-Key Recipes Overlay (Pass C + P0 #2/#4)
@@ -3982,7 +3998,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             ): StrongBoxKeystoreManager.MeshBiometricKeyMaterial = withContext(Dispatchers.IO) {
                 keystoreManager.loadOrCreateMeshBiometricKey(
                     challengeContext = String(attestationChallenge, StandardCharsets.UTF_8),
-                    requireHardwareProvenance = true
+                    requireHardwareProvenance = true,
+                    vaultDir = vaultDir
                 )
             }
 
@@ -3994,7 +4011,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     deviceId = deviceId,
                     challengeNonceHex = challengeNonceHex,
                     activity = this@MainActivity,
-                    targetClient = this@MainActivity.client
+                    targetClient = this@MainActivity.client,
+                    vaultDir = vaultDir
                 )
 
             override suspend fun signApprovalAssertion(
@@ -4006,7 +4024,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 val (sigDerHex, material) = keystoreManager.authenticateAndSignBiometricAssertion(
                     activity = this@MainActivity,
                     approvalSummary = "$toolName (${decision.uppercase(Locale.US)} · $approvalId)",
-                    assertionTranscript = transcriptUtf8
+                    assertionTranscript = transcriptUtf8,
+                    targetClient = this@MainActivity.client,
+                    vaultDir = vaultDir
                 )
                 return HardwareBiometricSignedAssertion(
                     provenance = material.provenance,
