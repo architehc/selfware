@@ -44,7 +44,12 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
             autoreleasepool {
                 if let container = _container {
                     if container.presentedViewController != nil {
-                        container.dismiss(animated: false)
+                        var dismissed = false
+                        container.dismiss(animated: false) { dismissed = true }
+                        let deadline = Date().addingTimeInterval(0.5)
+                        while (!dismissed || container.presentedViewController != nil) && Date() < deadline {
+                            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                        }
                     }
                     if let host = _host {
                         host.willMove(toParent: nil)
@@ -510,8 +515,16 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         )
         let textFields = collectViews(ofType: UITextField.self, in: focusSession.window)
         XCTAssertFalse(textFields.isEmpty, "Expected focusable UITextField for TextInput/Morph composer")
-        focusSession.container.dismiss(animated: false)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        if focusSession.container.presentedViewController != nil {
+            var dismissed = false
+            focusSession.container.dismiss(animated: false) { dismissed = true }
+            let deadline = Date().addingTimeInterval(0.5)
+            while (!dismissed || focusSession.container.presentedViewController != nil) && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        } else {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
         focusSession.teardown()
 
         // T2-F01-05: Corrupt vault app JSON on launch degrades honestly to Hero canvas without crashing
@@ -1965,6 +1978,7 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: s310.hostView).pngSize, 4096)
 
         var didInvokeClose = false
+        var didDismiss = false
         let modelsVC = UIHostingController(
             rootView: ModelManagerView(
                 installer: coordinator.modelInstaller,
@@ -1972,12 +1986,16 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
                 onReloadModels: { coordinator.loadLocalModels() },
                 onClose: {
                     didInvokeClose = true
-                    s310.container.dismiss(animated: false)
+                    s310.container.dismiss(animated: false) { didDismiss = true }
                 }
             )
         )
-        s310.container.present(modelsVC, animated: false)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        var didPresent = false
+        s310.container.present(modelsVC, animated: false) { didPresent = true }
+        let presentDeadline = Date().addingTimeInterval(1.0)
+        while (!didPresent || s310.container.presentedViewController == nil) && Date() < presentDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertNotNil(s310.container.presentedViewController, "Models sheet must present over FocusStage")
         XCTAssertEqual(coordinator.modelInstaller.states.count, 3)
         XCTAssertFalse(collectViews(ofType: UIScrollView.self, in: modelsVC.view).isEmpty)
@@ -1986,7 +2004,10 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertGreaterThan(renderSrgbRgbaSnapshot(of: modelsVC.view).pngSize, 4096)
 
         modelsVC.rootView.onClose?()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        let dismissDeadline = Date().addingTimeInterval(1.0)
+        while (!didDismiss || s310.container.presentedViewController != nil) && Date() < dismissDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertTrue(didInvokeClose)
         XCTAssertNil(s310.container.presentedViewController, "Models sheet must dismiss cleanly")
         XCTAssertEqual(coordinator.activeApp?.appId, focusBundle.appId)
