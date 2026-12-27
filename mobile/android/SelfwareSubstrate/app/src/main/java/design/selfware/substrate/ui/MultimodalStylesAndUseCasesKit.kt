@@ -1773,6 +1773,168 @@ object MultimodalRgbaPixelOracle {
             failures = failures
         )
     }
+
+    /**
+     * Machado (2009) severity-1.0 linear-sRGB color-vision deficiency simulation matrices.
+     * Proves status badges, alerts, and foreground typography retain `>= minContrastRatio`
+     * luminance separation under dichromatic color perception without relying on red/green hue.
+     */
+    enum class ColorVisionDeficiencyProfile(
+        val wireId: String,
+        val m00: Double, val m01: Double, val m02: Double,
+        val m10: Double, val m11: Double, val m12: Double,
+        val m20: Double, val m21: Double, val m22: Double
+    ) {
+        DEUTERANOPIA(
+            "deuteranopia",
+            0.367322, 0.860646, -0.227968,
+            0.280085, 0.672501, 0.047413,
+            -0.011820, 0.042940, 0.968881
+        ),
+        PROTANOPIA(
+            "protanopia",
+            0.152286, 1.052583, -0.204868,
+            0.114503, 0.786281, 0.099216,
+            -0.003882, -0.048116, 1.051998
+        ),
+        TRITANOPIA(
+            "tritanopia",
+            1.255528, -0.076749, -0.178779,
+            -0.078411, 0.930809, 0.147602,
+            0.004733, 0.691367, 0.303900
+        )
+    }
+
+    @Immutable
+    data class ColorVisionDeficiencyOracleReport(
+        val profile: ColorVisionDeficiencyProfile,
+        val baseLabel: String,
+        val p50Luminance: Double,
+        val renderedContrastRatio: Double,
+        val glareFraction: Double,
+        val passed: Boolean,
+        val failures: List<String>
+    )
+
+    fun evaluateColorVisionDeficiency(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        expectation: MultimodalPixelOracleExpectation,
+        profile: ColorVisionDeficiencyProfile
+    ): ColorVisionDeficiencyOracleReport {
+        val totalPixels = if (width > 0 && height > 0) min(pixels.size, width * height) else 0
+        if (totalPixels == 0) {
+            return ColorVisionDeficiencyOracleReport(
+                profile = profile,
+                baseLabel = expectation.label,
+                p50Luminance = 0.0,
+                renderedContrastRatio = 1.0,
+                glareFraction = 1.0,
+                passed = false,
+                failures = listOf("Empty pixel buffer for CVD audit (${profile.wireId})")
+            )
+        }
+
+        val linLut = DoubleArray(256) { MultimodalColorAudit.srgbChannelToLinear(it) }
+        val stride = if (totalPixels > 200_000) ceil(totalPixels / 200_000.0).toInt().coerceAtLeast(1) else 1
+        val sampleCount = (totalPixels + stride - 1) / stride
+        val lumas = DoubleArray(sampleCount)
+        var sIdx = 0
+        var glareCount = 0L
+
+        for (i in 0 until totalPixels step stride) {
+            val px = pixels[i]
+            val rLin = linLut[(px ushr 16) and 0xFF]
+            val gLin = linLut[(px ushr 8) and 0xFF]
+            val bLin = linLut[px and 0xFF]
+
+            val sr = (profile.m00 * rLin + profile.m01 * gLin + profile.m02 * bLin).coerceIn(0.0, 1.0)
+            val sg = (profile.m10 * rLin + profile.m11 * gLin + profile.m12 * bLin).coerceIn(0.0, 1.0)
+            val sb = (profile.m20 * rLin + profile.m21 * gLin + profile.m22 * bLin).coerceIn(0.0, 1.0)
+
+            val luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb
+            if (luma > GLARE_LUMINANCE_THRESHOLD) glareCount++
+            if (sIdx < sampleCount) {
+                lumas[sIdx++] = luma
+            }
+        }
+        val n = sIdx.coerceAtLeast(1)
+        lumas.sort(0, n)
+        fun q(p: Double): Double = lumas[((n - 1) * p).roundToInt().coerceIn(0, n - 1)]
+
+        val p01 = q(0.01)
+        val p50 = q(0.50)
+        val p99 = q(0.99)
+        val bgL = p50
+        val fgL = if (p50 < 0.35) p99 else p01
+        val contrast = (max(fgL, bgL) + 0.05) / (min(fgL, bgL) + 0.05)
+        val glareFrac = glareCount.toDouble() / n.toDouble()
+
+        val failures = mutableListOf<String>()
+        if (contrast < expectation.minContrastRatio) {
+            failures.add(
+                "CVD ${profile.wireId} contrast ${"%.2f".format(Locale.US, contrast)}:1 < required ${expectation.minContrastRatio}:1"
+            )
+        }
+        expectation.maxMedianLuminance?.let { maxP50 ->
+            if (p50 > maxP50 + 0.005) {
+                failures.add("CVD ${profile.wireId} night p50=${"%.4f".format(Locale.US, p50)} > ${maxP50 + 0.005}")
+            }
+        }
+        expectation.maxGlareFraction?.let { maxGlare ->
+            if (glareFrac >= maxGlare) {
+                failures.add("CVD ${profile.wireId} glare=${"%.4f".format(Locale.US, glareFrac)} >= $maxGlare")
+            }
+        }
+        return ColorVisionDeficiencyOracleReport(
+            profile = profile,
+            baseLabel = expectation.label,
+            p50Luminance = p50,
+            renderedContrastRatio = contrast,
+            glareFraction = glareFrac,
+            passed = failures.isEmpty(),
+            failures = failures
+        )
+    }
+
+    fun formatDatasetReceiptJson(
+        deviceModel: String,
+        sdkInt: Int,
+        styleWireId: String,
+        fontScale: Float,
+        layoutDirection: String,
+        report: MultimodalPixelOracleReport,
+        cvdReports: List<ColorVisionDeficiencyOracleReport> = emptyList()
+    ): String {
+        fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+        val cvdJson = cvdReports.joinToString(",") { c ->
+            "{\"profile\":\"${c.profile.wireId}\"," +
+                "\"p50\":${"%.5f".format(Locale.US, c.p50Luminance)}," +
+                "\"contrast\":${"%.3f".format(Locale.US, c.renderedContrastRatio)}," +
+                "\"glare\":${"%.5f".format(Locale.US, c.glareFraction)}," +
+                "\"passed\":${c.passed}}"
+        }
+        return "{" +
+            "\"schema\":\"selfware.visual_oracle_receipt.v1\"," +
+            "\"platform\":\"android\"," +
+            "\"device_model\":\"${esc(deviceModel)}\"," +
+            "\"sdk_int\":$sdkInt," +
+            "\"style\":\"${esc(styleWireId)}\"," +
+            "\"width_px\":${report.width}," +
+            "\"height_px\":${report.height}," +
+            "\"font_scale\":${"%.2f".format(Locale.US, fontScale)}," +
+            "\"layout_direction\":\"${esc(layoutDirection)}\"," +
+            "\"p50_luminance\":${"%.5f".format(Locale.US, report.p50Luminance)}," +
+            "\"glare_fraction\":${"%.5f".format(Locale.US, report.glareFraction)}," +
+            "\"rendered_contrast_ratio\":${"%.3f".format(Locale.US, report.renderedContrastRatio)}," +
+            "\"max_chroma_spread_8bit\":${report.maxChromaSpread8Bit}," +
+            "\"all_opaque\":${report.allOpaque}," +
+            "\"pixel_hash_sha256\":\"${report.pixelHashSha256}\"," +
+            "\"passed\":${report.passed}," +
+            "\"cvd_audits\":[$cvdJson]" +
+            "}"
+    }
 }
 
 // =================================================================================================

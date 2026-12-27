@@ -747,4 +747,110 @@ final class MultimodalVisualOracleAndUxTests: XCTestCase {
         }
         #endif
     }
+
+    // MARK: - 12. Color-Vision Deficiency (Deuteranopia / Protanopia / Tritanopia), RTL, AX5 Dynamic Type & Visual Receipt Export
+
+    @MainActor
+    func testAllSixStylesPassColorVisionDeficiencyRtlAndAx5DynamicTypePixelOracles() throws {
+        for style in MultimodalVisualStyle.allCases {
+            let studio = MultimodalHighImpactStudioView(
+                initialConfiguration: MultimodalStyleConfiguration(style: style, reduceMotion: true),
+                viewportWidthOverride: 402,
+                scrollable: false
+            )
+            let cg = try XCTUnwrap(
+                MultimodalPixelVisualOracle.renderToCGImage(
+                    studio,
+                    size: CGSize(width: 402, height: 874),
+                    scale: 2.0
+                ),
+                "Expected rendered CGImage for \(style.wireId)"
+            )
+            let metrics = try XCTUnwrap(MultimodalPixelVisualOracle.analyzePixels(cgImage: cg, scale: 2.0))
+            let baseAudit = MultimodalPixelVisualOracle.evaluate(metrics: metrics, for: style)
+            XCTAssertTrue(baseAudit.passed, "Base pixel audit failed for \(style.wireId): \(baseAudit.violations)")
+
+            var cvdResults: [MultimodalPixelVisualOracle.ColorVisionDeficiencyAuditResult] = []
+            for profile in MultimodalPixelVisualOracle.ColorVisionDeficiency.allCases {
+                let cvd = try XCTUnwrap(
+                    MultimodalPixelVisualOracle.auditColorVisionDeficiency(
+                        cgImage: cg,
+                        for: style,
+                        profile: profile
+                    )
+                )
+                XCTAssertTrue(
+                    cvd.passed,
+                    "CVD \(profile.rawValue) failed for \(style.wireId): \(cvd.failures) (contrast=\(cvd.renderedContrastRatio), p50=\(cvd.p50Luminance))"
+                )
+                cvdResults.append(cvd)
+            }
+
+            let receiptJson = MultimodalPixelVisualOracle.formatDatasetReceiptJson(
+                deviceModel: "AppleHostTest",
+                osVersion: "iOS 18.0",
+                style: style,
+                dynamicTypeLabel: "large",
+                layoutDirection: "ltr",
+                audit: baseAudit,
+                cvdAudits: cvdResults
+            )
+            XCTAssertTrue(receiptJson.contains("\"schema\":\"selfware.visual_oracle_receipt.v1\""))
+            XCTAssertTrue(receiptJson.contains("\"deuteranopia\""))
+            XCTAssertTrue(receiptJson.contains("\"protanopia\""))
+            XCTAssertTrue(receiptJson.contains("\"tritanopia\""))
+        }
+
+        // Verify RTL layout direction + AX3 Dynamic Type still pass pixel oracle without blank/glare failures
+        let rtlView = MultimodalHighImpactStudioView(
+            initialConfiguration: MultimodalStyleConfiguration(style: .tintedLiquidGlassNocturne, reduceMotion: true),
+            viewportWidthOverride: 402,
+            scrollable: false
+        ).environment(\.layoutDirection, .rightToLeft)
+        let rtlAudit = try XCTUnwrap(
+            MultimodalPixelVisualOracle.renderAndAudit(
+                rtlView,
+                size: CGSize(width: 402, height: 874),
+                style: .tintedLiquidGlassNocturne
+            )
+        )
+        XCTAssertTrue(rtlAudit.passed, "RTL Nocturne Glass audit failed: \(rtlAudit.violations)")
+
+        let ax5View = MultimodalHighImpactStudioView(
+            initialConfiguration: MultimodalStyleConfiguration(style: .archivalEInkSunlightDay, reduceMotion: true),
+            viewportWidthOverride: 375,
+            scrollable: false
+        ).environment(\.dynamicTypeSize, .accessibility3)
+        let ax5Audit = try XCTUnwrap(
+            MultimodalPixelVisualOracle.renderAndAudit(
+                ax5View,
+                size: CGSize(width: 375, height: 812),
+                style: .archivalEInkSunlightDay
+            )
+        )
+        XCTAssertTrue(ax5Audit.passed, "AX3 Archival E-Ink audit failed: \(ax5Audit.violations)")
+
+        // Negative proof: isoluminant red/green image collapses under Deuteranopia & MUST fail CVD oracle
+        let badRedGreen = ZStack {
+            Color(red: 0.56, green: 0.44, blue: 0.12)
+            Text("ISOLUMINANT ALERT")
+                .font(.title2.bold())
+                .foregroundStyle(Color(red: 0.42, green: 0.52, blue: 0.12))
+        }
+        let badCg = try XCTUnwrap(
+            MultimodalPixelVisualOracle.renderToCGImage(
+                badRedGreen,
+                size: CGSize(width: 240, height: 120),
+                scale: 1.0
+            )
+        )
+        let badCvd = try XCTUnwrap(
+            MultimodalPixelVisualOracle.auditColorVisionDeficiency(
+                cgImage: badCg,
+                for: .material3ExpressiveSpringDay,
+                profile: .deuteranopia
+            )
+        )
+        XCTAssertFalse(badCvd.passed, "CVD oracle MUST reject isoluminant red/green alert with contrast < 4.5:1")
+    }
 }

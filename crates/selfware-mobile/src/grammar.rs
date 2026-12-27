@@ -5766,6 +5766,29 @@ fn value_mentions_lfm3(val: &Value) -> bool {
     }
 }
 
+/// Normalize a FunctionGemma argument key to canonical lower snake_case
+/// (mirroring Python `re.sub(r"[\s\-]+", "_", key.strip().lower())`) so
+/// separator/case aliases such as `kv-precision`, `kv precision`, and
+/// `KV_PRECISION` map to one canonical identifier and cannot bypass policy
+/// via duplicate-key smuggling.
+pub(crate) fn normalize_fg_arg_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() || ch == '-' {
+            if !prev_sep {
+                out.push('_');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    out
+}
+
 fn check_fg_dh2_kv_rules(
     call_index: usize,
     tool: &str,
@@ -5774,10 +5797,11 @@ fn check_fg_dh2_kv_rules(
     violations: &mut Vec<FunctionGemmaViolation>,
 ) {
     for (k, v) in map {
-        let is_kv_key = CANONICAL_FG_DH2_KV_KEYS.contains(&k.as_str())
-            || k.starts_with("kv_")
-            || k.starts_with("lfm3_kv_");
-        if is_kv_key && (enforce_dh2 || k.starts_with("lfm3_kv_")) {
+        let kn = normalize_fg_arg_key(k);
+        let is_kv_key = CANONICAL_FG_DH2_KV_KEYS.contains(&kn.as_str())
+            || kn.starts_with("kv_")
+            || kn.starts_with("lfm3_kv_");
+        if is_kv_key && (enforce_dh2 || kn.starts_with("lfm3_kv_")) {
             let raw = value_as_scalar_string(v);
             let lower = raw.to_ascii_lowercase();
             if !CANONICAL_FG_DH2_KV_PRECISIONS.contains(&lower.as_str())
@@ -5786,7 +5810,7 @@ fn check_fg_dh2_kv_rules(
                 violations.push(FunctionGemmaViolation::Dh2ForbiddenKvPrecision {
                     call_index,
                     tool: tool.to_string(),
-                    key: k.clone(),
+                    key: kn,
                     value: raw,
                 });
             }
@@ -6209,22 +6233,30 @@ impl<'a> FgCursor<'a> {
         }
         loop {
             self.skip_ws();
-            let key = if self.rest().starts_with('"') {
+            let raw_key = if self.rest().starts_with(FG_ESC_TAG) {
+                self.parse_escape_string()?
+            } else if self.rest().starts_with('"') {
                 self.parse_json_string()?
             } else {
                 self.parse_ident()?.to_string()
             };
+            let canon_key = normalize_fg_arg_key(&raw_key);
+            if canon_key.is_empty() {
+                return Err(format!("empty argument key at byte {}", self.pos));
+            }
             self.skip_ws();
             if !self.eat(":") {
                 return Err(format!(
-                    "expected ':' after key '{key}' at byte {}",
+                    "expected ':' after key '{raw_key}' at byte {}",
                     self.pos
                 ));
             }
             self.skip_ws();
             let val = self.parse_value(depth + 1)?;
-            if map.insert(key.clone(), val).is_some() {
-                return Err(format!("duplicate argument key '{key}'"));
+            if map.insert(canon_key.clone(), val).is_some() {
+                return Err(format!(
+                    "duplicate argument key '{raw_key}' (canonical '{canon_key}')"
+                ));
             }
             self.skip_ws();
             if self.eat(",") {
@@ -7522,5 +7554,79 @@ mod fg_v5_grammar_tests {
         assert!(logits[0].is_infinite() && logits[0].is_sign_negative());
         assert!(logits[1].is_infinite() && logits[1].is_sign_negative());
         assert!(logits[2].is_finite());
+    }
+
+    #[test]
+    fn p1_separator_normalized_duplicate_keys_cannot_bypass_kv_policy() {
+        // 1. Hyphen vs underscore smuggling: `kv-precision:f16,kv_precision:gsq_q4_0` MUST fail closed!
+        let cases = [
+            "<start_function_call>call:optimize_inference_and_memory{kv-precision:<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_inference_and_memory{kv_precision:<escape>gsq_q4_0<escape>,kv-precision:<escape>f16<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_inference_and_memory{\"kv precision\":<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_inference_and_memory{KV_PRECISION:<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:optimize_inference_and_memory{<escape>kv-precision<escape>:<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>",
+            "<start_function_call>call:benchmark_and_analyze_runtime{config:{kv-precision:<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}}<end_function_call>",
+        ];
+        for raw in cases {
+            let report = validate_functiongemma_strict_only(raw, true);
+            assert!(
+                !report.valid,
+                "separator/case-normalized duplicate key payload MUST be rejected: {raw}"
+            );
+            assert!(
+                report.violations.iter().any(|v| matches!(
+                    v,
+                    FunctionGemmaViolation::SyntaxError { detail } if detail.contains("duplicate argument key")
+                )),
+                "expected duplicate argument key syntax error for {raw}, got {:?}",
+                report.violations
+            );
+        }
+
+        // 2. Single hyphenated forbidden KV key `kv-precision:f16` MUST normalize to `kv_precision`
+        //    and trigger Dh2ForbiddenKvPrecision (never slipping past as an unknown key).
+        let single_hyphen_f16 = "<start_function_call>call:optimize_inference_and_memory{kv-precision:<escape>f16<escape>}<end_function_call>";
+        let rep = validate_functiongemma_strict_only(single_hyphen_f16, true);
+        assert!(
+            !rep.valid,
+            "single hyphenated kv-precision:f16 must fail DH2 KV policy"
+        );
+        assert!(
+            rep.violations.iter().any(|v| matches!(
+                v,
+                FunctionGemmaViolation::Dh2ForbiddenKvPrecision { key, value, .. }
+                    if key == "kv_precision" && value == "f16"
+            )),
+            "expected Dh2ForbiddenKvPrecision on canonical key 'kv_precision', got {:?}",
+            rep.violations
+        );
+
+        // 3. Single hyphenated allowed key normalizes to one canonical snake_case key in the parsed map.
+        let single_hyphen_ok = "<start_function_call>call:optimize_inference_and_memory{kv-precision:<escape>gsq_q4_0<escape>}<end_function_call>";
+        let rep_ok = validate_functiongemma_strict_only(single_hyphen_ok, true);
+        assert!(
+            rep_ok.valid,
+            "canonicalized allowed kv_precision should pass: {:?}",
+            rep_ok.violations
+        );
+        assert_eq!(
+            rep_ok.calls[0]
+                .arguments
+                .get("kv_precision")
+                .and_then(Value::as_str),
+            Some("gsq_q4_0")
+        );
+        assert!(!rep_ok.calls[0].arguments.contains_key("kv-precision"));
+
+        // 4. Rule-5 sweep: voice_router strict parser MUST also reject separator-normalized duplicates!
+        let vr_dup = "<start_function_call>call:switch_model_tier{kv-precision:<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>";
+        let vr_err = crate::voice_router::parse_functiongemma_tool_call_strict(vr_dup, "set kv")
+            .expect_err(
+                "voice_router strict parser must reject separator-normalized duplicate keys",
+            );
+        assert!(
+            vr_err.to_string().contains("duplicate argument key"),
+            "unexpected voice_router error: {vr_err}"
+        );
     }
 }

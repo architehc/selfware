@@ -534,6 +534,115 @@ class TestMultimodal40UseCasesDataset(unittest.TestCase):
             self.assertTrue(vrep["passed"])
             self.assertTrue(vrep["manifest_verified"])
 
+    def test_parse_atlas_device_json_prefers_measured_device_specific_extensions(self) -> None:
+        # Android 16 (API 36) budget handset where measured OS probe reports envelope=False, stylus=True, sat=True
+        android_probe = {
+            "probe": {
+                "identity": {
+                    "platform": "android",
+                    "manufacturer": "Solana Mobile Inc.",
+                    "model": "Seeker",
+                    "os_release": "16",
+                    "sdk_int": 36,
+                },
+                "memory_and_thermal": {"total_ram_mb": 7494, "avail_ram_mb": 3891, "thermal_status": 0},
+                "hal_endpoints": {
+                    "features": {"nfc": True, "uwb": False, "pc_mode": False},
+                    "special_packages": {"com.google.android.gms": True, "com.sec.android.desktopmode.uiservice": True},
+                    "device_specific_extensions": {
+                        "haptics": {
+                            "has_vibrator": True,
+                            "android16_envelope_effects_supported": False,
+                        },
+                        "audio_and_io": {
+                            "stylus_input_device_present": True,
+                            "telephony_satellite": True,
+                        },
+                    },
+                },
+            }
+        }
+        ap = mod.parse_atlas_device_json(android_probe, "android_seeker_test")
+        self.assertIsNotNone(ap)
+        assert ap is not None
+        self.assertFalse(ap.has_waveform_envelope)
+        self.assertTrue(ap.has_stylus)
+        self.assertTrue(ap.has_satellite_sos)
+        self.assertTrue(ap.has_desktop_mode)
+
+        # iPhone 16e with measured notch (not Dynamic Island), 60Hz, and explicit LiDAR=False
+        ios_probe = {
+            "probe": {
+                "identity": {
+                    "platform": "ios",
+                    "hw_machine": "iPhone17,5",
+                    "device_model_label": "iPhone 16e",
+                    "os_version": "18.3",
+                },
+                "memory_and_display": {"total_ram_mb": 7700, "jetsam_available_mb": 3100, "thermal_state": 0},
+                "hal_endpoints": {
+                    "nfc_ndef_available": True,
+                    "core_haptics_available": True,
+                    "device_specific_extensions": {
+                        "display_advanced": {
+                            "maximum_fps": 60,
+                            "top_inset_kind": "notch",
+                        },
+                        "ar_and_spatial": {
+                            "lidar_mesh_supported": False,
+                            "truedepth_face_tracking_supported": True,
+                        },
+                        "pencil_and_audio": {"apple_pencil_capable": False},
+                    },
+                },
+            }
+        }
+        ip = mod.parse_atlas_device_json(ios_probe, "ios_iphone16e_test")
+        self.assertIsNotNone(ip)
+        assert ip is not None
+        self.assertFalse(ip.has_dynamic_island)
+        self.assertFalse(ip.has_camera_control)
+        self.assertFalse(ip.has_lidar)
+        self.assertFalse(ip.has_stylus)
+        self.assertEqual(ip.display_refresh_hz, 60.0)
+
+        # Samsung tablet model code SM-X846B lacks "tab" substring; smallest_screen_width_dp >= 600
+        # and max_supported_refresh_rate_hz must drive measured tablet & 120Hz detection.
+        tablet_probe = {
+            "provenance": {"transport": "adb_usb"},
+            "probe": {
+                "identity": {
+                    "platform": "android",
+                    "manufacturer": "samsung",
+                    "model": "SM-X846B",
+                    "os_release": "17",
+                    "sdk_int": 37,
+                },
+                "memory_and_thermal": {"total_ram_mb": 11226, "avail_ram_mb": 6501, "thermal_status": 0},
+                "hal_endpoints": {
+                    "features": {"nfc": False, "uwb": False},
+                    "special_packages": {"com.google.android.gms": True},
+                    "device_specific_extensions": {
+                        "display_hdr": {
+                            "smallest_screen_width_dp": 820,
+                            "refresh_rate_hz": 60.0,
+                            "max_supported_refresh_rate_hz": 120.0,
+                        },
+                        "haptics": {"has_vibrator": True, "android16_envelope_effects_supported": True},
+                        "audio_and_io": {"stylus_input_device_present": True, "telephony_satellite": False},
+                    },
+                },
+            },
+        }
+        tp = mod.parse_atlas_device_json(tablet_probe, "android_tab_s12_plus_test")
+        self.assertIsNotNone(tp)
+        assert tp is not None
+        self.assertTrue(tp.is_tablet)
+        self.assertEqual(tp.display_refresh_hz, 120.0)
+        self.assertEqual(tp.provenance, "MEASURED_PHYSICAL_USB_DEVICE")
+        self.assertTrue(tp.has_stylus)
+        self.assertTrue(tp.has_waveform_envelope)
+
 
 if __name__ == "__main__":
     unittest.main()

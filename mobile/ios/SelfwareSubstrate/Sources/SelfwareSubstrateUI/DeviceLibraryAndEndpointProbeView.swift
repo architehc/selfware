@@ -22,6 +22,9 @@ import CoreNFC
 #if canImport(NearbyInteraction) && os(iOS)
 import NearbyInteraction
 #endif
+#if canImport(ARKit) && os(iOS)
+import ARKit
+#endif
 
 /// Live on-device hardware, Apple Silicon, Metal/CoreML/ANE, dynamic framework (`dlopen`),
 /// HAL peripheral, Rust C-ABI engine, and endpoint reachability probe view.
@@ -413,6 +416,65 @@ public struct DeviceLibraryAndEndpointProbeView: View {
         }
         #endif
 
+        // 4b. Device-Specific Extensions: ProMotion/P3/EDR/SafeAreaInsets, ARKit LiDAR/TrueDepth, Pencil & Audio IO
+        var displayAdvanced: [String: Any] = [
+            "maximum_fps": display.refreshRateHz,
+            "is_promotion_120hz": display.refreshRateHz >= 115,
+        ]
+        var arAndSpatial: [String: Any] = [
+            "lidar_mesh_supported": false,
+            "truedepth_face_tracking_supported": false,
+        ]
+        var pencilAndAudio: [String: Any] = [
+            "apple_pencil_capable": false,
+            "audio_sample_rate_hz": 0,
+            "audio_io_buffer_ms": 0.0,
+            "audio_max_output_channels": 0,
+        ]
+        #if os(iOS)
+        #if canImport(ARKit)
+        if #available(iOS 13.4, *) {
+            arAndSpatial["lidar_mesh_supported"] = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
+        }
+        arAndSpatial["truedepth_face_tracking_supported"] = ARFaceTrackingConfiguration.isSupported
+        #endif
+        let audioSess = AVAudioSession.sharedInstance()
+        pencilAndAudio["audio_sample_rate_hz"] = Int(audioSess.sampleRate.rounded())
+        pencilAndAudio["audio_io_buffer_ms"] = ((audioSess.ioBufferDuration * 1000.0) * 100.0).rounded() / 100.0
+        pencilAndAudio["audio_max_output_channels"] = audioSess.maximumOutputNumberOfChannels
+        let uiMeta: (isPad: Bool, maxFps: Int, gamut: String, edr: Double, topInset: Double, bottomInset: Double) = DispatchQueue.main.sync {
+            let screen = UIScreen.main
+            let gamutName: String = (screen.traitCollection.displayGamut == .P3) ? "display_p3" : "srgb"
+            let edrVal: Double
+            if #available(iOS 16.0, *) {
+                edrVal = ((Double(screen.potentialEDRHeadroom)) * 100.0).rounded() / 100.0
+            } else {
+                edrVal = 1.0
+            }
+            let keyWin = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }
+            let insets = keyWin?.safeAreaInsets ?? .zero
+            return (
+                UIDevice.current.userInterfaceIdiom == .pad,
+                screen.maximumFramesPerSecond,
+                gamutName,
+                edrVal,
+                Double(insets.top),
+                Double(insets.bottom)
+            )
+        }
+        pencilAndAudio["apple_pencil_capable"] = uiMeta.isPad
+        displayAdvanced["maximum_fps"] = uiMeta.maxFps
+        displayAdvanced["is_promotion_120hz"] = uiMeta.maxFps >= 115
+        displayAdvanced["display_gamut"] = uiMeta.gamut
+        displayAdvanced["potential_edr_headroom"] = uiMeta.edr
+        displayAdvanced["safe_area_top_pt"] = uiMeta.topInset
+        displayAdvanced["safe_area_bottom_pt"] = uiMeta.bottomInset
+        displayAdvanced["top_inset_kind"] = uiMeta.topInset >= 50.0 ? "dynamic_island" : (uiMeta.topInset >= 40.0 ? "notch" : "status_bar_or_bezel")
+        #endif
+
         // 5. Rust C-ABI Sovereign Air-Gap Engine Probe (BEFORE any network checks!)
         let tmpRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("sw_ios_probe_\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -577,6 +639,11 @@ public struct DeviceLibraryAndEndpointProbeView: View {
                 "tts_total_voices": voices.count,
                 "tts_enhanced_voices": enhancedVoices,
                 "service_map": serviceMapObj,
+                "device_specific_extensions": [
+                    "display_advanced": displayAdvanced,
+                    "ar_and_spatial": arAndSpatial,
+                    "pencil_and_audio": pencilAndAudio,
+                ],
             ],
             "rust_engine": rustSection,
             "network_endpoints": networkSection,

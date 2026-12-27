@@ -519,4 +519,71 @@ class MultimodalVisualOracleAndUxUnitTest {
             assertFalse(disabled.shieldLockedOff)
         }
     }
+
+    @Test
+    fun allSixStylesPassColorVisionDeficiencyAuditAndEmitDatasetReceiptJson() {
+        for (style in MultimodalVisualStyle.entries) {
+            val frame = MultimodalSoftwareFrameRasterizer.rasterizeStudioFrame(
+                style = style,
+                viewport = MultimodalViewportBucket.FLAGSHIP_412
+            )
+            val expectation = MultimodalRgbaPixelOracle.expectationFor(style)
+            val baseReport = MultimodalRgbaPixelOracle.evaluate(
+                pixels = frame.pixels,
+                width = frame.width,
+                height = frame.height,
+                expectation = expectation
+            )
+            assertTrue("Base report failed for ${style.wireId}: ${baseReport.failures}", baseReport.passed)
+
+            val cvdReports = MultimodalRgbaPixelOracle.ColorVisionDeficiencyProfile.entries.map { profile ->
+                MultimodalRgbaPixelOracle.evaluateColorVisionDeficiency(
+                    pixels = frame.pixels,
+                    width = frame.width,
+                    height = frame.height,
+                    expectation = expectation,
+                    profile = profile
+                )
+            }
+            for (cvd in cvdReports) {
+                assertTrue(
+                    "CVD ${cvd.profile.wireId} failed for ${style.wireId}: ${cvd.failures} " +
+                        "(contrast=${cvd.renderedContrastRatio}, p50=${cvd.p50Luminance})",
+                    cvd.passed
+                )
+            }
+
+            val receiptJson = MultimodalRgbaPixelOracle.formatDatasetReceiptJson(
+                deviceModel = "HostJvmReference",
+                sdkInt = 36,
+                styleWireId = style.wireId,
+                fontScale = 1.0f,
+                layoutDirection = "ltr",
+                report = baseReport,
+                cvdReports = cvdReports
+            )
+            assertTrue(receiptJson.contains("\"schema\":\"selfware.visual_oracle_receipt.v1\""))
+            assertTrue(receiptJson.contains("\"deuteranopia\""))
+            assertTrue(receiptJson.contains("\"protanopia\""))
+            assertTrue(receiptJson.contains("\"tritanopia\""))
+        }
+
+        // Negative proof: isoluminant red/green alert collapses under Deuteranopia & MUST fail CVD oracle
+        val badPixels = IntArray(120 * 80) { idx ->
+            if ((idx / 120) in 25..55 && (idx % 120) in 20..100) {
+                0xFF6B851F.toInt()
+            } else {
+                0xFF8F701F.toInt()
+            }
+        }
+        val badCvd = MultimodalRgbaPixelOracle.evaluateColorVisionDeficiency(
+            pixels = badPixels,
+            width = 120,
+            height = 80,
+            expectation = MultimodalRgbaPixelOracle.expectationFor(MultimodalVisualStyle.MATERIAL3_EXPRESSIVE_SPRING_DAY),
+            profile = MultimodalRgbaPixelOracle.ColorVisionDeficiencyProfile.DEUTERANOPIA
+        )
+        assertFalse("CVD oracle MUST reject isoluminant red/green alert", badCvd.passed)
+        assertTrue(badCvd.failures.any { it.contains("deuteranopia", ignoreCase = true) })
+    }
 }

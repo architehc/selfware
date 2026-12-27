@@ -3181,4 +3181,160 @@ public enum MultimodalPixelVisualOracle {
             minimumRenderedContrast: minimumRenderedContrast
         )
     }
+
+    public enum ColorVisionDeficiency: String, CaseIterable, Sendable {
+        case deuteranopia
+        case protanopia
+        case tritanopia
+
+        var matrix: (Double, Double, Double, Double, Double, Double, Double, Double, Double) {
+            switch self {
+            case .deuteranopia:
+                return (0.367322, 0.860646, -0.227968, 0.280085, 0.672501, 0.047413, -0.011820, 0.042940, 0.968881)
+            case .protanopia:
+                return (0.152286, 1.052583, -0.204868, 0.114503, 0.786281, 0.099216, -0.003882, -0.048116, 1.051998)
+            case .tritanopia:
+                return (1.255528, -0.076749, -0.178779, -0.078411, 0.930809, 0.147602, 0.004733, 0.691367, 0.303900)
+            }
+        }
+    }
+
+    public struct ColorVisionDeficiencyAuditResult: Equatable, Sendable {
+        public let profile: ColorVisionDeficiency
+        public let p50Luminance: Double
+        public let renderedContrastRatio: Double
+        public let glareFraction: Double
+        public let passed: Bool
+        public let failures: [String]
+    }
+
+    /// Evaluates a rendered CGImage under Machado (2009) severity-1.0 dichromatic color-vision
+    /// deficiency matrices to prove alerts and typography stay distinguishable without red/green hue.
+    public static func auditColorVisionDeficiency(
+        cgImage: CGImage,
+        for style: MultimodalVisualStyle,
+        profile: ColorVisionDeficiency,
+        minimumContrastRatio: Double = 4.5
+    ) -> ColorVisionDeficiencyAuditResult? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerRow = width * 4
+        var rgba = [UInt8](repeating: 0, count: height * bytesPerRow)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &rgba,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+              )
+        else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var linLut = [Double](repeating: 0.0, count: 256)
+        for i in 0..<256 {
+            let s = Double(i) / 255.0
+            linLut[i] = (s <= 0.04045) ? (s / 12.92) : pow((s + 0.055) / 1.055, 2.4)
+        }
+        func linearToSrgbByte(_ c: Double) -> UInt8 {
+            let clamped = min(1.0, max(0.0, c))
+            let s = (clamped <= 0.0031308) ? (12.92 * clamped) : (1.055 * pow(clamped, 1.0 / 2.4) - 0.055)
+            return UInt8(min(255.0, max(0.0, (s * 255.0).rounded())))
+        }
+        let m = profile.matrix
+        let totalPixels = width * height
+        var idx = 0
+        while idx < totalPixels {
+            let off = idx * 4
+            let rLin = linLut[Int(rgba[off])]
+            let gLin = linLut[Int(rgba[off + 1])]
+            let bLin = linLut[Int(rgba[off + 2])]
+            let sr = m.0 * rLin + m.1 * gLin + m.2 * bLin
+            let sg = m.3 * rLin + m.4 * gLin + m.5 * bLin
+            let sb = m.6 * rLin + m.7 * gLin + m.8 * bLin
+            rgba[off] = linearToSrgbByte(sr)
+            rgba[off + 1] = linearToSrgbByte(sg)
+            rgba[off + 2] = linearToSrgbByte(sb)
+            idx += 1
+        }
+        guard let projectedCtx = CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ),
+            let projectedCg = projectedCtx.makeImage(),
+            let metrics = analyzePixels(cgImage: projectedCg, scale: 2.0)
+        else { return nil }
+
+        let contrast = metrics.effectiveRenderedContrast
+        let p50 = metrics.p50Luminance
+        let glareFrac = metrics.glarePixelFraction
+
+        var failures: [String] = []
+        if contrast < minimumContrastRatio {
+            failures.append("CVD \(profile.rawValue) contrast \(String(format: "%.2f", contrast)):1 < \(minimumContrastRatio):1")
+        }
+        if style.isNight && p50 > 0.045 {
+            failures.append("CVD \(profile.rawValue) night p50 \(String(format: "%.4f", p50)) > 0.045")
+        }
+        if style.isNight && glareFrac >= 0.02 {
+            failures.append("CVD \(profile.rawValue) glare \(String(format: "%.4f", glareFrac)) >= 0.02")
+        }
+        return ColorVisionDeficiencyAuditResult(
+            profile: profile,
+            p50Luminance: p50,
+            renderedContrastRatio: contrast,
+            glareFraction: glareFrac,
+            passed: failures.isEmpty,
+            failures: failures
+        )
+    }
+
+    public static func formatDatasetReceiptJson(
+        deviceModel: String,
+        osVersion: String,
+        style: MultimodalVisualStyle,
+        dynamicTypeLabel: String,
+        layoutDirection: String,
+        audit: MultimodalPixelAuditResult,
+        cvdAudits: [ColorVisionDeficiencyAuditResult] = []
+    ) -> String {
+        let obj: [String: Any] = [
+            "schema": "selfware.visual_oracle_receipt.v1",
+            "platform": "ios",
+            "device_model": deviceModel,
+            "os_version": osVersion,
+            "style": style.wireId,
+            "width_px": audit.metrics.widthPx,
+            "height_px": audit.metrics.heightPx,
+            "dynamic_type": dynamicTypeLabel,
+            "layout_direction": layoutDirection,
+            "p50_luminance": (audit.metrics.p50Luminance * 100000.0).rounded() / 100000.0,
+            "glare_fraction": (audit.metrics.glarePixelFraction * 100000.0).rounded() / 100000.0,
+            "rendered_contrast_ratio": (audit.metrics.effectiveRenderedContrast * 1000.0).rounded() / 1000.0,
+            "all_opaque": audit.metrics.nonOpaquePixelCount == 0,
+            "pixel_hash_sha256": audit.metrics.pixelSha256Hex,
+            "passed": audit.passed,
+            "cvd_audits": cvdAudits.map { c in
+                [
+                    "profile": c.profile.rawValue,
+                    "p50": (c.p50Luminance * 100000.0).rounded() / 100000.0,
+                    "contrast": (c.renderedContrastRatio * 1000.0).rounded() / 1000.0,
+                    "glare": (c.glareFraction * 100000.0).rounded() / 100000.0,
+                    "passed": c.passed,
+                ]
+            },
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8)
+        else { return "{}" }
+        return str
+    }
 }

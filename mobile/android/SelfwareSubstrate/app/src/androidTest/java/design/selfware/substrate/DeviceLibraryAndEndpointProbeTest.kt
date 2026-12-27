@@ -1,6 +1,7 @@
 package design.selfware.substrate
 
 import android.app.ActivityManager
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.Sensor
@@ -8,6 +9,8 @@ import android.hardware.SensorManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.biometrics.BiometricManager
+import android.hardware.display.DisplayManager
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.TrafficStats
@@ -16,9 +19,16 @@ import android.os.Environment
 import android.os.PowerManager
 import android.os.Process
 import android.os.StatFs
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.security.NetworkSecurityPolicy
 import android.speech.SpeechRecognizer
 import android.util.Log
+import android.view.Display
+import android.view.InputDevice
+import android.view.RoundedCorner
+import android.view.WindowInsets
 import android.view.WindowManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -427,6 +437,12 @@ class DeviceLibraryAndEndpointProbeTest {
         listOf(
             "com.google.android.apps.healthdata",
             "com.google.android.gms",
+            "com.google.android.aicore",
+            "com.samsung.android.aicore",
+            "com.sec.android.desktopmode.uiservice",
+            "com.huawei.hwid",
+            "com.qualcomm.qti.qnn",
+            "com.mediatek.neuropilot",
             "com.solanamobile.seedvaultimpl",
             "com.solanamobile.seedvault",
             "com.solanamobile.teepin",
@@ -435,6 +451,161 @@ class DeviceLibraryAndEndpointProbeTest {
             val installed = runCatching { pm.getPackageInfo(pkg, 0); true }.getOrElse { false }
             specialPackages.put(pkg, installed)
         }
+
+        // 3b. Device-Specific Extensions: HDR/Cutout/RoundedCorners, Android 12–17 Haptic Primitives/Envelope,
+        // Spatial/Low-Latency Audio, Stylus, BLE Coded PHY/LE Audio, Satellite Telephony
+        val displayHdr = JSONObject()
+        runCatching {
+            val dm = ctx.getSystemService(DisplayManager::class.java)
+            val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val cfg = ctx.resources.configuration
+            val currentRefreshHz = disp?.refreshRate?.toDouble() ?: -1.0
+            val maxRefreshHz = if (Build.VERSION.SDK_INT >= 23 && disp != null) {
+                runCatching { disp.supportedModes.maxOfOrNull { it.refreshRate.toDouble() } ?: currentRefreshHz }
+                    .getOrElse { currentRefreshHz }
+            } else {
+                currentRefreshHz
+            }
+            displayHdr
+                .put("density_dpi", displayMetrics.densityDpi)
+                .put("smallest_screen_width_dp", cfg.smallestScreenWidthDp)
+                .put("refresh_rate_hz", kotlin.math.round(currentRefreshHz * 10.0) / 10.0)
+                .put("max_supported_refresh_rate_hz", kotlin.math.round(maxRefreshHz * 10.0) / 10.0)
+                .put("is_wide_color_gamut", if (Build.VERSION.SDK_INT >= 26) (disp?.isWideColorGamut == true) else false)
+            if (Build.VERSION.SDK_INT >= 24 && disp != null) {
+                val hdr = disp.hdrCapabilities
+                val hdrNames = JSONArray()
+                @Suppress("DEPRECATION")
+                hdr?.supportedHdrTypes?.forEach { t ->
+                    hdrNames.put(
+                        when (t) {
+                            1 -> "dolby_vision"
+                            2 -> "hdr10"
+                            3 -> "hlg"
+                            4 -> "hdr10_plus"
+                            else -> "hdr_type_$t"
+                        }
+                    )
+                }
+                displayHdr
+                    .put("supported_hdr_types", hdrNames)
+                    .put("max_luminance_nits", hdr?.desiredMaxLuminance?.toDouble() ?: -1.0)
+            }
+            if (Build.VERSION.SDK_INT >= 29 && disp != null) {
+                runCatching {
+                    val cutout = disp.cutout
+                    val cutoutRects = JSONArray()
+                    cutout?.boundingRects?.forEach { r ->
+                        cutoutRects.put("${r.left},${r.top},${r.right},${r.bottom}")
+                    }
+                    displayHdr.put("cutout_bounding_rects", cutoutRects)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 31 && disp != null) {
+                runCatching {
+                    val corners = JSONObject()
+                    listOf(
+                        "top_left" to RoundedCorner.POSITION_TOP_LEFT,
+                        "top_right" to RoundedCorner.POSITION_TOP_RIGHT,
+                        "bottom_left" to RoundedCorner.POSITION_BOTTOM_LEFT,
+                        "bottom_right" to RoundedCorner.POSITION_BOTTOM_RIGHT
+                    ).forEach { (label, pos) ->
+                        corners.put(label, disp.getRoundedCorner(pos)?.radius ?: 0)
+                    }
+                    displayHdr.put("rounded_corner_radii_px", corners)
+                }
+            }
+        }
+
+        val hapticsProbe = JSONObject()
+        runCatching {
+            val vib: Vibrator? = if (Build.VERSION.SDK_INT >= 31) {
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            hapticsProbe
+                .put("has_vibrator", vib?.hasVibrator() == true)
+                .put("has_amplitude_control", if (Build.VERSION.SDK_INT >= 26) (vib?.hasAmplitudeControl() == true) else false)
+            if (Build.VERSION.SDK_INT >= 30 && vib != null) {
+                val primList = listOf(
+                    "click" to VibrationEffect.Composition.PRIMITIVE_CLICK,
+                    "tick" to VibrationEffect.Composition.PRIMITIVE_TICK,
+                    "quick_rise" to VibrationEffect.Composition.PRIMITIVE_QUICK_RISE,
+                    "slow_rise" to VibrationEffect.Composition.PRIMITIVE_SLOW_RISE,
+                    "quick_fall" to VibrationEffect.Composition.PRIMITIVE_QUICK_FALL
+                ) + if (Build.VERSION.SDK_INT >= 31) {
+                    listOf(
+                        "thud" to VibrationEffect.Composition.PRIMITIVE_THUD,
+                        "spin" to VibrationEffect.Composition.PRIMITIVE_SPIN,
+                        "low_tick" to VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+                    )
+                } else {
+                    emptyList()
+                }
+                val supportedPrims = JSONArray()
+                val res = vib.arePrimitivesSupported(*primList.map { it.second }.toIntArray())
+                primList.forEachIndexed { idx, (name, _) ->
+                    if (idx < res.size && res[idx]) supportedPrims.put(name)
+                }
+                hapticsProbe.put("supported_primitives", supportedPrims)
+            }
+            if (Build.VERSION.SDK_INT >= 34 && vib != null) {
+                val freq = vib.resonantFrequency
+                val q = vib.qFactor
+                hapticsProbe
+                    .put("resonant_frequency_hz", if (freq.isFinite()) kotlin.math.round(freq.toDouble() * 10.0) / 10.0 else -1.0)
+                    .put("q_factor", if (q.isFinite()) kotlin.math.round(q.toDouble() * 100.0) / 100.0 else -1.0)
+            }
+            // Android 16 (API 36+) WaveformEnvelopeBuilder native hardware support via reflection so compileSdk stays portable
+            val envelopeSupported = if (Build.VERSION.SDK_INT >= 36 && vib != null) {
+                runCatching {
+                    val m = vib.javaClass.getMethod("areEnvelopeEffectsSupported")
+                    (m.invoke(vib) as? Boolean) == true
+                }.getOrElse { false }
+            } else {
+                false
+            }
+            hapticsProbe.put("android16_envelope_effects_supported", envelopeSupported)
+        }
+
+        val audioAndIo = JSONObject()
+        runCatching {
+            val audioMgr = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val sampleRate = audioMgr?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: -1
+            val framesPerBuf = audioMgr?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: -1
+            audioAndIo
+                .put("output_sample_rate_hz", sampleRate)
+                .put("output_frames_per_buffer", framesPerBuf)
+            if (Build.VERSION.SDK_INT >= 32 && audioMgr != null) {
+                val spat = audioMgr.spatializer
+                audioAndIo
+                    .put("spatializer_available", spat.isAvailable)
+                    .put("spatializer_head_tracker", spat.isHeadTrackerAvailable)
+            }
+            val hasStylusDevice = InputDevice.getDeviceIds().any { id ->
+                val dev = InputDevice.getDevice(id)
+                dev != null && (dev.sources and InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS
+            }
+            audioAndIo
+                .put("stylus_feature_supported", pm.hasSystemFeature("android.hardware.touchscreen.multitouch.jazzhand") || hasStylusDevice)
+                .put("stylus_input_device_present", hasStylusDevice)
+                .put("ble_le_audio", pm.hasSystemFeature("android.hardware.bluetooth_le.audio"))
+                .put("telephony_satellite", pm.hasSystemFeature("android.hardware.telephony.satellite"))
+            val btAdapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            val codedPhy = if (Build.VERSION.SDK_INT >= 26 && btAdapter != null) {
+                runCatching { btAdapter.isLeCodedPhySupported }.getOrElse { false }
+            } else {
+                false
+            }
+            audioAndIo.put("ble_le_coded_phy", codedPhy)
+        }
+
+        val deviceSpecificExtensions = JSONObject()
+            .put("display_hdr", displayHdr)
+            .put("haptics", hapticsProbe)
+            .put("audio_and_io", audioAndIo)
 
         val halEndpoints = JSONObject()
             .put("features", features)
@@ -450,6 +621,7 @@ class DeviceLibraryAndEndpointProbeTest {
             .put("speech_recognition_available", genericSpeech)
             .put("special_packages", specialPackages)
             .put("service_map", androidServiceMap)
+            .put("device_specific_extensions", deviceSpecificExtensions)
 
         // 4. Rust Engine Summary
         val rustSummary = JSONObject()

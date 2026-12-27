@@ -1991,9 +1991,53 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
                 has_gms = False
             has_speech = bool(hal.get("speech_on_device_available", sdk_int >= 31))
             is_foldable = bool(feats.get("screen_foldable", False))
-            is_tablet = "tab" in model.lower() or "pad" in model.lower()
-            has_desktop = bool(feats.get("pc_mode", False) or is_tablet or sdk_int >= 35)
-            has_haptics = bool(hal.get("has_haptics", obj.get("has_haptics", True)))
+            ext = hal.get("device_specific_extensions") or {}
+            ext_disp = ext.get("display_hdr") or {}
+            ext_hap = ext.get("haptics") or {}
+            ext_audio_io = ext.get("audio_and_io") or {}
+            req_spec = str(raw.get("requested_device_spec", "")).lower()
+            sw_dp = ext_disp.get("smallest_screen_width_dp")
+            if isinstance(sw_dp, (int, float)) and sw_dp > 0:
+                is_tablet = bool(sw_dp >= 600)
+            else:
+                is_tablet = (
+                    "tab" in model.lower()
+                    or "pad" in model.lower()
+                    or "tab" in req_spec
+                    or "pad" in req_spec
+                )
+            measured_max_hz = ext_disp.get("max_supported_refresh_rate_hz")
+            measured_cur_hz = ext_disp.get("refresh_rate_hz")
+            if isinstance(measured_max_hz, (int, float)) and measured_max_hz > 0:
+                refresh_hz = float(measured_max_hz)
+            elif isinstance(measured_cur_hz, (int, float)) and measured_cur_hz > 0:
+                refresh_hz = float(measured_cur_hz)
+            has_desktop = bool(
+                feats.get("pc_mode", False)
+                or pkgs.get("com.sec.android.desktopmode.uiservice", False)
+                or is_tablet
+                or sdk_int >= 35
+            )
+            has_haptics = bool(
+                ext_hap["has_vibrator"]
+                if "has_vibrator" in ext_hap
+                else hal.get("has_haptics", obj.get("has_haptics", True))
+            )
+            has_waveform_env = bool(
+                ext_hap["android16_envelope_effects_supported"]
+                if "android16_envelope_effects_supported" in ext_hap
+                else obj.get("has_waveform_envelope", sdk_int >= 36)
+            )
+            has_sat_sos = bool(
+                ext_audio_io["telephony_satellite"]
+                if "telephony_satellite" in ext_audio_io
+                else obj.get("has_satellite_sos", sdk_int >= 35 and has_uwb)
+            )
+            has_stylus = bool(
+                ext_audio_io["stylus_input_device_present"]
+                if "stylus_input_device_present" in ext_audio_io
+                else obj.get("has_stylus", "ultra" in model.lower() or "tab s" in model.lower())
+            )
             bio = str(hal.get("biometric_strong_status", "biometric_strong"))
             id_base = f"{manufacturer}_{model}_android{os_major}" if model else source_stem
             dev_id = _slugify(str(obj.get("device_id") or id_base))
@@ -2018,10 +2062,19 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
             is_tablet = bool(obj.get("is_tablet", False))
             has_desktop = bool(obj.get("has_desktop_mode", is_tablet or sdk_int >= 35))
             has_haptics = bool(obj.get("has_haptics", True))
+            has_waveform_env = bool(obj.get("has_waveform_envelope", sdk_int >= 36))
+            has_sat_sos = bool(obj.get("has_satellite_sos", sdk_int >= 35 and has_uwb))
+            has_stylus = bool(obj.get("has_stylus", "ultra" in str(obj.get("display_name", "")).lower() or "tab s" in str(obj.get("display_name", "")).lower()))
             bio = str(obj.get("biometric_type", "biometric_strong"))
             dev_id = _slugify(str(obj.get("device_id") or source_stem))
             disp = str(obj.get("display_name") or dev_id)
 
+        raw_prov = raw.get("provenance") if isinstance(raw.get("provenance"), Mapping) else {}
+        android_provenance = (
+            "MEASURED_PHYSICAL_USB_DEVICE"
+            if str(raw_prov.get("transport", "")).lower() in ("adb_usb", "usb", "local_usb")
+            else "MEASURED_PHYSICAL_BROWSERSTACK"
+        )
         return DeviceProfile(
             device_id=dev_id,
             display_name=disp,
@@ -2039,7 +2092,7 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
             has_bt6_channel_sounding=bool(obj.get("has_bt6_channel_sounding", sdk_int >= 36 and has_uwb)),
             has_barometer=has_baro,
             has_haptics=has_haptics,
-            has_waveform_envelope=bool(obj.get("has_waveform_envelope", sdk_int >= 36)),
+            has_waveform_envelope=has_waveform_env,
             has_lidar=False,
             has_strongbox=has_strongbox,
             has_gms=has_gms,
@@ -2049,15 +2102,15 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
             has_camera_control=False,
             has_action_button=False,
             has_dynamic_island=False,
-            has_satellite_sos=bool(obj.get("has_satellite_sos", sdk_int >= 35 and has_uwb)),
+            has_satellite_sos=has_sat_sos,
             has_on_device_speech=has_speech,
             is_tablet=is_tablet,
             is_foldable=is_foldable,
-            has_stylus=bool(obj.get("has_stylus", "ultra" in disp.lower() or "tab s" in disp.lower())),
+            has_stylus=has_stylus,
             has_desktop_mode=has_desktop,
             biometric_type=bio,
             display_refresh_hz=refresh_hz,
-            provenance="MEASURED_PHYSICAL_BROWSERSTACK",
+            provenance=android_provenance,
             split_assignment=_deterministic_split_for_device(dev_id),
         )
 
@@ -2075,7 +2128,11 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
         avail_ram = jetsam_avail if jetsam_avail > 0 else max(1024, total_ram // 2)
         thermal = int(mem.get("thermal_state", 0))
         low_power = bool(mem.get("low_power_mode", False))
-        refresh_hz = float(mem.get("display_refresh_hz", 60.0))
+        ext = hal.get("device_specific_extensions") or {}
+        ext_disp = ext.get("display_advanced") or {}
+        ext_ar = ext.get("ar_and_spatial") or {}
+        ext_pencil = ext.get("pencil_and_audio") or {}
+        refresh_hz = float(ext_disp.get("maximum_fps", mem.get("display_refresh_hz", 60.0)))
         has_nfc = bool(hal.get("nfc_ndef_available", False))
         has_haptics = bool(hal.get("core_haptics_available", False))
         has_baro = bool(hal.get("barometer_altimeter", False))
@@ -2083,10 +2140,14 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
             hal.get("uwb_precise_distance", False) or hal.get("uwb_direction_measurement", False)
         )
         cam_profiles = hal.get("camera_profiles") or []
-        has_lidar = any(
-            "lidar" in str(c.get("type", "")).lower() or "lidar" in str(c.get("name", "")).lower()
-            for c in cam_profiles
-            if isinstance(c, Mapping)
+        has_lidar = bool(
+            ext_ar["lidar_mesh_supported"]
+            if "lidar_mesh_supported" in ext_ar
+            else any(
+                "lidar" in str(c.get("type", "")).lower() or "lidar" in str(c.get("name", "")).lower()
+                for c in cam_profiles
+                if isinstance(c, Mapping)
+            )
         )
         fm_entry = fw.get("FoundationModels")
         has_fm = bool(
@@ -2097,6 +2158,11 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
         )
         has_lg = os_major >= 26
         is_tablet = "ipad" in model_label.lower() or "ipad" in hw_machine.lower()
+        has_stylus_ios = bool(
+            ext_pencil["apple_pencil_capable"]
+            if "apple_pencil_capable" in ext_pencil
+            else is_tablet
+        )
         bio = str(hal.get("biometry_type", "face_id"))
         has_speech = bool(hal.get("speech_on_device_en_us", True))
         # Use hw_machine (e.g. iPhone17,1) rather than generic UIDevice.model ("iPhone") to prevent collisions
@@ -2107,15 +2173,20 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
         else:
             disp = f"{model_label} (iOS {os_ver})".strip()
         lower_label = f"{model_label} {hw_machine}".lower()
-        has_cam_ctrl = (not is_tablet) and any(tag in lower_label for tag in ("16", "17", "iphone17,", "iphone18,"))
+        has_cam_ctrl = (not is_tablet) and ("16e" not in lower_label) and ("17e" not in lower_label) and any(
+            tag in lower_label for tag in ("16", "17", "18", "air", "iphone17,", "iphone18,", "iphone19,")
+        )
         has_action_btn = (not is_tablet) and any(
-            tag in lower_label for tag in ("15 pro", "16", "17", "iphone16,", "iphone17,", "iphone18,")
+            tag in lower_label for tag in ("15 pro", "16", "17", "18", "air", "iphone16,", "iphone17,", "iphone18,", "iphone19,")
         )
-        has_di = (not is_tablet) and any(
-            tag in lower_label for tag in ("14 pro", "15", "16", "17", "iphone15,", "iphone16,", "iphone17,", "iphone18,")
-        )
+        if "top_inset_kind" in ext_disp:
+            has_di = (not is_tablet) and (str(ext_disp["top_inset_kind"]) == "dynamic_island")
+        else:
+            has_di = (not is_tablet) and ("16e" not in lower_label) and any(
+                tag in lower_label for tag in ("14 pro", "15", "16", "17", "18", "air", "iphone15,", "iphone16,", "iphone17,", "iphone18,", "iphone19,")
+            )
         has_sat = (not is_tablet) and any(
-            tag in lower_label for tag in ("14", "15", "16", "17", "iphone15,", "iphone16,", "iphone17,", "iphone18,")
+            tag in lower_label for tag in ("14", "15", "16", "17", "18", "air", "iphone15,", "iphone16,", "iphone17,", "iphone18,")
         )
     else:
         os_ver = str(obj.get("os_version", "18.0"))
@@ -2141,6 +2212,7 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
         has_action_btn = bool(obj.get("has_action_button", False))
         has_di = bool(obj.get("has_dynamic_island", False))
         has_sat = bool(obj.get("has_satellite_sos", False))
+        has_stylus_ios = bool(obj.get("has_stylus", is_tablet))
 
     return DeviceProfile(
         device_id=dev_id,
@@ -2173,7 +2245,7 @@ def parse_atlas_device_json(raw: Mapping[str, Any], source_stem: str) -> Optiona
         has_on_device_speech=has_speech,
         is_tablet=is_tablet,
         is_foldable=False,
-        has_stylus=is_tablet,
+        has_stylus=has_stylus_ios,
         has_desktop_mode=is_tablet,
         biometric_type=bio,
         display_refresh_hz=refresh_hz,

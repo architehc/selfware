@@ -2885,6 +2885,8 @@ fn translate_fg_object_to_json_strict(
     let mut out = String::with_capacity(trimmed.len() + 16);
     out.push('{');
     let mut stack = vec![Container::Obj(ObjState::KeyOrEnd)];
+    let mut obj_keys_stack: Vec<std::collections::HashSet<String>> =
+        vec![std::collections::HashSet::new()];
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -2902,47 +2904,61 @@ fn translate_fg_object_to_json_strict(
                 if bytes[i] == b'}' && stack.len() > 1 {
                     out.push('}');
                     stack.pop();
+                    obj_keys_stack.pop();
                     finish_val(&mut stack);
                     i += 1;
-                } else if bytes[i] == b'<' && trimmed[i..].starts_with(ESC_OPEN) {
-                    let start = i + ESC_OPEN.len();
-                    let Some((rel, clen)) =
-                        find_fg_escape_close_strict(&trimmed[start..], allow_xml_escape)
-                    else {
-                        return Err(VoiceRouterError::InvalidToolCall(
-                            "unclosed <escape> in FunctionGemma key".to_string(),
-                        ));
-                    };
-                    let key = &trimmed[start..start + rel];
-                    out.push_str(
-                        &serde_json::to_string(key)
-                            .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
-                    );
-                    i = start + rel + clen;
-                    if let Some(Container::Obj(s)) = stack.last_mut() {
-                        *s = ObjState::Colon;
-                    }
-                } else if bytes[i] == b'"' {
-                    i = copy_json_str_strict(trimmed, i, &mut out)?;
-                    if let Some(Container::Obj(s)) = stack.last_mut() {
-                        *s = ObjState::Colon;
-                    }
                 } else {
-                    let start = i;
-                    while i < bytes.len()
-                        && (bytes[i].is_ascii_alphanumeric()
-                            || matches!(bytes[i], b'_' | b'-' | b'.'))
+                    let raw_key: String = if bytes[i] == b'<' && trimmed[i..].starts_with(ESC_OPEN)
                     {
-                        i += 1;
-                    }
-                    let key = &trimmed[start..i];
-                    if key.is_empty() {
+                        let start = i + ESC_OPEN.len();
+                        let Some((rel, clen)) =
+                            find_fg_escape_close_strict(&trimmed[start..], allow_xml_escape)
+                        else {
+                            return Err(VoiceRouterError::InvalidToolCall(
+                                "unclosed <escape> in FunctionGemma key".to_string(),
+                            ));
+                        };
+                        i = start + rel + clen;
+                        trimmed[start..start + rel].to_string()
+                    } else if bytes[i] == b'"' {
+                        let mut key_json = String::new();
+                        i = copy_json_str_strict(trimmed, i, &mut key_json)?;
+                        serde_json::from_str::<String>(&key_json).map_err(|e| {
+                            VoiceRouterError::InvalidToolCall(format!(
+                                "invalid quoted key in FunctionGemma arguments: {e}"
+                            ))
+                        })?
+                    } else {
+                        let start = i;
+                        while i < bytes.len()
+                            && (bytes[i].is_ascii_alphanumeric()
+                                || matches!(bytes[i], b'_' | b'-' | b'.'))
+                        {
+                            i += 1;
+                        }
+                        let key = &trimmed[start..i];
+                        if key.is_empty() {
+                            return Err(VoiceRouterError::InvalidToolCall(
+                                "expected key in FunctionGemma arguments".to_string(),
+                            ));
+                        }
+                        key.to_string()
+                    };
+                    let canon_key = crate::grammar::normalize_fg_arg_key(&raw_key);
+                    if canon_key.is_empty() {
                         return Err(VoiceRouterError::InvalidToolCall(
-                            "expected key in FunctionGemma arguments".to_string(),
+                            "empty key in FunctionGemma arguments".to_string(),
                         ));
                     }
+                    if let Some(seen) = obj_keys_stack.last_mut() {
+                        if !seen.insert(canon_key.clone()) {
+                            return Err(VoiceRouterError::InvalidToolCall(format!(
+                                "duplicate argument key '{raw_key}' (canonical '{canon_key}')"
+                            )));
+                        }
+                    }
                     out.push_str(
-                        &serde_json::to_string(key)
+                        &serde_json::to_string(&canon_key)
                             .map_err(|e| VoiceRouterError::InvalidToolCall(e.to_string()))?,
                     );
                     if let Some(Container::Obj(s)) = stack.last_mut() {
@@ -2975,6 +2991,7 @@ fn translate_fg_object_to_json_strict(
                 } else if bytes[i] == b'}' && stack.len() > 1 {
                     out.push('}');
                     stack.pop();
+                    obj_keys_stack.pop();
                     finish_val(&mut stack);
                     i += 1;
                 } else {
@@ -3033,6 +3050,7 @@ fn translate_fg_object_to_json_strict(
                 } else if bytes[i] == b'{' {
                     out.push('{');
                     stack.push(Container::Obj(ObjState::KeyOrEnd));
+                    obj_keys_stack.push(std::collections::HashSet::new());
                     i += 1;
                 } else if bytes[i] == b'[' {
                     out.push('[');

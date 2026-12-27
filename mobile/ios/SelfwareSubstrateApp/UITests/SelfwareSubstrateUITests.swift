@@ -127,9 +127,7 @@ final class SelfwareSubstrateUITests: XCTestCase {
         app.launchArguments = defaultLaunchArgs
         app.launch()
 
-        let privacyTab = app.tabBars.buttons["Privacy"]
-        XCTAssertTrue(privacyTab.waitForExistence(timeout: 10), "Expected Privacy tab bar item")
-        privacyTab.tap()
+        selectRootTab("Privacy", in: app, timeout: 10)
 
         let cloudBytes = app.staticTexts["sw.privacy.cloudBytes"]
         XCTAssertTrue(cloudBytes.waitForExistence(timeout: 5), "Expected Cloud Bytes Sent readout")
@@ -190,9 +188,7 @@ final class SelfwareSubstrateUITests: XCTestCase {
         XCTAssertTrue(networkValue.exists)
         XCTAssertTrue(networkValue.label.contains("4G"), "Expected simulated 4G network profile, got: \(networkValue.label)")
 
-        let canvasTab = app.tabBars.buttons["Canvas"]
-        XCTAssertTrue(canvasTab.waitForExistence(timeout: 5), "Expected Canvas tab bar item")
-        canvasTab.tap()
+        selectRootTab("Canvas", in: app, timeout: 5)
         let newMorphBtn = app.buttons["sw.newMorphButton"]
         XCTAssertTrue(newMorphBtn.waitForExistence(timeout: 5), "Expected sw.newMorphButton on Canvas tab")
         newMorphBtn.tap()
@@ -214,9 +210,7 @@ final class SelfwareSubstrateUITests: XCTestCase {
         app.launchArguments = defaultLaunchArgs
         app.launch()
 
-        let controlTab = app.tabBars.buttons["Control"]
-        XCTAssertTrue(controlTab.waitForExistence(timeout: 10), "Expected Control tab bar item")
-        controlTab.tap()
+        selectRootTab("Control", in: app, timeout: 10)
 
         XCTAssertFalse(
             app.descendants(matching: .any)["sw.control.previewBanner"].exists,
@@ -244,9 +238,7 @@ final class SelfwareSubstrateUITests: XCTestCase {
 
         attachScreenshot(of: app, named: "01-canvas")
 
-        let controlTab = app.tabBars.buttons["Control"]
-        XCTAssertTrue(controlTab.waitForExistence(timeout: 10), "Expected Control tab bar item")
-        controlTab.tap()
+        selectRootTab("Control", in: app, timeout: 10)
 
         let previewBanner = app.descendants(matching: .any)["sw.control.previewBanner"]
         XCTAssertTrue(
@@ -265,15 +257,46 @@ final class SelfwareSubstrateUITests: XCTestCase {
         attachScreenshot(of: app, named: "03-approval-sheet-preview")
         approveBtn.tap()
 
-        let privacyTab = app.tabBars.buttons["Privacy"]
-        XCTAssertTrue(privacyTab.waitForExistence(timeout: 5))
-        privacyTab.tap()
+        selectRootTab("Privacy", in: app, timeout: 5)
         attachScreenshot(of: app, named: "04-privacy-ledger")
 
-        let modelsTab = app.tabBars.buttons["Models"]
-        XCTAssertTrue(modelsTab.waitForExistence(timeout: 5))
-        modelsTab.tap()
+        selectRootTab("Models", in: app, timeout: 5)
         attachScreenshot(of: app, named: "05-models-nodes")
+    }
+
+    @MainActor
+    private func selectRootTab(_ title: String, in app: XCUIApplication, timeout: TimeInterval = 10) {
+        // iPhone renders bottom UITabBar (`app.tabBars.buttons[title]`);
+        // iPadOS 18+/26/27 floating top tab pill / sidebar exposes tab items as buttons/cells.
+        let tabBarBtn = app.tabBars.buttons[title]
+        if tabBarBtn.waitForExistence(timeout: min(timeout, 3)) {
+            tabBarBtn.tap()
+            return
+        }
+        let candidates: [XCUIElement] = [
+            app.buttons[title].firstMatch,
+            app.navigationBars.buttons[title].firstMatch,
+            app.collectionViews.buttons[title].firstMatch,
+            app.cells.staticTexts[title].firstMatch,
+            app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", title)).firstMatch,
+        ]
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if tabBarBtn.exists {
+                tabBarBtn.tap()
+                return
+            }
+            for el in candidates where el.exists && el.isHittable {
+                el.tap()
+                return
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        }
+        for el in candidates where el.exists {
+            el.tap()
+            return
+        }
+        XCTFail("Expected '\(title)' root tab item (tabBar or iPadOS floating top bar/sidebar)")
     }
 
     @MainActor
