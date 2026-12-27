@@ -13108,6 +13108,7 @@ mod taint_airlock_dispatch_tests {
         ));
         let root_sk = [0x63u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("e2e_agent_root", &root_pk)
             .expect("register root");
 
@@ -13824,6 +13825,7 @@ mod taint_airlock_dispatch_tests {
         ));
         let root_sk = [0xA2u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("x3_dispatch_root", &root_pk)
             .unwrap();
 

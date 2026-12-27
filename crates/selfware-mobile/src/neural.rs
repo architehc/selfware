@@ -2650,7 +2650,8 @@ impl MobileNeuralRuntime {
         // ceiling on iOS, `/proc/meminfo` `MemAvailable` on Android) + thermal/low-power posture
         // instead of raw `total_ram_mb` so mid-tier 2.5-2.7 GiB phones stay in SingleResidentSwap
         // and never breach Jetsam/LMKD limits.
-        self.residency_policy = if !device.ram_measured
+        self.residency_policy = if self.memory_pressure_active
+            || !device.ram_measured
             || !device.thermal_measured
             || device.total_ram_mb <= 4_096
             || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
@@ -2664,10 +2665,21 @@ impl MobileNeuralRuntime {
         } else {
             ResidencyPolicy::DualResident
         };
-        let planned_ctx = plan.max_context_tokens.clamp(4_096, 32_768);
-        self.router_kv_precision = recommend_mobile_router_kv_precision(device);
-        self.builder_kv_precision =
-            sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device));
+        let planned_ctx = if self.memory_pressure_active {
+            plan.max_context_tokens.clamp(4_096, 8_192)
+        } else {
+            plan.max_context_tokens.clamp(4_096, 32_768)
+        };
+        self.router_kv_precision = if self.memory_pressure_active {
+            KvPrecision::TurboQuantK3V2
+        } else {
+            recommend_mobile_router_kv_precision(device)
+        };
+        self.builder_kv_precision = if self.memory_pressure_active {
+            KvPrecision::TurboQuantK3V2
+        } else {
+            sanitize_lfm3_auto_kv_precision(recommend_mobile_builder_kv_precision(device))
+        };
         let prev_privacy_mode = self.privacy_mode;
         let prev_device_group = self.router_device_group_id.clone();
         self.privacy_mode = ledger.privacy_mode;
@@ -4318,6 +4330,16 @@ impl MobileNeuralRuntime {
         match thermal {
             ThermalState::Nominal | ThermalState::Fair => {
                 self.thermal_throttled = false;
+                if self.memory_pressure_active {
+                    self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+                    self.router_kv_precision = KvPrecision::TurboQuantK3V2;
+                    self.builder_kv_precision = KvPrecision::TurboQuantK3V2;
+                    self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
+                    self.builder_max_context = self.builder_max_context.min(8_192);
+                    self.applied_thermal_clamp.max_context_tokens =
+                        self.applied_thermal_clamp.max_context_tokens.min(8_192);
+                    self.evict_engines_with_mismatched_kv();
+                }
                 NeuralLifecycleReport {
                     gpu_backgrounded: self.gpu_backgrounded,
                     weight_pages_released: false,
@@ -4447,6 +4469,12 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
+                if self.memory_pressure_active {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate tier2_builder_1gb while memory-pressure downgrade is latched; verify RAM recovery first"
+                            .to_string(),
+                    });
+                }
                 if device.thermal_state == ThermalState::Critical {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate tier2_builder_1gb under Critical thermal posture"
@@ -4540,6 +4568,12 @@ impl MobileNeuralRuntime {
                 if self.is_backgrounded() {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: "cannot activate tier2_builder_slq while app is backgrounded"
+                            .to_string(),
+                    });
+                }
+                if self.memory_pressure_active {
+                    return Err(NeuralError::TierSwitchRejected {
+                        reason: "cannot activate tier2_builder_slq while memory-pressure downgrade is latched; verify RAM recovery first"
                             .to_string(),
                     });
                 }

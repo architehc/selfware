@@ -14263,6 +14263,15 @@ fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &Paired
         return false;
     }
 
+    if !guard.allow_debug_p256_root_transcript_attestation
+        && dev
+            .biometric_key_provenance
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("enrolled_p256_root"))
+    {
+        return false;
+    }
+
     let Some(raw_fmt) = dev.biometric_attestation_format.as_deref() else {
         return false;
     };
@@ -14275,6 +14284,9 @@ fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &Paired
             }
         }
         ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1 => {
+            if !guard.allow_debug_p256_root_transcript_attestation {
+                return false;
+            }
             let anchored_to_x509_root_cert = guard
                 .trusted_attestation_root_certs_der
                 .values()
@@ -14484,6 +14496,10 @@ struct HubState {
     runtime_lan_tls_identity: Option<PinnedLanTlsIdentity>,
     live_tls_acceptor: Option<SharedTlsAcceptor>,
     live_tls_bind_addr: Option<SocketAddr>,
+    /// Production default `false`: rejects synthetic `p256_root_transcript_v1` / `enrolled_p256_root`
+    /// in `/pair`, startup persisted-state reconciliation, and `/decide` (`AGENTS.md` Rule 5 parity
+    /// with mobile FFI `allow_debug_test_seams`).
+    allow_debug_p256_root_transcript_attestation: bool,
 }
 
 /// Thread-safe hot-swappable `tokio_rustls::TlsAcceptor` handle owned by an active in-process
@@ -15022,6 +15038,7 @@ impl DeviceMeshHub {
             runtime_lan_tls_identity: None,
             live_tls_acceptor: None,
             live_tls_bind_addr: None,
+            allow_debug_p256_root_transcript_attestation: false,
         };
         let _ = revoke_invalidated_attested_devices_locked(&root_path, &mut state);
 
@@ -17061,6 +17078,13 @@ impl DeviceMeshHub {
             .insert(label.to_string(), spki_sha);
         guard.in_memory_root_labels.insert(label.to_string());
         Ok(normalized)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_allow_debug_p256_root_transcript_for_test(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.allow_debug_p256_root_transcript_attestation = enabled;
+        }
     }
 
     /// Enroll a trusted platform hardware attestation root `SubjectPublicKeyInfo` `SHA-256` pin
@@ -21859,7 +21883,14 @@ async fn pair_handler(
     let pair_bio: VerifiedPairBiometric = if let Some(ref attest_env) =
         body.biometric_hardware_attestation
     {
-        let (roots_p256_vec, roots_spki_vec, root_certs_vec, revoked_set, expected_rp_hash) = {
+        let (
+            roots_p256_vec,
+            roots_spki_vec,
+            root_certs_vec,
+            revoked_set,
+            expected_rp_hash,
+            allow_debug_p256_root_transcript,
+        ) = {
             let guard = hub.state.lock().map_err(|_| {
                 mesh_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -21892,6 +21923,7 @@ async fn pair_handler(
                     .collect::<Vec<_>>(),
                 guard.revoked_attestation_serials.clone(),
                 rp_hash,
+                guard.allow_debug_p256_root_transcript_attestation,
             )
         };
 
@@ -21914,6 +21946,16 @@ async fn pair_handler(
                     e,
                 )
             })?;
+        let is_non_platform_p256_root = verified.attestation_format
+            == ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1
+            || verified.canonical_provenance == "enrolled_p256_root";
+        if is_non_platform_p256_root && !allow_debug_p256_root_transcript {
+            return Err(mesh_error(
+                StatusCode::FORBIDDEN,
+                "biometric_platform_attestation_required",
+                "p256_root_transcript_v1 / enrolled_p256_root is not accepted as hardware biometric attestation in production; supply verified Android Key Attestation X.509 or Apple App Attest CBOR",
+            ));
+        }
         let bio_p256 = verified.biometric_p256_uncompressed;
 
         if let Some(raw_top_bio) = body
@@ -21999,7 +22041,7 @@ async fn pair_handler(
             attestation_format: Some(verified.attestation_format.to_string()),
             chain_serials_hex: verified.chain_serials_hex,
             provenance: Some(verified.canonical_provenance.to_string()),
-            hardware_attested: true,
+            hardware_attested: !is_non_platform_p256_root || allow_debug_p256_root_transcript,
         }
     } else if let Some(raw_bio_hex) = body
         .biometric_pubkey_hex
@@ -25694,6 +25736,7 @@ mod tests {
 
         // Enroll trusted platform P-256 hardware attestation root (`P0 #1`, `AGENTS.md` Rule 2 documented security hardening)
         // and pair `"iphone-16"` with verified hardware attestation (`biometric_hardware_attested == true`).
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("apple_se_root_v1", &hw_root_pk)
             .expect("enroll trusted P-256 hardware attestation root");
         let (p_status, p_resp_body) = send_json(
@@ -26741,6 +26784,7 @@ mod tests {
         ));
         let hw_root_sk = [0x91u8; 32];
         let hw_root_pk = p256_public_key_uncompressed(&hw_root_sk).expect("hw_root_pk");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("strongbox_root_v1", &hw_root_pk)
             .expect("register StrongBox hardware attestation root");
 
@@ -27923,6 +27967,7 @@ mod tests {
         ));
         let root_sk = [0xd3u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("race_root_v1", &root_pk)
             .expect("register root");
         let app = standalone_router(hub.clone());
@@ -28047,6 +28092,7 @@ mod tests {
             desktop_seed,
             pairing_secret,
         ));
+        hub2.set_allow_debug_p256_root_transcript_for_test(true);
         hub2.register_trusted_attestation_root_p256("race_root_v1", &root_pk)
             .expect("register root2");
         let app2 = standalone_router(hub2.clone());
@@ -28271,6 +28317,7 @@ mod tests {
         let root_pk_1 = p256_public_key_uncompressed(&root_sk_1).expect("root pk 1");
         let root_sk_2 = [0xe4u8; 32];
         let root_pk_2 = p256_public_key_uncompressed(&root_sk_2).expect("root pk 2");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("att_root_v1", &root_pk_1)
             .expect("register root v1");
         hub.register_trusted_attestation_root_p256("att_root_v2", &root_pk_2)
@@ -28553,6 +28600,7 @@ mod tests {
         ));
         let root_sk = [0x93u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("parity_root_v1", &root_pk)
             .expect("register root");
 
@@ -29092,8 +29140,20 @@ mod tests {
         let pairing_secret = *hub.pairing_secret_bytes();
         let root_sk = [0xa3u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
-        hub.register_trusted_attestation_root_p256("audit03_root", &root_pk)
+        let root_cert = test_build_x509_cert_der(
+            &[0xa3, 0x01],
+            "Audit03RootCA",
+            "Audit03RootCA",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_sk),
+        );
+        hub.register_trusted_attestation_root_cert_der("audit03_root", &root_cert)
             .expect("register root");
+        hub.save_trusted_roots_to_disk()
+            .expect("persist mesh_trusted_roots.json");
 
         let app = standalone_router(hub.clone());
         let peer: SocketAddr = "192.168.1.99:54100".parse().expect("peer");
@@ -29101,20 +29161,63 @@ mod tests {
         let bio_sk = [0xa5u8; 32];
         let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
         let bio_pk_hex = hex::encode(bio_pk);
+        let inter_sk = [0xa6u8; 32];
+        let inter_pk = p256_public_key_uncompressed(&inter_sk).expect("inter pk");
+        let inter_cert = test_build_x509_cert_der(
+            &[0xa3, 0x02],
+            "Audit03RootCA",
+            "Audit03IntermediateCA",
+            "20240101000000Z",
+            "20350101000000Z",
+            &p256_spki_der_from_uncompressed(&inter_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root_sk),
+        );
+        let build_audit03_x509_env = |nonce_hex: &str, serial: &[u8]| {
+            let chal_tx = build_android_key_attestation_challenge_transcript(
+                "audit03-phone",
+                "android",
+                nonce_hex,
+            );
+            let chal_sha = sha256_bytes(chal_tx.as_bytes());
+            let leaf_cert = test_build_x509_cert_der(
+                serial,
+                "Audit03IntermediateCA",
+                "Audit03StrongBoxLeaf",
+                "20250101000000Z",
+                "20320101000000Z",
+                &p256_spki_der_from_uncompressed(&bio_pk),
+                &[test_der_android_key_desc_ext(2, 2, &chal_sha)],
+                TestCertSigner::P256(&inter_sk),
+            );
+            HardwareBiometricAttestationEnvelope {
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                biometric_pubkey_hex: bio_pk_hex.clone(),
+                key_provenance: "strongbox".to_string(),
+                hardware_backed: true,
+                attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+                x509_chain_der_hex: vec![
+                    hex::encode(&leaf_cert),
+                    hex::encode(&inter_cert),
+                    hex::encode(&root_cert),
+                ],
+                challenge_nonce_hex: Some(nonce_hex.to_string()),
+                ..Default::default()
+            }
+        };
 
         let base_now = align_totp_step_runway_for_hub(&hub);
 
         // 1. Pair device using step - 1 so step 0 remains available for immediate same-ms re-pair!
         let pair_1_ts = base_now.saturating_sub(30_000);
-        let mut pair_1 = pair_test_device_with_p256_hardware_attestation(
+        let mut pair_1 = test_build_signed_pair_request(
             &pairing_secret,
             &dev_seed,
-            &root_sk,
-            &bio_sk,
             "audit03-phone",
-            "ios",
-            "secure_enclave",
+            "android",
             pair_1_ts,
+            &bio_pk_hex,
+            build_audit03_x509_env("11223344556677889900aabbccddeeff", &[0xa3, 0x11]),
         );
         // Re-sign pair_1 with fresh timestamp while using step-1 TOTP code.
         let step_minus_1_totp = totp_6digit(&pairing_secret, pair_1_ts, DEFAULT_TOTP_STEP_SECS);
@@ -29210,15 +29313,14 @@ mod tests {
         let repair_now = align_totp_step_runway_for_hub(&hub);
         let pair2_step = (repair_now / 30_000).max(step_1 + 1);
         let pair2_totp_ms = pair2_step * 30_000;
-        let mut pair_2 = pair_test_device_with_p256_hardware_attestation(
+        let mut pair_2 = test_build_signed_pair_request(
             &pairing_secret,
             &dev_seed,
-            &root_sk,
-            &bio_sk,
             "audit03-phone",
-            "ios",
-            "secure_enclave",
+            "android",
             pair2_totp_ms,
+            &bio_pk_hex,
+            build_audit03_x509_env("ffeeddccbbaa00998877665544332211", &[0xa3, 0x22]),
         );
         let step_0_totp = totp_6digit(&pairing_secret, pair2_totp_ms, DEFAULT_TOTP_STEP_SECS);
         let tx_2 = build_pair_transcript("audit03-phone", &dev_pk_hex, &step_0_totp, repair_now);
@@ -29492,6 +29594,7 @@ mod tests {
         let pairing_secret = *hub.pairing_secret_bytes();
         let root_sk = [0x61u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("p1_7a_root", &root_pk)
             .expect("register root");
 
@@ -29741,6 +29844,7 @@ mod tests {
         let pairing_secret = *hub.pairing_secret_bytes();
         let root_sk = [0x71u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("p1_7b_root", &root_pk)
             .expect("register root");
 
@@ -30731,13 +30835,63 @@ mod tests {
         );
 
         // Also test two-instance direct device revocation (`hub_cli.try_revoke_device`) cancelling
-        // committed leases on `hub_server`:
+        // committed leases on `hub_server` using real Android X.509 platform attestation:
         let root2_sk = [0x85u8; 32];
         let root2_pk = p256_public_key_uncompressed(&root2_sk).unwrap();
+        let root2_cert = test_build_x509_cert_der(
+            &[0x85, 0x01],
+            "X3Root2CA",
+            "X3Root2CA",
+            "20240101000000Z",
+            "20360101000000Z",
+            &p256_spki_der_from_uncompressed(&root2_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root2_sk),
+        );
         hub_cli
-            .register_trusted_attestation_root_p256("x3_root2", &root2_pk)
+            .register_trusted_attestation_root_cert_der("x3_root2", &root2_cert)
             .unwrap();
         hub_cli.save_trusted_roots_to_disk().unwrap();
+        let inter2_sk = [0x87u8; 32];
+        let inter2_pk = p256_public_key_uncompressed(&inter2_sk).unwrap();
+        let inter2_cert = test_build_x509_cert_der(
+            &[0x85, 0x02],
+            "X3Root2CA",
+            "X3Intermediate2CA",
+            "20240101000000Z",
+            "20350101000000Z",
+            &p256_spki_der_from_uncompressed(&inter2_pk),
+            &[test_der_basic_constraints_ext(true)],
+            TestCertSigner::P256(&root2_sk),
+        );
+        let nonce2_hex = "00112233445566778899aabbccddeeff";
+        let chal2_tx =
+            build_android_key_attestation_challenge_transcript("x3-phone-2", "android", nonce2_hex);
+        let chal2_sha = sha256_bytes(chal2_tx.as_bytes());
+        let leaf2_cert = test_build_x509_cert_der(
+            &[0x85, 0x03],
+            "X3Intermediate2CA",
+            "X3StrongBoxLeaf2",
+            "20250101000000Z",
+            "20320101000000Z",
+            &p256_spki_der_from_uncompressed(&bio_pk),
+            &[test_der_android_key_desc_ext(2, 2, &chal2_sha)],
+            TestCertSigner::P256(&inter2_sk),
+        );
+        let android_env_2 = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: bio_pk_hex.clone(),
+            key_provenance: "strongbox".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_ANDROID_KEY_X509_V1.to_string()),
+            x509_chain_der_hex: vec![
+                hex::encode(&leaf2_cert),
+                hex::encode(&inter2_cert),
+                hex::encode(&root2_cert),
+            ],
+            challenge_nonce_hex: Some(nonce2_hex.to_string()),
+            ..Default::default()
+        };
         let first_step = hub_server
             .state
             .lock()
@@ -30747,15 +30901,14 @@ mod tests {
         let pair2_base = align_totp_step_runway_for_hub(&hub_server);
         let pair2_step = (pair2_base / 30_000).max(first_step + 1);
         let pair2_ts = pair2_step * 30_000 + (pair2_base % 30_000);
-        let pair_req_2 = pair_test_device_with_p256_hardware_attestation(
+        let pair_req_2 = test_build_signed_pair_request(
             &pairing_secret,
             &[0x86u8; 32],
-            &root2_sk,
-            &bio_sk,
             "x3-phone-2",
-            "ios",
-            "secure_enclave",
+            "android",
             pair2_ts,
+            &bio_pk_hex,
+            android_env_2,
         );
         let (p2_st, p2_body) = send_json(
             app.clone(),
@@ -30974,11 +31127,19 @@ mod tests {
             x509_anchored_with_serial
                 .biometric_attestation_chain_serials_hex
                 .push("1234".to_string());
-            assert!(paired_device_satisfies_live_attestation_trust(
-                &g,
-                &x509_anchored_with_serial
-            ));
+            assert!(
+                !paired_device_satisfies_live_attestation_trust(&g, &x509_anchored_with_serial),
+                "production default must reject p256_root_transcript_v1 even with chain_serials_hex"
+            );
             drop(g);
+            hub.set_allow_debug_p256_root_transcript_for_test(true);
+            {
+                let g_dbg = hub.state.lock().unwrap();
+                assert!(paired_device_satisfies_live_attestation_trust(
+                    &g_dbg,
+                    &x509_anchored_with_serial
+                ));
+            }
             hub.state
                 .lock()
                 .unwrap()
@@ -31579,6 +31740,7 @@ mod tests {
         let desktop_pk = hub.desktop_public_key();
         let root_sk = [0x53u8; 32];
         let root_pk = p256_public_key_uncompressed(&root_sk).unwrap();
+        hub.set_allow_debug_p256_root_transcript_for_test(true);
         hub.register_trusted_attestation_root_p256("cm1_root", &root_pk)
             .unwrap();
 
@@ -33604,5 +33766,156 @@ mod tests {
             b"forged-decide-transcript",
             &mk_cbor_assert(1, &cred_sk)
         ));
+    }
+
+    #[tokio::test]
+    async fn production_hub_rejects_p256_root_transcript_v1_in_pair_and_decide_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let desktop_seed = [0x91u8; 32];
+        let pairing_secret = [0x92u8; 32];
+        let hub = Arc::new(DeviceMeshHub::with_keys(
+            dir.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            desktop_seed,
+            pairing_secret,
+        ));
+        let root_sk = [0x93u8; 32];
+        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        hub.register_trusted_attestation_root_p256("prod_soft_root", &root_pk)
+            .expect("register root");
+
+        let app = standalone_router(hub.clone());
+        let peer: SocketAddr = "192.168.1.99:55111".parse().expect("peer");
+        let dev_seed = [0x94u8; 32];
+        let dev_pk = ed25519_public_key(&dev_seed);
+        let bio_sk = [0x95u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let ts = now_unix_ms();
+
+        // 1. Default production hub MUST reject client-seeded `p256_root_transcript_v1` on `/pair`!
+        let pair_req = pair_test_device_with_p256_hardware_attestation(
+            &pairing_secret,
+            &dev_seed,
+            &root_sk,
+            &bio_sk,
+            "prod-soft-phone",
+            "ios",
+            "secure_enclave",
+            ts,
+        );
+        let (p_st, p_body) = send_json(
+            app.clone(),
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(serde_json::to_value(&pair_req).unwrap()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::FORBIDDEN, "{p_body}");
+        assert_eq!(
+            p_body["error"], "biometric_platform_attestation_required",
+            "{p_body}"
+        );
+        assert!(
+            hub.state.lock().unwrap().paired_devices.is_empty(),
+            "rejected p256_root_transcript_v1 pair must not persist a paired device"
+        );
+
+        // 2. Even if a legacy persisted `p256_root_transcript_v1` / `enrolled_p256_root` record
+        //    exists in state with `biometric_hardware_attested: true`, `/decide` MUST fail closed
+        //    and NEVER release `PermissionAnswer::Once`!
+        let root_spki_sha = sha256_bytes(&p256_spki_der_from_uncompressed(&root_pk));
+        {
+            let mut g = hub.state.lock().unwrap();
+            g.paired_devices.insert(
+                "prod-soft-phone".to_string(),
+                PairedDevice {
+                    device_id: "prod-soft-phone".to_string(),
+                    device_name: "Legacy Soft Phone".to_string(),
+                    platform: "ios".to_string(),
+                    pairing_generation: 1,
+                    revoked: false,
+                    ed25519_public_key: dev_pk,
+                    public_key_hex: hex::encode(dev_pk),
+                    fingerprint_hex: "00".repeat(32),
+                    biometric_public_key: None,
+                    biometric_p256_public_key: Some(bio_pk.to_vec()),
+                    biometric_public_key_hex: Some(hex::encode(bio_pk)),
+                    biometric_key_algorithm: Some(BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string()),
+                    biometric_key_provenance: Some("enrolled_p256_root".to_string()),
+                    biometric_attestation_format: Some(
+                        ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1.to_string(),
+                    ),
+                    biometric_attestation_root_hex: Some(hex::encode(root_pk)),
+                    biometric_attestation_root_spki_sha256_hex: Some(hex::encode(root_spki_sha)),
+                    biometric_attestation_chain_serials_hex: Vec::new(),
+                    biometric_hardware_attested: true,
+                    paired_at_ms: ts,
+                    last_seen_ms: ts,
+                    peer_ip: None,
+                },
+            );
+        }
+        let (card, mut rx) = hub
+            .stage_approval_with_waiter(ApprovalCardDraft {
+                approval_id: "appr_prod_soft_block".to_string(),
+                tool_name: "shell_exec".to_string(),
+                risk_label: "[runs command]".to_string(),
+                summary: "echo nope".to_string(),
+                diff_or_preview: "echo nope".to_string(),
+                canonical_payload: b"shell_exec:echo nope".to_vec(),
+                ttl_ms: 60_000,
+            })
+            .expect("stage card");
+        let dec_ts = now_unix_ms();
+        let sig = ed25519_sign(
+            &dev_seed,
+            build_approval_decision_transcript(
+                "appr_prod_soft_block",
+                &card.payload_sha256,
+                "once",
+                dec_ts,
+                "face_id",
+            )
+            .as_bytes(),
+        );
+        let bio_sig = sign_p256_biometric_assertion_der_hex(
+            &bio_sk,
+            "prod-soft-phone",
+            "appr_prod_soft_block",
+            &card.biometric_challenge_nonce,
+            &card.payload_sha256,
+            "once",
+            dec_ts,
+            "face_id",
+        );
+        let (d_st, d_body) = send_json(
+            app,
+            "POST",
+            "/api/mesh/approvals/appr_prod_soft_block/decide",
+            Some(peer),
+            Some(json!({
+                "device_id": "prod-soft-phone",
+                "payload_sha256": card.payload_sha256,
+                "decision": "once",
+                "timestamp_ms": dec_ts,
+                "biometric_modality": "face_id",
+                "signature_hex": hex::encode(sig),
+                "biometric_key_algorithm": "p256_ecdsa_sha256",
+                "biometric_pubkey_hex": hex::encode(bio_pk),
+                "biometric_challenge_nonce": card.biometric_challenge_nonce,
+                "biometric_assertion_sig_hex": bio_sig,
+            })),
+        )
+        .await;
+        assert!(
+            d_st == StatusCode::FORBIDDEN || d_st == StatusCode::CONFLICT || d_st == StatusCode::UNAUTHORIZED,
+            "production /decide must reject legacy p256_root_transcript_v1: status={d_st} body={d_body}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "production /decide must never release PermissionAnswer::Once for p256_root_transcript_v1"
+        );
     }
 }

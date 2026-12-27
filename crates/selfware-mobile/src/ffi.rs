@@ -1320,12 +1320,40 @@ impl MobileRuntimeState {
         }
     }
 
+    fn is_memory_pressure_active(&self) -> bool {
+        self.memory_pressure_downgraded
+            || self
+                .neural_slot
+                .as_ref()
+                .is_some_and(MobileNeuralRuntime::is_memory_pressure_active)
+    }
+
     fn health_capability_json(&self) -> Value {
-        if let Some(ref neural) = self.neural_slot {
+        let mut cap = if let Some(ref neural) = self.neural_slot {
             build_capability_json(&self.device_profile, neural)
         } else {
             self.cached_health_capability.clone()
+        };
+        if self.is_memory_pressure_active() {
+            if let Some(obj) = cap.as_object_mut() {
+                obj.insert("medgemma_e4b_supported".to_string(), json!(false));
+                obj.insert(
+                    "residency_policy".to_string(),
+                    json!(crate::MedGemmaCapabilityGate::residency_label(
+                        crate::engine::MedGemmaE4bResidencyTier::UnsupportedInsufficientRam
+                    )),
+                );
+                obj.insert(
+                    "inference_mode".to_string(),
+                    json!(InferenceMode::DeterministicFallback),
+                );
+                obj.insert(
+                    "reason".to_string(),
+                    json!("memory-pressure downgrade active; MedGemma 2 E4B disabled until verified RAM headroom recovers"),
+                );
+            }
         }
+        cap
     }
 
     fn has_authenticated_lan_session(&self, inner: &SwMobileHandleInner) -> bool {
@@ -2042,7 +2070,7 @@ fn enforce_central_execution_policy(
     }
 
     state.runtime_plan = plan_mobile_runtime(&state.device_profile);
-    if state.memory_pressure_downgraded {
+    if state.is_memory_pressure_active() {
         clamp_plan_for_memory_pressure(&mut state.runtime_plan);
     }
     let urgent_tc = inner.urgent_thermal_code.load(Ordering::Acquire);
@@ -2338,6 +2366,7 @@ fn apply_lifecycle_event_with_neural_present(
                     state.active_tier = neural.active_tier();
                 }
                 if thermal == ThermalState::Critical {
+                    state.memory_pressure_downgraded = true;
                     state.active_tier = ModelTier::Tier1RouterOnly;
                     state.kv_cache_warm = false;
                     state.active_model_loaded = false;
@@ -2350,7 +2379,7 @@ fn apply_lifecycle_event_with_neural_present(
 
     let profile_snapshot = state.device_profile.clone();
     state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
-    if state.memory_pressure_downgraded {
+    if state.is_memory_pressure_active() {
         clamp_plan_for_memory_pressure(&mut state.runtime_plan);
     }
     if let Some(ref mut neural) = state.neural_slot {
@@ -2446,6 +2475,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
                 eff_measured,
             );
             if lc >= 3 {
+                state.memory_pressure_downgraded = true;
                 push_deferred_lifecycle_event(
                     inner,
                     LifecycleEvent::MemoryWarning,
@@ -2456,6 +2486,9 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
                 state.active_model_loaded = false;
             }
         }
+        if eff_measured && eff_thermal == ThermalState::Critical {
+            state.memory_pressure_downgraded = true;
+        }
         push_deferred_lifecycle_event(
             inner,
             LifecycleEvent::ThermalChange,
@@ -2463,6 +2496,9 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
             eff_measured,
         );
         state.runtime_plan = plan_mobile_runtime(&state.device_profile);
+        if state.is_memory_pressure_active() {
+            clamp_plan_for_memory_pressure(&mut state.runtime_plan);
+        }
         return;
     }
 
@@ -2475,6 +2511,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
             }
         }
         if new_thermal == ThermalState::Critical {
+            state.memory_pressure_downgraded = true;
             state.active_tier = ModelTier::Tier1RouterOnly;
             state.kv_cache_warm = false;
             state.active_model_loaded = false;
@@ -2544,7 +2581,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
 
     let profile_snapshot = state.device_profile.clone();
     state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
-    if state.memory_pressure_downgraded {
+    if state.is_memory_pressure_active() {
         clamp_plan_for_memory_pressure(&mut state.runtime_plan);
     }
     if let Some(ref mut neural) = state.neural_slot {
@@ -3189,15 +3226,19 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
                     .thermal_measured
                     .then_some(state.device_profile.thermal_state)
             });
-        let router_clamped_to_turboquant = state.memory_pressure_downgraded
+        let mp_active = state.is_memory_pressure_active();
+        let mut probe_plan = state.runtime_plan.clone();
+        if mp_active {
+            clamp_plan_for_memory_pressure(&mut probe_plan);
+        }
+        let router_clamped_to_turboquant = mp_active
             || avail_ram_mb.is_none()
             || state
                 .neural_slot
                 .as_ref()
                 .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
-                .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
-        let (feasibility_avail_ram_mb, feasibility_jetsam_mb) = if state.memory_pressure_downgraded
-        {
+                .unwrap_or_else(|| probe_plan.kv_precision == "TurboQuantK3V2");
+        let (feasibility_avail_ram_mb, feasibility_jetsam_mb) = if mp_active {
             // Never fabricate a 2,048 MiB RAM witness when RAM/Jetsam was not measured (`AGENTS.md` Rule 3/4):
             // clamp only already-measured headroom so unmeasured RAM stays `None` (never publishing `fits: true`).
             (
@@ -3207,17 +3248,29 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
         } else {
             (avail_ram_mb, jetsam_mb)
         };
-        let model_feasibility = evaluate_catalog_feasibility_for_runtime(
+        let mut model_feasibility = evaluate_catalog_feasibility_for_runtime(
             None,
             platform_str,
             platform_str,
             state.device_profile.total_ram_mb,
             feasibility_avail_ram_mb,
             feasibility_jetsam_mb,
-            state.runtime_plan.max_context_tokens,
+            probe_plan.max_context_tokens,
             measured_thermal,
             router_clamped_to_turboquant,
         );
+        if mp_active {
+            for rep in &mut model_feasibility {
+                rep.kv_precision = "TurboQuantK3V2".to_string();
+                if rep.model_id != "functiongemma-270m-it" {
+                    rep.fits = false;
+                    rep.status = crate::neural::ModelFeasibilityStatus::Unsupported;
+                    rep.refusal_reason = Some(
+                        "memory-pressure downgrade active (Tier1RouterOnly, <=8192 ctx, TurboQuantK3V2); non-router models disabled until verified RAM recovery".to_string(),
+                    );
+                }
+            }
+        }
         let hardware = crate::engine::probe_hardware();
         let device_group_id = resolve_runtime_device_group_id(&state);
         let recommended_use_cases = crate::use_case_catalog::recommend_use_cases_for_device(
@@ -3235,7 +3288,7 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             "ok": true,
             "device_group_id": device_group_id,
             "profile": state.device_profile,
-            "plan": state.runtime_plan,
+            "plan": probe_plan,
             "active_tier": effective_active_tier,
             "hardware": hardware,
             "neural": state.neural_status_json(),
@@ -3396,6 +3449,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                     .urgent_thermal_measured
                     .store(true, Ordering::Release);
                 if lvl >= 3 {
+                    state.memory_pressure_downgraded = true;
                     state.active_tier = ModelTier::Tier1RouterOnly;
                     state.kv_cache_warm = false;
                     state.active_model_loaded = false;
@@ -3404,7 +3458,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                     let _ = neural.on_thermal_change(mapped_thermal);
                 }
                 posture_changed = true;
-            } else if !state.memory_pressure_downgraded {
+            } else if !state.is_memory_pressure_active() {
                 let mapped_thermal = if lvl == 0 {
                     ThermalState::Nominal
                 } else {
@@ -3446,7 +3500,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                     let _ = neural.on_memory_warning();
                 }
                 posture_changed = true;
-            } else if state.memory_pressure_downgraded {
+            } else if state.is_memory_pressure_active() {
                 if let Some(lvl) = measured_thermal_lvl.filter(|&l| l <= 1) {
                     let recovered_thermal = if lvl == 0 {
                         ThermalState::Nominal
@@ -3491,7 +3545,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
         if posture_changed {
             let profile_snapshot = state.device_profile.clone();
             state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
-            if state.memory_pressure_downgraded {
+            if state.is_memory_pressure_active() {
                 clamp_plan_for_memory_pressure(&mut state.runtime_plan);
             }
             let plan_max_ctx = state.runtime_plan.max_context_tokens;
@@ -9044,6 +9098,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
                 LifecycleEvent::ThermalChange => {
                     if queued_measured && queued_thermal == ThermalState::Critical {
+                        state.memory_pressure_downgraded = true;
                         state.active_tier = ModelTier::Tier1RouterOnly;
                         state.kv_cache_warm = false;
                         state.active_model_loaded = false;
@@ -9051,7 +9106,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 }
             }
             state.runtime_plan = plan_mobile_runtime(&state.device_profile);
-            if state.memory_pressure_downgraded {
+            if state.is_memory_pressure_active() {
                 clamp_plan_for_memory_pressure(&mut state.runtime_plan);
             }
             push_deferred_lifecycle_event(&op_guard.inner, event, queued_thermal, queued_measured);
@@ -13251,20 +13306,46 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
     json_ffi_boundary(|| {
         let state = lock_handle(handle)?;
         let override_raw = read_optional_c_str(probe_override_json_or_null)?;
-        let probe_override: CompatibilityProbeOverride = match override_raw {
+        let mut probe_override: CompatibilityProbeOverride = match override_raw {
             Some(raw) => serde_json::from_str(raw)
                 .map_err(|e| format!("invalid probe_override_json: {e}"))?,
             None => CompatibilityProbeOverride::default(),
         };
         let models_dir_raw = read_optional_c_str(models_dir_or_null)?;
         let models_dir = models_dir_raw.map(Path::new);
+        let mp_active = state.is_memory_pressure_active();
+        let mut eff_profile = state.device_profile.clone();
+        let mut eff_snapshot = state.latest_energy_snapshot.clone();
+        let eff_ctx = if mp_active {
+            if eff_profile.ram_measured {
+                eff_profile.available_ram_mb = eff_profile.available_ram_mb.min(2_048);
+            }
+            if let Some(ref mut snap) = eff_snapshot {
+                if let Some(mb) = snap.available_ram_mb.as_mut() {
+                    *mb = (*mb).min(2_048);
+                }
+                if let Some(mb) = snap.jetsam_available_ram_mb.as_mut() {
+                    *mb = (*mb).min(2_048);
+                }
+            }
+            if let Some(mb) = probe_override.available_ram_mb.as_mut() {
+                *mb = (*mb).min(2_048);
+            }
+            if context_len == 0 {
+                8_192
+            } else {
+                (context_len as usize).min(8_192)
+            }
+        } else {
+            context_len as usize
+        };
         let report = evaluate_model_compatibility(
-            &state.device_profile,
-            state.latest_energy_snapshot.as_ref(),
+            &eff_profile,
+            eff_snapshot.as_ref(),
             state.vault.root_dir(),
             &probe_override,
             models_dir,
-            context_len as usize,
+            eff_ctx,
         )?;
         Ok(json!({
             "ok": true,
@@ -19272,15 +19353,19 @@ fn dispatch_substrate_voice_command(
             } else {
                 measured_avail_mb.is_some()
             };
-            let router_clamped_to_turboquant = state.memory_pressure_downgraded
+            let mp_active = state.is_memory_pressure_active();
+            let mut probe_plan = state.runtime_plan.clone();
+            if mp_active {
+                clamp_plan_for_memory_pressure(&mut probe_plan);
+            }
+            let router_clamped_to_turboquant = mp_active
                 || !ram_measured_witness
                 || state
                     .neural_slot
                     .as_ref()
                     .map(|n| is_kv_allowed_on_unmeasured_profile(n.active_router_kv_precision()))
-                    .unwrap_or_else(|| state.runtime_plan.kv_precision == "TurboQuantK3V2");
-            let (feasibility_avail_mb, feasibility_jetsam_mb) = if state.memory_pressure_downgraded
-            {
+                    .unwrap_or_else(|| probe_plan.kv_precision == "TurboQuantK3V2");
+            let (feasibility_avail_mb, feasibility_jetsam_mb) = if mp_active {
                 (
                     measured_avail_mb.map(|mb| mb.min(2_048)),
                     jetsam_mb.map(|mb| mb.min(2_048)),
@@ -19288,17 +19373,29 @@ fn dispatch_substrate_voice_command(
             } else {
                 (measured_avail_mb, jetsam_mb)
             };
-            let catalog = evaluate_catalog_feasibility_for_runtime(
+            let mut catalog = evaluate_catalog_feasibility_for_runtime(
                 None,
                 device_model,
                 platform_str,
                 state.device_profile.total_ram_mb,
                 feasibility_avail_mb,
                 feasibility_jetsam_mb,
-                state.runtime_plan.max_context_tokens,
+                probe_plan.max_context_tokens,
                 measured_thermal,
                 router_clamped_to_turboquant,
             );
+            if mp_active {
+                for rep in &mut catalog {
+                    rep.kv_precision = "TurboQuantK3V2".to_string();
+                    if rep.model_id != "functiongemma-270m-it" {
+                        rep.fits = false;
+                        rep.status = crate::neural::ModelFeasibilityStatus::Unsupported;
+                        rep.refusal_reason = Some(
+                            "memory-pressure downgrade active (Tier1RouterOnly, <=8192 ctx, TurboQuantK3V2); non-router models disabled until verified RAM recovery".to_string(),
+                        );
+                    }
+                }
+            }
             let runnable_count = catalog.iter().filter(|c| c.fits).count();
             let recommended_use_cases = crate::use_case_catalog::recommend_use_cases_for_device(
                 &state.device_profile,
@@ -19308,7 +19405,7 @@ fn dispatch_substrate_voice_command(
                 "scope": scope,
                 "device_group_id": device_group_id,
                 "profile": state.device_profile,
-                "runtime_plan": state.runtime_plan,
+                "runtime_plan": probe_plan,
                 "neural": state.neural_status_json(),
                 "catalog_feasibility": catalog,
                 "recommended_use_cases_count": recommended_use_cases.len(),
@@ -19339,6 +19436,8 @@ fn dispatch_substrate_voice_command(
                 .and_then(Value::as_str)
                 .unwrap_or("active");
             let lifecycle = if action == "evict_weights" {
+                state.memory_pressure_downgraded = true;
+                clamp_plan_for_memory_pressure(&mut state.runtime_plan);
                 if let Some(ref mut neural) = state.neural_slot {
                     let rep = neural.on_memory_warning();
                     state.active_model_loaded = neural.is_router_loaded();
@@ -19433,6 +19532,8 @@ fn dispatch_substrate_voice_command(
                 .and_then(Value::as_str)
                 .unwrap_or("keep");
             let lifecycle = if matches!(residency_action, "evict_siblings" | "release_mmap_pages") {
+                state.memory_pressure_downgraded = true;
+                clamp_plan_for_memory_pressure(&mut state.runtime_plan);
                 if let Some(ref mut neural) = state.neural_slot {
                     let rep = neural.on_memory_warning();
                     state.active_model_loaded = neural.is_router_loaded();
@@ -19489,6 +19590,8 @@ fn dispatch_substrate_voice_command(
                 .unwrap_or("safe_local_fallback");
             let healed_action = match issue_class {
                 "jetsam_lmkd_pressure" => {
+                    state.memory_pressure_downgraded = true;
+                    clamp_plan_for_memory_pressure(&mut state.runtime_plan);
                     if let Some(ref mut neural) = state.neural_slot {
                         let _ = neural.on_memory_warning();
                         let kv =
@@ -31599,8 +31702,34 @@ mod tests {
         let health_crit = take_c_json(unsafe { sw_mobile_health_capability_json(handle) });
         assert_eq!(health_crit["medgemma_e4b_supported"], false);
 
-        // Background (`2`) with Nominal (`0`), then THERMAL_CHANGE (`255`) to Serious (`2`) keeps app_in_foreground == false and halves context!
+        // Background (`2`) with Nominal (`0`) immediately after Critical keeps the Critical-thermal
+        // memory-pressure latch clamped <= 8,192 until a verified RAM+thermal recovery snapshot arrives;
+        // once verified recovery clears the latch, THERMAL_CHANGE (`255`) to Serious (`2`) keeps
+        // app_in_foreground == false and halves context!
         assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 2, 0) });
+        let probe_bg_still_latched = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
+        assert!(
+            probe_bg_still_latched["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap()
+                <= 8_192,
+            "Critical-thermal latch must hold <=8192 on cool transition before measured RAM recovery: {probe_bg_still_latched}"
+        );
+        let recovery_snap = CString::new(
+            json!({
+                "platform": "android",
+                "available_ram_mb": 9_216,
+                "ram_available_measured": true,
+                "thermal_status": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec_ok = take_c_json(unsafe {
+            sw_mobile_record_energy_snapshot(handle, recovery_snap.as_ptr())
+        });
+        assert_eq!(rec_ok["ok"], true, "{rec_ok}");
         let probe_bg_nom = take_c_json(unsafe { sw_mobile_probe_device_json(handle) });
         let bg_nom_ctx = probe_bg_nom["plan"]["max_context_tokens"].as_u64().unwrap();
         assert!(unsafe { sw_mobile_notify_lifecycle_urgent(handle, 255, 2) });
@@ -35562,6 +35691,170 @@ mod tests {
                 "legacy enrolled_p256_root record must be cleared after /decide rejection"
             );
         }
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn round43_memory_pressure_and_critical_thermal_latch_survive_cool_snapshot_across_probe_health_and_compat(
+    ) {
+        let sb = FfiSandbox::new("r43_mp_critical_latch");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0xe7u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        // Seed a measured 16 GiB flagship cool profile that WOULD normally unlock MedGemma,
+        // 32768 context, RotatedQ4_0, and full model compatibility.
+        let cool_16g = CString::new(
+            json!({
+                "platform": "android",
+                "available_ram_mb": 9_216,
+                "ram_available_measured": true,
+                "thermal_status": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 9_216;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.ensure_neural_slot().unwrap();
+        }
+        let rec_cool =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, cool_16g.as_ptr()) });
+        assert_eq!(rec_cool["ok"], true, "{rec_cool}");
+
+        // 1. Trigger LifecycleEvent::MemoryWarning (code 2).
+        assert_eq!(unsafe { sw_mobile_on_lifecycle_event(h, 2) }, 0);
+        let probe_mp = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(probe_mp["ok"], true, "{probe_mp}");
+        assert_eq!(
+            probe_mp["plan"]["medgemma_e4b_supported"], false,
+            "{probe_mp}"
+        );
+        assert_eq!(
+            probe_mp["plan"]["medgemma_e4b_max_context"], 0,
+            "{probe_mp}"
+        );
+        assert!(
+            probe_mp["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 8_192,
+            "memory-pressure plan must clamp <=8192 ctx: {probe_mp}"
+        );
+        assert_eq!(
+            probe_mp["plan"]["kv_precision"], "TurboQuantK3V2",
+            "{probe_mp}"
+        );
+        for item in probe_mp["model_feasibility"].as_array().unwrap() {
+            assert_eq!(item["kv_precision"], "TurboQuantK3V2", "item={item}");
+            if item["model_id"] != "functiongemma-270m-it" {
+                assert_eq!(
+                    item["fits"], false,
+                    "non-router model must not report fits:true under memory pressure: {item}"
+                );
+            }
+        }
+        let health_mp = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
+        assert_eq!(health_mp["medgemma_e4b_supported"], false, "{health_mp}");
+        let compat_mp = take_c_json(unsafe {
+            sw_mobile_evaluate_model_compatibility_json(
+                h,
+                std::ptr::null(),
+                std::ptr::null(),
+                32_768,
+            )
+        });
+        assert_eq!(compat_mp["ok"], true, "{compat_mp}");
+        assert!(
+            compat_mp["device_metrics"]["available_ram_mb"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 2_048,
+            "compat available_ram_mb must clamp <=2048 under memory pressure: {compat_mp}"
+        );
+        for m in compat_mp["models"].as_array().unwrap() {
+            let mid = m["model_id"].as_str().unwrap_or("");
+            if mid.contains("medgemma") {
+                assert_eq!(
+                    m["status"], "incompatible",
+                    "MedGemma compatibility must be incompatible under memory pressure: {m}"
+                );
+            }
+        }
+
+        // 2. Recover cleanly with measured cool + >= 3584 MiB RAM, verify flagship posture restored,
+        //    then trigger Critical thermal (`thermal_status: "critical"`) followed by a cool
+        //    thermal-only snapshot (no RAM measurement).
+        let rec_recover =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, cool_16g.as_ptr()) });
+        assert_eq!(rec_recover["ok"], true, "{rec_recover}");
+        let probe_recovered = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(
+            probe_recovered["plan"]["medgemma_e4b_supported"], true,
+            "verified cool+RAM recovery should restore flagship MedGemma posture before Critical test: {probe_recovered}"
+        );
+        let crit_snap = CString::new(
+            json!({
+                "platform": "android",
+                "thermal_status": "critical",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec_crit =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, crit_snap.as_ptr()) });
+        assert_eq!(rec_crit["ok"], true, "{rec_crit}");
+
+        // Next cool snapshot without verified RAM recovery MUST keep the Critical-thermal latch active!
+        let cool_no_ram = CString::new(
+            json!({
+                "platform": "android",
+                "thermal_status": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec_cool_only =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, cool_no_ram.as_ptr()) });
+        assert_eq!(rec_cool_only["ok"], true, "{rec_cool_only}");
+
+        let probe_after_cool = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(
+            probe_after_cool["plan"]["medgemma_e4b_supported"], false,
+            "Critical-thermal latch must not unlock MedGemma on cool snapshot without RAM recovery: {probe_after_cool}"
+        );
+        assert!(
+            probe_after_cool["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 8_192,
+            "Critical-thermal latch must keep <=8192 ctx on cool snapshot: {probe_after_cool}"
+        );
+        assert_eq!(
+            probe_after_cool["plan"]["kv_precision"], "TurboQuantK3V2",
+            "Critical-thermal latch must keep TurboQuantK3V2 on cool snapshot: {probe_after_cool}"
+        );
+        for item in probe_after_cool["model_feasibility"].as_array().unwrap() {
+            assert_eq!(item["kv_precision"], "TurboQuantK3V2", "item={item}");
+            if item["model_id"] != "functiongemma-270m-it" {
+                assert_eq!(item["fits"], false, "item={item}");
+            }
+        }
+        let health_after_cool = take_c_json(unsafe { sw_mobile_health_capability_json(h) });
+        assert_eq!(
+            health_after_cool["medgemma_e4b_supported"], false,
+            "{health_after_cool}"
+        );
 
         unsafe { sw_mobile_destroy(h) };
     }
