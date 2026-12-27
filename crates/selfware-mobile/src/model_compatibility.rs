@@ -208,6 +208,12 @@ pub struct CompatibilityProbeOverride {
     /// Never sets `sha256_verified = true` without running `verify_model_file`.
     #[serde(default)]
     pub verify_sha256: Option<bool>,
+    /// When `Some(true)`, marks this override as a live local-device telemetry probe (e.g.
+    /// Android `buildCompatibilityProbeOverrideJson(context, modelsDir)`) rather than a
+    /// synthetic cross-device "what-if" profile comparison, so active local memory-pressure
+    /// or Critical-thermal latches continue clamping `available_ram_mb` / `jetsam_ceiling_mb`.
+    #[serde(default)]
+    pub bind_local_posture: Option<bool>,
 }
 
 /// Probe free filesystem storage in MiB for `path` (walking `.ancestors()` to an existing directory).

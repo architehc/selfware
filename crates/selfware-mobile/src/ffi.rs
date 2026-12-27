@@ -13314,6 +13314,10 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
         let models_dir_raw = read_optional_c_str(models_dir_or_null)?;
         let models_dir = models_dir_raw.map(Path::new);
         let mp_active = state.is_memory_pressure_active();
+        let is_self_contained_cross_profile = probe_override.bind_local_posture != Some(true)
+            && probe_override.total_ram_mb.is_some()
+            && (probe_override.available_ram_mb.is_some()
+                || probe_override.jetsam_ceiling_mb.is_some());
         let mut eff_profile = state.device_profile.clone();
         let mut eff_snapshot = state.latest_energy_snapshot.clone();
         let eff_ctx = if mp_active {
@@ -13328,13 +13332,20 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
                     *mb = (*mb).min(2_048);
                 }
             }
-            if let Some(mb) = probe_override.available_ram_mb.as_mut() {
-                *mb = (*mb).min(2_048);
-            }
-            if context_len == 0 {
-                8_192
+            if !is_self_contained_cross_profile {
+                if let Some(mb) = probe_override.available_ram_mb.as_mut() {
+                    *mb = (*mb).min(2_048);
+                }
+                if let Some(mb) = probe_override.jetsam_ceiling_mb.as_mut() {
+                    *mb = (*mb).min(2_048);
+                }
+                if context_len == 0 {
+                    8_192
+                } else {
+                    (context_len as usize).min(8_192)
+                }
             } else {
-                (context_len as usize).min(8_192)
+                context_len as usize
             }
         } else {
             context_len as usize
@@ -35854,6 +35865,69 @@ mod tests {
         assert_eq!(
             health_after_cool["medgemma_e4b_supported"], false,
             "{health_after_cool}"
+        );
+
+        // Live local-device override (`bind_local_posture: true`) MUST stay clamped under active
+        // memory-pressure/Critical latch, whereas an explicit self-contained cross-profile
+        // comparison (`bind_local_posture` omitted/false, e.g. 8 GiB Seeker on a 4 GiB emulator)
+        // evaluates the target hardware profile without local-latch contamination.
+        let bound_local_override = CString::new(
+            json!({
+                "platform": "android",
+                "device_model": "Local-Phone",
+                "total_ram_mb": 12_288,
+                "available_ram_mb": 7_200,
+                "ram_available_measured": true,
+                "free_storage_mb": 60_000,
+                "thermal_state": "nominal",
+                "thermal_measured": true,
+                "bind_local_posture": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let compat_bound_local = take_c_json(unsafe {
+            sw_mobile_evaluate_model_compatibility_json(
+                h,
+                bound_local_override.as_ptr(),
+                std::ptr::null(),
+                4_096,
+            )
+        });
+        assert_eq!(compat_bound_local["ok"], true, "{compat_bound_local}");
+        assert_eq!(
+            compat_bound_local["device_metrics"]["medgemma_residency_tier"],
+            "UnsupportedInsufficientRam",
+            "live local posture override must stay clamped under active latch: {compat_bound_local}"
+        );
+
+        let cross_profile_8g = CString::new(
+            json!({
+                "platform": "android",
+                "device_model": "Seeker",
+                "total_ram_mb": 8_192,
+                "available_ram_mb": 4_200,
+                "ram_available_measured": true,
+                "free_storage_mb": 40_000,
+                "thermal_state": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let compat_cross_8g = take_c_json(unsafe {
+            sw_mobile_evaluate_model_compatibility_json(
+                h,
+                cross_profile_8g.as_ptr(),
+                std::ptr::null(),
+                4_096,
+            )
+        });
+        assert_eq!(compat_cross_8g["ok"], true, "{compat_cross_8g}");
+        assert_eq!(
+            compat_cross_8g["device_metrics"]["medgemma_residency_tier"],
+            "SingleResidentSwap",
+            "self-contained cross-profile 8 GiB query must evaluate SingleResidentSwap honestly: {compat_cross_8g}"
         );
 
         unsafe { sw_mobile_destroy(h) };

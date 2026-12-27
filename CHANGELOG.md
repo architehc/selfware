@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.33] - 2026-12-27
+
+### Fixed
+- **Cross-Profile Model Compatibility Isolation Under Active Local Memory-Pressure Latch (`crates/selfware-mobile/src/ffi.rs`, `crates/selfware-mobile/src/model_compatibility.rs`, `AndroidPeripheralBridge.kt`)**: Added `bind_local_posture` to `CompatibilityProbeOverride` so live local-device compatibility checks (`NULL` override and Android `buildCompatibilityProbeOverrideJson(context, modelsDir)`) stay clamped fail-closed (`available_ram_mb <= 2,048`, `context <= 8,192`, MedGemma `incompatible`) under active `MemoryWarning` / Critical-thermal latches while explicit self-contained cross-profile hardware comparisons (e.g. 8 GiB `SingleResidentSwap` / 12 GiB `FullResident` queries run from a 4 GiB Android emulator or 4 GiB device) are not cross-contaminated (`116/116` connected Android instrumentation parity).
+- **CI `macos-15` Concurrency Queue Supersession (`.github/workflows/ci.yml`)**: Aligned `test-macos-default`'s job-level `cancel-in-progress` with the workflow-level `!startsWith(github.ref, 'refs/tags/')` expression so superseded branch runs release the `macos-26` queue slot cleanly.
+- **Release Alignment (`0.9.33`)**: Bumped workspace, mobile crates, Android (`versionCode = 933`), iOS (`CURRENT_PROJECT_VERSION = 933`), Kubernetes manifests, website metadata, and release documentation to `0.9.33`, updating `FROZEN_MOBILE_CARGO_TOML_SHA256` (`AGENTS.md` Rule 2).
+
 ## [0.9.32] - 2026-12-27
 
 ### Fixed

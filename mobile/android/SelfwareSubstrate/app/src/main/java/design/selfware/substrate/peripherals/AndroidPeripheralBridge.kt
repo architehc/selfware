@@ -1885,7 +1885,7 @@ object AndroidPeripheralBridge {
             isSimulator = false,
             thermalMeasured = thermalMeasured,
             ramAvailableMeasured = ramAvailableMeasured
-        )
+        ).put("bind_local_posture", true)
     }
 
     /**
