@@ -567,15 +567,21 @@ pub(crate) fn render_engine_parity_text(
         "LANE", "STATUS", "VERIFICATION", "RECEIPT SHA-256", "DETAIL"
     ));
     for row in &report.receipts {
+        let verified_ready = row.availability.is_ready()
+            && row.smoke_vector_verified
+            && row.hardware_verification_status
+                == crate::engine::HardwareVerificationStatus::MeasuredOnHost;
         let status = match &row.availability {
-            crate::engine::BackendAvailability::Ready => "READY",
+            crate::engine::BackendAvailability::Ready if verified_ready => "READY",
+            crate::engine::BackendAvailability::Ready => "UNVERIFIED",
             crate::engine::BackendAvailability::Degraded { .. } => "DEGRADED",
             crate::engine::BackendAvailability::Unavailable { .. } => "OFF",
         };
-        let detail = row
-            .availability
-            .reason()
-            .unwrap_or("verified ready on current host");
+        let detail = row.availability.reason().unwrap_or(if verified_ready {
+            "verified ready on current host"
+        } else {
+            "live smoke vector not verified on current host"
+        });
         let short_receipt = row
             .receipt_binding_sha256
             .get(..16)
@@ -5363,5 +5369,25 @@ mod tests {
         try_parse_and_run_engine_parity_args(["selfware", "engine", "parity", "--json"])
             .expect("dispatched engine parity --json")
             .expect("engine parity --json execution succeeded");
+
+        // Defense-in-depth renderer check: even if a deserialized receipt carries
+        // `availability == Ready` with `smoke_vector_verified == false`, the CLI table
+        // must print `UNVERIFIED` and never `"READY"` or `"verified ready on current host"`.
+        let mut forged_report = report.clone();
+        forged_report.receipts[3].availability = crate::engine::BackendAvailability::Ready;
+        forged_report.receipts[3].smoke_vector_verified = false;
+        let forged_text = render_engine_parity_text(&forged_report);
+        let upstream_line = forged_text
+            .lines()
+            .find(|l| l.contains("upstream-cpu-or-cuda"))
+            .expect("upstream lane line");
+        assert!(
+            upstream_line.contains("UNVERIFIED"),
+            "unverified Ready receipt must render UNVERIFIED: {upstream_line}"
+        );
+        assert!(
+            !upstream_line.contains("verified ready on current host"),
+            "unverified Ready receipt must never claim verified ready: {upstream_line}"
+        );
     }
 }

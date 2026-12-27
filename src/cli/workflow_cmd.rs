@@ -3864,6 +3864,7 @@ steps:
     name: Clean branch
     type: log
     message: "falsely_clean"
+    required: false
   - id: on_not_clean
     name: Non-clean branch
     type: log
@@ -4183,6 +4184,7 @@ steps:
     name: Unmet dependency
     type: log
     message: "never"
+    required: false
   - id: req_loop
     name: Required loop whose every iteration skips
     type: loop
@@ -4213,6 +4215,7 @@ steps:
     name: Body
     type: log
     message: "never"
+    required: false
 ---
 name: opt_empty_loop_only_wf
 steps:
@@ -4227,6 +4230,7 @@ steps:
     name: Body
     type: log
     message: "never"
+    required: false
 "#;
         let mut exec = WorkflowExecutor::new();
         for doc in yaml.split("\n---\n") {
@@ -4308,6 +4312,113 @@ steps:
             .await
             .unwrap();
         assert_eq!(r_opt_only.status, WorkflowStatus::CompletedWithSkips);
+
+        // 5. Required child step or required child loop inside an optional 0-item loop, an untaken
+        //    `if: "false"` branch, or a required 0-item loop with empty `do: []` MUST fail closed
+        //    (`WorkflowStatus::Failed`, non-zero CLI exit, never prints "Workflow completed").
+        let unexecuted_req_yaml = r#"
+name: opt_zero_loop_with_required_child_wf
+steps:
+  - id: setup
+    name: Setup
+    type: log
+    message: "setup"
+  - id: opt_zero_loop
+    name: Optional empty loop
+    type: loop
+    for: item
+    in: ""
+    do: [req_child]
+    required: false
+  - id: req_child
+    name: Required child that never ran
+    type: log
+    message: "must run"
+    required: true
+---
+name: false_branch_with_required_child_wf
+steps:
+  - id: setup
+    name: Setup
+    type: log
+    message: "setup"
+  - id: false_gate
+    name: Untaken false branch
+    type: condition
+    if: "false"
+    then: [req_branch_step]
+  - id: req_branch_step
+    name: Required step in untaken branch
+    type: log
+    message: "must run"
+    required: true
+---
+name: false_branch_with_required_loop_wf
+steps:
+  - id: false_gate
+    name: Untaken false branch hiding required loop
+    type: condition
+    if: "false"
+    then: [req_inner_loop]
+  - id: req_inner_loop
+    name: Required loop that never ran
+    type: loop
+    for: item
+    in: "a, b"
+    do: [opt_body]
+    required: true
+  - id: opt_body
+    name: Optional body
+    type: log
+    message: "item=${item}"
+    required: false
+---
+name: req_empty_do_zero_items_loop_wf
+steps:
+  - id: req_empty_do
+    name: Required empty-do zero-item loop
+    type: loop
+    for: item
+    in: ""
+    do: []
+    required: true
+"#;
+        for doc in unexecuted_req_yaml.split("\n---\n") {
+            exec.load_yaml(doc).unwrap();
+        }
+        for wf_name in [
+            "opt_zero_loop_with_required_child_wf",
+            "false_branch_with_required_child_wf",
+            "false_branch_with_required_loop_wf",
+            "req_empty_do_zero_items_loop_wf",
+        ] {
+            let res = exec
+                .execute(wf_name, HashMap::new(), tmp.path().to_path_buf())
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status,
+                WorkflowStatus::Failed,
+                "workflow `{wf_name}` with unexecuted required step/loop must fail closed"
+            );
+            assert!(
+                !res.is_terminal_ok_for_mode(false),
+                "workflow `{wf_name}` must not be live-terminal-ok"
+            );
+            assert!(
+                verify_live_workflow_completion(wf_name, &res).is_err(),
+                "workflow `{wf_name}` must exit non-zero in live CLI verifier"
+            );
+            let banner = workflow_completion_line(&res);
+            assert!(
+                banner.starts_with("Workflow failed in "),
+                "workflow `{wf_name}` must print failure banner, got: {banner}"
+            );
+            assert!(
+                !banner.contains("Workflow completed"),
+                "workflow `{wf_name}` must never print completion banner, got: {banner}"
+            );
+        }
         assert!(!r_opt_only.is_terminal_ok_for_mode(false));
         assert!(verify_live_workflow_completion("opt_empty_loop_only_wf", &r_opt_only).is_err());
         let line_opt_only = workflow_completion_line(&r_opt_only);

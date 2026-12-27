@@ -602,29 +602,32 @@ where
     }
 
     let device_kernels = probe_device_kernel_capabilities(ComputeDevicePreference::Auto);
+    // `env.runtimes.*` only records executable paths discovered on disk/PATH — no server
+    // process was confirmed running and no `/health` probe executed, so `ext_ready` must
+    // remain `None` (`PlaneEligibilityStatus::Unverified`, `health_verified: false`).
     let (ext_kind, ext_path_desc, ext_ready) = if let Some(ref p) = env.runtimes.llama_server {
         (
             Some("llama-server".to_string()),
             Some(p.display().to_string()),
-            Some(true),
+            None,
         )
     } else if let Some(ref p) = env.runtimes.ollama {
         (
             Some("ollama".to_string()),
             Some(p.display().to_string()),
-            Some(true),
+            None,
         )
     } else if let Some(ref p) = env.runtimes.vllm {
         (
             Some("vllm".to_string()),
             Some(p.display().to_string()),
-            Some(true),
+            None,
         )
     } else if let Some(ref p) = env.runtimes.mlx_lm_server {
         (
             Some("mlx_lm.server".to_string()),
             Some(p.display().to_string()),
-            Some(true),
+            None,
         )
     } else {
         (None, None, None)
@@ -6165,5 +6168,57 @@ strict_permissions = true
         );
 
         let _ = (env_guard, clear_guard);
+    }
+
+    #[test]
+    fn guide_path_discovered_runtime_binaries_never_claim_health_verified_or_healthy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let boot_cache = tmp.path().join("boot_cache");
+        std::fs::create_dir_all(&boot_cache).unwrap();
+
+        for (idx, label) in ["llama-server", "ollama", "vllm", "mlx_lm.server"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut env = synthetic_env(16_384, true, 40_960, true, &boot_cache);
+            let fake_bin = tmp.path().join(label);
+            std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+            match idx {
+                0 => env.runtimes.llama_server = Some(fake_bin),
+                1 => env.runtimes.ollama = Some(fake_bin),
+                2 => env.runtimes.vllm = Some(fake_bin),
+                _ => env.runtimes.mlx_lm_server = Some(fake_bin),
+            }
+
+            let report = assess_guide_catalog(&env);
+            let ext = &report.per_plane_eligibility.external_runtime;
+            assert_eq!(
+                ext.status,
+                crate::engine::hardware_probe::PlaneEligibilityStatus::Unverified,
+                "PATH binary `{label}` without running process or /health probe must be Unverified"
+            );
+            assert!(
+                !ext.eligible,
+                "PATH binary `{label}` without /health probe must not be eligible"
+            );
+            assert!(
+                !ext.health_verified,
+                "PATH binary `{label}` without /health probe must never claim health_verified=true"
+            );
+            assert!(
+                ext.endpoint.is_none(),
+                "filesystem binary path for `{label}` must not be stored as HTTP endpoint"
+            );
+            assert!(
+                !ext.summary.contains("healthy"),
+                "unprobed PATH binary `{label}` summary must never say healthy: {}",
+                ext.summary
+            );
+            let rendered = format_guide_catalog_text(&report, None);
+            assert!(
+                rendered.contains("external_runtime=unverified"),
+                "rendered guide catalog must show external_runtime=unverified: {rendered}"
+            );
+        }
     }
 }

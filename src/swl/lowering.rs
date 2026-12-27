@@ -481,6 +481,12 @@ impl<'a> LoweringContext<'a> {
         let mut branch_steps = Vec::new();
         let _branch_exits =
             self.lower_sequential_steps(rest, &cond_exits, available, &mut branch_steps)?;
+        // In SWL `type: conditional`, steps after the condition-evaluator agent are
+        // conditionally gated on `truthy(cond_var)` (matching `SwlRuntime::execute_conditional`);
+        // if executed and failing, `StepStatus::Failed` in `step_results` still fails completion.
+        for s in &mut branch_steps {
+            s.required = false;
+        }
         let then_step_ids: Vec<String> = branch_steps.iter().map(|s| s.id.clone()).collect();
 
         let cond_step_id = self.next_step_id("conditional_gate");

@@ -399,31 +399,99 @@ fn verify_fresh_instance_eval_output(
             candidate_path.display()
         )
     })?;
-    let has_direct_scored_keys = value
-        .get("fail_to_pass_passed")
-        .and_then(|v| v.as_u64())
-        .is_some()
-        && value
-            .get("fail_to_pass_total")
-            .and_then(|v| v.as_u64())
-            .is_some()
-        && value
-            .get("pass_to_pass_passed")
-            .and_then(|v| v.as_u64())
-            .is_some()
-        && value
-            .get("pass_to_pass_total")
-            .and_then(|v| v.as_u64())
-            .is_some();
-    let has_tests_array = value.get("tests").and_then(|v| v.as_array()).is_some();
-    if !has_direct_scored_keys && !has_tests_array {
+    validate_official_eval_output_json_value(&value, &candidate_path)?;
+
+    Ok(candidate_path)
+}
+
+/// Validate that a per-instance official SWE-bench output JSON document records
+/// at least one genuinely evaluated test — rejecting empty `"tests": []` arrays,
+/// malformed test entries without non-empty `"name"` / `"status"`, all-zero
+/// direct score keys (`fail_to_pass_total == 0` or zero total tests), and
+/// impossible `passed > total` counts (`AGENTS.md` Rule 3).
+fn validate_official_eval_output_json_value(
+    value: &serde_json::Value,
+    output_path: &Path,
+) -> Result<()> {
+    let direct_scores = match (
+        value.get("fail_to_pass_passed").and_then(|v| v.as_u64()),
+        value.get("fail_to_pass_total").and_then(|v| v.as_u64()),
+        value.get("pass_to_pass_passed").and_then(|v| v.as_u64()),
+        value.get("pass_to_pass_total").and_then(|v| v.as_u64()),
+    ) {
+        (Some(f2p_p), Some(f2p_t), Some(p2p_p), Some(p2p_t)) => {
+            if f2p_t == 0 || f2p_t.saturating_add(p2p_t) == 0 {
+                bail!(
+                    "official eval output recorded zero evaluated target tests (fail_to_pass_total={}, pass_to_pass_total={}): {}",
+                    f2p_t,
+                    p2p_t,
+                    output_path.display()
+                );
+            }
+            if f2p_p > f2p_t || p2p_p > p2p_t {
+                bail!(
+                    "official eval output has invalid score counts (fail_to_pass={}/{}, pass_to_pass={}/{}): {}",
+                    f2p_p,
+                    f2p_t,
+                    p2p_p,
+                    p2p_t,
+                    output_path.display()
+                );
+            }
+            true
+        }
+        _ => false,
+    };
+
+    let valid_tests_array = match value.get("tests") {
+        Some(raw_tests) => {
+            let Some(tests) = raw_tests.as_array() else {
+                bail!(
+                    "official eval output 'tests' field is not an array: {}",
+                    output_path.display()
+                );
+            };
+            if tests.is_empty() {
+                bail!(
+                    "official eval output 'tests' array is empty (0 tests executed): {}",
+                    output_path.display()
+                );
+            }
+            let valid_entries = tests
+                .iter()
+                .filter(|t| {
+                    let has_name = t
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let has_status = t
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
+                    has_name && has_status
+                })
+                .count();
+            if valid_entries == 0 || valid_entries != tests.len() {
+                bail!(
+                    "official eval output 'tests' array contains malformed test entries ({} valid of {}): {}",
+                    valid_entries,
+                    tests.len(),
+                    output_path.display()
+                );
+            }
+            true
+        }
+        None => false,
+    };
+
+    if !direct_scores && !valid_tests_array {
         bail!(
-            "per-instance official eval output missing scored metrics and 'tests' array: {}",
-            candidate_path.display()
+            "per-instance official eval output missing non-zero scored metrics and non-empty 'tests' array: {}",
+            output_path.display()
         );
     }
 
-    Ok(candidate_path)
+    Ok(())
 }
 
 fn opts_to_snapshot(opts: &SwebenchProOpts) -> SwebenchProOptsSnapshot {
@@ -2341,6 +2409,7 @@ fn try_parse_official_eval_output(
             output_path.display()
         )
     })?;
+    validate_official_eval_output_json_value(&value, output_path)?;
 
     let mut metrics = OfficialEvalMetrics::default();
 
@@ -4984,5 +5053,74 @@ mod official_eval_honesty_tests {
         );
         let manifest_after = SweepManifest::load(&out_dir.join("manifest.json")).unwrap();
         assert_eq!(manifest_after.trials[0].state, TrialState::PatchCaptured);
+
+        // Case I1-c: Evaluator writes `{"tests": []}`, `{"tests": [{}]}`, or all-zero score keys
+        // `{"fail_to_pass_passed":0,"fail_to_pass_total":0,"pass_to_pass_passed":0,"pass_to_pass_total":0}`
+        // plus `eval_results.json` and exits 0 -> MUST fail closed in both `run_swebench_pro_with_writer`
+        // and `evaluate_single_pred`, keep `eval_completed: false`, and NEVER print `DONE`.
+        for (case_label, bad_payload_py) in [
+            ("empty_tests", "{'tests': []}"),
+            ("malformed_tests", "{'tests': [{}]}"),
+            (
+                "all_zero_scores",
+                "{'fail_to_pass_passed': 0, 'fail_to_pass_total': 0, 'pass_to_pass_passed': 0, 'pass_to_pass_total': 0}",
+            ),
+        ] {
+            let bad_script = tmp.path().join(format!("{case_label}_eval.py"));
+            std::fs::write(
+                &bad_script,
+                format!(
+                    concat!(
+                        "import argparse, json, pathlib\n",
+                        "p = argparse.ArgumentParser()\n",
+                        "p.add_argument('--output_dir', required=True)\n",
+                        "args, _ = p.parse_known_args()\n",
+                        "out = pathlib.Path(args.output_dir)\n",
+                        "inst_dir = out / 'inst_stale'\n",
+                        "inst_dir.mkdir(parents=True, exist_ok=True)\n",
+                        "payload = {}\n",
+                        "(inst_dir / '{}_output.json').write_text(json.dumps(payload))\n",
+                        "(inst_dir / 'candidate_output.json').write_text(json.dumps(payload))\n",
+                        "(out / 'eval_results.json').write_text(json.dumps({{'inst_stale': False}}))\n",
+                    ),
+                    bad_payload_py, safe_quant
+                ),
+            )
+            .unwrap();
+
+            let mut bad_opts = test_opts(out_dir.clone());
+            bad_opts.quants = vec![quant_label.clone()];
+            bad_opts.instances = 1;
+            bad_opts.instances_jsonl = Some(tmp.path().join("instances.jsonl"));
+            bad_opts.official_eval = true;
+            bad_opts.official_eval_script = bad_script;
+            bad_opts.official_eval_raw_sample_path = tmp.path().join("instances.jsonl");
+            bad_opts.official_eval_scripts_dir = tmp.path().join("eval_scripts");
+
+            let mut bad_status_buf = Vec::new();
+            let bad_err = run_swebench_pro_with_writer(bad_opts.clone(), &mut bad_status_buf)
+                .expect_err("zero-test / empty-tests official eval output must fail closed");
+            let bad_status = String::from_utf8(bad_status_buf).unwrap();
+            assert!(
+                !bad_status.contains("DONE"),
+                "case `{case_label}` must never print DONE: {bad_status} (err={bad_err:#})"
+            );
+            let bad_summary: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(out_dir.join("eval").join("official_eval_summary.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                bad_summary["eval_completed"], false,
+                "case `{case_label}` must keep eval_completed=false: {bad_summary}"
+            );
+
+            let single_pred_path =
+                trial_dir_for(&out_dir, &quant_label, "inst_stale", 1).join("inst_stale.pred");
+            let single_out_dir = tmp.path().join(format!("single_{case_label}"));
+            assert!(
+                evaluate_single_pred(&bad_opts, &single_pred_path, &inst, &single_out_dir).is_err(),
+                "evaluate_single_pred must also reject `{case_label}`"
+            );
+        }
     }
 }

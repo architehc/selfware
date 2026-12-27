@@ -217,6 +217,7 @@ steps:
     name: Log else branch
     type: log
     message: "else_executed"
+    required: false
 "#;
 
     let mut executor = WorkflowExecutor::new();
@@ -257,6 +258,7 @@ steps:
     name: Log then branch
     type: log
     message: "then_executed"
+    required: false
   - id: log_else
     name: Log else branch
     type: log
@@ -1541,7 +1543,7 @@ async fn test_condition_with_step_success_check() {
                     message: "setup failed".into(),
                     level: LogLevel::Info,
                 },
-                required: true,
+                required: false,
                 retry: RetryConfig::default(),
                 timeout_secs: None,
                 depends_on: vec![],
@@ -1627,7 +1629,7 @@ async fn test_condition_with_step_failed_check() {
                     message: "step was ok".into(),
                     level: LogLevel::Info,
                 },
-                required: true,
+                required: false,
                 retry: RetryConfig::default(),
                 timeout_secs: None,
                 depends_on: vec![],
@@ -1655,9 +1657,11 @@ async fn test_condition_with_step_failed_check() {
 
 #[tokio::test]
 async fn test_condition_no_else_false_live() {
-    let yaml = r#"
-name: cond_no_else
-description: Condition false with no else
+    // 1. Required child inside an untaken `if: "false"` branch never runs -> MUST fail closed
+    //    (never `Completed` or `CompletedWithSkips`).
+    let req_yaml = r#"
+name: cond_no_else_req
+description: Condition false with required child fails closed
 steps:
   - id: cond
     name: Check
@@ -1671,13 +1675,39 @@ steps:
     message: "should not run"
 "#;
     let mut executor = WorkflowExecutor::new();
-    executor.load_yaml(yaml).unwrap();
+    executor.load_yaml(req_yaml).unwrap();
+    let req_result = executor
+        .execute("cond_no_else_req", HashMap::new(), PathBuf::from("/tmp"))
+        .await
+        .unwrap();
+    assert_eq!(req_result.status, WorkflowStatus::Failed);
+    assert!(!req_result.is_success());
+    assert!(!req_result.is_terminal_ok_for_mode(false));
+    assert!(!req_result.step_results.contains_key("inner"));
+
+    // 2. Optional child (`required: false`) inside an untaken `if: "false"` branch completes cleanly.
+    let opt_yaml = r#"
+name: cond_no_else_opt
+description: Condition false with optional child
+steps:
+  - id: cond
+    name: Check
+    type: condition
+    if: "false"
+    then:
+      - inner
+  - id: inner
+    name: Inner
+    type: log
+    message: "should not run"
+    required: false
+"#;
+    executor.load_yaml(opt_yaml).unwrap();
     let result = executor
-        .execute("cond_no_else", HashMap::new(), PathBuf::from("/tmp"))
+        .execute("cond_no_else_opt", HashMap::new(), PathBuf::from("/tmp"))
         .await
         .unwrap();
     assert!(result.is_success());
-    // inner should NOT have been executed
     assert!(
         !result.step_results.contains_key("inner")
             || result.step_results["inner"].status != StepStatus::Completed

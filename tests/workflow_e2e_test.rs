@@ -2805,6 +2805,7 @@ steps:
     name: Loop body
     type: log
     message: "never runs"
+    required: false
   - id: opt_after_loop
     name: Optional step after 0-iter loop
     type: log
@@ -2820,6 +2821,7 @@ steps:
     name: Untaken branch step
     type: log
     message: "never runs"
+    required: false
   - id: opt_after_cond
     name: Optional step after untaken branch
     type: log
@@ -2871,6 +2873,61 @@ steps:
         .assert()
         .failure()
         .stdout(predicate::str::contains("Workflow completed").not());
+
+    // Optional 0-item loop with a required child step AND untaken `if: "false"` branch with a
+    // required child step MUST ALSO exit non-zero and never print "Workflow completed".
+    for (fname, yaml_body) in [
+        (
+            "opt_zero_loop_req_child_live.yml",
+            r#"name: opt_zero_loop_req_child_live
+steps:
+  - id: setup
+    name: Setup
+    type: log
+    message: "ok"
+  - id: zero_loop
+    name: Optional zero-iteration loop
+    type: loop
+    for: item
+    in: ""
+    do: [req_body]
+    required: false
+  - id: req_body
+    name: Required body that never ran
+    type: log
+    message: "must run"
+    required: true
+"#,
+        ),
+        (
+            "false_branch_req_child_live.yml",
+            r#"name: false_branch_req_child_live
+steps:
+  - id: false_cond
+    name: Untaken false branch
+    type: condition
+    if: "false"
+    then: [req_branch]
+  - id: req_branch
+    name: Required branch step that never ran
+    type: log
+    message: "must run"
+    required: true
+"#,
+        ),
+    ] {
+        let wf_path = dir.path().join(fname);
+        std::fs::write(&wf_path, yaml_body).unwrap();
+        cli_cmd(&cfg, dir.path(), "http://127.0.0.1:1/v1")
+            .args(["workflow", "run"])
+            .arg(&wf_path)
+            .assert()
+            .failure()
+            .stdout(
+                predicate::str::contains("Workflow failed in ")
+                    .and(predicate::str::contains("Workflow completed").not()),
+            );
+    }
 
     let required_skip_yaml = dir.path().join("required_skip_live.yml");
     std::fs::write(

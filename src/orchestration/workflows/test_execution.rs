@@ -1163,6 +1163,7 @@ steps:
     name: Inner step 2
     type: log
     message: "else branch"
+    required: false
   - id: after
     name: After condition
     type: log
@@ -3171,6 +3172,7 @@ steps:
     name: Empty body
     type: log
     message: "should_not_run"
+    required: false
   - id: list_loop
     name: List loop
     type: loop
@@ -4894,6 +4896,7 @@ steps:
     name: Loop body
     type: log
     message: "never runs ${item}"
+    required: false
   - id: after_loop_opt
     name: Optional step depending on unexecuted loop body
     type: log
@@ -4909,6 +4912,7 @@ steps:
     name: Untaken branch
     type: log
     message: "not taken"
+    required: false
   - id: after_cond_opt
     name: Optional step depending on untaken branch
     type: log

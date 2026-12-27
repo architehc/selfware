@@ -665,6 +665,11 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 };
                 match parity_verdict {
                     Ok(()) => {
+                        let parity_tag = if cuda_skip_parity {
+                            ", parity_skipped=true"
+                        } else {
+                            ""
+                        };
                         reports.push(ComputeBackendReport {
                             kind: ComputeBackendKind::NvidiaCuda,
                             available: true,
@@ -674,7 +679,7 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                             memory_bytes: d.usable_vram_bytes(),
                             simd_width: d.warp_size,
                             detail: format!(
-                                "cuda:{} {} ({}, {} SMs, {vram_desc}{drv_label}, dp4a={}, nvrtc={})",
+                                "cuda:{} {} ({}, {} SMs, {vram_desc}{drv_label}, dp4a={}, nvrtc={}{parity_tag})",
                                 d.ordinal,
                                 d.name,
                                 d.sm_arch(),

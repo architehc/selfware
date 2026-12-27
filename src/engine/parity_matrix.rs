@@ -868,9 +868,10 @@ impl BackendParityReceipt {
             bind_prompt_utf8(&input.prompt_utf8).map_err(|e| anyhow::anyhow!(e))?;
         let tool_schema_sha256 = sha256_hex(input.tool_schema_json.as_bytes());
 
-        // Honest status invariant (AGENTS.md Rule 3): `smoke_vector_verified` can never
-        // be true when `hardware_verification_status == UnprobedOnCurrentHost` or when
-        // `availability != Ready`.
+        // Honest status invariant (AGENTS.md Rule 3):
+        // - `smoke_vector_verified` can never be true when `hardware_verification_status == UnprobedOnCurrentHost`
+        //   or when `availability != Ready`.
+        // - `availability == Ready` requires live host measurement AND `smoke_vector_verified == true`.
         if input.smoke_vector_verified
             && (input.hardware_verification_status
                 == HardwareVerificationStatus::UnprobedOnCurrentHost
@@ -881,6 +882,17 @@ impl BackendParityReceipt {
                 input.lane,
                 input.hardware_verification_status,
                 input.availability
+            );
+        }
+        if input.availability.is_ready()
+            && (!input.smoke_vector_verified
+                || input.hardware_verification_status != HardwareVerificationStatus::MeasuredOnHost)
+        {
+            bail!(
+                "honest-status violation on lane `{}`: BackendAvailability::Ready requires MeasuredOnHost and smoke_vector_verified=true (got hardware_verification_status={:?}, smoke_vector_verified={})",
+                input.lane,
+                input.hardware_verification_status,
+                input.smoke_vector_verified
             );
         }
 
@@ -1277,6 +1289,9 @@ pub fn build_backend_parity_matrix_from_probes(
         let cuda_rep = compute_reports
             .iter()
             .find(|r| r.kind == ComputeBackendKind::NvidiaCuda);
+        let cuda_skip_parity_env = std::env::var("SELFWARE_CUDA_SKIP_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let (hw_status, avail, summary, smoke_ok, sample, notes) = if hw.simulated {
             (
                 HardwareVerificationStatus::UnprobedOnCurrentHost,
@@ -1295,6 +1310,27 @@ pub fn build_backend_parity_matrix_from_probes(
             )
         } else {
             match cuda_rep {
+                Some(rep)
+                    if rep.available
+                        && (cuda_skip_parity_env || rep.detail.contains("parity_skipped=true")) =>
+                {
+                    (
+                        HardwareVerificationStatus::MeasuredOnHost,
+                        BackendAvailability::Degraded {
+                            reason:
+                                "CUDA smoke parity gate bypassed via SELFWARE_CUDA_SKIP_PARITY=1; smoke vector not verified"
+                                    .to_string(),
+                        },
+                        format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                        false,
+                        None,
+                        vec![
+                            rep.detail.clone(),
+                            "SELFWARE_CUDA_SKIP_PARITY=1 active: CUDA smoke vector was skipped and cannot be reported verified"
+                                .to_string(),
+                        ],
+                    )
+                }
                 Some(rep) if rep.available => (
                     HardwareVerificationStatus::MeasuredOnHost,
                     BackendAvailability::Ready,
@@ -1396,12 +1432,12 @@ pub fn build_backend_parity_matrix_from_probes(
             )
         } else {
             match vk_rep {
-                Some(rep) if rep.available => (
+                Some(rep) if rep.available && vk_live_smoke => (
                     HardwareVerificationStatus::MeasuredOnHost,
                     BackendAvailability::Ready,
                     format!("{} ({})", rep.device_name, rep.compiler_pipeline),
-                    vk_live_smoke,
-                    vk_live_smoke.then(|| GenerationOutputSample {
+                    true,
+                    Some(GenerationOutputSample {
                         http_status: Some(200),
                         exit_code: Some(0),
                         completion_tokens: Some(2),
@@ -1411,9 +1447,24 @@ pub fn build_backend_parity_matrix_from_probes(
                     }),
                     vec![
                         gguf_note.clone(),
-                        format!(
-                            "Vulkan 1.1+ SPIR-V compute device probed (canonical_smoke_matched={vk_live_smoke})"
-                        ),
+                        "Vulkan 1.1+ SPIR-V compute device probed (canonical_smoke_matched=true)"
+                            .to_string(),
+                    ],
+                ),
+                Some(rep) if rep.available => (
+                    HardwareVerificationStatus::MeasuredOnHost,
+                    BackendAvailability::Degraded {
+                        reason:
+                            "Vulkan 1.1+ device detected, but live SPIR-V canonical smoke vector match did not pass"
+                                .to_string(),
+                    },
+                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                    false,
+                    None,
+                    vec![
+                        rep.detail.clone(),
+                        "Vulkan 1.1+ SPIR-V compute device probed (canonical_smoke_matched=false)"
+                            .to_string(),
                     ],
                 ),
                 Some(rep) => {
@@ -1476,8 +1527,12 @@ pub fn build_backend_parity_matrix_from_probes(
         );
         let (hw_status, avail) = if installed_on_host && !hw.simulated {
             (
-                HardwareVerificationStatus::MeasuredOnHost,
-                BackendAvailability::Ready,
+                HardwareVerificationStatus::UnprobedOnCurrentHost,
+                BackendAvailability::Unavailable {
+                    reason: format!(
+                        "upstream `llama-server` binary digest verified on disk, but smoke vector was not executed live ({pack_desc})"
+                    ),
+                },
             )
         } else {
             (
@@ -1534,8 +1589,12 @@ pub fn build_backend_parity_matrix_from_probes(
         };
         let (hw_status, avail) = if installed_on_host && !hw.simulated {
             (
-                HardwareVerificationStatus::MeasuredOnHost,
-                BackendAvailability::Ready,
+                HardwareVerificationStatus::UnprobedOnCurrentHost,
+                BackendAvailability::Unavailable {
+                    reason: format!(
+                        "PrismML `PTQ1_0` runtime binary digest verified on disk, but smoke vector was not executed live ({pack_desc})"
+                    ),
+                },
             )
         } else {
             (
@@ -1981,5 +2040,110 @@ mod tests {
             cpu_row.receipt_binding_sha256
         );
         assert!(cpu_row.verify_input_equivalence(&warm_row).is_err());
+
+        // 3. Honest-status invariants:
+        //    - `BackendAvailability::Ready` with `smoke_vector_verified: false` is rejected by `try_build`.
+        //    - Installed digest-checked upstream `llama-server` / Prism binaries stay `Unavailable` + `!smoke_vector_verified`.
+        //    - `SelfwareVulkan` with `rep.available == true` and failed live smoke match is `Degraded` (never `Ready`).
+        //    - `SELFWARE_CUDA_SKIP_PARITY=1` marks CUDA `Degraded` with `smoke_vector_verified == false` (never forces true).
+        let unverified_ready_err = BackendParityReceipt::try_build(BackendParityReceiptInput {
+            lane: BackendParityLane::UpstreamCpuOrCuda,
+            gguf_sha256: cpu_row.gguf_sha256.clone(),
+            served_model_id: cpu_row.served_model_id.clone(),
+            tokenizer_chat_template_revision: cpu_row.tokenizer_chat_template_revision.clone(),
+            prompt_utf8: DEFAULT_PARITY_SMOKE_PROMPT.to_string(),
+            tool_schema_json: DEFAULT_PARITY_TOOL_SCHEMA_JSON.to_string(),
+            context_length: 32_768,
+            kv_precision: "q8_0".to_string(),
+            prefix_cache_state: PrefixCacheState::StatelessCold,
+            decoding_params: ParityDecodingParams::default(),
+            runtime_binary_sha256: cpu_row.runtime_binary_sha256.clone(),
+            hardware_verification_status: HardwareVerificationStatus::MeasuredOnHost,
+            availability: BackendAvailability::Ready,
+            device_summary: "llama-server".to_string(),
+            smoke_vector_verified: false,
+            output_sample: None,
+            notes: Vec::new(),
+        })
+        .expect_err("Ready without smoke_vector_verified=true must fail closed");
+        assert!(
+            unverified_ready_err
+                .to_string()
+                .contains("requires MeasuredOnHost and smoke_vector_verified=true"),
+            "{unverified_ready_err}"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_upstream = tmp.path().join("llama-server");
+        let fake_prism = tmp.path().join("prism-llama-server");
+        std::fs::write(&fake_upstream, b"fake-upstream-llama-binary").unwrap();
+        std::fs::write(&fake_prism, b"fake-prism-llama-binary").unwrap();
+
+        let skip_cuda_report = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "NVIDIA GeForce RTX 5090".to_string(),
+            compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".to_string(),
+            unified_memory: false,
+            memory_bytes: 30 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:0 NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, dp4a=true, nvrtc=true, parity_skipped=true)".to_string(),
+        };
+        let vk_avail_report = ComputeBackendReport {
+            kind: ComputeBackendKind::Vulkan,
+            available: true,
+            device_name: "Vulkan Test GPU".to_string(),
+            compiler_pipeline: "spirv-1.3".to_string(),
+            unified_memory: false,
+            memory_bytes: 8 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "vulkan:0 Vulkan Test GPU".to_string(),
+        };
+        let matrix_honesty = build_backend_parity_matrix_from_probes(
+            &live_hw,
+            &[
+                probe_cpu_simd_backend_with_override(None),
+                skip_cuda_report,
+                vk_avail_report,
+            ],
+            None,
+            Some(&fake_upstream),
+            Some(&fake_prism),
+        )
+        .expect("honesty matrix");
+
+        let cuda_skip_row = &matrix_honesty.receipts[1];
+        assert!(
+            cuda_skip_row.availability.is_degraded(),
+            "SELFWARE_CUDA_SKIP_PARITY must mark CUDA Degraded, got {:?}",
+            cuda_skip_row.availability
+        );
+        assert!(
+            !cuda_skip_row.smoke_vector_verified,
+            "SELFWARE_CUDA_SKIP_PARITY must never force smoke_vector_verified=true"
+        );
+
+        let vk_check_row = &matrix_honesty.receipts[2];
+        if !vk_check_row.smoke_vector_verified {
+            assert!(
+                vk_check_row.availability.is_degraded(),
+                "Vulkan without passing live smoke match must be Degraded, got {:?}",
+                vk_check_row.availability
+            );
+        }
+
+        for ext_lane_idx in [3usize, 4usize] {
+            let ext_row = &matrix_honesty.receipts[ext_lane_idx];
+            assert!(!ext_row.smoke_vector_verified);
+            assert!(
+                !ext_row.availability.is_ready(),
+                "digest-checked external binary on lane {:?} with smoke_vector_verified=false must not be Ready",
+                ext_row.lane
+            );
+            assert_eq!(
+                ext_row.hardware_verification_status,
+                HardwareVerificationStatus::UnprobedOnCurrentHost
+            );
+        }
     }
 }

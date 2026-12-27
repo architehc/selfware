@@ -5173,6 +5173,13 @@ impl WorkflowExecutor {
             // Any failed (non-skipped) step that is required (non-optional)
             // must fail the workflow: never report success when a required
             // step failed.
+            let step_has_completed_or_dry_run = |step_id: &str| -> bool {
+                context.step_results.iter().any(|(rk, rr)| {
+                    (rk == step_id || strip_loop_iteration_suffix(rk) == step_id)
+                        && (rr.status == StepStatus::Completed
+                            || (self.dry_run && rr.status == StepStatus::DryRun))
+                })
+            };
             let required_step_failed = context.step_results.iter().any(|(key, result)| {
                 let base_id = strip_loop_iteration_suffix(key);
                 workflow
@@ -5180,12 +5187,22 @@ impl WorkflowExecutor {
                     .iter()
                     .find(|s| s.required && (s.id == key.as_str() || s.id == base_id))
                     .is_some_and(|s| {
-                        result.status == StepStatus::Failed
-                            || (result.status == StepStatus::Skipped
-                                && !matches!(
-                                    s.step_type,
-                                    StepType::Loop { .. } | StepType::SubWorkflow { .. }
-                                ))
+                        if result.status == StepStatus::Failed {
+                            return true;
+                        }
+                        if result.status != StepStatus::Skipped {
+                            return false;
+                        }
+                        match &s.step_type {
+                            StepType::Loop { do_steps, .. } => {
+                                do_steps.is_empty()
+                                    || !do_steps
+                                        .iter()
+                                        .any(|child_id| step_has_completed_or_dry_run(child_id))
+                            }
+                            StepType::SubWorkflow { .. } => result.output.is_none(),
+                            _ => true,
+                        }
                     })
             });
             let step_has_recorded_result = |step_id: &str| -> bool {
@@ -5194,43 +5211,13 @@ impl WorkflowExecutor {
                     .keys()
                     .any(|k| k == step_id || strip_loop_iteration_suffix(k) == step_id)
             };
-            let parent_evaluated_inline_control_flow = |parent: &WorkflowStep| -> bool {
-                context
-                    .step_results
-                    .iter()
-                    .filter(|(k, _)| {
-                        k.as_str() == parent.id.as_str()
-                            || strip_loop_iteration_suffix(k) == parent.id.as_str()
-                    })
-                    .any(|(_, res)| match &parent.step_type {
-                        StepType::Condition { .. } | StepType::Until { .. } => {
-                            res.status == StepStatus::Completed
-                                || (self.dry_run && res.status == StepStatus::DryRun)
-                        }
-                        StepType::Loop { .. } => {
-                            res.status == StepStatus::Completed
-                                || (self.dry_run && res.status == StepStatus::DryRun)
-                                || (res.status == StepStatus::Skipped && res.output.is_some())
-                        }
-                        _ => false,
-                    })
-            };
-            let unexecuted_required_step = workflow.steps.iter().any(|s| {
-                if !s.required || step_has_recorded_result(&s.id) {
-                    return false;
-                }
-                if !context.control_flow_managed_steps.contains(&s.id) {
-                    return true;
-                }
-                // A control-flow-managed required step is only excused from `step_results`
-                // when at least one enclosing Condition/Loop/Until parent actually evaluated
-                // inline control flow (e.g. an untaken Condition branch or 0-item Loop),
-                // never when all enclosing parents were unexecuted, failed, or dependency-skipped.
-                !workflow.steps.iter().any(|parent| {
-                    step_inline_control_flow_children(parent).contains(&s.id.as_str())
-                        && parent_evaluated_inline_control_flow(parent)
-                })
-            });
+            // Any required step or required loop that never executed must fail the workflow:
+            // neither an optional 0-item Loop nor an untaken Condition (`if: "false"` / untaken
+            // `else`) branch nor an Until loop may excuse an unexecuted `required: true` child.
+            let unexecuted_required_step = workflow
+                .steps
+                .iter()
+                .any(|s| s.required && !step_has_recorded_result(&s.id));
             let zero_steps_recorded_on_non_empty_workflow =
                 !workflow.steps.is_empty() && context.step_results.is_empty();
             let dry_run_step_failed = self.dry_run
@@ -11996,7 +11983,7 @@ impl WorkflowExecutor {
                             return Err(anyhow!("Loop references unknown step: {}", step_id));
                         }
                     }
-                    if !do_steps.is_empty() && iteration_count == 0 {
+                    if iteration_count == 0 {
                         if loop_is_required {
                             return Err(anyhow!(
                                 "Required loop '{}' over '{}' executed 0 iterations (empty item list)",

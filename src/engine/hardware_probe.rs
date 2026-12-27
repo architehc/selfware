@@ -1531,17 +1531,46 @@ pub fn evaluate_per_plane_hardware_eligibility(
         },
         None => {
             if let Some(ref ep) = ext_ep {
+                let is_http_url = ep.starts_with("http://") || ep.starts_with("https://");
+                if is_http_url {
+                    ExternalRuntimePlaneEligibility {
+                        status: PlaneEligibilityStatus::Unverified,
+                        eligible: false,
+                        runtime_kind: ext_kind.clone(),
+                        endpoint: Some(ep.clone()),
+                        served_model: ext_model,
+                        health_verified: false,
+                        summary: format!(
+                            "external runtime `{}` configured at `{}` (health not yet probed)",
+                            ext_kind.as_deref().unwrap_or("openai-compatible"),
+                            ep
+                        ),
+                    }
+                } else {
+                    ExternalRuntimePlaneEligibility {
+                        status: PlaneEligibilityStatus::Unverified,
+                        eligible: false,
+                        runtime_kind: ext_kind.clone(),
+                        endpoint: None,
+                        served_model: ext_model,
+                        health_verified: false,
+                        summary: format!(
+                            "external runtime binary `{}` found at `{}` (no running process or /health probe verified)",
+                            ext_kind.as_deref().unwrap_or("external"),
+                            ep
+                        ),
+                    }
+                }
+            } else if let Some(ref kind) = ext_kind {
                 ExternalRuntimePlaneEligibility {
                     status: PlaneEligibilityStatus::Unverified,
                     eligible: false,
-                    runtime_kind: ext_kind.clone(),
-                    endpoint: Some(ep.clone()),
+                    runtime_kind: Some(kind.clone()),
+                    endpoint: None,
                     served_model: ext_model,
                     health_verified: false,
                     summary: format!(
-                        "external runtime `{}` configured at `{}` (health not yet probed)",
-                        ext_kind.as_deref().unwrap_or("openai-compatible"),
-                        ep
+                        "external runtime binary `{kind}` detected (no running process or /health probe verified)"
                     ),
                 }
             } else {
