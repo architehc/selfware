@@ -5383,6 +5383,13 @@ mod tests {
 
     #[test]
     fn engine_parity_cli_renders_all_five_lanes_and_parses_json_flag() {
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_FORCE_ISA",
+            "SELFWARE_SIMULATE_HARDWARE_JSON",
+            "SELFWARE_CUDA_SKIP_PARITY",
+            "SELFWARE_VULKAN_SKIP_PARITY",
+            "SELFWARE_ENGINE_DEVICE",
+        ]);
         let parsed = parse_engine_parity_cli_args(["selfware", "engine", "parity", "--json"])
             .expect("recognized engine parity argv")
             .expect("valid engine parity flags");

@@ -682,6 +682,8 @@ fn kill_on_drop_spawns_use_a_process_group() {
                     || l.contains("output_in_process_group")
                     || l.contains("run_command_bounded")
                     || l.contains("run_cancellable_subprocess")
+                    || l.contains("spawn_tokio_command_in_job_suspended")
+                    || l.contains("spawn_std_command_in_job_suspended")
                     || l.contains("ProcessGroupGuard")
             });
             if !grouped {

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.32] - 2026-12-27
+
+### Fixed
+- **Zero-Window `CREATE_SUSPENDED` Tokio Job Containment, `GetProcessTimes` Causality Filter & Explicit Tri-State Job Accounting (`src/tools/process_guard.rs`, `src/tools/pty_shell.rs`, `src/tools/shell_exec/mod.rs`, `src/engine/native_server.rs`)**: Added `spawn_tokio_command_in_job_suspended` (attaching Windows `CREATE_SUSPENDED` raw child handles to `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Objects before instruction 0 across `pty_shell`, `shell_exec`, and `native_server`), filtered Toolhelp32 `th32ParentProcessId` PID-recycling collisions via `GetProcessTimes` (`CreationTime(child) >= CreationTime(parent)`), and exposed explicit `JobActiveState::{Empty, Active(u32), Unknown}` tri-state accounting (`Unknown` always fails closed and prevents `disarm()`).
+- **Deterministic Engine/Parity Test-Environment Serialization (`src/cli/engine_cmd.rs`, `src/engine/parity_matrix.rs`, `src/engine/compute_backend.rs`)**: Serialized all live host parity/capability tests under `EnvGuard` (`SELFWARE_FORCE_ISA`, `SELFWARE_SIMULATE_HARDWARE_JSON`, `SELFWARE_CUDA_SKIP_PARITY`, `SELFWARE_VULKAN_SKIP_PARITY`, `SELFWARE_ENGINE_DEVICE`) so cross-architecture `SELFWARE_FORCE_ISA` tests cannot race on multi-core runners (`AGENTS.md` Rule 5).
+- **Mobile Rust Validation Failure Telemetry & Release Alignment (`0.9.32`)**: Surface Rust panic excerpts directly to CI stdout in `scripts/mobile_simulator_validation.sh` on test failure (`AGENTS.md` Rule 3) and bumped workspace, mobile crates, Android (`versionCode = 932`), iOS (`CURRENT_PROJECT_VERSION = 932`), Kubernetes manifests, website metadata, and release documentation to `0.9.32`, updating `FROZEN_MOBILE_CARGO_TOML_SHA256` (`AGENTS.md` Rule 2).
+
 ## [0.9.31] - 2026-12-27
 
 ### Added & Optimized

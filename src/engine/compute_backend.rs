@@ -3739,7 +3739,8 @@ mod tests {
         assert!(had.validate().is_ok());
         assert_eq!(had.symbol_name(), "selfware_prism_hadamard_128");
 
-        let host_caps = probe_device_kernel_capabilities(ComputeDevicePreference::Auto);
+        let host_caps =
+            device_kernel_capabilities_for_report(&probe_cpu_simd_backend_with_override(None));
         assert!(host_caps.supports_flash_attention_2);
         assert!(host_caps.supports_gsq_salient_kv);
         assert!(host_caps.supports_turboquant_kv);

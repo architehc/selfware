@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-27T13:15:10Z",
-  "git_head_sha": "e564589f0007eb381445ccfde09376fc34bf9548",
+  "generated_at_utc": "2026-12-27T15:12:52Z",
+  "git_head_sha": "699bad9e22439aa8af7c1315351d0c430510ac32",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",
@@ -2595,7 +2595,7 @@
       "source": "src/tools/**/*.rs",
       "exists": true,
       "files_scanned": 57,
-      "tree_sha256": "164452ad09e78233e033d52f647a9070df5a06de30aaed93d05c2d7744538ccf",
+      "tree_sha256": "40bf37341d006af9a6d8d380fa0ba0b94cfcc3a7c7278dce925b84da317a9ce6",
       "count": 120,
       "tools": [
         "access_check",
@@ -5519,5 +5519,5 @@
       }
     }
   },
-  "snapshot_sha256": "dc21a74b476a82ed274dbbd65a49b8853579756eb27307760d86bd8d6b2d913f"
+  "snapshot_sha256": "f347158a9ac2d6e387b7e94c198e304c6518f1535dc9dadf8bb2e88e24bee21e"
 }

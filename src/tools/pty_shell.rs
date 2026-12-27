@@ -422,9 +422,20 @@ impl PtySession {
         crate::safety::git_exec::apply_shell_git_env(&mut cmd, &resolved_cwd);
         crate::tools::apply_offline_child_env(&mut cmd);
 
+        #[cfg(unix)]
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn shell: {}", shell_path))?;
+        #[cfg(not(unix))]
+        let (mut child, session_guard) =
+            crate::tools::process_guard::spawn_tokio_command_in_job_suspended_opts(&mut cmd, false)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to spawn and establish Windows Job Object containment for PTY shell: {}",
+                        shell_path
+                    )
+                })?;
         #[cfg(unix)]
         drop(control_writer);
         #[cfg(unix)]
@@ -451,24 +462,13 @@ impl PtySession {
         let cwd = resolved_cwd;
 
         // Capture the process-group id at spawn. The session child runs in its
-        // own process group (see `process_group(0)` above), so the pgid equals
-        // the child's pid. It must be captured here rather than re-derived
-        // later from the Child handle: once the direct shell has been reaped,
-        // `Child::id()` returns None and any surviving background descendants
-        // of the group would become unreachable.
+        // own process group (see `setsid` above), so the pgid equals the child's
+        // pid. It must be captured here rather than re-derived later from the
+        // Child handle: once the direct shell has been reaped, `Child::id()`
+        // returns None and any surviving background descendants of the group
+        // would become unreachable.
         #[cfg(unix)]
         let pgid = child.id();
-        #[cfg(not(unix))]
-        let session_guard = {
-            let mut g = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
-            if let Err(err) = g.ensure_containment_or_kill() {
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-                return Err(anyhow::Error::new(err))
-                    .context("Failed to establish Windows Job Object containment for PTY session");
-            }
-            g
-        };
 
         let mut session = Self {
             child,
@@ -1201,17 +1201,15 @@ impl PtySession {
             .kill_on_drop(true);
         crate::safety::git_exec::apply_shell_git_env(&mut command, &self.cwd);
 
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("Failed to spawn command shell: {}", self.shell_path))?;
-        let mut process_guard =
-            crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
-        if let Err(err) = process_guard.ensure_containment_or_kill() {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            return Err(anyhow::Error::new(err))
-                .context("Failed to establish Windows Job Object containment for PTY command");
-        }
+        let (mut child, mut process_guard) =
+            crate::tools::process_guard::spawn_tokio_command_in_job_suspended(&mut command)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to spawn or establish Windows Job Object containment for PTY command shell: {}",
+                        self.shell_path
+                    )
+                })?;
         let stdout = child
             .stdout
             .take()

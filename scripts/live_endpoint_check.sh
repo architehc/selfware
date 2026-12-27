@@ -74,7 +74,7 @@ PREFLIGHT_BODY="$(mktemp)"
 CURL_ARGS=(
     -sS
     -m 20
-    -A "selfware-ci/0.9.31"
+    -A "selfware-ci/0.9.32"
     -H "Accept: application/json"
     -H "ngrok-skip-browser-warning: 1"
 )

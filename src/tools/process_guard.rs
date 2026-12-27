@@ -56,6 +56,40 @@ impl JobContainmentState {
     }
 }
 
+/// Tri-state active-process accounting snapshot for a guarded Windows Job Object (`P1.1`).
+///
+/// `Unknown` (for example when `QueryInformationJobObject` fails) is never treated as
+/// `Empty`: post-exit checks terminate the tree and refuse to disarm on both `Active`
+/// and `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobActiveState {
+    /// Verified zero active processes remain in the job (`ActiveProcesses == 0`).
+    Empty,
+    /// One or more active processes remain in the job (`ActiveProcesses == n`, `n > 0`).
+    Active(u32),
+    /// Job accounting could not be verified (`QueryInformationJobObject` failed).
+    Unknown,
+}
+
+impl JobActiveState {
+    /// Convert an optional `QueryInformationJobObject` active-process count into a
+    /// fail-closed tri-state [`JobActiveState`].
+    #[inline]
+    pub const fn from_raw_count(count: Option<u32>) -> Self {
+        match count {
+            Some(0) => Self::Empty,
+            Some(n) => Self::Active(n),
+            None => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` strictly when the job was positively verified empty (`Empty`).
+    #[inline]
+    pub const fn is_verified_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
 #[cfg(any(windows, test))]
 pub(crate) mod containment_machine {
     use super::JobContainmentState;
@@ -456,6 +490,20 @@ mod win_job {
         total_terminated_processes: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    impl FileTime {
+        #[inline]
+        const fn to_u64(self) -> u64 {
+            ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
+        }
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateJobObjectW(job_attributes: *const c_void, name: *const u16) -> *mut c_void;
@@ -481,6 +529,13 @@ mod win_job {
         fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
         fn TerminateProcess(process_handle: *mut c_void, exit_code: u32) -> i32;
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation_time: *mut FileTime,
+            exit_time: *mut FileTime,
+            kernel_time: *mut FileTime,
+            user_time: *mut FileTime,
+        ) -> i32;
         fn OpenThread(desired_access: u32, inherit_handle: i32, thread_id: u32) -> *mut c_void;
         fn ResumeThread(thread: *mut c_void) -> u32;
         fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
@@ -590,8 +645,51 @@ mod win_job {
         ok != 0 && in_job != 0
     }
 
-    /// Enumerate all current descendant PIDs rooted at `root_pid` via Toolhelp32 BFS.
-    fn snapshot_descendant_pids(root_pid: u32) -> Option<Vec<u32>> {
+    fn query_process_creation_time(pid: u32, known_handle: Option<*mut c_void>) -> Option<u64> {
+        if let Some(raw) = known_handle.filter(|&h| !h.is_null() && h != INVALID_HANDLE_VALUE) {
+            let mut create = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            if unsafe { GetProcessTimes(raw, &mut create, &mut exit, &mut kernel, &mut user) } != 0
+            {
+                return Some(create.to_u64());
+            }
+        }
+        if pid == 0 {
+            return None;
+        }
+        let handle = OwnedHandle::from_raw(unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        })?;
+        let mut create = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if unsafe {
+            GetProcessTimes(
+                handle.as_raw(),
+                &mut create,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0
+        {
+            Some(create.to_u64())
+        } else {
+            None
+        }
+    }
+
+    /// Enumerate all current causal descendant PIDs rooted at `root_pid` via Toolhelp32 BFS.
+    ///
+    /// Filters out stale `th32ParentProcessId` collisions from Windows PID reuse by
+    /// verifying `CreationTime(child) >= CreationTime(parent)` via `GetProcessTimes`.
+    fn snapshot_descendant_pids(
+        root_pid: u32,
+        known_root_handle: Option<*mut c_void>,
+    ) -> Option<Vec<u32>> {
         if root_pid == 0 {
             return Some(Vec::new());
         }
@@ -616,6 +714,12 @@ mod win_job {
         }
         drop(snapshot);
 
+        let mut creation_times = std::collections::HashMap::<u32, Option<u64>>::new();
+        creation_times.insert(
+            root_pid,
+            query_process_creation_time(root_pid, known_root_handle),
+        );
+
         let mut visited: HashSet<u32> = HashSet::new();
         visited.insert(root_pid);
         let mut queue: VecDeque<u32> = VecDeque::new();
@@ -623,8 +727,25 @@ mod win_job {
         let mut descendants = Vec::new();
 
         while let Some(parent) = queue.pop_front() {
+            let parent_ctime = *creation_times
+                .entry(parent)
+                .or_insert_with(|| query_process_creation_time(parent, None));
             for &(ppid, cpid) in &edges {
-                if ppid == parent && visited.insert(cpid) {
+                if ppid != parent || cpid == parent || cpid == root_pid {
+                    continue;
+                }
+                let child_ctime = *creation_times
+                    .entry(cpid)
+                    .or_insert_with(|| query_process_creation_time(cpid, None));
+                // Windows never clears `InheritedFromUniqueProcessId` when an older parent
+                // exits; if `cpid` was created before `parent`, `parent`'s PID was recycled
+                // and `cpid` is an unrelated pre-existing process.
+                if let (Some(p_ct), Some(c_ct)) = (parent_ctime, child_ctime) {
+                    if c_ct < p_ct {
+                        continue;
+                    }
+                }
+                if visited.insert(cpid) {
                     queue.push_back(cpid);
                     descendants.push(cpid);
                 }
@@ -698,7 +819,12 @@ mod win_job {
         }
 
         fn snapshot_descendants(&mut self, root_pid: u32) -> Option<Vec<u32>> {
-            snapshot_descendant_pids(root_pid)
+            let known = if self.root_pid == Some(root_pid) {
+                self.raw_root_handle
+            } else {
+                None
+            };
+            snapshot_descendant_pids(root_pid, known)
         }
 
         fn attach_descendant(&mut self, job: &Self::Job, pid: u32) -> DescendantAttachStatus {
@@ -719,13 +845,17 @@ mod win_job {
             {
                 return DescendantAttachStatus::Assigned;
             }
-            if is_handle_alive(proc_handle.as_raw(), Some(pid)) {
+            // If a short-lived descendant entered kernel exit concurrently (`AssignProcessToJobObject`
+            // fails with `ERROR_ACCESS_DENIED`), allow up to 25ms for handle rundown before
+            // classifying as `FailedWhileAlive`.
+            let wait_rc = unsafe { WaitForSingleObject(proc_handle.as_raw(), 25) };
+            if wait_rc == WAIT_OBJECT_0 || !is_handle_alive(proc_handle.as_raw(), Some(pid)) {
+                DescendantAttachStatus::Exited
+            } else {
                 unsafe {
                     let _ = TerminateProcess(proc_handle.as_raw(), 1);
                 }
                 DescendantAttachStatus::FailedWhileAlive
-            } else {
-                DescendantAttachStatus::Exited
             }
         }
 
@@ -907,18 +1037,22 @@ mod win_job {
             }
         }
 
+        pub(crate) fn active_process_state(&self) -> super::JobActiveState {
+            super::JobActiveState::from_raw_count(self.active_processes())
+        }
+
         pub(crate) fn wait_until_empty(&self, timeout: std::time::Duration) -> bool {
             let deadline = std::time::Instant::now() + timeout;
             loop {
-                match self.active_processes() {
-                    Some(0) => return true,
-                    Some(_) => {
+                match self.active_process_state() {
+                    super::JobActiveState::Empty => return true,
+                    super::JobActiveState::Active(_) => {
                         if std::time::Instant::now() >= deadline {
                             return false;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     }
-                    None => return false,
+                    super::JobActiveState::Unknown => return false,
                 }
             }
         }
@@ -1203,50 +1337,73 @@ impl ProcessGroupGuard {
         )))
     }
 
-    /// Returns `true` if the attached Windows Job Object currently reports one or more
-    /// active processes (`JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses > 0`)
-    /// OR if querying job accounting failed (`None` -> fail-closed `true`, `P1.3`).
-    pub fn has_active_job_processes(&self) -> bool {
+    /// Inspect the current tri-state Windows Job Object active-process accounting
+    /// (`Empty`, `Active(n)`, or `Unknown`) (`P1.1`).
+    pub fn job_active_state(&self) -> JobActiveState {
         #[cfg(test)]
-        let simulated =
-            self.simulated_active_job_processes || self.simulated_job_accounting_unknown;
-        #[cfg(not(test))]
-        let simulated = false;
-
+        {
+            if self.simulated_job_accounting_unknown {
+                return JobActiveState::Unknown;
+            }
+            if self.simulated_active_job_processes {
+                return JobActiveState::Active(1);
+            }
+        }
         #[cfg(windows)]
-        let native_active = self
-            .win_job
-            .as_ref()
-            .is_some_and(|job| !matches!(job.active_processes(), Some(0)));
-        #[cfg(not(windows))]
-        let native_active = false;
+        if let Some(ref job) = self.win_job {
+            return job.active_process_state();
+        }
+        JobActiveState::Empty
+    }
 
-        simulated || native_active
+    /// Inspect the tri-state Windows Job Object active-process accounting after polling up
+    /// to `grace` for normal kernel process-object rundown (`P1.1`).
+    pub fn job_active_state_after_grace(&self, grace: Duration) -> JobActiveState {
+        #[cfg(test)]
+        {
+            if self.simulated_job_accounting_unknown {
+                return JobActiveState::Unknown;
+            }
+            if self.simulated_active_job_processes {
+                return JobActiveState::Active(1);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(ref job) = self.win_job {
+            let initial = job.active_process_state();
+            return match initial {
+                JobActiveState::Empty => JobActiveState::Empty,
+                JobActiveState::Unknown => JobActiveState::Unknown,
+                JobActiveState::Active(_) => {
+                    if job.wait_until_empty(grace) {
+                        JobActiveState::Empty
+                    } else {
+                        match job.active_process_state() {
+                            JobActiveState::Empty => JobActiveState::Empty,
+                            other => other,
+                        }
+                    }
+                }
+            };
+        }
+        #[cfg(not(windows))]
+        let _ = grace;
+        JobActiveState::Empty
+    }
+
+    /// Returns `true` if the attached Windows Job Object currently reports one or more
+    /// active processes (`JobActiveState::Active(_)`) OR if querying job accounting failed
+    /// (`JobActiveState::Unknown` -> fail-closed `true`, `P1.3`).
+    pub fn has_active_job_processes(&self) -> bool {
+        !self.job_active_state().is_verified_empty()
     }
 
     /// Fast-path check for lingering active Windows Job Object processes after child exit:
-    /// returns `false` immediately in 0ms if `active_processes()` is verified `Some(0)`,
-    /// polls up to `grace` when `Some(n > 0)` so normal kernel process-object rundown after
-    /// `Child::wait` never false-positives, and fails closed (`true`) if any descendant
-    /// remains OR if job accounting cannot be queried (`None`, `P1.3`).
+    /// returns `false` immediately in 0ms if `job_active_state()` is `JobActiveState::Empty`,
+    /// polls up to `grace` when `JobActiveState::Active(_)`, and fails closed (`true`) if any
+    /// descendant remains OR if job accounting is `JobActiveState::Unknown` (`P1.3`).
     pub fn has_active_job_processes_after_grace(&self, grace: Duration) -> bool {
-        #[cfg(test)]
-        let simulated =
-            self.simulated_active_job_processes || self.simulated_job_accounting_unknown;
-        #[cfg(not(test))]
-        let simulated = false;
-
-        #[cfg(windows)]
-        let native_active = self.win_job.as_ref().is_some_and(|job| {
-            !matches!(job.active_processes(), Some(0)) && !job.wait_until_empty(grace)
-        });
-        #[cfg(not(windows))]
-        let native_active = {
-            let _ = grace;
-            false
-        };
-
-        simulated || native_active
+        !self.job_active_state_after_grace(grace).is_verified_empty()
     }
 
     /// Verify zero active processes remain in the attached Windows Job Object after `grace`
@@ -1520,6 +1677,101 @@ pub fn spawn_std_command_in_job_suspended(
     #[cfg(not(windows))]
     {
         let guard = ProcessGroupGuard::try_from_std_child(&mut child)?;
+        Ok((child, guard))
+    }
+}
+
+/// Spawn an asynchronous [`tokio::process::Command`] with zero-window process-tree
+/// containment (`P1.4`):
+/// - **Windows**: Spawns with `CREATE_SUSPENDED` (`0x0000_0004`), attaches the
+///   direct raw process `HANDLE` to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job
+///   Object before instruction 0, and only then resumes the primary thread.
+///   Eliminates post-spawn descendant races and `th32ParentProcessId` collisions.
+/// - **Unix**: Configures `cmd.process_group(0)` (when `configure_unix_pgroup` is
+///   `true`), spawns (retrying transient `ExecutableFileBusy`), and verifies
+///   `pgid > 1` fail-closed.
+pub async fn spawn_tokio_command_in_job_suspended(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, ProcessGroupGuard)> {
+    spawn_tokio_command_in_job_suspended_opts(cmd, true).await
+}
+
+/// Variant of [`spawn_tokio_command_in_job_suspended`] allowing callers that manage
+/// their own Unix `setsid()` `pre_exec` hook (such as [`crate::tools::pty_shell::PtySession`])
+/// to skip `cmd.process_group(0)` on Unix while still using `CREATE_SUSPENDED`
+/// pre-instruction-0 Job Object attachment on Windows.
+pub async fn spawn_tokio_command_in_job_suspended_opts(
+    cmd: &mut tokio::process::Command,
+    configure_unix_pgroup: bool,
+) -> std::io::Result<(tokio::process::Child, ProcessGroupGuard)> {
+    #[cfg(unix)]
+    if configure_unix_pgroup {
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = configure_unix_pgroup;
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(win_job::CREATE_SUSPENDED);
+    }
+
+    let mut child = spawn_tokio_retry_etxtbsy(cmd).await?;
+
+    #[cfg(windows)]
+    {
+        let Some(pid) = child.id() else {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            return Err(std::io::Error::other(
+                "process tree containment failed closed: CREATE_SUSPENDED child missing PID",
+            ));
+        };
+        let Some(raw_handle) = child.raw_handle() else {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            return Err(std::io::Error::other(
+                "process tree containment failed closed: CREATE_SUSPENDED child missing raw handle",
+            ));
+        };
+        let job = match win_job::WindowsJob::attach_suspended_raw_handle_fail_closed(raw_handle) {
+            Ok(j) => j,
+            Err(reason) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+                return Err(std::io::Error::other(format!(
+                    "process tree containment failed closed: {reason}"
+                )));
+            }
+        };
+        let mut guard = ProcessGroupGuard {
+            pgid: Some(pid),
+            win_job: Some(job),
+            containment: JobContainmentState::Verified,
+            #[cfg(test)]
+            simulated_active_job_processes: false,
+            #[cfg(test)]
+            simulated_job_accounting_unknown: false,
+            #[cfg(test)]
+            killed_for_test: false,
+            #[cfg(test)]
+            disarmed_cleanly_for_test: false,
+            armed: true,
+        };
+        if let Err(err) = win_job::resume_suspended_process_threads(pid) {
+            guard.kill();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+            return Err(std::io::Error::other(format!(
+                "failed to resume CREATE_SUSPENDED child pid={pid} after job attach: {err}"
+            )));
+        }
+        return Ok((child, guard));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let guard = ProcessGroupGuard::try_from_tokio_child(&mut child)?;
         Ok((child, guard))
     }
 }
@@ -3796,7 +4048,24 @@ pub(crate) mod tests {
 
         #[test]
         fn simulated_job_accounting_unknown_fails_closed_and_kills_instead_of_disarming() {
+            assert_eq!(
+                JobActiveState::from_raw_count(Some(0)),
+                JobActiveState::Empty
+            );
+            assert_eq!(
+                JobActiveState::from_raw_count(Some(3)),
+                JobActiveState::Active(3)
+            );
+            assert_eq!(
+                JobActiveState::from_raw_count(None),
+                JobActiveState::Unknown
+            );
+            assert!(JobActiveState::Empty.is_verified_empty());
+            assert!(!JobActiveState::Active(1).is_verified_empty());
+            assert!(!JobActiveState::Unknown.is_verified_empty());
+
             let mut clean = ProcessGroupGuard::new(None);
+            assert_eq!(clean.job_active_state(), JobActiveState::Empty);
             assert!(!clean.has_active_job_processes());
             assert!(!clean.has_active_job_processes_after_grace(Duration::from_millis(10)));
             clean
@@ -3808,6 +4077,11 @@ pub(crate) mod tests {
 
             let mut unknown = ProcessGroupGuard::new(None);
             unknown.set_simulated_job_accounting_unknown_for_test(true);
+            assert_eq!(unknown.job_active_state(), JobActiveState::Unknown);
+            assert_eq!(
+                unknown.job_active_state_after_grace(Duration::from_millis(10)),
+                JobActiveState::Unknown
+            );
             assert!(
                 unknown.has_active_job_processes(),
                 "unknown job accounting must fail closed (true) in has_active_job_processes"

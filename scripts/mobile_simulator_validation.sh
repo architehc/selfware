@@ -824,6 +824,9 @@ PY
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
             "FAIL" "${dur}" "Rust unit/ignored test accounting gate failed (${summary}; unexpected #[ignore] or filtered-out tests forbidden)" "" "${log_file}"
     else
+        echo "--- Rust Core failure excerpt (${log_file}) ---"
+        grep -E -C 12 "FAILED|^failures:|panicked at|error\[" "${log_file}" | tail -n 100 || tail -n 80 "${log_file}" || true
+        echo "--- End Rust Core failure excerpt ---"
         record_result "rust.core" "rust" "Rust Core (cargo test -p selfware-mobile)" \
             "FAIL" "${dur}" "cargo test exited ${rc} (${summary})" "" "${log_file}"
     fi

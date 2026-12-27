@@ -1306,13 +1306,8 @@ impl Tool for ShellExec {
         cmd.stderr(std::process::Stdio::piped());
 
         let start = std::time::Instant::now();
-        let mut child = cmd.spawn()?;
-        let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
-        if let Err(err) = pg_guard.ensure_containment_or_kill() {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
-            return Err(err.into());
-        }
+        let (mut child, mut pg_guard) =
+            crate::tools::process_guard::spawn_tokio_command_in_job_suspended(&mut cmd).await?;
 
         // Drain stdout/stderr concurrently (bounded) so a chatty process can't
         // deadlock on a full pipe or OOM the agent with unbounded output.

@@ -9617,20 +9617,16 @@ impl NativeCausalModel for SubprocessCausalModel {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())
                     .kill_on_drop(true);
-                #[cfg(unix)]
-                cmd.process_group(0);
-
-                let mut child = crate::tools::process_guard::spawn_tokio_retry_etxtbsy(&mut cmd)
-                    .await
-                    .map_err(|e| NativeInferenceError::SubprocessFailed {
-                        exit_code: None,
-                        detail: format!(
-                            "failed to spawn subprocess `{}`: {e}",
-                            cfg.program.display()
-                        ),
-                    })?;
-                let mut pg_guard =
-                    crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+                let (mut child, mut pg_guard) =
+                    crate::tools::process_guard::spawn_tokio_command_in_job_suspended(&mut cmd)
+                        .await
+                        .map_err(|e| NativeInferenceError::SubprocessFailed {
+                            exit_code: None,
+                            detail: format!(
+                                "failed to spawn/contain subprocess `{}`: {e}",
+                                cfg.program.display()
+                            ),
+                        })?;
 
                 if let Some(mut stdin) = child.stdin.take() {
                     let write_timeout = cfg.stdin_write_timeout.max(Duration::from_millis(1));
@@ -9876,21 +9872,23 @@ impl NativeCausalModel for SubprocessCausalModel {
                         String::new()
                     }
                 };
-                if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(
-                    150,
-                )) {
-                    pg_guard.kill();
-                    if !cancelled && stream_err.is_none() {
+                if cancelled || stream_err.is_some() {
+                    if pg_guard.has_active_job_processes_after_grace(
+                        std::time::Duration::from_millis(150),
+                    ) {
+                        let _ = pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
+                        pg_guard.kill();
+                    } else {
                         pg_guard.disarm();
-                        return Err(NativeInferenceError::SubprocessFailed {
-                            exit_code: status.code(),
-                            detail:
-                                "subprocess left lingering descendant processes after exit; process tree terminated"
-                                    .to_string(),
-                        });
                     }
+                } else if let Err(err) = pg_guard.disarm_if_no_lingering_job_processes(
+                    std::time::Duration::from_millis(150),
+                ) {
+                    return Err(NativeInferenceError::SubprocessFailed {
+                        exit_code: status.code(),
+                        detail: err.to_string(),
+                    });
                 }
-                pg_guard.disarm();
 
                 if let Some(err) = stream_err {
                     return Err(err);

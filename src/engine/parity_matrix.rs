@@ -2911,6 +2911,13 @@ mod tests {
         //    smoke evaluation, catches preflight/load failure, and marks `SelfwareCpu` `Degraded`
         //    (`smoke_vector_verified == false`, `ready_verified_lanes_count == 0`, NEVER `Ready`
         //    or `"verified ready on current host"` in rendered CLI table!).
+        let _env = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_FORCE_ISA",
+            "SELFWARE_SIMULATE_HARDWARE_JSON",
+            "SELFWARE_CUDA_SKIP_PARITY",
+            "SELFWARE_VULKAN_SKIP_PARITY",
+            "SELFWARE_ENGINE_DEVICE",
+        ]);
         let live_dummy_matrix = build_host_backend_parity_matrix(Some(&dummy_gguf), None, None)
             .expect("host matrix on dummy gguf");
         assert_eq!(live_dummy_matrix.ready_verified_lanes_count, 0);
