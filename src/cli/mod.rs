@@ -9370,6 +9370,45 @@ fn format_rollback_stash_outcome(
     )
 }
 
+fn validate_status_models_payload(bytes: &[u8]) -> std::result::Result<(), String> {
+    let val: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|_| "Endpoint /models returned non-JSON response".to_string())?;
+    let Some(obj) = val.as_object() else {
+        return Err("Endpoint /models returned invalid JSON root (expected object)".to_string());
+    };
+    if crate::boot::model::is_stub_json_value(&val) {
+        return Err("Endpoint reported stub or non-neural runtime".to_string());
+    }
+    let has_catalog_array = obj.get("data").and_then(|v| v.as_array()).is_some()
+        || obj.get("models").and_then(|v| v.as_array()).is_some();
+    if !has_catalog_array {
+        return Err("Endpoint /models JSON missing 'data' or 'models' array".to_string());
+    }
+    Ok(())
+}
+
+async fn read_bounded_status_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(format!(
+                        "Endpoint /models response exceeded {} KiB cap",
+                        max_bytes / 1024
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(buf),
+            Err(e) => return Err(format!("Endpoint /models body read failed: {}", e)),
+        }
+    }
+}
+
 async fn probe_status_endpoint(config: &Config) -> (bool, String) {
     if let Err(err) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
         &config.endpoint,
@@ -9409,14 +9448,30 @@ async fn probe_status_endpoint(config: &Config) -> (bool, String) {
     match req.send().await {
         Ok(resp) => {
             let code = resp.status();
-            if code.is_success() || code == reqwest::StatusCode::METHOD_NOT_ALLOWED {
-                (true, "Connected".to_string())
+            if code == reqwest::StatusCode::OK {
+                match read_bounded_status_body(resp, 512 * 1024).await {
+                    Ok(body) => match validate_status_models_payload(&body) {
+                        Ok(()) => (true, "Connected".to_string()),
+                        Err(reason) => (false, reason),
+                    },
+                    Err(reason) => (false, reason),
+                }
             } else if code == reqwest::StatusCode::UNAUTHORIZED
                 || code == reqwest::StatusCode::FORBIDDEN
             {
                 (false, format!("Authentication failed ({})", code))
             } else if code == reqwest::StatusCode::NOT_FOUND {
                 (false, format!("Endpoint not found ({})", code))
+            } else if code == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+                (false, format!("Endpoint rejected GET /models ({})", code))
+            } else if code.is_success() {
+                (
+                    false,
+                    format!(
+                        "Endpoint /models returned unexpected HTTP status ({})",
+                        code
+                    ),
+                )
             } else {
                 (false, format!("Endpoint returned error ({})", code))
             }

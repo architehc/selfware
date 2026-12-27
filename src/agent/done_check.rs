@@ -898,11 +898,39 @@ pub(crate) struct DoneCheckState {
     completed_at: Option<usize>,
     /// The answer came from the harness's ledger, not the model.
     answer_synthesized: bool,
+    /// True once the one-shot tool-free format-rejection feedback turn
+    /// (`[CONTRACT VIOLATION: exact_output_format]`) has been injected after
+    /// a read-only exact-output contract violation on this task.
+    exact_output_retry_issued: bool,
+    /// Most recent unrecovered exact-output contract violation reason on this
+    /// task (`None` once a valid exact answer is produced).
+    last_exact_output_violation: Option<String>,
 }
 
 impl DoneCheckState {
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn exact_output_retry_issued(&self) -> bool {
+        self.exact_output_retry_issued
+    }
+
+    pub(crate) fn last_exact_output_violation(&self) -> Option<&str> {
+        self.last_exact_output_violation.as_deref()
+    }
+
+    pub(crate) fn mark_exact_output_retry_issued(&mut self, reason: String) {
+        self.exact_output_retry_issued = true;
+        self.last_exact_output_violation = Some(reason);
+    }
+
+    pub(crate) fn record_exact_output_violation(&mut self, reason: String) {
+        self.last_exact_output_violation = Some(reason);
+    }
+
+    pub(crate) fn clear_exact_output_violation(&mut self) {
+        self.last_exact_output_violation = None;
     }
 
     /// Whether a check may run now: under the per-task cap, and outside the
@@ -1830,7 +1858,6 @@ impl super::Agent {
         let answer = super::recovery::strip_think_blocks(&answer)
             .trim()
             .to_string();
-        let answer = self.normalize_readonly_final_answer_if_applicable(&answer);
         self.messages
             .push(crate::api::types::Message::assistant(answer.clone()));
         self.last_assistant_response = answer.clone();

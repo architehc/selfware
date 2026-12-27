@@ -96,6 +96,7 @@ _CANONICAL_BACKEND_ALIASES: Dict[str, str] = {
     "cl": "opencl",
 }
 _ORDINAL_CAPABLE_BACKENDS = frozenset({"cuda", "amd-mlir", "vulkan", "opencl"})
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 class LiveEvalVerificationError(ValueError):
@@ -126,7 +127,7 @@ def normalize_compute_backend(raw: Optional[str], *, allow_auto: bool = False) -
     if ":" in lowered:
         prefix, suffix = lowered.split(":", 1)
         ord_str = suffix.strip()
-        if not ord_str or not ord_str.isdigit():
+        if not ord_str or not _ASCII_DIGITS_RE.fullmatch(ord_str):
             return None
         canon = _CANONICAL_BACKEND_ALIASES.get(prefix.strip())
         if canon not in _ORDINAL_CAPABLE_BACKENDS:
@@ -138,6 +139,149 @@ def normalize_compute_backend(raw: Optional[str], *, allow_auto: bool = False) -
     return canon
 
 
+def parse_requested_cuda_ordinal(raw: Optional[str]) -> Optional[int]:
+    """Extract explicit non-negative CUDA ordinal `N` when `--device cuda:<N>` was requested."""
+    if raw is None or not isinstance(raw, str):
+        return None
+    lowered = raw.strip().lower()
+    if ":" not in lowered:
+        return None
+    prefix, suffix = lowered.split(":", 1)
+    if _CANONICAL_BACKEND_ALIASES.get(prefix.strip()) != "cuda":
+        return None
+    ord_str = suffix.strip()
+    if not _ASCII_DIGITS_RE.fullmatch(ord_str):
+        return None
+    return int(ord_str)
+
+
+def _parse_optional_cuda_ordinal_field(
+    doc: Mapping[str, Any],
+    *,
+    source_label: str,
+    phase: str,
+    requested_device: str,
+) -> Tuple[bool, Optional[int]]:
+    if "cuda_device_ordinal" not in doc:
+        return False, None
+    raw_val = doc.get("cuda_device_ordinal")
+    if raw_val is None:
+        return True, None
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+        raise BackendMismatchError(
+            "backend_mismatch",
+            f"backend_mismatch ({phase}): {source_label} reported invalid cuda_device_ordinal={raw_val!r} (expected int >= 0 or null; verified=False)",
+            requested_device=requested_device,
+            observed_cuda_device_ordinal=raw_val,
+            phase=phase,
+        )
+    return True, int(raw_val)
+
+
+def _parse_optional_cuda_name_field(
+    doc: Mapping[str, Any],
+    *,
+    source_label: str,
+    phase: str,
+    requested_device: str,
+) -> Tuple[bool, Optional[str]]:
+    if "cuda_device_name" not in doc:
+        return False, None
+    raw_val = doc.get("cuda_device_name")
+    if raw_val is None:
+        return True, None
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise BackendMismatchError(
+            "backend_mismatch",
+            f"backend_mismatch ({phase}): {source_label} reported invalid cuda_device_name={raw_val!r} (expected non-empty string or null; verified=False)",
+            requested_device=requested_device,
+            observed_cuda_device_name=raw_val,
+            phase=phase,
+        )
+    return True, raw_val.strip()
+
+
+def _extract_and_verify_cuda_device_identity(
+    *,
+    requested_device: str,
+    verified_backend: str,
+    health_doc: Mapping[str, Any],
+    quant_doc: Mapping[str, Any],
+    phase: str,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Extract and cross-verify `cuda_device_ordinal` + `cuda_device_name` across `/health` and `/v1/runtime/quant`."""
+    req_cuda_ord = parse_requested_cuda_ordinal(requested_device)
+    h_has_ord, h_ord = _parse_optional_cuda_ordinal_field(
+        health_doc, source_label="/health", phase=phase, requested_device=requested_device
+    )
+    q_has_ord, q_ord = _parse_optional_cuda_ordinal_field(
+        quant_doc, source_label="/v1/runtime/quant", phase=phase, requested_device=requested_device
+    )
+    h_has_name, h_name = _parse_optional_cuda_name_field(
+        health_doc, source_label="/health", phase=phase, requested_device=requested_device
+    )
+    q_has_name, q_name = _parse_optional_cuda_name_field(
+        quant_doc, source_label="/v1/runtime/quant", phase=phase, requested_device=requested_device
+    )
+
+    if verified_backend != "cuda":
+        if h_ord is not None or q_ord is not None or h_name is not None or q_name is not None:
+            raise BackendMismatchError(
+                "backend_mismatch",
+                f"backend_mismatch ({phase}): non-CUDA backend {verified_backend!r} reported non-null CUDA identity (health_ordinal={h_ord!r}, quant_ordinal={q_ord!r}, health_name={h_name!r}, quant_name={q_name!r}; verified=False)",
+                requested_device=requested_device,
+                observed_backend=verified_backend,
+                health_cuda_device_ordinal=h_ord,
+                quant_cuda_device_ordinal=q_ord,
+                phase=phase,
+            )
+        return None, None
+
+    if (h_has_ord or q_has_ord) and h_ord != q_ord:
+        raise BackendMismatchError(
+            "backend_mismatch",
+            f"backend_mismatch ({phase}): /health cuda_device_ordinal={h_ord!r} != /v1/runtime/quant cuda_device_ordinal={q_ord!r} (verified=False)",
+            requested_device=requested_device,
+            health_cuda_device_ordinal=h_ord,
+            quant_cuda_device_ordinal=q_ord,
+            phase=phase,
+        )
+    if (h_has_name or q_has_name) and h_name != q_name:
+        raise BackendMismatchError(
+            "backend_mismatch",
+            f"backend_mismatch ({phase}): /health cuda_device_name={h_name!r} != /v1/runtime/quant cuda_device_name={q_name!r} (verified=False)",
+            requested_device=requested_device,
+            health_cuda_device_name=h_name,
+            quant_cuda_device_name=q_name,
+            phase=phase,
+        )
+
+    obs_ord = q_ord if q_ord is not None else h_ord
+    obs_name = q_name if q_name is not None else h_name
+
+    if req_cuda_ord is not None:
+        if obs_ord is None:
+            raise BackendMismatchError(
+                "backend_mismatch",
+                f"backend_mismatch ({phase}): requested --device={requested_device!r} (ordinal {req_cuda_ord}) but runtime did not report cuda_device_ordinal in /health and /v1/runtime/quant (verified=False)",
+                requested_device=requested_device,
+                requested_cuda_ordinal=req_cuda_ord,
+                observed_cuda_device_ordinal=None,
+                phase=phase,
+            )
+        if obs_ord != req_cuda_ord:
+            raise BackendMismatchError(
+                "backend_mismatch",
+                f"backend_mismatch ({phase}): requested --device={requested_device!r} (ordinal {req_cuda_ord}) but runtime executed on cuda_device_ordinal={obs_ord} (verified=False)",
+                requested_device=requested_device,
+                requested_cuda_ordinal=req_cuda_ord,
+                observed_cuda_device_ordinal=obs_ord,
+                phase=phase,
+            )
+
+    return obs_ord, obs_name
+
+
 def _verify_runtime_digest_and_backend(
     *,
     requested_device: str,
@@ -145,6 +289,7 @@ def _verify_runtime_digest_and_backend(
     health_doc: Mapping[str, Any],
     quant_doc: Mapping[str, Any],
     phase: str = "preflight",
+    cuda_identity_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str, str]:
     """Enforce 64-hex `model_sha256 == actual_gguf_sha256` and `observed_backend == requested_device`."""
     req_norm = normalize_compute_backend(requested_device, allow_auto=True)
@@ -230,6 +375,17 @@ def _verify_runtime_digest_and_backend(
             normalized_observed_backend=quant_backend_norm,
             phase=phase,
         )
+
+    cuda_ord, cuda_name = _extract_and_verify_cuda_device_identity(
+        requested_device=requested_device,
+        verified_backend=quant_backend_norm,
+        health_doc=health_doc,
+        quant_doc=quant_doc,
+        phase=phase,
+    )
+    if cuda_identity_out is not None:
+        cuda_identity_out["cuda_device_ordinal"] = cuda_ord
+        cuda_identity_out["cuda_device_name"] = cuda_name
 
     return reported_sha, quant_backend_raw, quant_backend_norm
 _SAFE_ENV_KEYS = (
@@ -810,12 +966,14 @@ def evaluate_live_bounded_router(
                 "runtime_quant_http_error",
                 f"/v1/runtime/quant returned HTTP {qs} (verified=False): {quant_doc}",
             )
+        preflight_cuda_id: Dict[str, Any] = {}
         reported_sha, obs_backend_raw, verified_backend = _verify_runtime_digest_and_backend(
             requested_device=device,
             actual_gguf_sha256=actual_gguf_sha256,
             health_doc=health_doc,
             quant_doc=quant_doc,
             phase="preflight",
+            cuda_identity_out=preflight_cuda_id,
         )
         obs_kv = str(quant_doc.get("kv_precision") or "").strip().lower()
         kv_expected_map = {
@@ -942,12 +1100,14 @@ def evaluate_live_bounded_router(
                 "post_eval_probe_failed",
                 f"Post-eval runtime verification failed (/health={hs_post}, /v1/runtime/quant={qs_post}; verified=False)",
             )
+        post_cuda_id: Dict[str, Any] = {}
         post_sha, post_backend_raw, post_verified_backend = _verify_runtime_digest_and_backend(
             requested_device=device,
             actual_gguf_sha256=actual_gguf_sha256,
             health_doc=health_post,
             quant_doc=quant_post,
             phase="post_eval",
+            cuda_identity_out=post_cuda_id,
         )
         if post_verified_backend != verified_backend:
             raise BackendMismatchError(
@@ -957,12 +1117,38 @@ def evaluate_live_bounded_router(
                 preflight_backend=obs_backend_raw,
                 post_eval_backend=post_backend_raw,
             )
+        if (
+            post_cuda_id.get("cuda_device_ordinal") != preflight_cuda_id.get("cuda_device_ordinal")
+            or post_cuda_id.get("cuda_device_name") != preflight_cuda_id.get("cuda_device_name")
+        ):
+            raise BackendMismatchError(
+                "backend_mismatch",
+                (
+                    f"backend_mismatch (post_eval): CUDA device identity drifted during evaluation from "
+                    f"ordinal={preflight_cuda_id.get('cuda_device_ordinal')!r}/name={preflight_cuda_id.get('cuda_device_name')!r} to "
+                    f"ordinal={post_cuda_id.get('cuda_device_ordinal')!r}/name={post_cuda_id.get('cuda_device_name')!r}; verified=False"
+                ),
+                requested_device=device,
+                preflight_cuda_device_ordinal=preflight_cuda_id.get("cuda_device_ordinal"),
+                post_eval_cuda_device_ordinal=post_cuda_id.get("cuda_device_ordinal"),
+                preflight_cuda_device_name=preflight_cuda_id.get("cuda_device_name"),
+                post_eval_cuda_device_name=post_cuda_id.get("cuda_device_name"),
+            )
 
         git_prov = _collect_git_provenance(repo_root)
         scorer_sha, scorer_bundle_files = _compute_scorer_bundle_sha256()
         raw_bundle_sha = _canonical_sha256(raw_http_log)
         req_norm_final = normalize_compute_backend(device, allow_auto=True)
-        backend_matches = bool(req_norm_final == "auto" or req_norm_final == post_verified_backend)
+        req_cuda_ord_final = parse_requested_cuda_ordinal(device)
+        obs_cuda_ord_final = post_cuda_id.get("cuda_device_ordinal")
+        obs_cuda_name_final = post_cuda_id.get("cuda_device_name")
+        ordinal_matches = bool(
+            req_cuda_ord_final is None or obs_cuda_ord_final == req_cuda_ord_final
+        )
+        backend_matches = bool(
+            (req_norm_final == "auto" or req_norm_final == post_verified_backend)
+            and ordinal_matches
+        )
         digest_bound = bool(reported_sha == actual_gguf_sha256 and post_sha == actual_gguf_sha256)
         receipt: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -981,6 +1167,8 @@ def evaluate_live_bounded_router(
             "requested_device": device,
             "observed_compute_backend": post_backend_raw,
             "verified_backend": post_verified_backend,
+            "cuda_device_ordinal": obs_cuda_ord_final,
+            "cuda_device_name": obs_cuda_name_final,
             "backend_matches_requested_device": backend_matches,
             "requested_kv": kv_flag,
             "requested_ctx_size": ctx_size,
@@ -1015,12 +1203,17 @@ def render_markdown_summary(receipt: Mapping[str, Any]) -> str:
     full = receipt["full_surface"]
     red = receipt["reduced_surface"]
     rq = receipt.get("runtime_quant_receipt") or {}
+    cuda_suffix = (
+        f", `cuda_device_ordinal={receipt.get('cuda_device_ordinal')}`, `cuda_device_name={receipt.get('cuda_device_name')}`"
+        if receipt.get("cuda_device_ordinal") is not None or receipt.get("cuda_device_name") is not None
+        else ""
+    )
     lines = [
         f"# Bounded-Router Dual-Surface Executable Baseline — `{receipt['model_id']}`",
         "",
         f"- **Evaluated UTC**: `{receipt['evaluated_at_utc']}` (verified=`{receipt.get('verified', False)}`)",
         f"- **GGUF**: `{receipt['gguf_file']}` (`sha256={str(receipt['gguf_sha256'])[:16]}...`, digest_bound=`{receipt['model_digest_bound_to_runtime']}`)",
-        f"- **Runtime**: `requested_device={receipt.get('requested_device')}`, `verified_backend={receipt.get('verified_backend')}`, `compute_backend={rq.get('compute_backend')}`, `kv_precision={rq.get('kv_precision')}`, `ctx={rq.get('kv_seq_len')}`",
+        f"- **Runtime**: `requested_device={receipt.get('requested_device')}`, `verified_backend={receipt.get('verified_backend')}`, `compute_backend={rq.get('compute_backend')}`{cuda_suffix}, `kv_precision={rq.get('kv_precision')}`, `ctx={rq.get('kv_seq_len')}`",
         f"- **Scorer**: `{receipt['scorer_version']}` (`sha256={str(receipt['scorer_sha256'])[:12]}...`)",
         f"- **Git HEAD**: `{receipt.get('git_head_sha')}` (dirty=`{receipt.get('git_tree_dirty')}`)",
         "",
@@ -1046,7 +1239,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--model-id", type=str, required=True, help="Model identifier for receipts")
     ap.add_argument("--endpoint-url", type=str, default=None, help="Optional running loopback selfware-engine URL")
     ap.add_argument("--selfware-bin", type=Path, default=REPO_ROOT / "target" / "release" / "selfware")
-    ap.add_argument("--device", type=str, default="cpu", help="Compute device: cpu, metal, cuda, auto")
+    ap.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="Compute device: cpu, metal, cuda, cuda:<N>, vulkan, vulkan:<N>, amd-mlir, amd-mlir:<N>, auto",
+    )
     ap.add_argument("--kv", type=str, default="gsq", help="KV precision flag for selfware engine serve")
     ap.add_argument("--ctx-size", type=int, default=32768)
     ap.add_argument("--max-tokens", type=int, default=192)

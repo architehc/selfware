@@ -525,7 +525,13 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
         self.assertEqual(bre.normalize_compute_backend("amd-mlir-hip"), "amd-mlir")
         self.assertEqual(bre.normalize_compute_backend("opencl-gpu"), "opencl")
         self.assertIsNone(bre.normalize_compute_backend("cpu:0"))
+        self.assertIsNone(bre.normalize_compute_backend("cuda:-1"))
+        self.assertIsNone(bre.normalize_compute_backend("cuda:²"))
         self.assertIsNone(bre.normalize_compute_backend("bogus-gpu"))
+        self.assertIsNone(bre.parse_requested_cuda_ordinal("cuda"))
+        self.assertEqual(bre.parse_requested_cuda_ordinal("cuda:0"), 0)
+        self.assertEqual(bre.parse_requested_cuda_ordinal("cuda:1"), 1)
+        self.assertIsNone(bre.parse_requested_cuda_ordinal("vulkan:1"))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -538,6 +544,11 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
             state: dict[str, object] = {
                 "health_backend": "cpu-simd",
                 "quant_backend": "cpu-simd",
+                "health_cuda_ordinal": None,
+                "quant_cuda_ordinal": None,
+                "health_cuda_name": None,
+                "quant_cuda_name": None,
+                "drift_cuda_ordinal_to": None,
                 "model_sha256": gguf_sha,
                 "fallback_after_chat": False,
                 "chat_seen": False,
@@ -557,23 +568,34 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
 
                 def do_GET(self) -> None:
                     latched_cpu = bool(state["fallback_after_chat"] and state["chat_seen"])
+                    drifted_ord = (
+                        state["drift_cuda_ordinal_to"]
+                        if (state["drift_cuda_ordinal_to"] is not None and state["chat_seen"])
+                        else None
+                    )
                     h_be = "cpu-simd" if latched_cpu else state["health_backend"]
                     q_be = "cpu-simd" if latched_cpu else state["quant_backend"]
+                    h_ord = None if latched_cpu else (drifted_ord if drifted_ord is not None else state["health_cuda_ordinal"])
+                    q_ord = None if latched_cpu else (drifted_ord if drifted_ord is not None else state["quant_cuda_ordinal"])
+                    h_name = None if latched_cpu else state["health_cuda_name"]
+                    q_name = None if latched_cpu else state["quant_cuda_name"]
                     if self.path == "/health":
-                        self._send(
-                            200,
-                            {
-                                "status": "ok",
-                                "neural_inference": True,
-                                "is_stub": False,
-                                "compute_backend": h_be,
-                            },
-                        )
+                        h_doc: dict[str, object] = {
+                            "status": "ok",
+                            "neural_inference": True,
+                            "is_stub": False,
+                            "compute_backend": h_be,
+                            "cuda_device_ordinal": h_ord,
+                            "cuda_device_name": h_name,
+                        }
+                        self._send(200, h_doc)
                     elif self.path == "/v1/runtime/quant":
                         q_doc: dict[str, object] = {
                             "status": "ok",
                             "model": "p21-mock",
                             "compute_backend": q_be,
+                            "cuda_device_ordinal": q_ord,
+                            "cuda_device_name": q_name,
                             "kv_precision": "gsq_q4_0",
                             "kv_seq_len": 32768,
                         }
@@ -672,25 +694,113 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
                 self.assertIs(ctx_latch.exception.verified, False)
                 self.assertEqual(ctx_latch.exception.error_code, "backend_mismatch")
 
-                # 5. Matching CUDA (`cuda:0` requested, `nvidia-cuda` observed throughout) succeeds with verified_backend='cuda'
+                # 5. CUDA ordinal identity (`cuda:<N>` vs `cuda`):
+                #    5a. Missing `cuda_device_ordinal` when `--device cuda:0` is requested MUST fail closed!
                 state["fallback_after_chat"] = False
                 state["chat_seen"] = False
+                state["health_cuda_ordinal"] = None
+                state["quant_cuda_ordinal"] = None
+                with self.assertRaises(bre.BackendMismatchError) as ctx_missing_ord:
+                    bre.evaluate_live_bounded_router(
+                        model_id="p21-mock",
+                        gguf_path=gguf,
+                        endpoint_base_url=url,
+                        device="cuda:0",
+                        tasks=mini_tasks,
+                        repo_root=REPO_ROOT,
+                    )
+                self.assertIs(ctx_missing_ord.exception.verified, False)
+
+                #    5b. Mismatched ordinal (`--device cuda:1` requested while runtime runs on `cuda:0`) MUST fail closed!
+                state["health_cuda_ordinal"] = 0
+                state["quant_cuda_ordinal"] = 0
+                state["health_cuda_name"] = "NVIDIA GeForce RTX 3060"
+                state["quant_cuda_name"] = "NVIDIA GeForce RTX 3060"
+                with self.assertRaises(bre.BackendMismatchError) as ctx_wrong_ord:
+                    bre.evaluate_live_bounded_router(
+                        model_id="p21-mock",
+                        gguf_path=gguf,
+                        endpoint_base_url=url,
+                        device="cuda:1",
+                        tasks=mini_tasks,
+                        repo_root=REPO_ROOT,
+                    )
+                self.assertIs(ctx_wrong_ord.exception.verified, False)
+
+                #    5c. `/health` vs `/v1/runtime/quant` ordinal disagreement MUST fail closed!
+                state["health_cuda_ordinal"] = 0
+                state["quant_cuda_ordinal"] = 1
+                with self.assertRaises(bre.BackendMismatchError) as ctx_ord_disagree:
+                    bre.evaluate_live_bounded_router(
+                        model_id="p21-mock",
+                        gguf_path=gguf,
+                        endpoint_base_url=url,
+                        device="cuda",
+                        tasks=mini_tasks,
+                        repo_root=REPO_ROOT,
+                    )
+                self.assertIs(ctx_ord_disagree.exception.verified, False)
+
+                #    5d. Mid-run ordinal drift (`cuda:0` at preflight -> `cuda:1` at post-eval) MUST fail closed!
+                state["health_cuda_ordinal"] = 0
+                state["quant_cuda_ordinal"] = 0
+                state["drift_cuda_ordinal_to"] = 1
+                state["chat_seen"] = False
+                with self.assertRaises(bre.BackendMismatchError) as ctx_ord_drift:
+                    bre.evaluate_live_bounded_router(
+                        model_id="p21-mock",
+                        gguf_path=gguf,
+                        endpoint_base_url=url,
+                        device="cuda",
+                        tasks=mini_tasks,
+                        repo_root=REPO_ROOT,
+                    )
+                self.assertIs(ctx_ord_drift.exception.verified, False)
+                state["drift_cuda_ordinal_to"] = None
+
+                #    5e. Matching CUDA (`cuda:1` requested, `cuda_device_ordinal=1` observed throughout)
+                #        succeeds and records `cuda_device_ordinal=1` + `cuda_device_name` in receipt!
+                state["chat_seen"] = False
+                state["health_cuda_ordinal"] = 1
+                state["quant_cuda_ordinal"] = 1
+                state["health_cuda_name"] = "NVIDIA GeForce RTX 5090"
+                state["quant_cuda_name"] = "NVIDIA GeForce RTX 5090"
                 rcpt_cuda = bre.evaluate_live_bounded_router(
                     model_id="p21-mock",
                     gguf_path=gguf,
                     endpoint_base_url=url,
-                    device="cuda:0",
+                    device="cuda:1",
                     tasks=mini_tasks,
                     repo_root=REPO_ROOT,
                 )
                 self.assertIs(rcpt_cuda["verified"], True)
                 self.assertEqual(rcpt_cuda["verified_backend"], "cuda")
                 self.assertEqual(rcpt_cuda["observed_compute_backend"], "nvidia-cuda")
+                self.assertEqual(rcpt_cuda["cuda_device_ordinal"], 1)
+                self.assertEqual(rcpt_cuda["cuda_device_name"], "NVIDIA GeForce RTX 5090")
                 self.assertIs(rcpt_cuda["backend_matches_requested_device"], True)
 
-                # 6. `--device auto` running on `cpu-simd` records `verified_backend == "cpu"`, NEVER `"cuda"`
+                #    5f. `--device cuda` (auto-ranked best ordinal) also records selected `cuda_device_ordinal` & name!
+                rcpt_cuda_best = bre.evaluate_live_bounded_router(
+                    model_id="p21-mock",
+                    gguf_path=gguf,
+                    endpoint_base_url=url,
+                    device="cuda",
+                    tasks=mini_tasks,
+                    repo_root=REPO_ROOT,
+                )
+                self.assertIs(rcpt_cuda_best["verified"], True)
+                self.assertEqual(rcpt_cuda_best["cuda_device_ordinal"], 1)
+                self.assertEqual(rcpt_cuda_best["cuda_device_name"], "NVIDIA GeForce RTX 5090")
+
+                # 6. `--device auto` running on `cpu-simd` records `verified_backend == "cpu"`, NEVER `"cuda"`,
+                #    and `cuda_device_ordinal` / `cuda_device_name` are `None`.
                 state["health_backend"] = "cpu-simd"
                 state["quant_backend"] = "cpu-simd"
+                state["health_cuda_ordinal"] = None
+                state["quant_cuda_ordinal"] = None
+                state["health_cuda_name"] = None
+                state["quant_cuda_name"] = None
                 rcpt_auto = bre.evaluate_live_bounded_router(
                     model_id="p21-mock",
                     gguf_path=gguf,
@@ -702,6 +812,8 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
                 self.assertIs(rcpt_auto["verified"], True)
                 self.assertEqual(rcpt_auto["verified_backend"], "cpu")
                 self.assertNotEqual(rcpt_auto["verified_backend"], "cuda")
+                self.assertIsNone(rcpt_auto["cuda_device_ordinal"])
+                self.assertIsNone(rcpt_auto["cuda_device_name"])
             finally:
                 srv.shutdown()
                 srv.server_close()

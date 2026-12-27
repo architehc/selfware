@@ -584,17 +584,25 @@ struct SabProcessGroupGuard {
 }
 
 impl SabProcessGroupGuard {
+    #[cfg(test)]
     fn new(child: std::process::Child) -> Self {
         let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_std_child(&child);
+        Self::from_contained(child, pg_guard)
+    }
+
+    fn from_contained(
+        child: std::process::Child,
+        pg_guard: crate::tools::process_guard::ProcessGroupGuard,
+    ) -> Self {
         Self {
             child: Some(child),
             pg_guard,
         }
     }
 
-    /// Observe normal completion without releasing the leader pid, terminate
-    /// any background descendants while that pgid / Job Object is still pinned,
-    /// then reap.
+    /// Observe normal completion without releasing the leader pid, verify zero
+    /// lingering Windows Job Object descendants remain (or fail closed), terminate
+    /// any Unix process-group stragglers while that pgid is still pinned, then reap.
     fn try_finish(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
@@ -616,15 +624,36 @@ impl SabProcessGroupGuard {
                     return Err(error);
                 }
             }
+            if self
+                .pg_guard
+                .has_active_job_processes_after_grace(Duration::from_millis(150))
+            {
+                signal_sab_group(child.id(), nix::sys::signal::Signal::SIGKILL);
+                let _ = self.pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
+                self.pg_guard.kill();
+                let _ = child.wait();
+                self.child = None;
+                return Err(std::io::Error::other(
+                    "SAB runner left lingering descendant processes or unverified job accounting after exit; process tree terminated",
+                ));
+            }
             signal_sab_group(child.id(), nix::sys::signal::Signal::SIGKILL);
-            self.pg_guard.kill();
             child.wait()?
         };
         #[cfg(not(unix))]
         let status = match child.try_wait()? {
             Some(status) => {
-                // Terminate any lingering background descendants in the Windows Job Object.
-                self.pg_guard.kill();
+                if self
+                    .pg_guard
+                    .has_active_job_processes_after_grace(Duration::from_millis(150))
+                {
+                    let _ = self.pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
+                    self.pg_guard.kill();
+                    self.child = None;
+                    return Err(std::io::Error::other(
+                        "SAB runner left lingering descendant processes or unverified job accounting after exit; process tree terminated",
+                    ));
+                }
                 status
             }
             None => return Ok(None),
@@ -786,11 +815,11 @@ pub fn run_sab(selfware_binary: &Path, config: &SabConfig) -> Result<SabResult, 
         .stdout(stdout_file)
         .stderr(stderr_file);
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| FitnessError::SabRunFailed(e.to_string()))?;
+    let (child, pg_guard) =
+        crate::tools::process_guard::spawn_std_command_in_job_suspended(&mut cmd)
+            .map_err(|e| FitnessError::SabRunFailed(e.to_string()))?;
 
-    let mut child_guard = SabProcessGroupGuard::new(child);
+    let mut child_guard = SabProcessGroupGuard::from_contained(child, pg_guard);
 
     let deadline = sab_deadline().map(|window| start + window);
     let exit_status = loop {

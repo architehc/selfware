@@ -164,6 +164,23 @@ pub(crate) async fn run_gate_command(
     run_gate_command_with_env(program, args, &[], project_root, within).await
 }
 
+fn finalize_improve_gate_guard(
+    pg_guard: &mut crate::tools::process_guard::ProcessGroupGuard,
+    program: &str,
+    args: &[&str],
+) -> anyhow::Result<()> {
+    if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
+        let _ = pg_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+        pg_guard.kill();
+        anyhow::bail!(
+            "'{program} {}' left lingering descendant processes or unverified job accounting after exit; process tree terminated",
+            args.join(" ")
+        );
+    }
+    pg_guard.disarm();
+    Ok(())
+}
+
 pub(crate) async fn run_gate_command_with_env(
     program: &str,
     args: &[&str],
@@ -201,30 +218,42 @@ pub(crate) async fn run_gate_command_with_env(
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("'{program} {}' failed to spawn: {e}", args.join(" ")))?;
-    let child_pid = child.id();
-    // A dropped future (Ctrl-C of the gate) also kills the whole group.
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child_pid);
-
-    let wait_fut = tokio::time::timeout(
-        within,
-        crate::tools::process_guard::wait_with_output_without_reaping(&mut child),
-    );
-    tokio::pin!(wait_fut);
-
-    match wait_fut.await {
-        Ok(Ok(output)) => {
-            pg_guard.disarm();
-            Ok(output)
-        }
-        Ok(Err(e)) => anyhow::bail!("'{program} {}' failed to run: {e}", args.join(" ")),
-        Err(_) => {
-            #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
+    // Attach direct OS handle to Windows Job Object / verify Unix PGID fail-closed.
+    // A dropped future (Ctrl-C of the gate) also kills the whole group/job.
+    let mut pg_guard =
+        match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                anyhow::bail!(
+                    "'{program} {}' failed process containment setup: {e}",
+                    args.join(" ")
                 );
             }
+        };
+
+    let wait_res = tokio::time::timeout(
+        within,
+        crate::tools::process_guard::wait_with_output_without_reaping(&mut child),
+    )
+    .await;
+
+    match wait_res {
+        Ok(Ok(output)) => {
+            finalize_improve_gate_guard(&mut pg_guard, program, args)?;
+            Ok(output)
+        }
+        Ok(Err(e)) => {
+            pg_guard.kill();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+            anyhow::bail!("'{program} {}' failed to run: {e}", args.join(" "))
+        }
+        Err(_) => {
+            pg_guard.kill();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
             anyhow::bail!(
                 "'{program} {}' timed out after {}s — the process group was terminated",
                 args.join(" "),
@@ -8757,5 +8786,47 @@ mod investigative_cli_format_tests {
             }
             other => panic!("expected NoChanges, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn improve_gate_guard_finalizer_kills_and_fails_on_lingering_descendants_or_unknown_accounting()
+    {
+        let mut clean = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        crate::cli::improve_cmd::finalize_improve_gate_guard(
+            &mut clean,
+            "cargo",
+            &["test", "--lib"],
+        )
+        .expect("clean gate guard must disarm");
+        assert!(clean.was_disarmed_cleanly_for_test());
+        assert!(!clean.was_killed_for_test());
+
+        let mut active = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        active.set_simulated_active_job_processes_for_test(true);
+        let err = crate::cli::improve_cmd::finalize_improve_gate_guard(
+            &mut active,
+            "cargo",
+            &["test", "--lib"],
+        )
+        .expect_err("active descendants must fail improve gate");
+        assert!(err
+            .to_string()
+            .contains("lingering descendant processes or unverified job accounting"));
+        assert!(active.was_killed_for_test());
+        assert!(!active.was_disarmed_cleanly_for_test());
+
+        let mut unknown = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        unknown.set_simulated_job_accounting_unknown_for_test(true);
+        let err = crate::cli::improve_cmd::finalize_improve_gate_guard(
+            &mut unknown,
+            "cargo",
+            &["clippy"],
+        )
+        .expect_err("unknown job accounting must fail improve gate");
+        assert!(err
+            .to_string()
+            .contains("lingering descendant processes or unverified job accounting"));
+        assert!(unknown.was_killed_for_test());
+        assert!(!unknown.was_disarmed_cleanly_for_test());
     }
 }

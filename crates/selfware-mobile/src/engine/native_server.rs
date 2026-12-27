@@ -485,6 +485,27 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
         ComputeBackendKind::CpuSimd
     }
 
+    /// Active zero-based NVIDIA CUDA device ordinal (`Some(0)`, `Some(1)`, ...)
+    /// when `self.compute_backend() == ComputeBackendKind::NvidiaCuda`; `None`
+    /// on CPU SIMD, Apple Metal, Vulkan, AMD ROCm/HIP, or OpenCL.
+    fn cuda_device_ordinal(&self) -> Option<u32> {
+        if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+            super::compute_backend::active_cuda_executor_identity().map(|(ord, _)| ord)
+        } else {
+            None
+        }
+    }
+
+    /// Active NVIDIA CUDA hardware device name when
+    /// `self.compute_backend() == ComputeBackendKind::NvidiaCuda`; `None` otherwise.
+    fn cuda_device_name(&self) -> Option<String> {
+        if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+            super::compute_backend::active_cuda_executor_identity().map(|(_, name)| name)
+        } else {
+            None
+        }
+    }
+
     /// Maximum supported context window in tokens.
     fn max_context(&self) -> usize;
 

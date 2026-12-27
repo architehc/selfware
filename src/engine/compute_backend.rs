@@ -143,6 +143,44 @@ impl ComputeDevicePreference {
             .and_then(|v| Self::from_cli_str(&v))
             .unwrap_or(Self::Auto)
     }
+
+    /// Strict fail-closed resolution of an explicit CLI override or
+    /// `SELFWARE_ENGINE_DEVICE`. Rejects malformed or negative/non-numeric
+    /// `cuda:<ordinal>` values instead of silently falling back to `Auto`.
+    pub fn try_resolve(cli_override: Option<Self>) -> Result<Self> {
+        if let Some(pref) = cli_override {
+            if pref != Self::Auto {
+                return Ok(pref);
+            }
+        }
+        match std::env::var("SELFWARE_ENGINE_DEVICE") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Ok(cli_override.unwrap_or(Self::Auto))
+                } else {
+                    Self::from_cli_str(trimmed).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid compute device `{trimmed}` in SELFWARE_ENGINE_DEVICE (expected: auto, cpu, metal, cuda, cuda:<N>, amd-mlir, amd-mlir:<N>, vulkan, vulkan:<N>, opencl, or opencl:<N>)"
+                        )
+                    })
+                }
+            }
+            Err(std::env::VarError::NotPresent) => Ok(cli_override.unwrap_or(Self::Auto)),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("SELFWARE_ENGINE_DEVICE contains non-UTF-8 bytes")
+            }
+        }
+    }
+
+    /// Explicit zero-based CUDA ordinal if this preference is [`Self::CudaOrdinal`].
+    #[inline]
+    pub fn explicit_cuda_ordinal(self) -> Option<usize> {
+        match self {
+            Self::CudaOrdinal(ord) => Some(ord),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ComputeDevicePreference {
@@ -257,6 +295,20 @@ pub struct ComputeBackendReport {
     pub available: bool,
     /// Human-readable device or CPU ISA name.
     pub device_name: String,
+    /// Zero-based hardware device ordinal (`Some(0)`, `Some(1)`, ...) for enumerated
+    /// GPU devices; `None` for CPU SIMD or unavailable/unenumerated backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_ordinal: Option<u32>,
+    /// Whether live numeric / smoke parity has been verified on this host (`false`
+    /// when unavailable, simulated, unprobed, failed, or bypassed via
+    /// `SELFWARE_CUDA_SKIP_PARITY=1` / `SELFWARE_VULKAN_SKIP_PARITY=1`).
+    #[serde(default)]
+    pub parity_verified: bool,
+    /// Whether the live numeric smoke parity gate was explicitly bypassed (e.g.
+    /// `SELFWARE_CUDA_SKIP_PARITY=1` or `SELFWARE_VULKAN_SKIP_PARITY=1`). When `true`,
+    /// `parity_verified` MUST be `false` and the backend MUST NEVER be presented as `Ready`.
+    #[serde(default)]
+    pub parity_skipped: bool,
     /// Compilation / dispatch mechanism (e.g. `"runtime-msl-jit"`,
     /// `"ptx-7.8-emitter+nvrtc"`, `"mlir-amdgcn+hiprtc"`, `"avx512-vnni"`).
     pub compiler_pipeline: String,
@@ -272,10 +324,59 @@ pub struct ComputeBackendReport {
 }
 
 impl ComputeBackendReport {
+    /// Returns `true` whenever numeric smoke parity was explicitly bypassed
+    /// (`parity_skipped == true` or legacy `detail` marker `"parity_skipped=true"`).
+    #[inline]
+    pub fn is_parity_skipped(&self) -> bool {
+        self.parity_skipped || self.detail.contains("parity_skipped=true")
+    }
+
+    /// Extract the clean hardware GPU product name without any multi-GPU
+    /// `"cuda:<N> — "` / `"vulkan:<N> — "` / `"amd-mlir:<N> — "` / `"opencl:<N> — "` prefix,
+    /// returning `None` when the backend is unavailable/placeholder.
+    pub fn hardware_device_name(&self) -> Option<&str> {
+        let trimmed = self.device_name.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("unavailable")
+            || trimmed.eq_ignore_ascii_case("disabled")
+            || trimmed.starts_with("compiler-only")
+        {
+            return None;
+        }
+        if let Some((prefix, rest)) = trimmed.split_once(" — ") {
+            if prefix.contains(':') {
+                let cleaned = rest.trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+        Some(trimmed)
+    }
+
     /// Classify this report into an honest 3-state [`BackendAvailability`]
     /// (`Ready`, `Degraded`, or `Unavailable`).
+    ///
+    /// Never returns [`BackendAvailability::Ready`] when `is_parity_skipped()` is true
+    /// or when a GPU accelerator lacks `parity_verified == true` (`AGENTS.md` Rule 3).
     pub fn availability(&self) -> BackendAvailability {
+        if self.is_parity_skipped() {
+            return BackendAvailability::Degraded {
+                reason: format!(
+                    "{} numeric smoke parity gate bypassed (parity_skipped=true; parity not verified)",
+                    self.kind.as_str()
+                ),
+            };
+        }
         if self.available {
+            if self.kind.is_gpu() && !self.parity_verified {
+                return BackendAvailability::Degraded {
+                    reason: format!(
+                        "{} numeric smoke parity not verified on current host (parity_verified=false)",
+                        self.kind.as_str()
+                    ),
+                };
+            }
             return BackendAvailability::Ready;
         }
         let trimmed = self.detail.trim();
@@ -444,6 +545,9 @@ pub fn probe_cpu_simd_backend_for_host(
                 kind: ComputeBackendKind::CpuSimd,
                 available: true,
                 device_name: format!("CPU ({})", hw_isa.label()),
+                device_ordinal: None,
+                parity_verified: true,
+                parity_skipped: false,
                 compiler_pipeline: compiler_pipeline.to_string(),
                 unified_memory: true,
                 memory_bytes: 0,
@@ -461,6 +565,9 @@ pub fn probe_cpu_simd_backend_for_host(
                     kind: ComputeBackendKind::CpuSimd,
                     available: true,
                     device_name: format!("CPU ({})", requested_isa.label()),
+                    device_ordinal: None,
+                    parity_verified: true,
+                    parity_skipped: false,
                     compiler_pipeline: compiler_pipeline.to_string(),
                     unified_memory: true,
                     memory_bytes: 0,
@@ -482,6 +589,9 @@ pub fn probe_cpu_simd_backend_for_host(
                         requested_isa.label(),
                         hw_isa.label()
                     ),
+                    device_ordinal: None,
+                    parity_verified: false,
+                    parity_skipped: false,
                     compiler_pipeline: compiler_pipeline.to_string(),
                     unified_memory: true,
                     memory_bytes: 0,
@@ -501,6 +611,9 @@ pub fn probe_cpu_simd_backend_for_host(
                     "CPU (invalid SELFWARE_FORCE_ISA — unsupported on host {})",
                     hw_isa.label()
                 ),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "unavailable".to_string(),
                 unified_memory: true,
                 memory_bytes: 0,
@@ -559,38 +672,130 @@ pub fn metal_single_cb_state_budget_bytes(
     (budget > 0).then_some(budget)
 }
 
-/// Probe every compiled-in pure-Rust compute accelerator backend on this host
-/// (`AppleMetal`, `NvidiaCuda`, `AmdMlirHip`, and `CpuSimd`) honestly
-/// (`AGENTS.md` Rule 3).
-pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
-    let mut reports = Vec::with_capacity(4);
+fn verify_metal_backend_smoke_parity_cached(
+    metal: &MetalComputeBackend,
+) -> std::result::Result<(), String> {
+    static METAL_SMOKE_PARITY: std::sync::OnceLock<std::result::Result<(), String>> =
+        std::sync::OnceLock::new();
+    METAL_SMOKE_PARITY
+        .get_or_init(|| {
+            use super::k_quants::vec_dot_row_f32;
+            use super::quant_kernels::{quantize_q8_0_block, QK_Q8_0};
+            let vals: [f32; QK_Q8_0] = core::array::from_fn(|i| ((i as f32) - 15.5) * 0.125);
+            let x: [f32; QK_Q8_0] = core::array::from_fn(|i| (16.0 - (i as f32)) * 0.0625);
+            let w_bytes = quantize_q8_0_block(&vals);
+            let cpu_ref = vec_dot_row_f32(GgmlType::Q8_0, &w_bytes, &x, CpuIsa::Scalar)
+                .map_err(|e| e.to_string())?;
+            let region = metal
+                .register_weight_bytes_copied(&w_bytes)
+                .map_err(|e| e.to_string())?;
+            let mut gpu_out = [0.0f32; 1];
+            metal
+                .matvec_quant(GgmlType::Q8_0, &region, 0, 1, QK_Q8_0, &x, &mut gpu_out)
+                .map_err(|e| e.to_string())?;
+            if !gpu_out[0].is_finite() || (gpu_out[0] - cpu_ref).abs() > 1e-3 {
+                return Err(format!(
+                    "Metal Q8_0 smoke parity mismatch: gpu={} vs cpu={cpu_ref}",
+                    gpu_out[0]
+                ));
+            }
+            Ok(())
+        })
+        .clone()
+}
 
-    // 1. Apple Metal GPU (pure-Rust runtime MSL JIT + zero-copy UMA).
+#[cfg(any(unix, windows))]
+fn verify_vulkan_ordinal_cpu_parity_cached(
+    ordinal: usize,
+    existing_backend: Option<&VulkanComputeBackend>,
+) -> std::result::Result<(), String> {
+    static VULKAN_ORDINAL_PARITY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, std::result::Result<(), String>>>,
+    > = std::sync::OnceLock::new();
+    let cache = VULKAN_ORDINAL_PARITY.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&ordinal)
+        .cloned();
+    if let Some(v) = cached {
+        return v;
+    }
+    let res = match existing_backend {
+        Some(backend) => {
+            super::gpu_vulkan::verify_vulkan_backend_cpu_parity(backend).map_err(|e| e.to_string())
+        }
+        None => VulkanComputeBackend::new_on_device(ordinal)
+            .and_then(|backend| super::gpu_vulkan::verify_vulkan_backend_cpu_parity(&backend))
+            .map_err(|e| e.to_string()),
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(ordinal, res.clone());
+    res
+}
+
+/// Probe every compiled-in pure-Rust compute accelerator backend on this host
+/// (`AppleMetal`, `NvidiaCuda`, `AmdMlirHip`, `Vulkan`, `OpenCl`, and `CpuSimd`)
+/// honestly (`AGENTS.md` Rule 3).
+pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
+    let mut reports = Vec::with_capacity(6);
+
+    // 1. Apple Metal GPU (pure-Rust runtime MSL JIT + zero-copy UMA + CPU-vs-Metal smoke parity).
     match MetalComputeBackend::try_new() {
         Ok(metal) => {
             let info = metal.device_info();
             if metal_supports_32_wide_kernels(info) {
-                reports.push(ComputeBackendReport {
-                    kind: ComputeBackendKind::AppleMetal,
-                    available: true,
-                    device_name: info.name.clone(),
-                    compiler_pipeline: format!("runtime-msl-jit ({})", info.family_label()),
-                    unified_memory: info.has_unified_memory,
-                    memory_bytes: info.recommended_max_working_set_bytes,
-                    simd_width: 32,
-                    detail: format!(
-                        "{} ({}, unified={}, max_buf={:.1} GiB, all 22 GGML formats)",
-                        info.name,
-                        info.family_label(),
-                        info.has_unified_memory,
-                        info.max_buffer_length as f64 / (1024.0 * 1024.0 * 1024.0),
-                    ),
-                });
+                match verify_metal_backend_smoke_parity_cached(&metal) {
+                    Ok(()) => {
+                        reports.push(ComputeBackendReport {
+                            kind: ComputeBackendKind::AppleMetal,
+                            available: true,
+                            device_name: info.name.clone(),
+                            device_ordinal: Some(0),
+                            parity_verified: true,
+                            parity_skipped: false,
+                            compiler_pipeline: format!("runtime-msl-jit ({})", info.family_label()),
+                            unified_memory: info.has_unified_memory,
+                            memory_bytes: info.recommended_max_working_set_bytes,
+                            simd_width: 32,
+                            detail: format!(
+                                "{} ({}, unified={}, max_buf={:.1} GiB, all 22 GGML formats)",
+                                info.name,
+                                info.family_label(),
+                                info.has_unified_memory,
+                                info.max_buffer_length as f64 / (1024.0 * 1024.0 * 1024.0),
+                            ),
+                        });
+                    }
+                    Err(reason) => {
+                        reports.push(ComputeBackendReport {
+                            kind: ComputeBackendKind::AppleMetal,
+                            available: false,
+                            device_name: info.name.clone(),
+                            device_ordinal: Some(0),
+                            parity_verified: false,
+                            parity_skipped: false,
+                            compiler_pipeline: format!("runtime-msl-jit ({})", info.family_label()),
+                            unified_memory: info.has_unified_memory,
+                            memory_bytes: info.recommended_max_working_set_bytes,
+                            simd_width: 32,
+                            detail: format!(
+                                "[degraded] {} failed CPU-vs-Metal smoke parity gate: {reason}",
+                                info.name
+                            ),
+                        });
+                    }
+                }
             } else {
                 reports.push(ComputeBackendReport {
                     kind: ComputeBackendKind::AppleMetal,
                     available: false,
                     device_name: info.name.clone(),
+                    device_ordinal: Some(0),
+                    parity_verified: false,
+                    parity_skipped: false,
                     compiler_pipeline: format!("runtime-msl-jit ({})", info.family_label()),
                     unified_memory: info.has_unified_memory,
                     memory_bytes: info.recommended_max_working_set_bytes,
@@ -609,6 +814,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::AppleMetal,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "runtime-msl-jit".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -626,6 +834,7 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
         CudaProbeStatus::Available(devs) if !devs.is_empty() => {
             let multi = devs.len() > 1;
             for d in &devs {
+                let ord_u32 = u32::try_from(d.ordinal).ok();
                 let target = PtxTarget::new(d.sm_major, d.sm_minor);
                 let drv_label = d
                     .driver_cuda_version
@@ -658,51 +867,71 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 } else {
                     format!("{total_gib:.1} GiB VRAM")
                 };
-                let parity_verdict = if cuda_skip_parity {
-                    Ok(())
+                if cuda_skip_parity {
+                    reports.push(ComputeBackendReport {
+                        kind: ComputeBackendKind::NvidiaCuda,
+                        available: true,
+                        device_name,
+                        device_ordinal: ord_u32,
+                        parity_verified: false,
+                        parity_skipped: true,
+                        compiler_pipeline: pipeline,
+                        unified_memory: false,
+                        memory_bytes: d.usable_vram_bytes(),
+                        simd_width: d.warp_size,
+                        detail: format!(
+                            "cuda:{} {} ({}, {} SMs, {vram_desc}{drv_label}, dp4a={}, nvrtc={}, parity_skipped=true)",
+                            d.ordinal,
+                            d.name,
+                            d.sm_arch(),
+                            d.multiprocessor_count,
+                            d.supports_dp4a,
+                            d.nvrtc_available,
+                        ),
+                    });
                 } else {
-                    super::gpu_cuda::verify_cuda_device_smoke_parity_cached(d.ordinal)
-                };
-                match parity_verdict {
-                    Ok(()) => {
-                        let parity_tag = if cuda_skip_parity {
-                            ", parity_skipped=true"
-                        } else {
-                            ""
-                        };
-                        reports.push(ComputeBackendReport {
-                            kind: ComputeBackendKind::NvidiaCuda,
-                            available: true,
-                            device_name,
-                            compiler_pipeline: pipeline,
-                            unified_memory: false,
-                            memory_bytes: d.usable_vram_bytes(),
-                            simd_width: d.warp_size,
-                            detail: format!(
-                                "cuda:{} {} ({}, {} SMs, {vram_desc}{drv_label}, dp4a={}, nvrtc={}{parity_tag})",
-                                d.ordinal,
-                                d.name,
-                                d.sm_arch(),
-                                d.multiprocessor_count,
-                                d.supports_dp4a,
-                                d.nvrtc_available,
-                            ),
-                        });
-                    }
-                    Err(reason) => {
-                        reports.push(ComputeBackendReport {
-                            kind: ComputeBackendKind::NvidiaCuda,
-                            available: false,
-                            device_name,
-                            compiler_pipeline: pipeline,
-                            unified_memory: false,
-                            memory_bytes: d.usable_vram_bytes(),
-                            simd_width: d.warp_size,
-                            detail: format!(
-                                "[degraded] cuda:{} {} failed CPU-vs-CUDA smoke parity gate: {reason}",
-                                d.ordinal, d.name
-                            ),
-                        });
+                    match super::gpu_cuda::verify_cuda_device_smoke_parity_cached(d.ordinal) {
+                        Ok(()) => {
+                            reports.push(ComputeBackendReport {
+                                kind: ComputeBackendKind::NvidiaCuda,
+                                available: true,
+                                device_name,
+                                device_ordinal: ord_u32,
+                                parity_verified: true,
+                                parity_skipped: false,
+                                compiler_pipeline: pipeline,
+                                unified_memory: false,
+                                memory_bytes: d.usable_vram_bytes(),
+                                simd_width: d.warp_size,
+                                detail: format!(
+                                    "cuda:{} {} ({}, {} SMs, {vram_desc}{drv_label}, dp4a={}, nvrtc={})",
+                                    d.ordinal,
+                                    d.name,
+                                    d.sm_arch(),
+                                    d.multiprocessor_count,
+                                    d.supports_dp4a,
+                                    d.nvrtc_available,
+                                ),
+                            });
+                        }
+                        Err(reason) => {
+                            reports.push(ComputeBackendReport {
+                                kind: ComputeBackendKind::NvidiaCuda,
+                                available: false,
+                                device_name,
+                                device_ordinal: ord_u32,
+                                parity_verified: false,
+                                parity_skipped: false,
+                                compiler_pipeline: pipeline,
+                                unified_memory: false,
+                                memory_bytes: d.usable_vram_bytes(),
+                                simd_width: d.warp_size,
+                                detail: format!(
+                                    "[degraded] cuda:{} {} failed CPU-vs-CUDA smoke parity gate: {reason}",
+                                    d.ordinal, d.name
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -712,6 +941,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::NvidiaCuda,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "ptx-emitter+nvrtc".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -731,6 +963,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::NvidiaCuda,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "ptx-emitter+nvrtc".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -764,6 +999,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                     kind: ComputeBackendKind::AmdMlirHip,
                     available: true,
                     device_name,
+                    device_ordinal: u32::try_from(idx).ok(),
+                    parity_verified: false,
+                    parity_skipped: false,
                     compiler_pipeline: format!(
                         "mlir-amdgcn+hiprtc ({}, paths={})",
                         d.arch.gcn_arch_name(),
@@ -784,6 +1022,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::AmdMlirHip,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "mlir-amdgcn+hiprtc".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -799,6 +1040,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::AmdMlirHip,
                 available: false,
                 device_name: "compiler-only (no AMD GPU)".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: format!(
                     "mlir-amdgcn-offline ({} compile path(s) ready)",
                     available_paths.len()
@@ -814,6 +1058,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::AmdMlirHip,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "mlir-amdgcn+hiprtc".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -823,8 +1070,11 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
         }
     }
 
-    // 4. Vulkan 1.1+ SPIR-V 1.3 Compute GPU (Android Adreno/Immortalis/Xclipse/PowerVR + Linux).
+    // 4. Vulkan 1.1+ SPIR-V 1.3 Compute GPU (Android Adreno/Immortalis/Xclipse/PowerVR + Linux + Windows).
     let vk_allow_cpu = std::env::var("SELFWARE_VULKAN_ALLOW_CPU")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let vk_skip_parity = std::env::var("SELFWARE_VULKAN_SKIP_PARITY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     match VulkanComputeBackend::probe() {
@@ -838,6 +1088,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                     kind: ComputeBackendKind::Vulkan,
                     available: false,
                     device_name: "unavailable".into(),
+                    device_ordinal: None,
+                    parity_verified: false,
+                    parity_skipped: false,
                     compiler_pipeline: "spirv-1.3-emitter".into(),
                     unified_memory: false,
                     memory_bytes: 0,
@@ -848,37 +1101,98 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
             } else {
                 let multi = usable.len() > 1;
                 for d in usable {
+                    let ord_u32 = u32::try_from(d.ordinal).ok();
                     let device_name = if multi {
                         format!("vulkan:{} — {}", d.ordinal, d.name)
                     } else {
                         d.name.clone()
                     };
-                    reports.push(ComputeBackendReport {
-                        kind: ComputeBackendKind::Vulkan,
-                        available: true,
-                        device_name,
-                        compiler_pipeline: format!(
-                            "spirv-1.3-emitter (vk {}.{}.{}, {})",
-                            d.api_version.0, d.api_version.1, d.api_version.2, d.vendor_family
-                        ),
-                        unified_memory: d.unified_memory,
-                        memory_bytes: d.device_local_memory_bytes,
-                        simd_width: d.subgroup_size.max(32),
-                        detail: format!(
-                            "vulkan:{} {} ({}, vk {}.{}.{}, uma={}, max_ssbo={} MiB, sub={}, int8_dot={}, coop_mat={})",
-                            d.ordinal,
-                            d.name,
-                            d.vendor_family,
-                            d.api_version.0,
-                            d.api_version.1,
-                            d.api_version.2,
-                            d.unified_memory,
-                            d.max_storage_buffer_range / (1024 * 1024),
-                            d.subgroup_size,
-                            d.supports_int8_dot_product,
-                            d.supports_cooperative_matrix,
-                        ),
-                    });
+                    let pipeline = format!(
+                        "spirv-1.3-emitter (vk {}.{}.{}, {})",
+                        d.api_version.0, d.api_version.1, d.api_version.2, d.vendor_family
+                    );
+                    if vk_skip_parity {
+                        reports.push(ComputeBackendReport {
+                            kind: ComputeBackendKind::Vulkan,
+                            available: true,
+                            device_name,
+                            device_ordinal: ord_u32,
+                            parity_verified: false,
+                            parity_skipped: true,
+                            compiler_pipeline: pipeline,
+                            unified_memory: d.unified_memory,
+                            memory_bytes: d.device_local_memory_bytes,
+                            simd_width: d.subgroup_size.max(32),
+                            detail: format!(
+                                "vulkan:{} {} ({}, vk {}.{}.{}, uma={}, max_ssbo={} MiB, sub={}, int8_dot={}, coop_mat={}, parity_skipped=true)",
+                                d.ordinal,
+                                d.name,
+                                d.vendor_family,
+                                d.api_version.0,
+                                d.api_version.1,
+                                d.api_version.2,
+                                d.unified_memory,
+                                d.max_storage_buffer_range / (1024 * 1024),
+                                d.subgroup_size,
+                                d.supports_int8_dot_product,
+                                d.supports_cooperative_matrix,
+                            ),
+                        });
+                    } else {
+                        #[cfg(any(unix, windows))]
+                        let vk_verdict = verify_vulkan_ordinal_cpu_parity_cached(d.ordinal, None);
+                        #[cfg(not(any(unix, windows)))]
+                        let vk_verdict: std::result::Result<(), String> = Ok(());
+
+                        match vk_verdict {
+                            Ok(()) => {
+                                reports.push(ComputeBackendReport {
+                                    kind: ComputeBackendKind::Vulkan,
+                                    available: true,
+                                    device_name,
+                                    device_ordinal: ord_u32,
+                                    parity_verified: cfg!(any(unix, windows)),
+                                    parity_skipped: false,
+                                    compiler_pipeline: pipeline,
+                                    unified_memory: d.unified_memory,
+                                    memory_bytes: d.device_local_memory_bytes,
+                                    simd_width: d.subgroup_size.max(32),
+                                    detail: format!(
+                                        "vulkan:{} {} ({}, vk {}.{}.{}, uma={}, max_ssbo={} MiB, sub={}, int8_dot={}, coop_mat={})",
+                                        d.ordinal,
+                                        d.name,
+                                        d.vendor_family,
+                                        d.api_version.0,
+                                        d.api_version.1,
+                                        d.api_version.2,
+                                        d.unified_memory,
+                                        d.max_storage_buffer_range / (1024 * 1024),
+                                        d.subgroup_size,
+                                        d.supports_int8_dot_product,
+                                        d.supports_cooperative_matrix,
+                                    ),
+                                });
+                            }
+                            Err(reason) => {
+                                reports.push(ComputeBackendReport {
+                                    kind: ComputeBackendKind::Vulkan,
+                                    available: false,
+                                    device_name,
+                                    device_ordinal: ord_u32,
+                                    parity_verified: false,
+                                    parity_skipped: false,
+                                    compiler_pipeline: pipeline,
+                                    unified_memory: d.unified_memory,
+                                    memory_bytes: d.device_local_memory_bytes,
+                                    simd_width: d.subgroup_size.max(32),
+                                    detail: format!(
+                                        "[degraded] vulkan:{} {} failed CPU-vs-Vulkan smoke parity gate: {reason}",
+                                        d.ordinal, d.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -887,6 +1201,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::Vulkan,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "spirv-1.3-emitter".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -911,6 +1228,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                     kind: ComputeBackendKind::OpenCl,
                     available: false,
                     device_name: "unavailable".into(),
+                    device_ordinal: None,
+                    parity_verified: false,
+                    parity_skipped: false,
                     compiler_pipeline: "opencl-c-jit".into(),
                     unified_memory: false,
                     memory_bytes: 0,
@@ -924,6 +1244,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                         kind: ComputeBackendKind::OpenCl,
                         available: true,
                         device_name: format!("opencl:{} — {}", d.ordinal, d.name),
+                        device_ordinal: u32::try_from(d.ordinal).ok(),
+                        parity_verified: false,
+                        parity_skipped: false,
                         compiler_pipeline: if d.prefers_adreno_image2d_weights() {
                             "opencl-c-adreno-image2d".into()
                         } else {
@@ -952,6 +1275,9 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
                 kind: ComputeBackendKind::OpenCl,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "opencl-c-jit".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -961,7 +1287,7 @@ pub fn probe_all_compute_backends() -> Vec<ComputeBackendReport> {
         }
     }
 
-    // 5. CPU SIMD (always available).
+    // 5. CPU SIMD (always available unless forced ISA is unsupported on host).
     reports.push(probe_cpu_simd_backend());
     reports
 }
@@ -982,6 +1308,71 @@ pub fn select_best_backend(
     select_best_backend_with_opt_in_fallback(preference, reports, false)
 }
 
+fn find_ordinal_report(
+    reports: &[ComputeBackendReport],
+    kind: ComputeBackendKind,
+    ord: usize,
+) -> Option<&ComputeBackendReport> {
+    let kind_reports: Vec<&ComputeBackendReport> =
+        reports.iter().filter(|r| r.kind == kind).collect();
+    if kind_reports.is_empty() {
+        return None;
+    }
+    let any_has_ordinal = kind_reports.iter().any(|r| r.device_ordinal.is_some());
+    if any_has_ordinal {
+        let ord_u32 = u32::try_from(ord).ok()?;
+        kind_reports
+            .into_iter()
+            .find(|r| r.device_ordinal == Some(ord_u32))
+    } else {
+        // Fallback for synthetic test report vectors that omit `device_ordinal`.
+        let enumerated: Vec<&ComputeBackendReport> = kind_reports
+            .into_iter()
+            .filter(|r| r.available || r.availability().is_degraded())
+            .collect();
+        enumerated.get(ord).copied()
+    }
+}
+
+/// Select the exact [`ComputeBackendReport`] matching `preference`, preserving
+/// device ordinal and hardware name identity (`cuda:0` vs `cuda:1` vs ranked best GPU).
+pub fn select_best_backend_report(
+    preference: ComputeDevicePreference,
+    reports: &[ComputeBackendReport],
+) -> Result<&ComputeBackendReport> {
+    let chosen_kind = select_best_backend(preference, reports)?;
+    match preference {
+        ComputeDevicePreference::CudaOrdinal(ord)
+        | ComputeDevicePreference::AmdMlirOrdinal(ord)
+        | ComputeDevicePreference::VulkanOrdinal(ord)
+        | ComputeDevicePreference::OpenClOrdinal(ord) => {
+            find_ordinal_report(reports, chosen_kind, ord)
+                .filter(|r| r.available)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "requested `{preference}`, but matching device report for ordinal {ord} is not available"
+                    )
+                })
+        }
+        _ => reports
+            .iter()
+            .filter(|r| r.kind == chosen_kind && r.available)
+            .max_by_key(|r| {
+                (
+                    !r.is_parity_skipped() && r.parity_verified,
+                    r.memory_bytes,
+                    std::cmp::Reverse(r.device_ordinal.unwrap_or(0)),
+                )
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no available compute backend report found for `{}`",
+                    chosen_kind.as_str()
+                )
+            }),
+    }
+}
+
 /// Like [`select_best_backend`], with an explicit `allow_cpu_fallback` opt-in
 /// gate when an explicitly requested GPU accelerator is degraded or unavailable.
 pub fn select_best_backend_with_opt_in_fallback(
@@ -993,6 +1384,15 @@ pub fn select_best_backend_with_opt_in_fallback(
         reports
             .iter()
             .filter(|r| r.kind == kind && r.available)
+            .count()
+    };
+    let count_enumerated = |kind: ComputeBackendKind| {
+        reports
+            .iter()
+            .filter(|r| {
+                r.kind == kind
+                    && (r.device_ordinal.is_some() || r.available || r.availability().is_degraded())
+            })
             .count()
     };
     let is_avail = |kind: ComputeBackendKind| count_avail(kind) > 0;
@@ -1057,8 +1457,8 @@ pub fn select_best_backend_with_opt_in_fallback(
             }
         }
         ComputeDevicePreference::CudaOrdinal(ord) => {
-            let avail_cuda = count_avail(ComputeBackendKind::NvidiaCuda);
-            if avail_cuda == 0 {
+            let total_cuda = count_enumerated(ComputeBackendKind::NvidiaCuda);
+            if total_cuda == 0 {
                 if let Some(reason) = degraded_reason_for(ComputeBackendKind::NvidiaCuda) {
                     return fail_or_opt_in_cpu(format!(
                         "--device cuda:{ord} requested, but NVIDIA CUDA backend is degraded on this host (refusing silent CPU substitution; pass --device cpu or --device auto to opt in): {reason}"
@@ -1068,17 +1468,34 @@ pub fn select_best_backend_with_opt_in_fallback(
                     "--device cuda:{ord} requested, but NVIDIA CUDA driver/GPU is unavailable on this host"
                 ));
             }
-            if ord >= avail_cuda {
-                if let Some(reason) = degraded_reason_for(ComputeBackendKind::NvidiaCuda) {
-                    return fail_or_opt_in_cpu(format!(
-                        "--device cuda:{ord} requested, but only {avail_cuda} healthy CUDA GPU(s) are available on this host (degraded GPU detected: {reason})"
-                    ));
+            match find_ordinal_report(reports, ComputeBackendKind::NvidiaCuda, ord) {
+                Some(rep) if rep.available => Ok(ComputeBackendKind::NvidiaCuda),
+                Some(rep) => {
+                    if let BackendAvailability::Degraded { reason } = rep.availability() {
+                        fail_or_opt_in_cpu(format!(
+                            "--device cuda:{ord} requested, but NVIDIA CUDA GPU cuda:{ord} ({}) is degraded on this host (refusing silent CPU or cuda:0 substitution): {reason}",
+                            rep.device_name
+                        ))
+                    } else {
+                        fail_or_opt_in_cpu(format!(
+                            "--device cuda:{ord} requested, but NVIDIA CUDA GPU cuda:{ord} is unavailable on this host: {}",
+                            rep.detail
+                        ))
+                    }
                 }
-                return fail_or_opt_in_cpu(format!(
-                    "--device cuda:{ord} requested, but only {avail_cuda} CUDA GPU(s) are available on this host"
-                ));
+                None => {
+                    let avail_cuda = count_avail(ComputeBackendKind::NvidiaCuda);
+                    if let Some(reason) = degraded_reason_for(ComputeBackendKind::NvidiaCuda) {
+                        fail_or_opt_in_cpu(format!(
+                            "--device cuda:{ord} requested, but CUDA device ordinal {ord} is out of range ({total_cuda} enumerated, {avail_cuda} healthy CUDA GPU(s); degraded GPU detected: {reason})"
+                        ))
+                    } else {
+                        fail_or_opt_in_cpu(format!(
+                            "--device cuda:{ord} requested, but CUDA device ordinal {ord} is out of range (only {avail_cuda} CUDA GPU(s) available on this host)"
+                        ))
+                    }
+                }
             }
-            Ok(ComputeBackendKind::NvidiaCuda)
         }
         ComputeDevicePreference::AmdMlir => {
             if is_avail(ComputeBackendKind::AmdMlirHip) {
@@ -1095,18 +1512,23 @@ pub fn select_best_backend_with_opt_in_fallback(
             }
         }
         ComputeDevicePreference::AmdMlirOrdinal(ord) => {
-            let avail_amd = count_avail(ComputeBackendKind::AmdMlirHip);
-            if avail_amd == 0 {
+            let total_amd = count_enumerated(ComputeBackendKind::AmdMlirHip);
+            if total_amd == 0 {
                 return fail_or_opt_in_cpu(format!(
                     "--device amd-mlir:{ord} requested, but AMD ROCm/HIP GPU runtime is unavailable on this host"
                 ));
             }
-            if ord >= avail_amd {
-                return fail_or_opt_in_cpu(format!(
-                    "--device amd-mlir:{ord} requested, but only {avail_amd} AMD ROCm/HIP GPU(s) are available on this host"
-                ));
+            match find_ordinal_report(reports, ComputeBackendKind::AmdMlirHip, ord) {
+                Some(rep) if rep.available => Ok(ComputeBackendKind::AmdMlirHip),
+                Some(rep) => fail_or_opt_in_cpu(format!(
+                    "--device amd-mlir:{ord} requested, but AMD ROCm/HIP GPU amd-mlir:{ord} is unavailable: {}",
+                    rep.detail
+                )),
+                None => fail_or_opt_in_cpu(format!(
+                    "--device amd-mlir:{ord} requested, but only {} AMD ROCm/HIP GPU(s) are available on this host",
+                    count_avail(ComputeBackendKind::AmdMlirHip)
+                )),
             }
-            Ok(ComputeBackendKind::AmdMlirHip)
         }
         ComputeDevicePreference::Vulkan => {
             if is_avail(ComputeBackendKind::Vulkan) {
@@ -1123,8 +1545,8 @@ pub fn select_best_backend_with_opt_in_fallback(
             }
         }
         ComputeDevicePreference::VulkanOrdinal(ord) => {
-            let avail_vk = count_avail(ComputeBackendKind::Vulkan);
-            if avail_vk == 0 {
+            let total_vk = count_enumerated(ComputeBackendKind::Vulkan);
+            if total_vk == 0 {
                 if let Some(reason) = degraded_reason_for(ComputeBackendKind::Vulkan) {
                     return fail_or_opt_in_cpu(format!(
                         "--device vulkan:{ord} requested, but Vulkan 1.1+ GPU backend is degraded on this host (refusing silent CPU substitution; pass --device cpu or --device auto to opt in): {reason}"
@@ -1134,12 +1556,26 @@ pub fn select_best_backend_with_opt_in_fallback(
                     "--device vulkan:{ord} requested, but Vulkan 1.1+ compute GPU is unavailable on this host"
                 ));
             }
-            if ord >= avail_vk {
-                return fail_or_opt_in_cpu(format!(
-                    "--device vulkan:{ord} requested, but only {avail_vk} Vulkan GPU(s) are available on this host"
-                ));
+            match find_ordinal_report(reports, ComputeBackendKind::Vulkan, ord) {
+                Some(rep) if rep.available => Ok(ComputeBackendKind::Vulkan),
+                Some(rep) => {
+                    if let BackendAvailability::Degraded { reason } = rep.availability() {
+                        fail_or_opt_in_cpu(format!(
+                            "--device vulkan:{ord} requested, but Vulkan GPU vulkan:{ord} ({}) is degraded on this host: {reason}",
+                            rep.device_name
+                        ))
+                    } else {
+                        fail_or_opt_in_cpu(format!(
+                            "--device vulkan:{ord} requested, but Vulkan GPU vulkan:{ord} is unavailable: {}",
+                            rep.detail
+                        ))
+                    }
+                }
+                None => fail_or_opt_in_cpu(format!(
+                    "--device vulkan:{ord} requested, but only {} Vulkan GPU(s) are available on this host",
+                    count_avail(ComputeBackendKind::Vulkan)
+                )),
             }
-            Ok(ComputeBackendKind::Vulkan)
         }
         ComputeDevicePreference::OpenCl => {
             if is_avail(ComputeBackendKind::OpenCl) {
@@ -1152,18 +1588,23 @@ pub fn select_best_backend_with_opt_in_fallback(
             }
         }
         ComputeDevicePreference::OpenClOrdinal(ord) => {
-            let avail_cl = count_avail(ComputeBackendKind::OpenCl);
-            if avail_cl == 0 {
+            let total_cl = count_enumerated(ComputeBackendKind::OpenCl);
+            if total_cl == 0 {
                 return fail_or_opt_in_cpu(format!(
                     "--device opencl:{ord} requested, but OpenCL 1.2+ compute GPU is unavailable on this host"
                 ));
             }
-            if ord >= avail_cl {
-                return fail_or_opt_in_cpu(format!(
-                    "--device opencl:{ord} requested, but only {avail_cl} OpenCL GPU(s) are available on this host"
-                ));
+            match find_ordinal_report(reports, ComputeBackendKind::OpenCl, ord) {
+                Some(rep) if rep.available => Ok(ComputeBackendKind::OpenCl),
+                Some(rep) => fail_or_opt_in_cpu(format!(
+                    "--device opencl:{ord} requested, but OpenCL GPU opencl:{ord} is unavailable: {}",
+                    rep.detail
+                )),
+                None => fail_or_opt_in_cpu(format!(
+                    "--device opencl:{ord} requested, but only {} OpenCL GPU(s) are available on this host",
+                    count_avail(ComputeBackendKind::OpenCl)
+                )),
             }
-            Ok(ComputeBackendKind::OpenCl)
         }
         ComputeDevicePreference::Auto => {
             for candidate in [
@@ -1182,6 +1623,28 @@ pub fn select_best_backend_with_opt_in_fallback(
                 "--device auto requested, but no probed compute backend is available in the provided reports"
             )
         }
+    }
+}
+
+static LAST_ACTIVE_CUDA_DEVICE: std::sync::LazyLock<std::sync::RwLock<Option<(u32, String)>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Retrieve the `(cuda_device_ordinal, cuda_device_name)` of the most recently
+/// initialized live [`GpuComputeExecutor::Cuda`] in this process, allowing all
+/// [`super::native_server::NativeCausalModel`] engines to expose exact active
+/// CUDA ordinal identity on `/health` and `/v1/runtime/quant`.
+pub fn active_cuda_executor_identity() -> Option<(u32, String)> {
+    LAST_ACTIVE_CUDA_DEVICE
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+fn record_active_cuda_executor_identity(ordinal: usize, name: &str) {
+    if let Ok(ord_u32) = u32::try_from(ordinal) {
+        *LAST_ACTIVE_CUDA_DEVICE
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some((ord_u32, name.to_string()));
     }
 }
 
@@ -1392,6 +1855,10 @@ impl GpuComputeExecutor {
                 Ok((backend.upload_bytes(raw_bytes)?, backend))
             }) {
                 Ok((weights, backend)) => {
+                    record_active_cuda_executor_identity(
+                        backend.device_info().ordinal,
+                        &backend.device_info().name,
+                    );
                     return Ok(Self::Cuda {
                         weights,
                         backend: Box::new(backend),
@@ -1536,30 +2003,8 @@ impl GpuComputeExecutor {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
             if !skip_parity {
-                static VULKAN_ORDINAL_PARITY: std::sync::OnceLock<
-                    std::sync::Mutex<
-                        std::collections::HashMap<usize, std::result::Result<(), String>>,
-                    >,
-                > = std::sync::OnceLock::new();
-                let cache =
-                    VULKAN_ORDINAL_PARITY.get_or_init(|| std::sync::Mutex::new(Default::default()));
-                let cached = cache
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&chosen.ordinal)
-                    .cloned();
-                let verdict = match cached {
-                    Some(v) => v,
-                    None => {
-                        let res = super::gpu_vulkan::verify_vulkan_backend_cpu_parity(&backend)
-                            .map_err(|err| err.to_string());
-                        cache
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(chosen.ordinal, res.clone());
-                        res
-                    }
-                };
+                let verdict =
+                    verify_vulkan_ordinal_cpu_parity_cached(chosen.ordinal, Some(&backend));
                 if let Err(err) = verdict {
                     bail!(
                         "Vulkan parity safety gate failed on {} (ordinal {}): {}",
@@ -1760,12 +2205,18 @@ impl GpuComputeExecutor {
         is_mmap: bool,
         skip_legacy_vulkan_perf_bench: bool,
     ) -> Result<Option<Self>> {
+        if pref == ComputeDevicePreference::Auto {
+            let _ = ComputeDevicePreference::try_resolve(None)?;
+        }
         match pref {
             ComputeDevicePreference::Cpu => Ok(None),
             ComputeDevicePreference::Metal => Ok(Some(Self::open_metal(raw_bytes, is_mmap)?)),
             ComputeDevicePreference::Cuda => Ok(Some(Self::open_cuda(raw_bytes, None)?)),
             ComputeDevicePreference::CudaOrdinal(ord) => {
-                let ord_s = ord.to_string();
+                // Always prefix `cuda:{ord}` so `rank_cuda_devices` treats it strictly
+                // as an explicit ordinal and fails closed on out-of-range ordinals
+                // instead of falling through to GPU product-name substring matching.
+                let ord_s = format!("cuda:{ord}");
                 Ok(Some(Self::open_cuda(raw_bytes, Some(&ord_s))?))
             }
             ComputeDevicePreference::AmdMlir => {
@@ -1882,6 +2333,30 @@ impl GpuComputeExecutor {
             Self::AmdMlir { backend, .. } => &backend.device_info().name,
             Self::Vulkan { backend, .. } => &backend.device_info().name,
             Self::OpenCl { backend, .. } => &backend.device_info().name,
+        }
+    }
+
+    /// Active zero-based CUDA device ordinal when running on NVIDIA CUDA without
+    /// runtime CPU fallback; `None` on non-CUDA backends or after fallback.
+    #[inline]
+    pub fn cuda_device_ordinal(&self) -> Option<u32> {
+        match self {
+            Self::Cuda { backend, .. } if !self.has_runtime_fallback() => {
+                u32::try_from(backend.device_info().ordinal).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Active CUDA hardware device name when running on NVIDIA CUDA without
+    /// runtime CPU fallback; `None` on non-CUDA backends or after fallback.
+    #[inline]
+    pub fn cuda_device_name(&self) -> Option<&str> {
+        match self {
+            Self::Cuda { backend, .. } if !self.has_runtime_fallback() => {
+                Some(backend.device_info().name.as_str())
+            }
+            _ => None,
         }
     }
 
@@ -3130,6 +3605,9 @@ pub fn probe_device_kernel_capabilities(
                     kind,
                     available: false,
                     device_name: "unavailable".to_string(),
+                    device_ordinal: None,
+                    parity_verified: false,
+                    parity_skipped: false,
                     compiler_pipeline: "unavailable".to_string(),
                     unified_memory: false,
                     memory_bytes: 0,
@@ -3284,6 +3762,9 @@ mod tests {
                 kind: ComputeBackendKind::AppleMetal,
                 available: true,
                 device_name: "Apple M2 Max".into(),
+                device_ordinal: Some(0),
+                parity_verified: true,
+                parity_skipped: false,
                 compiler_pipeline: "runtime-msl-jit".into(),
                 unified_memory: true,
                 memory_bytes: 64 * 1024 * 1024 * 1024,
@@ -3308,6 +3789,9 @@ mod tests {
                 kind: ComputeBackendKind::AppleMetal,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "runtime-msl-jit".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -3318,6 +3802,9 @@ mod tests {
                 kind: ComputeBackendKind::CpuSimd,
                 available: false,
                 device_name: "disabled".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "portable-scalar".into(),
                 unified_memory: true,
                 memory_bytes: 0,
@@ -3333,6 +3820,9 @@ mod tests {
                 kind: ComputeBackendKind::NvidiaCuda,
                 available: true,
                 device_name: "cuda:0 — RTX 3060".into(),
+                device_ordinal: Some(0),
+                parity_verified: true,
+                parity_skipped: false,
                 compiler_pipeline: "nvrtc-jit+ptx-7.1 (sm_86)".into(),
                 unified_memory: false,
                 memory_bytes: 12 * 1024 * 1024 * 1024,
@@ -3343,6 +3833,9 @@ mod tests {
                 kind: ComputeBackendKind::NvidiaCuda,
                 available: true,
                 device_name: "cuda:1 — RTX 4090".into(),
+                device_ordinal: Some(1),
+                parity_verified: true,
+                parity_skipped: false,
                 compiler_pipeline: "nvrtc-jit+ptx-7.8 (sm_89)".into(),
                 unified_memory: false,
                 memory_bytes: 24 * 1024 * 1024 * 1024,
@@ -3938,6 +4431,9 @@ mod tests {
             kind: ComputeBackendKind::NvidiaCuda,
             available: false,
             device_name: "NVIDIA GeForce RTX 5090".to_string(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".to_string(),
             unified_memory: false,
             memory_bytes: 32 * 1024 * 1024 * 1024,
@@ -3992,5 +4488,103 @@ mod tests {
             assert_eq!(cuda_caps.backend_kind, ComputeBackendKind::NvidiaCuda);
             assert!(!cuda_caps.supports_flash_attention_2);
         }
+    }
+
+    #[test]
+    fn parity_skipped_and_unverified_gpu_reports_never_report_ready_and_ordinal_selection_preserves_identity(
+    ) {
+        let skipped_cuda = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "cuda:0 — NVIDIA GeForce RTX 5090".to_string(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: true,
+            compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".to_string(),
+            unified_memory: false,
+            memory_bytes: 31 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:0 NVIDIA GeForce RTX 5090 (sm_120, parity_skipped=true)".to_string(),
+        };
+        assert!(skipped_cuda.is_parity_skipped());
+        assert!(!skipped_cuda.parity_verified);
+        assert!(
+            skipped_cuda.availability().is_degraded(),
+            "parity_skipped CUDA report must be Degraded, never Ready: {:?}",
+            skipped_cuda.availability()
+        );
+        assert_eq!(
+            skipped_cuda.hardware_device_name(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+
+        let unverified_gpu = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "NVIDIA RTX 4090".to_string(),
+            device_ordinal: Some(1),
+            parity_verified: false,
+            parity_skipped: false,
+            compiler_pipeline: "ptx-7.8-emitter".to_string(),
+            unified_memory: false,
+            memory_bytes: 24 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:1 NVIDIA RTX 4090".to_string(),
+        };
+        assert!(
+            !unverified_gpu.availability().is_ready(),
+            "unverified GPU report must never classify as BackendAvailability::Ready"
+        );
+
+        // Multi-GPU ordinal selection when cuda:0 is degraded and cuda:1 is healthy:
+        // - `cuda:0` MUST fail closed (never silently redirect to healthy `cuda:1`!)
+        // - `cuda:1` MUST succeed and preserve `device_ordinal == Some(1)` + `"NVIDIA GeForce RTX 5090"`!
+        // - `cuda:2` MUST fail closed!
+        let degraded_0 = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: false,
+            device_name: "cuda:0 — NVIDIA RTX 3060".to_string(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: false,
+            compiler_pipeline: "ptx-7.1".to_string(),
+            unified_memory: false,
+            memory_bytes: 12 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "[degraded] cuda:0 failed smoke parity".to_string(),
+        };
+        let healthy_1 = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "cuda:1 — NVIDIA GeForce RTX 5090".to_string(),
+            device_ordinal: Some(1),
+            parity_verified: true,
+            parity_skipped: false,
+            compiler_pipeline: "nvrtc-jit+ptx-8.7".to_string(),
+            unified_memory: false,
+            memory_bytes: 32 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:1 NVIDIA GeForce RTX 5090".to_string(),
+        };
+        let mixed = vec![
+            degraded_0,
+            healthy_1,
+            probe_cpu_simd_backend_with_override(None),
+        ];
+
+        assert!(
+            select_best_backend(ComputeDevicePreference::CudaOrdinal(0), &mixed).is_err(),
+            "requesting degraded cuda:0 must fail closed even when cuda:1 is healthy"
+        );
+        let rep_1 =
+            select_best_backend_report(ComputeDevicePreference::CudaOrdinal(1), &mixed).unwrap();
+        assert_eq!(rep_1.device_ordinal, Some(1));
+        assert_eq!(
+            rep_1.hardware_device_name(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+        let rep_best = select_best_backend_report(ComputeDevicePreference::Cuda, &mixed).unwrap();
+        assert_eq!(rep_best.device_ordinal, Some(1));
+        assert!(select_best_backend(ComputeDevicePreference::CudaOrdinal(2), &mixed).is_err());
     }
 }

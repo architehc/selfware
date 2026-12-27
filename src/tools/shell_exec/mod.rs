@@ -799,6 +799,28 @@ async fn apply_sed_substitution(file: &str, sub: &SedSubstitution) -> anyhow::Re
     }))
 }
 
+/// Resolve and validate the host working directory for a non-sandboxed `shell_exec`
+/// invocation. When spawning `cmd.exe` on Windows, validates BOTH explicit `cwd` and
+/// inherited workspace/`process_cwd()` (`explicit_cwd == None`) via
+/// [`crate::tools::workspace_root::prepare_windows_cmd_exe_workdir`] so UNC or
+/// unshortenable `>= 248`-char directories fail closed instead of silently falling
+/// back to `C:\Windows`.
+pub(crate) fn resolve_host_shell_launch_cwd(
+    shell: &str,
+    explicit_cwd: Option<&str>,
+    workspace_cwd: &Path,
+    is_windows: bool,
+) -> Result<Option<std::path::PathBuf>> {
+    if is_windows && crate::tools::workspace_root::is_windows_cmd_exe_shell(shell) {
+        let target = explicit_cwd.map(Path::new).unwrap_or(workspace_cwd);
+        let safe_dir = crate::tools::workspace_root::prepare_windows_cmd_exe_workdir(target)
+            .map_err(anyhow::Error::msg)?;
+        return Ok(Some(safe_dir));
+    }
+    Ok(explicit_cwd
+        .map(|cwd| crate::tools::workspace_root::simplify_windows_verbatim_path(Path::new(cwd))))
+}
+
 /// Returns the platform-appropriate shell and flag for command execution.
 ///
 /// On Windows, returns `("cmd", "/C")`. On Unix-like systems, returns `("sh", "-c")`.
@@ -1225,6 +1247,10 @@ impl Tool for ShellExec {
         } else {
             let (shell, flag) = default_shell();
             let mut c = tokio::process::Command::new(shell);
+            // Clear inherited environment immediately after spawn setup to prevent
+            // secret leakage, then re-add the shared non-sensitive allowlist
+            // (see safety::process_env); task-specific env vars are layered below.
+            crate::safety::process_env::sanitize_command_env(&mut c);
             #[cfg(windows)]
             {
                 if shell.eq_ignore_ascii_case("cmd") && !args.command.contains(['\r', '\n', '\0']) {
@@ -1239,19 +1265,20 @@ impl Tool for ShellExec {
             c.arg(flag).arg(&args.command);
 
             // Run in the agent's workspace root (an explicit `cwd` overrides it).
+            // On Windows `cmd.exe`, validate both explicit `args.cwd` AND inherited
+            // `current_path()` / `process_cwd()` so UNC or >=248-char working directories
+            // fail closed before spawn instead of falling back to `C:\Windows`.
             crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut c);
-            if let Some(cwd) = &args.cwd {
-                let clean_cwd = crate::tools::workspace_root::simplify_windows_verbatim_path(
-                    std::path::Path::new(cwd),
-                );
+            let workspace_cwd = crate::tools::workspace_root::current_path();
+            if let Some(clean_cwd) = resolve_host_shell_launch_cwd(
+                shell,
+                args.cwd.as_deref(),
+                &workspace_cwd,
+                cfg!(windows),
+            )? {
                 c.current_dir(clean_cwd);
             }
 
-            // Clear inherited environment to prevent secret leakage, then re-add
-            // the shared non-sensitive allowlist (see safety::process_env) so a
-            // lone shell never inherits credentials; task-specific env vars are
-            // layered on afterwards and survive the clear.
-            crate::safety::process_env::sanitize_command_env(&mut c);
             c.envs(&args.env);
             super::apply_offline_child_env(&mut c);
             // Every git this shell runs (directly or from a script) must not
@@ -1419,11 +1446,13 @@ impl Tool for ShellExec {
         };
 
         // Even if stdout/stderr pipes closed on child exit, verify zero detached
-        // descendants remain active in the Windows Job Object (`P1.3`) BEFORE disarming!
+        // descendants remain active (and job accounting succeeded) in the Windows
+        // Job Object (`P1.3`) BEFORE disarming!
         let lingering_job_descendants =
-            !timed_out && pg_guard.has_active_job_processes_after_grace(Duration::from_millis(100));
+            !timed_out && pg_guard.has_active_job_processes_after_grace(Duration::from_millis(150));
         if lingering_job_descendants {
             let _ = pg_guard.kill_and_wait_bounded(Duration::from_secs(2));
+            pg_guard.kill();
         }
 
         let stdout_omitted_bytes = stdout_total_bytes.saturating_sub(stdout_bytes.len() as u64);
@@ -1632,6 +1661,46 @@ mod sandbox_sed_guard_tests {
                 "hello EXPANDED_VALUE\n"
             );
         }
+    }
+
+    #[test]
+    fn resolve_host_shell_launch_cwd_blocks_unc_and_long_paths_for_windows_cmd_exe() {
+        // Explicit UNC cwd rejected for cmd.exe.
+        let unc_err = resolve_host_shell_launch_cwd(
+            "cmd",
+            Some(r"\\server\share\repo"),
+            Path::new(r"C:\ws"),
+            true,
+        )
+        .expect_err("explicit UNC cwd must fail closed for cmd.exe");
+        assert!(unc_err
+            .to_string()
+            .contains("silently falls back to C:\\Windows"));
+
+        // Inherited UNC process_cwd (`explicit_cwd == None`) ALSO rejected for cmd.exe!
+        let inherited_unc_err = resolve_host_shell_launch_cwd(
+            "cmd.exe",
+            None,
+            Path::new(r"\\?\UNC\server\share\repo"),
+            true,
+        )
+        .expect_err("inherited UNC workspace/process cwd must fail closed for cmd.exe");
+        assert!(inherited_unc_err
+            .to_string()
+            .contains("silently falls back to C:\\Windows"));
+
+        // Inherited >= 248-char unshortenable cwd rejected for cmd.exe.
+        let long_ws = std::path::PathBuf::from(format!(r"C:\{}", "x".repeat(250)));
+        let long_err = resolve_host_shell_launch_cwd("cmd", None, &long_ws, true)
+            .expect_err("inherited >=248-char cwd must fail closed for cmd.exe");
+        assert!(long_err
+            .to_string()
+            .contains("silently falls back to C:\\Windows"));
+
+        // Valid `< 248`-char `\\?\C:\repo` simplified and returned explicitly for cmd.exe.
+        let ok_dir = resolve_host_shell_launch_cwd("cmd", None, Path::new(r"\\?\C:\repo"), true)
+            .expect("valid <248 verbatim drive cwd must succeed");
+        assert_eq!(ok_dir, Some(std::path::PathBuf::from(r"C:\repo")));
     }
 }
 

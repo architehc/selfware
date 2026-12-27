@@ -131,7 +131,15 @@ where
     // (tool cancel/timeout upstream), the guard terminates the whole Unix
     // process group or Windows Job Object so `rustc`/test binaries/npm workers
     // do not outlive the check.
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+    let mut pg_guard =
+        match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                return Err(err).with_context(|| format!("{} process containment failed", program));
+            }
+        };
 
     let so = child.stdout.take();
     let se = child.stderr.take();
@@ -153,7 +161,10 @@ where
     .await
     {
         Ok(Ok(status)) => (status, false),
-        Ok(Err(e)) => return Err(e).with_context(|| format!("{} wait failed", program)),
+        Ok(Err(e)) => {
+            pg_guard.kill();
+            return Err(e).with_context(|| format!("{} wait failed", program));
+        }
         Err(_) => {
             #[cfg(unix)]
             if let Some(p) = pid {
@@ -229,15 +240,21 @@ where
     let success = status
         .as_ref()
         .is_some_and(std::process::ExitStatus::success);
-    // Run complete (and any timeout already killed the group above).
-    pg_guard.disarm();
     let timed_out = wait_timed_out || drain_timed_out;
-    // Fail-closed: a timed-out run (wait OR collection) never reports
-    // success, even when the parent exited 0 — the invocation was killed and
-    // its output was never fully collected. success therefore means "the run
-    // actually completed"; consumers (check/fmt/clippy/custom gates) derive
-    // their verdict from `success` alone and must not see a timeout as green.
-    let success = success && !timed_out;
+    let lingering_descendants = if timed_out {
+        pg_guard.kill();
+        false
+    } else if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
+        let _ = pg_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+        pg_guard.kill();
+        true
+    } else {
+        pg_guard.disarm();
+        false
+    };
+    // Fail-closed: a timed-out run (wait OR collection) or lingering-descendant /
+    // unverified-accounting run never reports success, even when the parent exited 0.
+    let success = success && !timed_out && !lingering_descendants;
     if timed_out {
         stderr.extend_from_slice(
             format!(
@@ -246,12 +263,24 @@ where
             )
             .as_bytes(),
         );
+    } else if lingering_descendants {
+        stderr.extend_from_slice(
+            format!(
+                "\n[selfware] {} left lingering descendant processes or unverified job accounting after exit; process tree terminated.\n",
+                program
+            )
+            .as_bytes(),
+        );
     }
 
     Ok(ReapedOutput {
         success,
         timed_out,
-        exit_code: if timed_out { None } else { exit_code },
+        exit_code: if timed_out || lingering_descendants {
+            None
+        } else {
+            exit_code
+        },
         stdout,
         stderr,
     })

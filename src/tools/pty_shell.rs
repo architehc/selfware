@@ -131,6 +131,19 @@ fn ensure_host_pty_allowed_in_current_sandbox_mode() -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(all(unix, not(test)), allow(dead_code))]
+fn prepare_pty_shell_launch_cwd(
+    shell_path: &str,
+    resolved_cwd: &std::path::Path,
+    is_windows: bool,
+) -> Result<std::path::PathBuf> {
+    if is_windows && crate::tools::workspace_root::is_windows_cmd_exe_shell(shell_path) {
+        return crate::tools::workspace_root::prepare_windows_cmd_exe_workdir(resolved_cwd)
+            .map_err(anyhow::Error::msg);
+    }
+    Ok(resolved_cwd.to_path_buf())
+}
+
 fn resolve_initial_pty_cwd(
     cwd: Option<&str>,
     safety_config: &SafetyConfig,
@@ -303,6 +316,8 @@ impl PtySession {
             &safety_config,
             cfg!(target_os = "windows"),
         )?;
+        #[cfg(not(unix))]
+        let launch_cwd = prepare_pty_shell_launch_cwd(&shell_path, &resolved_cwd, cfg!(windows))?;
 
         // Unix uses a fixed POSIX supervisor for the private control protocol;
         // `shell_path` still selects the isolated child that interprets each
@@ -394,7 +409,7 @@ impl PtySession {
         #[cfg(not(unix))]
         {
             crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
-            cmd.current_dir(&resolved_cwd);
+            cmd.current_dir(&launch_cwd);
         }
 
         // Disable history and prompts to keep output clean.
@@ -1131,10 +1146,12 @@ impl PtySession {
         self.last_activity = Instant::now();
 
         if let Some(new_cwd) = self.persistent_cd_target(cmd)? {
+            let _ = prepare_pty_shell_launch_cwd(&self.shell_path, &new_cwd, cfg!(windows))?;
             self.cwd = new_cwd;
             return Ok(CommandOutput::empty(0, false));
         }
         self.cwd = self.canonicalize_safe_cwd(&self.cwd)?;
+        let launch_cwd = prepare_pty_shell_launch_cwd(&self.shell_path, &self.cwd, cfg!(windows))?;
 
         // Platforms without Unix descriptor passing execute each command as a
         // direct child and trust the operating-system exit status. Keeping the
@@ -1177,7 +1194,7 @@ impl PtySession {
             }
         }
         command
-            .current_dir(&self.cwd)
+            .current_dir(&launch_cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1702,7 +1719,7 @@ fn finalize_pty_post_drain_guard(
     stderr_total_bytes: &mut u64,
 ) -> i32 {
     if !lingering_descendant
-        && process_guard.has_active_job_processes_after_grace(Duration::from_millis(100))
+        && process_guard.has_active_job_processes_after_grace(Duration::from_millis(150))
     {
         lingering_descendant = true;
     }
@@ -3703,7 +3720,58 @@ mod persist_failure_tests {
         );
         assert_eq!(job_ec, -1);
         assert!(!job_guard.is_armed());
+        assert!(job_guard.was_killed_for_test());
+        assert!(!job_guard.was_disarmed_cleanly_for_test());
         assert!(String::from_utf8_lossy(&job_stderr)
             .contains("[pty_shell] Command left lingering descendant processes"));
+
+        // 4. Windows Job Object accounting query failure (unknown/None) ALSO fails closed:
+        //    must NOT disarm cleanly; must trigger kill() and return exit_code -1.
+        let mut unknown_guard = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        unknown_guard.set_simulated_job_accounting_unknown_for_test(true);
+        let mut unknown_stderr = Vec::new();
+        let mut unknown_total = 0u64;
+        let unknown_ec = finalize_pty_post_drain_guard(
+            &mut unknown_guard,
+            false,
+            0,
+            &mut unknown_stderr,
+            &mut unknown_total,
+        );
+        assert_eq!(unknown_ec, -1);
+        assert!(!unknown_guard.is_armed());
+        assert!(unknown_guard.was_killed_for_test());
+        assert!(!unknown_guard.was_disarmed_cleanly_for_test());
+        assert!(String::from_utf8_lossy(&unknown_stderr)
+            .contains("[pty_shell] Command left lingering descendant processes"));
+    }
+
+    #[test]
+    fn prepare_pty_shell_launch_cwd_rejects_unc_and_long_paths_for_windows_cmd_exe() {
+        let unc = std::path::Path::new(r"\\server\share\repo");
+        let err = prepare_pty_shell_launch_cwd("cmd", unc, true)
+            .expect_err("UNC cwd must fail closed for Windows cmd.exe PTY session");
+        assert!(err
+            .to_string()
+            .contains("silently falls back to C:\\Windows"));
+
+        let long_path = std::path::PathBuf::from(format!(r"\\?\C:\{}", "d".repeat(250)));
+        let long_err =
+            prepare_pty_shell_launch_cwd(r"C:\Windows\System32\cmd.exe", &long_path, true)
+                .expect_err(">=248-char cwd must fail closed for Windows cmd.exe PTY session");
+        assert!(long_err
+            .to_string()
+            .contains("silently falls back to C:\\Windows"));
+
+        // Non-cmd shells (PowerShell / Unix sh) do not silently fall back to C:\Windows.
+        assert_eq!(
+            prepare_pty_shell_launch_cwd("pwsh", unc, true).expect("pwsh accepts UNC"),
+            unc
+        );
+        assert_eq!(
+            prepare_pty_shell_launch_cwd("cmd", std::path::Path::new(r"\\?\C:\repo"), true)
+                .expect("short verbatim drive path simplified for cmd.exe"),
+            std::path::PathBuf::from(r"C:\repo")
+        );
     }
 }

@@ -758,7 +758,19 @@ impl StrataServeClient {
                 }
             }
         };
-        let pg_guard = ProcessGroupGuard::from_tokio_child(&child);
+        let pg_guard = match ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                return Err(anyhow::Error::new(err)).with_context(|| {
+                    format!(
+                        "establishing process containment for strata-inkling worker at {}",
+                        binary.display()
+                    )
+                });
+            }
+        };
 
         let stdin = child
             .stdin
@@ -957,28 +969,40 @@ impl StrataServeClient {
 
         let status = match exit_probe {
             Ok(Ok(Some(status))) => {
-                let _ = self
-                    .collect_stderr_snippet(Duration::from_millis(200))
-                    .await;
-                self.pg_guard.disarm();
+                let drained = self.finish_stderr_drain(Duration::from_millis(200)).await;
+                if !drained
+                    || self
+                        .pg_guard
+                        .has_active_job_processes_after_grace(Duration::from_millis(150))
+                {
+                    let _ = self.pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
+                    self.pg_guard.kill();
+                } else {
+                    self.pg_guard.disarm();
+                }
                 Some(status)
             }
             Ok(Ok(None)) => {
                 // Unix: direct child exited and stays unreaped until stderr
                 // drains (proving no descendant holds the pipe) or group kill.
                 let drained = self.finish_stderr_drain(Duration::from_millis(200)).await;
-                if !drained {
+                let lingering_job = self
+                    .pg_guard
+                    .has_active_job_processes_after_grace(Duration::from_millis(150));
+                if !drained || lingering_job {
+                    let _ = self.pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
                     self.pg_guard.kill();
                 }
                 let status = self.child.wait().await.ok();
-                self.pg_guard.disarm();
+                if drained && !lingering_job {
+                    self.pg_guard.disarm();
+                }
                 status
             }
             Ok(Err(_)) | Err(_) => {
                 self.pg_guard.kill();
                 let _ = self.child.kill().await;
                 let status = self.child.wait().await.ok();
-                self.pg_guard.disarm();
                 self.abort_stderr_drain();
                 status
             }

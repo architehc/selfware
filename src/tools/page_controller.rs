@@ -545,7 +545,17 @@ impl PlaywrightBridge {
         let mut child = cmd.spawn().with_context(|| {
             format!("Failed to spawn playwright-bridge: {safe_prog} {safe_args:?}")
         })?;
-        let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+        let mut pg_guard =
+            match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let _ = child.kill().await;
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                    return Err(anyhow::Error::new(err))
+                        .context("Failed to establish process containment for playwright-bridge");
+                }
+            };
 
         // Capture the process-group id at spawn. The bridge child runs in its
         // own process group (see `process_group(0)` above), so the pgid equals
@@ -576,6 +586,7 @@ impl PlaywrightBridge {
                         // Never leave an untracked Playwright bridge / Chromium
                         // process group running: tear down its process group and
                         // reap the child before propagating the error.
+                        pg_guard.kill();
                         kill_bridge_group_while_unreaped(&child, pgid);
                         let _ = child.start_kill();
                         let _ = child.wait().await;

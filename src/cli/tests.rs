@@ -3190,6 +3190,56 @@ async fn probe_status_endpoint_exposes_api_key_and_handles_offline_or_unsafe_end
         detail.starts_with("Endpoint unreachable:"),
         "expected offline status detail, got: {detail}"
     );
+
+    // 4. HTTP 405, HTTP 204, non-JSON 200 HTML, unrelated JSON without data/models array,
+    //    and stub/non-neural payloads must NEVER report Connected.
+    let strict_app = Router::new()
+        .route(
+            "/405/models",
+            axum::routing::post(|| async { StatusCode::OK }),
+        )
+        .route("/204/models", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/html/models",
+            get(|| async { (StatusCode::OK, "<html>captive portal</html>") }),
+        )
+        .route(
+            "/untyped/models",
+            get(|| async { Json(serde_json::json!({"ok": true})) }),
+        )
+        .route(
+            "/stub/models",
+            get(|| async {
+                Json(serde_json::json!({"is_stub": true, "data": [{"id": "stub-model"}]}))
+            }),
+        );
+    let strict_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strict_addr = strict_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(strict_listener, strict_app).await;
+    });
+
+    for (prefix, expected_substr) in [
+        ("405", "405"),
+        ("204", "204"),
+        ("html", "non-JSON"),
+        ("untyped", "missing 'data' or 'models' array"),
+        ("stub", "stub or non-neural"),
+    ] {
+        let probe_cfg = Config {
+            endpoint: format!("http://{strict_addr}/{prefix}"),
+            ..Config::default()
+        };
+        let (ok, msg) = probe_status_endpoint(&probe_cfg).await;
+        assert!(
+            !ok,
+            "case `{prefix}` must never report Connected, got: {msg}"
+        );
+        assert!(
+            msg.contains(expected_substr),
+            "case `{prefix}` expected `{expected_substr}`, got: {msg}"
+        );
+    }
 }
 
 #[test]

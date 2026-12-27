@@ -613,7 +613,7 @@ fn run_rg_bounded_in_process_group(
 
     let was_capped = cap_exceeded.load(Ordering::Acquire);
     let lingering_pipes = out_first.is_err() || err_first.is_err();
-    let lingering_job = guard.has_active_job_processes_after_grace(Duration::from_millis(100));
+    let lingering_job = guard.has_active_job_processes_after_grace(Duration::from_millis(150));
 
     if !was_capped && (lingering_pipes || lingering_job) {
         let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, pgid, true);

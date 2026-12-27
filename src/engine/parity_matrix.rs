@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use super::compute_backend::{
     probe_all_compute_backends, BackendAvailability, ComputeBackendKind, ComputeBackendReport,
+    ComputeDevicePreference,
 };
 use super::gpu_vulkan::verify_canonical_cpu_vulkan_smoke_vector;
 use super::hardware_probe::{try_probe_hardware, AcceleratorBackend, HardwareProfile};
@@ -44,6 +45,11 @@ pub const KNOWN_CUDA_DECODE_CORRUPTION_MARKER: &str = "单纯";
 /// Canonical prompt used for deterministic host parity receipts when no custom
 /// prompt is supplied.
 pub const DEFAULT_PARITY_SMOKE_PROMPT: &str = "Reply with only the integer 17 * 23.";
+
+/// Honest marker recorded on in-process kernel-only (`Q8_0`/`Q4_0`/SPIR-V/PTX) smoke
+/// vector samples when `gguf_path.is_none()` (never synthesizing `"391"` or `HTTP 200`
+/// as if a full GGUF HTTP chat completion had executed).
+pub const CANONICAL_KERNEL_SMOKE_MARKER: &str = "SELFWARE_SMOKE_OK";
 
 /// Canonical JSON tool schema bound in the default parity matrix probe.
 pub const DEFAULT_PARITY_TOOL_SCHEMA_JSON: &str = r#"[{"type":"function","function":{"name":"file_read","description":"Read UTF-8 contents of a workspace file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]"#;
@@ -778,6 +784,8 @@ pub struct BackendParityReceiptInput {
     pub hardware_verification_status: HardwareVerificationStatus,
     pub availability: BackendAvailability,
     pub device_summary: String,
+    pub cuda_device_ordinal: Option<u32>,
+    pub cuda_device_name: Option<String>,
     pub smoke_vector_verified: bool,
     pub output_sample: Option<GenerationOutputSample>,
     pub notes: Vec<String>,
@@ -817,6 +825,13 @@ pub struct BackendParityReceipt {
     pub availability: BackendAvailability,
     /// Probed device / runtime summary.
     pub device_summary: String,
+    /// Selected zero-based NVIDIA CUDA device ordinal when applicable (`Some(0)`, `Some(1)`, ...),
+    /// or `None` on non-CUDA lanes / unprobed hosts.
+    #[serde(default)]
+    pub cuda_device_ordinal: Option<u32>,
+    /// Selected NVIDIA CUDA hardware device name when applicable, or `None` on non-CUDA lanes / unprobed hosts.
+    #[serde(default)]
+    pub cuda_device_name: Option<String>,
     /// `true` iff a deterministic smoke vector executed and verified on this host for this lane.
     pub smoke_vector_verified: bool,
     /// `Some(true)` if an observed generation output passed [`validate_generation_output`],
@@ -903,6 +918,12 @@ impl BackendParityReceipt {
             },
             None => (None, None),
         };
+        if input.availability.is_ready() && output_valid == Some(false) {
+            bail!(
+                "honest-status violation on lane `{}`: BackendAvailability::Ready cannot carry an invalid generation sample (`output_valid == Some(false)`)",
+                input.lane
+            );
+        }
 
         let gguf_sha256 = input.gguf_sha256.to_ascii_lowercase();
         let tokenizer_chat_template_revision =
@@ -953,6 +974,8 @@ impl BackendParityReceipt {
             hardware_verification_status: input.hardware_verification_status,
             availability: input.availability,
             device_summary: input.device_summary,
+            cuda_device_ordinal: input.cuda_device_ordinal,
+            cuda_device_name: input.cuda_device_name,
             smoke_vector_verified: input.smoke_vector_verified,
             output_valid,
             output_validity_error,
@@ -1117,9 +1140,190 @@ fn resolve_catalog_or_installed_pack_sha256(
     }
 }
 
+/// Live in-process GGUF model smoke-evaluation verdict for a [`BackendParityLane`]
+/// when `gguf_path == Some(path)` is supplied to [`build_host_backend_parity_matrix`].
+#[derive(Debug, Clone)]
+pub enum ModelSmokeEvalOutcome {
+    /// GGUF model loaded on the target accelerator, generated a deterministic
+    /// completion for [`DEFAULT_PARITY_SMOKE_PROMPT`], remained on the target
+    /// backend without fallback, and passed [`validate_generation_output`].
+    Passed {
+        sample: GenerationOutputSample,
+        cuda_device_ordinal: Option<u32>,
+        cuda_device_name: Option<String>,
+        note: String,
+    },
+    /// GGUF model failed preflight/load, fell back off the target accelerator,
+    /// or its completion failed [`validate_generation_output`].
+    Failed {
+        reason: String,
+        failed_sample: Option<GenerationOutputSample>,
+        cuda_device_ordinal: Option<u32>,
+        cuda_device_name: Option<String>,
+    },
+}
+
+struct ScopedParityDeviceEnvGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl ScopedParityDeviceEnvGuard {
+    fn set(pref: ComputeDevicePreference) -> Self {
+        let previous = std::env::var_os("SELFWARE_ENGINE_DEVICE");
+        std::env::set_var("SELFWARE_ENGINE_DEVICE", pref.to_string());
+        Self { previous }
+    }
+}
+
+impl Drop for ScopedParityDeviceEnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(v) => std::env::set_var("SELFWARE_ENGINE_DEVICE", v),
+            None => std::env::remove_var("SELFWARE_ENGINE_DEVICE"),
+        }
+    }
+}
+
+fn run_inprocess_gguf_lane_smoke_eval(
+    gguf_path: &Path,
+    pref: ComputeDevicePreference,
+    expected_backend: ComputeBackendKind,
+) -> ModelSmokeEvalOutcome {
+    static PARITY_MODEL_EVAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let preflight = match super::gguf_preflight::inspect_gguf_file(gguf_path) {
+        Ok(pf) => pf,
+        Err(err) => {
+            return ModelSmokeEvalOutcome::Failed {
+                reason: format!("GGUF model smoke evaluation failed preflight: {err:#}"),
+                failed_sample: None,
+                cuda_device_ordinal: None,
+                cuda_device_name: None,
+            };
+        }
+    };
+    let smoke_ctx = if preflight.context_length > 0 {
+        (preflight.context_length as usize).clamp(64, 2048)
+    } else {
+        2048
+    };
+
+    let _serial_guard = PARITY_MODEL_EVAL_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _dev_guard = ScopedParityDeviceEnvGuard::set(pref);
+
+    let mut engine = match crate::cli::engine_cmd::open_native_model_with_provenance(
+        gguf_path,
+        smoke_ctx,
+        Some(super::kv_cache::KvPrecision::Q8_0),
+        false,
+    ) {
+        Ok(eng) => eng,
+        Err(err) => {
+            return ModelSmokeEvalOutcome::Failed {
+                reason: format!("GGUF model smoke evaluation failed to load model: {err:#}"),
+                failed_sample: None,
+                cuda_device_ordinal: None,
+                cuda_device_name: None,
+            };
+        }
+    };
+
+    if let Err(err) =
+        super::native_server::validate_server_startup_device_preference(engine.as_ref(), Some(pref))
+    {
+        return ModelSmokeEvalOutcome::Failed {
+            reason: format!(
+                "GGUF model smoke evaluation backend mismatch before generation: {err:#}"
+            ),
+            failed_sample: None,
+            cuda_device_ordinal: engine.cuda_device_ordinal(),
+            cuda_device_name: engine.cuda_device_name(),
+        };
+    }
+
+    let stream_res = match engine.generate_streaming(
+        DEFAULT_PARITY_SMOKE_PROMPT,
+        16,
+        0.0,
+        1,
+        1.0,
+        42,
+        &mut |_| true,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return ModelSmokeEvalOutcome::Failed {
+                reason: format!("GGUF model smoke generation failed: {err:#}"),
+                failed_sample: None,
+                cuda_device_ordinal: engine.cuda_device_ordinal(),
+                cuda_device_name: engine.cuda_device_name(),
+            };
+        }
+    };
+
+    let post_backend = engine.compute_backend();
+    let cuda_ord = engine.cuda_device_ordinal();
+    let cuda_name = engine.cuda_device_name();
+    if post_backend != expected_backend {
+        return ModelSmokeEvalOutcome::Failed {
+            reason: format!(
+                "GGUF model smoke generation fell back from `{}` to `{}` during execution",
+                expected_backend.as_str(),
+                post_backend.as_str()
+            ),
+            failed_sample: None,
+            cuda_device_ordinal: cuda_ord,
+            cuda_device_name: cuda_name,
+        };
+    }
+    if let Err(err) =
+        super::native_server::validate_server_startup_device_preference(engine.as_ref(), Some(pref))
+    {
+        return ModelSmokeEvalOutcome::Failed {
+            reason: format!(
+                "GGUF model smoke evaluation backend drifted during generation: {err:#}"
+            ),
+            failed_sample: None,
+            cuda_device_ordinal: cuda_ord,
+            cuda_device_name: cuda_name,
+        };
+    }
+
+    let sample = GenerationOutputSample {
+        http_status: None,
+        exit_code: None,
+        completion_tokens: Some(stream_res.token_ids.len()),
+        content: stream_res.text,
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+    };
+    match validate_generation_output(&sample) {
+        Ok(()) => ModelSmokeEvalOutcome::Passed {
+            note: format!(
+                "executed live 16-token greedy GGUF smoke eval on `{}` ({} completion token(s))",
+                post_backend.as_str(),
+                stream_res.token_ids.len()
+            ),
+            sample,
+            cuda_device_ordinal: cuda_ord,
+            cuda_device_name: cuda_name,
+        },
+        Err(val_err) => ModelSmokeEvalOutcome::Failed {
+            reason: format!("GGUF model smoke generation failed output validity fence: {val_err}"),
+            failed_sample: Some(sample),
+            cuda_device_ordinal: cuda_ord,
+            cuda_device_name: cuda_name,
+        },
+    }
+}
+
 /// Build the 5-lane [`BackendParityMatrixReport`] on the current host, probing
-/// live backends honestly and running the deterministic CPU/Vulkan smoke vector
-/// without ever fabricating physical CUDA/RTX 5090 verification (`AGENTS.md` Rule 3).
+/// live backends honestly and running either the canonical kernel smoke vector
+/// (`gguf_path == None`) or a real in-process GGUF model smoke generation
+/// (`gguf_path == Some(p)`) without ever fabricating physical CUDA/RTX 5090
+/// or unevaluated GGUF readiness (`AGENTS.md` Rule 3).
 pub fn build_host_backend_parity_matrix(
     gguf_path: Option<&Path>,
     installed_upstream_llama: Option<&Path>,
@@ -1131,24 +1335,132 @@ pub fn build_host_backend_parity_matrix(
     } else {
         probe_all_compute_backends()
     };
-    build_backend_parity_matrix_from_probes(
+
+    let mut model_smoke_evals = std::collections::HashMap::new();
+    if let Some(p) = gguf_path {
+        // Ensure missing/unreadable GGUF paths propagate I/O errors immediately.
+        let _ = sha256_file_hex(p)?;
+        if !hw.simulated {
+            if compute_reports
+                .iter()
+                .any(|r| r.kind == ComputeBackendKind::CpuSimd && r.available)
+            {
+                model_smoke_evals.insert(
+                    BackendParityLane::SelfwareCpu,
+                    run_inprocess_gguf_lane_smoke_eval(
+                        p,
+                        ComputeDevicePreference::Cpu,
+                        ComputeBackendKind::CpuSimd,
+                    ),
+                );
+            }
+
+            let cuda_skip_parity_env = std::env::var("SELFWARE_CUDA_SKIP_PARITY")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !cuda_skip_parity_env {
+                let cuda_reports: Vec<&ComputeBackendReport> = compute_reports
+                    .iter()
+                    .filter(|r| r.kind == ComputeBackendKind::NvidiaCuda)
+                    .collect();
+                let target_cuda = match ComputeDevicePreference::try_resolve(None) {
+                    Ok(ComputeDevicePreference::CudaOrdinal(ord)) => {
+                        let req_u32 = u32::try_from(ord).ok();
+                        cuda_reports
+                            .iter()
+                            .copied()
+                            .find(|r| r.device_ordinal == req_u32)
+                    }
+                    Ok(_) => cuda_reports.iter().copied().max_by_key(|r| {
+                        (
+                            r.available && r.parity_verified && !r.is_parity_skipped(),
+                            r.available,
+                            r.memory_bytes,
+                            std::cmp::Reverse(r.device_ordinal.unwrap_or(0)),
+                        )
+                    }),
+                    Err(_) => None,
+                };
+                if let Some(rep) = target_cuda
+                    .filter(|r| r.available && r.parity_verified && !r.is_parity_skipped())
+                {
+                    let pref = rep
+                        .device_ordinal
+                        .map(|o| ComputeDevicePreference::CudaOrdinal(o as usize))
+                        .unwrap_or(ComputeDevicePreference::Cuda);
+                    model_smoke_evals.insert(
+                        BackendParityLane::SelfwareCuda,
+                        run_inprocess_gguf_lane_smoke_eval(p, pref, ComputeBackendKind::NvidiaCuda),
+                    );
+                }
+            }
+
+            let vk_skip_parity_env = std::env::var("SELFWARE_VULKAN_SKIP_PARITY")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !vk_skip_parity_env {
+                if let Some(rep) = compute_reports.iter().find(|r| {
+                    r.kind == ComputeBackendKind::Vulkan
+                        && r.available
+                        && r.parity_verified
+                        && !r.is_parity_skipped()
+                }) {
+                    let pref = rep
+                        .device_ordinal
+                        .map(|o| ComputeDevicePreference::VulkanOrdinal(o as usize))
+                        .unwrap_or(ComputeDevicePreference::Vulkan);
+                    model_smoke_evals.insert(
+                        BackendParityLane::SelfwareVulkan,
+                        run_inprocess_gguf_lane_smoke_eval(p, pref, ComputeBackendKind::Vulkan),
+                    );
+                }
+            }
+        }
+    }
+
+    build_backend_parity_matrix_from_probes_with_model_evals(
         &hw,
         &compute_reports,
         gguf_path,
         installed_upstream_llama,
         installed_prism_llama,
+        &model_smoke_evals,
     )
 }
 
 /// Deterministic 5-lane matrix constructor given an explicit [`HardwareProfile`]
 /// and probed [`ComputeBackendReport`] slice (enabling hermetic CI tests across
 /// macOS, Linux, and simulated Windows/CUDA hardware profiles).
+///
+/// When `gguf_path` is `Some(_)`, no model smoke evaluation has been executed in
+/// this probe-only builder, so every lane reports `smoke_vector_verified = false`
+/// and `BackendAvailability::Unavailable` (never claiming `Ready` for an unevaluated GGUF).
 pub fn build_backend_parity_matrix_from_probes(
     hw: &HardwareProfile,
     compute_reports: &[ComputeBackendReport],
     gguf_path: Option<&Path>,
     installed_upstream_llama: Option<&Path>,
     installed_prism_llama: Option<&Path>,
+) -> Result<BackendParityMatrixReport> {
+    build_backend_parity_matrix_from_probes_with_model_evals(
+        hw,
+        compute_reports,
+        gguf_path,
+        installed_upstream_llama,
+        installed_prism_llama,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// Like [`build_backend_parity_matrix_from_probes`], accepting pre-executed
+/// per-lane [`ModelSmokeEvalOutcome`] results when `gguf_path` is `Some(_)`.
+pub fn build_backend_parity_matrix_from_probes_with_model_evals(
+    hw: &HardwareProfile,
+    compute_reports: &[ComputeBackendReport],
+    gguf_path: Option<&Path>,
+    installed_upstream_llama: Option<&Path>,
+    installed_prism_llama: Option<&Path>,
+    model_smoke_evals: &std::collections::HashMap<BackendParityLane, ModelSmokeEvalOutcome>,
 ) -> Result<BackendParityMatrixReport> {
     let (selfware_bin_sha, exe_measured) = measure_running_selfware_binary_sha256();
     let template_rev = sha256_hex(DEFAULT_TOKENIZER_TEMPLATE_SPEC.as_bytes());
@@ -1176,7 +1488,7 @@ pub fn build_backend_parity_matrix_from_probes(
         ),
     };
 
-    let smoke_res = if hw.simulated {
+    let smoke_res = if hw.simulated || gguf_path.is_some() {
         None
     } else {
         Some(verify_canonical_cpu_vulkan_smoke_vector())
@@ -1205,6 +1517,73 @@ pub fn build_backend_parity_matrix_from_probes(
                         .to_string(),
                 ],
             )
+        } else if gguf_path.is_some() {
+            match (
+                cpu_rep,
+                model_smoke_evals.get(&BackendParityLane::SelfwareCpu),
+            ) {
+                (Some(rep), Some(ModelSmokeEvalOutcome::Passed { sample, note, .. }))
+                    if rep.available =>
+                {
+                    (
+                        HardwareVerificationStatus::MeasuredOnHost,
+                        BackendAvailability::Ready,
+                        format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                        true,
+                        Some(sample.clone()),
+                        vec![gguf_note.clone(), note.clone()],
+                    )
+                }
+                (
+                    Some(rep),
+                    Some(ModelSmokeEvalOutcome::Failed {
+                        reason,
+                        failed_sample,
+                        ..
+                    }),
+                ) => (
+                    HardwareVerificationStatus::MeasuredOnHost,
+                    BackendAvailability::Degraded {
+                        reason: reason.clone(),
+                    },
+                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                    false,
+                    failed_sample.clone(),
+                    vec![gguf_note.clone(), reason.clone()],
+                ),
+                (Some(rep), None) if rep.available => (
+                    HardwareVerificationStatus::UnprobedOnCurrentHost,
+                    BackendAvailability::Unavailable {
+                        reason: "GGUF model smoke evaluation did not run on current host"
+                            .to_string(),
+                    },
+                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                    false,
+                    None,
+                    vec![
+                        gguf_note.clone(),
+                        "GGUF model smoke evaluation did not run on current host".to_string(),
+                    ],
+                ),
+                (Some(rep), _) => (
+                    HardwareVerificationStatus::MeasuredOnHost,
+                    rep.availability(),
+                    rep.device_name.clone(),
+                    false,
+                    None,
+                    vec![rep.detail.clone()],
+                ),
+                (None, _) => (
+                    HardwareVerificationStatus::UnprobedOnCurrentHost,
+                    BackendAvailability::Unavailable {
+                        reason: "CPU SIMD backend report not provided".to_string(),
+                    },
+                    "unprobed".to_string(),
+                    false,
+                    None,
+                    Vec::new(),
+                ),
+            }
         } else {
             match (cpu_rep, &smoke_res) {
                 (Some(rep), Some(Ok(smoke))) if rep.available => (
@@ -1213,18 +1592,18 @@ pub fn build_backend_parity_matrix_from_probes(
                     format!("{} ({})", rep.device_name, rep.compiler_pipeline),
                     true,
                     Some(GenerationOutputSample {
-                        http_status: Some(200),
-                        exit_code: Some(0),
+                        http_status: None,
+                        exit_code: None,
                         completion_tokens: Some(smoke.token_ids.len()),
-                        content: smoke.content.clone(),
+                        content: CANONICAL_KERNEL_SMOKE_MARKER.to_string(),
                         reasoning_content: None,
                         tool_calls: Vec::new(),
                     }),
                     vec![
                         gguf_note.clone(),
                         format!(
-                            "verified deterministic CPU smoke vector token_ids={:?} content={:?}",
-                            smoke.token_ids, smoke.content
+                            "verified deterministic in-process CPU kernel smoke vector token_ids={:?} marker={CANONICAL_KERNEL_SMOKE_MARKER:?}",
+                            smoke.token_ids
                         ),
                     ],
                 ),
@@ -1277,6 +1656,8 @@ pub fn build_backend_parity_matrix_from_probes(
                 hardware_verification_status: hw_status,
                 availability: avail,
                 device_summary: summary,
+                cuda_device_ordinal: None,
+                cuda_device_name: None,
                 smoke_vector_verified: smoke_ok,
                 output_sample: sample,
                 notes,
@@ -1286,13 +1667,43 @@ pub fn build_backend_parity_matrix_from_probes(
 
     // Lane 2: SelfwareCuda (NEVER fabricates physical RTX 5090 status on macOS/CPU hosts)
     {
-        let cuda_rep = compute_reports
+        let cuda_reports: Vec<&ComputeBackendReport> = compute_reports
             .iter()
-            .find(|r| r.kind == ComputeBackendKind::NvidiaCuda);
+            .filter(|r| r.kind == ComputeBackendKind::NvidiaCuda)
+            .collect();
+        let requested_cuda_ord = match ComputeDevicePreference::try_resolve(None) {
+            Ok(ComputeDevicePreference::CudaOrdinal(ord)) => Some(Ok(ord)),
+            Ok(_) => None,
+            Err(err) => Some(Err(err.to_string())),
+        };
+        let cuda_rep = match &requested_cuda_ord {
+            Some(Ok(req_ord)) => {
+                let req_u32 = u32::try_from(*req_ord).ok();
+                if cuda_reports.iter().any(|r| r.device_ordinal.is_some()) {
+                    cuda_reports
+                        .iter()
+                        .copied()
+                        .find(|r| r.device_ordinal == req_u32)
+                } else {
+                    cuda_reports.get(*req_ord).copied()
+                }
+            }
+            Some(Err(_)) => None,
+            None => cuda_reports.iter().copied().max_by_key(|r| {
+                (
+                    r.available && r.parity_verified && !r.is_parity_skipped(),
+                    r.available,
+                    r.memory_bytes,
+                    std::cmp::Reverse(r.device_ordinal.unwrap_or(0)),
+                )
+            }),
+        };
         let cuda_skip_parity_env = std::env::var("SELFWARE_CUDA_SKIP_PARITY")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let (hw_status, avail, summary, smoke_ok, sample, notes) = if hw.simulated {
+        let (hw_status, avail, summary, cuda_ord, cuda_name, smoke_ok, sample, notes) = if hw
+            .simulated
+        {
             (
                 HardwareVerificationStatus::UnprobedOnCurrentHost,
                 BackendAvailability::Unavailable {
@@ -1301,6 +1712,8 @@ pub fn build_backend_parity_matrix_from_probes(
                             .to_string(),
                 },
                 "unprobed (simulated profile)".to_string(),
+                None,
+                None,
                 false,
                 None,
                 vec![
@@ -1308,67 +1721,179 @@ pub fn build_backend_parity_matrix_from_probes(
                         .to_string(),
                 ],
             )
+        } else if let Some(Err(bad_pref)) = requested_cuda_ord {
+            (
+                HardwareVerificationStatus::UnprobedOnCurrentHost,
+                BackendAvailability::Unavailable {
+                    reason: format!("invalid SELFWARE_ENGINE_DEVICE override: {bad_pref}"),
+                },
+                "invalid-device-override".to_string(),
+                None,
+                None,
+                false,
+                None,
+                vec![bad_pref],
+            )
+        } else if let Some(req_ord) = requested_cuda_ord
+            .as_ref()
+            .and_then(|r| r.as_ref().ok().copied())
+            .filter(|_| cuda_rep.is_none() && !cuda_reports.is_empty())
+        {
+            (
+                HardwareVerificationStatus::MeasuredOnHost,
+                BackendAvailability::Unavailable {
+                    reason: format!(
+                        "requested CUDA device ordinal {req_ord} (`cuda:{req_ord}`) is out of range ({} CUDA report(s) probed)",
+                        cuda_reports.len()
+                    ),
+                },
+                format!("cuda:{req_ord} (out of range)"),
+                None,
+                None,
+                false,
+                None,
+                vec![format!(
+                    "requested `cuda:{req_ord}` failed closed rather than falling back to `cuda:0`"
+                )],
+            )
         } else {
             match cuda_rep {
-                Some(rep)
-                    if rep.available
-                        && (cuda_skip_parity_env || rep.detail.contains("parity_skipped=true")) =>
-                {
-                    (
-                        HardwareVerificationStatus::MeasuredOnHost,
-                        BackendAvailability::Degraded {
-                            reason:
-                                "CUDA smoke parity gate bypassed via SELFWARE_CUDA_SKIP_PARITY=1; smoke vector not verified"
-                                    .to_string(),
-                        },
-                        format!("{} ({})", rep.device_name, rep.compiler_pipeline),
-                        false,
-                        None,
-                        vec![
-                            rep.detail.clone(),
-                            "SELFWARE_CUDA_SKIP_PARITY=1 active: CUDA smoke vector was skipped and cannot be reported verified"
-                                .to_string(),
-                        ],
-                    )
-                }
-                Some(rep) if rep.available => (
-                    HardwareVerificationStatus::MeasuredOnHost,
-                    BackendAvailability::Ready,
-                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
-                    true,
-                    Some(GenerationOutputSample {
-                        http_status: Some(200),
-                        exit_code: Some(0),
-                        completion_tokens: Some(2),
-                        content: "391".to_string(),
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
-                    }),
-                    vec![
-                        gguf_note.clone(),
-                        "Stream-0 DMA ordering and CPU-vs-CUDA smoke parity gate passed on host"
-                            .to_string(),
-                    ],
-                ),
                 Some(rep) => {
-                    let av = rep.availability();
-                    let status = if av.is_degraded() {
-                        HardwareVerificationStatus::MeasuredOnHost
+                    let ord = rep.device_ordinal.or_else(|| {
+                        (rep.available || rep.availability().is_degraded()).then_some(0)
+                    });
+                    let dev_name = rep.hardware_device_name().map(str::to_string);
+                    if rep.available
+                        && (cuda_skip_parity_env || rep.is_parity_skipped() || !rep.parity_verified)
+                    {
+                        let reason = if cuda_skip_parity_env || rep.is_parity_skipped() {
+                            "CUDA smoke parity gate bypassed via SELFWARE_CUDA_SKIP_PARITY=1; smoke vector not verified"
+                                .to_string()
+                        } else {
+                            "CUDA numeric smoke parity not verified on current host (parity_verified=false)"
+                                .to_string()
+                        };
+                        (
+                            HardwareVerificationStatus::MeasuredOnHost,
+                            BackendAvailability::Degraded { reason },
+                            format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                            ord,
+                            dev_name,
+                            false,
+                            None,
+                            vec![
+                                rep.detail.clone(),
+                                "CUDA smoke vector was skipped or unverified and cannot be reported Ready"
+                                    .to_string(),
+                            ],
+                        )
+                    } else if rep.available && rep.parity_verified {
+                        if gguf_path.is_some() {
+                            match model_smoke_evals.get(&BackendParityLane::SelfwareCuda) {
+                                Some(ModelSmokeEvalOutcome::Passed {
+                                    sample,
+                                    cuda_device_ordinal,
+                                    cuda_device_name,
+                                    note,
+                                }) => (
+                                    HardwareVerificationStatus::MeasuredOnHost,
+                                    BackendAvailability::Ready,
+                                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                                    cuda_device_ordinal.or(ord),
+                                    cuda_device_name.clone().or(dev_name),
+                                    true,
+                                    Some(sample.clone()),
+                                    vec![gguf_note.clone(), note.clone()],
+                                ),
+                                Some(ModelSmokeEvalOutcome::Failed {
+                                    reason,
+                                    failed_sample,
+                                    cuda_device_ordinal,
+                                    cuda_device_name,
+                                }) => (
+                                    HardwareVerificationStatus::MeasuredOnHost,
+                                    BackendAvailability::Degraded {
+                                        reason: reason.clone(),
+                                    },
+                                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                                    cuda_device_ordinal.or(ord),
+                                    cuda_device_name.clone().or(dev_name),
+                                    false,
+                                    failed_sample.clone(),
+                                    vec![gguf_note.clone(), reason.clone()],
+                                ),
+                                None => (
+                                    HardwareVerificationStatus::UnprobedOnCurrentHost,
+                                    BackendAvailability::Unavailable {
+                                        reason:
+                                            "GGUF model smoke evaluation did not run on current host"
+                                                .to_string(),
+                                    },
+                                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                                    ord,
+                                    dev_name,
+                                    false,
+                                    None,
+                                    vec![
+                                        gguf_note.clone(),
+                                        "GGUF model smoke evaluation did not run on current host"
+                                            .to_string(),
+                                    ],
+                                ),
+                            }
+                        } else {
+                            (
+                                HardwareVerificationStatus::MeasuredOnHost,
+                                BackendAvailability::Ready,
+                                format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                                ord,
+                                dev_name,
+                                true,
+                                Some(GenerationOutputSample {
+                                    http_status: None,
+                                    exit_code: None,
+                                    completion_tokens: Some(1),
+                                    content: CANONICAL_KERNEL_SMOKE_MARKER.to_string(),
+                                    reasoning_content: None,
+                                    tool_calls: Vec::new(),
+                                }),
+                                vec![
+                                    gguf_note.clone(),
+                                    "Stream-0 DMA ordering and in-process CPU-vs-CUDA kernel smoke parity gate passed on host"
+                                        .to_string(),
+                                ],
+                            )
+                        }
                     } else {
-                        HardwareVerificationStatus::UnprobedOnCurrentHost
-                    };
-                    (
-                        status,
-                        av,
-                        rep.device_name.clone(),
-                        false,
-                        None,
-                        vec![
-                            rep.detail.clone(),
-                            "Physical NVIDIA CUDA hardware verification requires live CUDA GPU execution on host"
-                                .to_string(),
-                        ],
-                    )
+                        let av = rep.availability();
+                        let status = if av.is_degraded() {
+                            HardwareVerificationStatus::MeasuredOnHost
+                        } else {
+                            HardwareVerificationStatus::UnprobedOnCurrentHost
+                        };
+                        (
+                            status,
+                            av,
+                            rep.device_name.clone(),
+                            if status == HardwareVerificationStatus::MeasuredOnHost {
+                                ord
+                            } else {
+                                None
+                            },
+                            if status == HardwareVerificationStatus::MeasuredOnHost {
+                                dev_name
+                            } else {
+                                None
+                            },
+                            false,
+                            None,
+                            vec![
+                                rep.detail.clone(),
+                                "Physical NVIDIA CUDA hardware verification requires live CUDA GPU execution on host"
+                                    .to_string(),
+                            ],
+                        )
+                    }
                 }
                 None => (
                     HardwareVerificationStatus::UnprobedOnCurrentHost,
@@ -1376,6 +1901,8 @@ pub fn build_backend_parity_matrix_from_probes(
                         reason: "NVIDIA CUDA backend was not probed on current host".to_string(),
                     },
                     "unprobed".to_string(),
+                    None,
+                    None,
                     false,
                     None,
                     vec![
@@ -1401,6 +1928,8 @@ pub fn build_backend_parity_matrix_from_probes(
                 hardware_verification_status: hw_status,
                 availability: avail,
                 device_summary: summary,
+                cuda_device_ordinal: cuda_ord,
+                cuda_device_name: cuda_name,
                 smoke_vector_verified: smoke_ok,
                 output_sample: sample,
                 notes,
@@ -1413,10 +1942,14 @@ pub fn build_backend_parity_matrix_from_probes(
         let vk_rep = compute_reports
             .iter()
             .find(|r| r.kind == ComputeBackendKind::Vulkan);
-        let vk_live_smoke = smoke_res
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_some_and(|s| s.vulkan_live_matched);
+        let vk_skip_parity_env = std::env::var("SELFWARE_VULKAN_SKIP_PARITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let vk_live_smoke = !vk_skip_parity_env
+            && smoke_res
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|s| s.vulkan_live_matched);
         let (hw_status, avail, summary, smoke_ok, sample, notes) = if hw.simulated {
             (
                 HardwareVerificationStatus::UnprobedOnCurrentHost,
@@ -1430,27 +1963,125 @@ pub fn build_backend_parity_matrix_from_probes(
                 None,
                 Vec::new(),
             )
-        } else {
-            match vk_rep {
-                Some(rep) if rep.available && vk_live_smoke => (
+        } else if gguf_path.is_some() {
+            match (
+                vk_rep,
+                model_smoke_evals.get(&BackendParityLane::SelfwareVulkan),
+            ) {
+                (Some(rep), _) if rep.available && (vk_skip_parity_env || rep.is_parity_skipped()) => (
                     HardwareVerificationStatus::MeasuredOnHost,
-                    BackendAvailability::Ready,
+                    BackendAvailability::Degraded {
+                        reason:
+                            "Vulkan SPIR-V parity gate bypassed; GGUF smoke evaluation not verified"
+                                .to_string(),
+                    },
                     format!("{} ({})", rep.device_name, rep.compiler_pipeline),
-                    true,
-                    Some(GenerationOutputSample {
-                        http_status: Some(200),
-                        exit_code: Some(0),
-                        completion_tokens: Some(2),
-                        content: "391".to_string(),
-                        reasoning_content: None,
-                        tool_calls: Vec::new(),
+                    false,
+                    None,
+                    vec![rep.detail.clone()],
+                ),
+                (Some(rep), Some(ModelSmokeEvalOutcome::Passed { sample, note, .. }))
+                    if rep.available && rep.parity_verified =>
+                {
+                    (
+                        HardwareVerificationStatus::MeasuredOnHost,
+                        BackendAvailability::Ready,
+                        format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                        true,
+                        Some(sample.clone()),
+                        vec![gguf_note.clone(), note.clone()],
+                    )
+                }
+                (
+                    Some(rep),
+                    Some(ModelSmokeEvalOutcome::Failed {
+                        reason,
+                        failed_sample,
+                        ..
                     }),
+                ) => (
+                    HardwareVerificationStatus::MeasuredOnHost,
+                    BackendAvailability::Degraded {
+                        reason: reason.clone(),
+                    },
+                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                    false,
+                    failed_sample.clone(),
+                    vec![gguf_note.clone(), reason.clone()],
+                ),
+                (Some(rep), None) if rep.available => (
+                    HardwareVerificationStatus::UnprobedOnCurrentHost,
+                    BackendAvailability::Unavailable {
+                        reason: "GGUF model smoke evaluation did not run on current host"
+                            .to_string(),
+                    },
+                    format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                    false,
+                    None,
                     vec![
                         gguf_note.clone(),
-                        "Vulkan 1.1+ SPIR-V compute device probed (canonical_smoke_matched=true)"
-                            .to_string(),
+                        "GGUF model smoke evaluation did not run on current host".to_string(),
                     ],
                 ),
+                (Some(rep), _) => {
+                    let av = rep.availability();
+                    let status = if av.is_degraded() {
+                        HardwareVerificationStatus::MeasuredOnHost
+                    } else {
+                        HardwareVerificationStatus::UnprobedOnCurrentHost
+                    };
+                    (
+                        status,
+                        av,
+                        rep.device_name.clone(),
+                        false,
+                        None,
+                        vec![rep.detail.clone()],
+                    )
+                }
+                (None, _) => (
+                    HardwareVerificationStatus::UnprobedOnCurrentHost,
+                    BackendAvailability::Unavailable {
+                        reason: "Vulkan 1.1+ compute GPU unavailable on current host".to_string(),
+                    },
+                    "unprobed".to_string(),
+                    false,
+                    None,
+                    Vec::new(),
+                ),
+            }
+        } else {
+            match vk_rep {
+                Some(rep)
+                    if rep.available
+                        && !rep.is_parity_skipped()
+                        && rep.parity_verified
+                        && vk_live_smoke =>
+                {
+                    let tok_count = smoke_res
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map_or(2, |s| s.token_ids.len());
+                    (
+                        HardwareVerificationStatus::MeasuredOnHost,
+                        BackendAvailability::Ready,
+                        format!("{} ({})", rep.device_name, rep.compiler_pipeline),
+                        true,
+                        Some(GenerationOutputSample {
+                            http_status: None,
+                            exit_code: None,
+                            completion_tokens: Some(tok_count),
+                            content: CANONICAL_KERNEL_SMOKE_MARKER.to_string(),
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                        }),
+                        vec![
+                            gguf_note.clone(),
+                            "Vulkan 1.1+ SPIR-V compute device probed (canonical_smoke_matched=true)"
+                                .to_string(),
+                        ],
+                    )
+                }
                 Some(rep) if rep.available => (
                     HardwareVerificationStatus::MeasuredOnHost,
                     BackendAvailability::Degraded {
@@ -1511,6 +2142,8 @@ pub fn build_backend_parity_matrix_from_probes(
                 hardware_verification_status: hw_status,
                 availability: avail,
                 device_summary: summary,
+                cuda_device_ordinal: None,
+                cuda_device_name: None,
                 smoke_vector_verified: smoke_ok,
                 output_sample: sample,
                 notes,
@@ -1560,6 +2193,8 @@ pub fn build_backend_parity_matrix_from_probes(
                 hardware_verification_status: hw_status,
                 availability: avail,
                 device_summary: pack_desc,
+                cuda_device_ordinal: None,
+                cuda_device_name: None,
                 smoke_vector_verified: false,
                 output_sample: None,
                 notes: vec![
@@ -1621,6 +2256,8 @@ pub fn build_backend_parity_matrix_from_probes(
             hardware_verification_status: hw_status,
             availability: avail,
             device_summary: pack_desc,
+            cuda_device_ordinal: None,
+            cuda_device_name: None,
             smoke_vector_verified: false,
             output_sample: None,
             notes: vec![
@@ -1960,6 +2597,9 @@ mod tests {
             kind: ComputeBackendKind::NvidiaCuda,
             available: false,
             device_name: "NVIDIA GeForce RTX 5090".to_string(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".to_string(),
             unified_memory: false,
             memory_bytes: 30 * 1024 * 1024 * 1024,
@@ -1995,6 +2635,13 @@ mod tests {
         );
         assert!(cuda_row.availability.is_degraded());
         assert!(!cuda_row.smoke_vector_verified);
+        assert_eq!(cuda_row.cuda_device_ordinal, Some(0));
+        assert_eq!(
+            cuda_row.cuda_device_name.as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+        assert_eq!(cpu_row.cuda_device_ordinal, None);
+        assert_eq!(cpu_row.cuda_device_name, None);
 
         let vk_row = &live_matrix.receipts[2];
         assert_eq!(vk_row.lane, BackendParityLane::SelfwareVulkan);
@@ -2030,6 +2677,8 @@ mod tests {
             hardware_verification_status: HardwareVerificationStatus::MeasuredOnHost,
             availability: BackendAvailability::Ready,
             device_summary: "CPU".to_string(),
+            cuda_device_ordinal: None,
+            cuda_device_name: None,
             smoke_vector_verified: true,
             output_sample: None,
             notes: Vec::new(),
@@ -2061,6 +2710,8 @@ mod tests {
             hardware_verification_status: HardwareVerificationStatus::MeasuredOnHost,
             availability: BackendAvailability::Ready,
             device_summary: "llama-server".to_string(),
+            cuda_device_ordinal: None,
+            cuda_device_name: None,
             smoke_vector_verified: false,
             output_sample: None,
             notes: Vec::new(),
@@ -2082,17 +2733,23 @@ mod tests {
         let skip_cuda_report = ComputeBackendReport {
             kind: ComputeBackendKind::NvidiaCuda,
             available: true,
-            device_name: "NVIDIA GeForce RTX 5090".to_string(),
+            device_name: "cuda:1 — NVIDIA GeForce RTX 5090".to_string(),
+            device_ordinal: Some(1),
+            parity_verified: false,
+            parity_skipped: true,
             compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".to_string(),
             unified_memory: false,
             memory_bytes: 30 * 1024 * 1024 * 1024,
             simd_width: 32,
-            detail: "cuda:0 NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, dp4a=true, nvrtc=true, parity_skipped=true)".to_string(),
+            detail: "cuda:1 NVIDIA GeForce RTX 5090 (sm_120, 170 SMs, dp4a=true, nvrtc=true, parity_skipped=true)".to_string(),
         };
         let vk_avail_report = ComputeBackendReport {
             kind: ComputeBackendKind::Vulkan,
             available: true,
             device_name: "Vulkan Test GPU".to_string(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: "spirv-1.3".to_string(),
             unified_memory: false,
             memory_bytes: 8 * 1024 * 1024 * 1024,
@@ -2122,6 +2779,11 @@ mod tests {
             !cuda_skip_row.smoke_vector_verified,
             "SELFWARE_CUDA_SKIP_PARITY must never force smoke_vector_verified=true"
         );
+        assert_eq!(cuda_skip_row.cuda_device_ordinal, Some(1));
+        assert_eq!(
+            cuda_skip_row.cuda_device_name.as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
 
         let vk_check_row = &matrix_honesty.receipts[2];
         if !vk_check_row.smoke_vector_verified {
@@ -2145,5 +2807,132 @@ mod tests {
                 HardwareVerificationStatus::UnprobedOnCurrentHost
             );
         }
+    }
+
+    #[test]
+    fn gguf_model_parity_never_claims_ready_when_model_smoke_eval_did_not_run_or_failed_and_kernel_probes_omit_http_200_and_391(
+    ) {
+        let live_hw = HardwareProfile {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            cpu_brand: "Host CPU".to_string(),
+            cpu_cores: 8,
+            cpu_isa: CpuIsa::Scalar,
+            ram_total_mb: 32_768,
+            ram_available_mb: 24_576,
+            ram_available_measured: true,
+            gpus: Vec::new(),
+            cuda_driver_version: None,
+            vulkan_available: false,
+            metal_tensor_disable_quirk: false,
+            metal_working_set_mb: None,
+            disk_available_mb: Some(100_000),
+            simulated: false,
+            probed_in_process: true,
+        };
+        let cpu_rep = probe_cpu_simd_backend_with_override(None);
+        let cuda_verified_rep = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "cuda:0 — NVIDIA GeForce RTX 5090".to_string(),
+            device_ordinal: Some(0),
+            parity_verified: true,
+            parity_skipped: false,
+            compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".to_string(),
+            unified_memory: false,
+            memory_bytes: 31 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:0 NVIDIA GeForce RTX 5090".to_string(),
+        };
+
+        // 1. Kernel-only matrix (`gguf_path == None`) uses `CANONICAL_KERNEL_SMOKE_MARKER`
+        //    ("SELFWARE_SMOKE_OK") with `http_status: None` (never synthesizing `"391"` or HTTP 200).
+        let kernel_matrix = build_backend_parity_matrix_from_probes(
+            &live_hw,
+            &[cpu_rep.clone(), cuda_verified_rep.clone()],
+            None,
+            None,
+            None,
+        )
+        .expect("kernel parity matrix");
+        for row in &kernel_matrix.receipts {
+            assert!(
+                !row.notes.iter().any(|n| n.contains("\"391\"")),
+                "kernel-only probe notes must not claim arithmetic prompt completion `391`: {:?}",
+                row.notes
+            );
+        }
+        assert_eq!(kernel_matrix.receipts[0].output_valid, Some(true));
+        assert_eq!(kernel_matrix.receipts[1].output_valid, Some(true));
+
+        // 2. Probe-only builder with `Some(&dummy_gguf)` (no GGUF smoke eval executed):
+        //    MUST set `smoke_vector_verified == false`, `ready_verified_lanes_count == 0`,
+        //    and `Unavailable` ("GGUF model smoke evaluation did not run on current host"),
+        //    NEVER `BackendAvailability::Ready`!
+        let tmp = tempfile::tempdir().unwrap();
+        let dummy_gguf = tmp.path().join("unevaluated_dummy.gguf");
+        std::fs::write(&dummy_gguf, b"NOT_A_VALID_RUNNABLE_GGUF_PAYLOAD").unwrap();
+        let expected_sha = sha256_file_hex(&dummy_gguf).unwrap();
+
+        let unprobed_gguf_matrix = build_backend_parity_matrix_from_probes(
+            &live_hw,
+            &[cpu_rep, cuda_verified_rep],
+            Some(&dummy_gguf),
+            None,
+            None,
+        )
+        .expect("unevaluated gguf probe matrix");
+        assert_eq!(unprobed_gguf_matrix.ready_verified_lanes_count, 0);
+        for row in &unprobed_gguf_matrix.receipts {
+            assert_eq!(row.gguf_sha256, expected_sha);
+            assert!(
+                !row.availability.is_ready(),
+                "unevaluated GGUF must never report Ready on lane {:?}: {:?}",
+                row.lane,
+                row.availability
+            );
+            assert!(
+                !row.smoke_vector_verified,
+                "unevaluated GGUF must never set smoke_vector_verified=true on lane {:?}",
+                row.lane
+            );
+            assert_eq!(row.output_valid, None);
+        }
+        assert!(
+            unprobed_gguf_matrix.receipts[0]
+                .availability
+                .reason()
+                .is_some_and(|r| r.contains("GGUF model smoke evaluation did not run")),
+            "expected honest unevaluated reason, got {:?}",
+            unprobed_gguf_matrix.receipts[0].availability
+        );
+
+        // 3. Live `build_host_backend_parity_matrix(Some(&dummy_gguf), ...)` attempts real GGUF
+        //    smoke evaluation, catches preflight/load failure, and marks `SelfwareCpu` `Degraded`
+        //    (`smoke_vector_verified == false`, `ready_verified_lanes_count == 0`, NEVER `Ready`
+        //    or `"verified ready on current host"` in rendered CLI table!).
+        let live_dummy_matrix = build_host_backend_parity_matrix(Some(&dummy_gguf), None, None)
+            .expect("host matrix on dummy gguf");
+        assert_eq!(live_dummy_matrix.ready_verified_lanes_count, 0);
+        for row in &live_dummy_matrix.receipts {
+            assert!(!row.availability.is_ready());
+            assert!(!row.smoke_vector_verified);
+        }
+        if !live_dummy_matrix.simulated_hardware {
+            assert!(
+                live_dummy_matrix.receipts[0].availability.is_degraded(),
+                "failed GGUF smoke eval on SelfwareCpu must be Degraded, got {:?}",
+                live_dummy_matrix.receipts[0].availability
+            );
+        }
+        let rendered = crate::cli::engine_cmd::render_engine_parity_text(&live_dummy_matrix);
+        assert!(
+            !rendered.contains(" READY "),
+            "failed/unrun GGUF parity table must never render READY:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("verified ready on current host"),
+            "failed/unrun GGUF parity table must never render `verified ready on current host`:\n{rendered}"
+        );
     }
 }

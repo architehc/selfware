@@ -349,10 +349,9 @@ fn run_command_with_timeout(
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| TelemetryError::ToolFailed("spawn".into(), e.to_string()))?;
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_std_child(&child);
+    let (mut child, mut pg_guard) =
+        crate::tools::process_guard::spawn_std_command_in_job_suspended(&mut cmd)
+            .map_err(|e| TelemetryError::ToolFailed("spawn".into(), e.to_string()))?;
 
     fn pipe_reader<R: std::io::Read + Send + 'static>(
         pipe: R,
@@ -454,16 +453,32 @@ fn run_command_with_timeout(
         }
 
         if child_exited && stdout_done && stderr_done {
-            // Stop descendants that detached both output streams while the
-            // zombie leader / Windows Job Object still pins the tree, then release.
+            let lingering_job =
+                pg_guard.has_active_job_processes_after_grace(Duration::from_millis(150));
+            // Stop any Unix process-group descendants that detached both output streams
+            // while the zombie leader still pins the pgid, or fail closed if the Windows
+            // Job Object still has active descendants / unverified accounting.
             force_kill_telemetry_group_while_unreaped(&child);
-            pg_guard.kill();
+            if lingering_job {
+                let _ = pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
+                pg_guard.kill();
+                if status_before_reap.is_none() {
+                    let _ = child.wait();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(TelemetryError::ToolFailed(
+                    "containment".into(),
+                    "command left lingering descendant processes or unverified job accounting after exit; process tree terminated".into(),
+                ));
+            }
             let status = match status_before_reap {
                 Some(status) => status,
                 None => child
                     .wait()
                     .map_err(|e| TelemetryError::ToolFailed("wait".into(), e.to_string()))?,
             };
+            pg_guard.disarm();
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             return Ok(std::process::Output {

@@ -2382,8 +2382,13 @@ impl Agent {
         }
     }
 
-    fn read_only_inspection_missing_evidence_read(&self, gate_task: &str) -> Option<String> {
-        if !super::tool_dispatch::task_is_read_only_inspection(gate_task) {
+    pub(super) fn read_only_inspection_missing_evidence_read(
+        &self,
+        gate_task: &str,
+    ) -> Option<String> {
+        if !(super::tool_dispatch::task_is_read_only_inspection(gate_task)
+            || Self::task_prompt_is_readonly_exact_inspection(gate_task))
+        {
             return None;
         }
         let has_read_call = self.current_checkpoint.as_ref().is_some_and(|cp| {
@@ -3126,6 +3131,11 @@ impl Agent {
          run shell commands — return the requested grounded answer directly now.\n\
          </selfware_system_directive>";
 
+    /// One-shot tool-free format-rejection feedback injected on the first
+    /// exact-output contract violation after a successful `file_read`.
+    pub(crate) const EXACT_OUTPUT_CONTRACT_VIOLATION_FEEDBACK: &str =
+        "[CONTRACT VIOLATION: exact_output_format] Your response included markdown fences, JSON/tool markup, or extra explanation. Reply now with ONLY the exact requested text and zero surrounding characters, fences, or prose.";
+
     /// True when `task` is a read-only file-read + exact-output prompt (e.g.
     /// `"Use file_read to read README.txt. Return only the value of PROJECT_STATUS, with no prefix and no explanation."`)
     /// without any mutating tool or edit request.
@@ -3168,7 +3178,7 @@ impl Agent {
             || lower.starts_with("call `file_read` ")
             || lower.starts_with("open ")
             || lower.starts_with("inspect ");
-        starts_or_uses_read && super::prompt_builder::task_requests_exact_raw_output(&lower)
+        starts_or_uses_read && super::task_runner::task_requests_exact_output(&lower)
     }
 
     /// True when this run is exempt from mutation/build verification demands:
@@ -3266,9 +3276,9 @@ impl Agent {
                     iteration, max_iterations
                 );
                 let already_tailed = self.messages.last().is_some_and(|m| {
-                    m.content
-                        .text()
-                        .contains("You have already read the requested file(s).")
+                    let t = m.content.text();
+                    t.contains("You have already read the requested file(s).")
+                        || t.contains("[CONTRACT VIOLATION: exact_output_format]")
                 });
                 if !already_tailed {
                     self.messages.push(Message::user(
@@ -4500,6 +4510,14 @@ impl Agent {
                     "This task requires an exact literal response. Reply with exactly `{}` and nothing else.",
                     target
                 ));
+            }
+        }
+
+        if !self.is_reflex_or_offline_fallback_active() {
+            if let super::task_runner::ExactOutputValidation::Violation { .. } =
+                self.validate_exact_output_readonly_response(&self.last_assistant_response)
+            {
+                return Some(Self::EXACT_OUTPUT_CONTRACT_VIOLATION_FEEDBACK.to_string());
             }
         }
 
@@ -11494,6 +11512,52 @@ mod m4_completion_gate_tests {
             ro_mode_agent.messages.len(),
             before_len,
             "read_only_mode without file_read evidence yet must skip deadline injection cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_gate_rejects_non_exact_readonly_wrappers_and_accepts_exact_grounded_value()
+    {
+        let _state = crate::test_support::ExecGuard::hold();
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = Agent::new(cfg).await.unwrap();
+        let task = "Read bench.txt and return only its contents";
+        let mut cp = TaskCheckpoint::new("ro-exact-gate-1".to_string(), task.to_string());
+        cp.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_read".to_string(),
+            arguments: r#"{"path":"bench.txt"}"#.to_string(),
+            result: Some(
+                r#"{"content":"SELFWARE_BENCH_OK\n","total_lines":1,"truncated":false}"#
+                    .to_string(),
+            ),
+            success: true,
+            duration_ms: Some(1),
+        });
+        agent.current_checkpoint = Some(cp);
+
+        for bad in [
+            "```json\n{\"content\": \"SELFWARE_BENCH_OK\"}\n```",
+            r#"{"path":"bench.txt","old_str":"SELFWARE_BENCH_OK","new_str":"SELFWARE_BENCH_OK"}"#,
+            "Here are the contents of bench.txt:\n```\nSELFWARE_BENCH_OK\n```",
+            "The contents of bench.txt are: SELFWARE_BENCH_OK",
+        ] {
+            agent.last_assistant_response = bad.to_string();
+            let verdict = agent
+                .check_completion_gate()
+                .await
+                .expect("completion gate must reject non-exact read-only wrapper");
+            assert!(
+                verdict.contains("[CONTRACT VIOLATION: exact_output_format]"),
+                "expected exact_output_format violation for `{bad}`, got: {verdict}"
+            );
+        }
+
+        agent.last_assistant_response = "SELFWARE_BENCH_OK".to_string();
+        assert_eq!(
+            agent.check_completion_gate().await,
+            None,
+            "genuine exact grounded value must clear completion gate"
         );
     }
 }

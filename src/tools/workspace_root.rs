@@ -60,17 +60,52 @@ fn process_cwd() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Pure string helper stripping a Windows `\\?\X:\...` verbatim drive prefix
-/// when the simplified path fits within Win32 directory `MAX_PATH` (`< 248` chars).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn simplify_windows_verbatim_drive_str(raw: &str) -> Option<&str> {
-    let rest = raw.strip_prefix(r"\\?\")?;
-    let bytes = rest.as_bytes();
-    if bytes.len() >= 3
+/// Win32 directory `MAX_PATH` limit (`260 - 12 = 248` UTF-16 `WCHAR`s, excluding NUL)
+/// beyond which `cmd.exe` rejects `lpCurrentDirectory` and silently falls back to
+/// `C:\Windows`.
+pub(crate) const WINDOWS_CMD_EXE_MAX_WORKDIR_UTF16: usize = 248;
+
+#[inline]
+fn is_windows_drive_absolute_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
-        && rest.len() < 248
+}
+
+#[inline]
+fn is_windows_unc_or_device_prefix_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+}
+
+#[inline]
+fn is_windows_local_drive_or_verbatim_drive_str(raw: &str) -> bool {
+    is_windows_drive_absolute_str(raw)
+        || raw
+            .strip_prefix(r"\\?\")
+            .is_some_and(is_windows_drive_absolute_str)
+}
+
+/// Returns `true` when `shell` refers to the legacy Windows console shell
+/// (`cmd` or `cmd.exe`, bare or full path), which silently falls back to
+/// `C:\Windows` when launched with a UNC or `>= 248`-char working directory.
+pub fn is_windows_cmd_exe_shell(shell: &str) -> bool {
+    let normalized = shell.trim().trim_matches('"');
+    let basename = normalized.rsplit(['\\', '/']).next().unwrap_or(normalized);
+    basename.eq_ignore_ascii_case("cmd") || basename.eq_ignore_ascii_case("cmd.exe")
+}
+
+/// Pure string helper stripping a Windows `\\?\X:\...` verbatim drive prefix
+/// when the simplified path fits within Win32 directory `MAX_PATH` (`< 248` UTF-16 `WCHAR`s).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn simplify_windows_verbatim_drive_str(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    if is_windows_drive_absolute_str(rest)
+        && rest.encode_utf16().count() < WINDOWS_CMD_EXE_MAX_WORKDIR_UTF16
     {
         Some(rest)
     } else {
@@ -96,6 +131,140 @@ pub fn simplify_windows_verbatim_path(path: &Path) -> PathBuf {
     {
         path.to_path_buf()
     }
+}
+
+#[cfg(windows)]
+fn try_get_windows_short_path(extended_or_local_path: &str) -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(
+            lpsz_long_path: *const u16,
+            lpsz_short_path: *mut u16,
+            cch_buffer: u32,
+        ) -> u32;
+    }
+
+    if extended_or_local_path.contains('\0') {
+        return None;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(extended_or_local_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let copied = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if copied == 0 || copied >= needed {
+        return None;
+    }
+    let short_str = OsString::from_wide(&buf[..copied as usize])
+        .into_string()
+        .ok()?;
+    let clean = simplify_windows_verbatim_drive_str(&short_str)
+        .unwrap_or(short_str.as_str())
+        .to_string();
+    if is_windows_drive_absolute_str(&clean)
+        && !is_windows_unc_or_device_prefix_str(&clean)
+        && clean.encode_utf16().count() < WINDOWS_CMD_EXE_MAX_WORKDIR_UTF16
+        && Path::new(&clean).is_dir()
+    {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+/// Pure, cross-platform validation core for `cmd.exe` working directories with
+/// an injectable 8.3 short-path resolver so unit tests on all platforms exercise
+/// `< 248` drive paths, `\\?\X:\...` stripping, 8.3 shortening, and fail-closed
+/// rejection of UNC (`\\server\share`, `\\?\UNC\...`, `//server/share`) and
+/// unshortenable `>= 248`-char paths.
+pub(crate) fn validate_windows_cmd_exe_workdir_with_shortener<F>(
+    raw: &str,
+    shorten: F,
+) -> std::result::Result<String, String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(format!(
+            "Refusing to launch cmd.exe with UNC or >=248-char working directory {raw:?} \
+             (empty or NUL path) because cmd.exe silently falls back to C:\\Windows"
+        ));
+    }
+
+    let mut candidate = simplify_windows_verbatim_drive_str(raw)
+        .unwrap_or(raw)
+        .to_string();
+
+    if candidate.encode_utf16().count() >= WINDOWS_CMD_EXE_MAX_WORKDIR_UTF16
+        && is_windows_local_drive_or_verbatim_drive_str(raw)
+    {
+        let extended_query = if raw.starts_with(r"\\?\") {
+            raw.to_string()
+        } else {
+            format!(r"\\?\{}", raw.replace('/', r"\"))
+        };
+        if let Some(shortened) = shorten(&extended_query) {
+            let clean_short = simplify_windows_verbatim_drive_str(&shortened)
+                .unwrap_or(shortened.as_str())
+                .to_string();
+            if is_windows_drive_absolute_str(&clean_short)
+                && !is_windows_unc_or_device_prefix_str(&clean_short)
+                && clean_short.encode_utf16().count() < WINDOWS_CMD_EXE_MAX_WORKDIR_UTF16
+            {
+                candidate = clean_short;
+            }
+        }
+    }
+
+    let utf16_len = candidate.encode_utf16().count();
+    if is_windows_unc_or_device_prefix_str(&candidate)
+        || utf16_len >= WINDOWS_CMD_EXE_MAX_WORKDIR_UTF16
+        || !is_windows_drive_absolute_str(&candidate)
+    {
+        return Err(format!(
+            "Refusing to launch cmd.exe with UNC or >=248-char working directory '{}' \
+             (utf16_len={utf16_len}) because cmd.exe silently falls back to C:\\Windows",
+            raw
+        ));
+    }
+
+    Ok(candidate)
+}
+
+/// Validate (and on Windows, attempt 8.3 shortening of `>= 248`-char local drive paths)
+/// a working directory string before launching `cmd.exe`, failing closed if the resulting
+/// path is UNC (`\\server\share`, `\\?\UNC\...`, `//server/share`) or `>= 248` UTF-16 chars.
+pub fn validate_windows_cmd_exe_workdir_str(raw: &str) -> std::result::Result<String, String> {
+    #[cfg(windows)]
+    {
+        validate_windows_cmd_exe_workdir_with_shortener(raw, try_get_windows_short_path)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_windows_cmd_exe_workdir_with_shortener(raw, |_| None)
+    }
+}
+
+/// Prepare a verified `< 248`-char local drive `PathBuf` suitable for `cmd.exe`
+/// `lpCurrentDirectory`, or fail closed with a descriptive error before spawn so
+/// `cmd.exe` can never silently fall back to `C:\Windows`.
+pub fn prepare_windows_cmd_exe_workdir(path: &Path) -> std::result::Result<PathBuf, String> {
+    let Some(raw) = path.to_str() else {
+        return Err(format!(
+            "Refusing to launch cmd.exe with UNC or >=248-char working directory '{}' \
+             (non-UTF-8 path) because cmd.exe silently falls back to C:\\Windows",
+            path.display()
+        ));
+    };
+    validate_windows_cmd_exe_workdir_str(raw).map(PathBuf::from)
 }
 
 impl Default for WorkspaceRoot {
@@ -429,3 +598,150 @@ impl CommandRootExt for tokio::process::Command {
 #[cfg(test)]
 #[path = "../../tests/unit/tools/workspace_root/workspace_root_test.rs"]
 mod tests;
+
+#[cfg(test)]
+mod cmd_exe_workdir_tests {
+    use super::*;
+
+    #[test]
+    fn validate_windows_cmd_exe_workdir_accepts_short_drive_and_strips_verbatim_prefix() {
+        assert_eq!(
+            validate_windows_cmd_exe_workdir_str(r"C:\repo"),
+            Ok(r"C:\repo".to_string())
+        );
+        assert_eq!(
+            validate_windows_cmd_exe_workdir_str(r"d:/workspace/project"),
+            Ok(r"d:/workspace/project".to_string())
+        );
+        assert_eq!(
+            validate_windows_cmd_exe_workdir_str(r"\\?\C:\repo"),
+            Ok(r"C:\repo".to_string())
+        );
+
+        // Exact 247-char boundary (`< 248` UTF-16 WCHARs) succeeds both raw and `\\?\`-prefixed.
+        let exact_247 = format!(r"C:\{}", "a".repeat(244));
+        assert_eq!(exact_247.encode_utf16().count(), 247);
+        assert_eq!(
+            validate_windows_cmd_exe_workdir_str(&exact_247),
+            Ok(exact_247.clone())
+        );
+        let verbatim_247 = format!(r"\\?\{exact_247}");
+        assert_eq!(
+            validate_windows_cmd_exe_workdir_str(&verbatim_247),
+            Ok(exact_247)
+        );
+    }
+
+    #[test]
+    fn validate_windows_cmd_exe_workdir_rejects_unc_and_unshortenable_long_paths_fail_closed() {
+        let exact_248 = format!(r"C:\{}", "a".repeat(245));
+        assert_eq!(exact_248.encode_utf16().count(), 248);
+        let verbatim_248 = format!(r"\\?\{exact_248}");
+        let over_300 = format!(r"C:\{}", "b".repeat(300));
+        let verbatim_over_300 = format!(r"\\?\C:\{}", "b".repeat(300));
+
+        for rejected in [
+            exact_248.as_str(),
+            verbatim_248.as_str(),
+            over_300.as_str(),
+            verbatim_over_300.as_str(),
+            r"\\server\share\repo",
+            r"\\?\UNC\server\share\repo",
+            "//server/share/repo",
+            "//?/UNC/server/share/repo",
+            r"\\.\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
+            "",
+            "   ",
+            ".",
+            r"\relative\on\current\drive",
+        ] {
+            let err = validate_windows_cmd_exe_workdir_str(rejected).expect_err(&format!(
+                "cmd.exe workdir `{rejected}` must fail closed instead of falling back to C:\\Windows"
+            ));
+            assert!(
+                err.contains("Refusing to launch cmd.exe with UNC or >=248-char working directory")
+                    && err.contains("silently falls back to C:\\Windows"),
+                "unexpected error message for `{rejected}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_windows_cmd_exe_workdir_uses_valid_8dot3_short_path_and_rejects_bad_short_results()
+    {
+        let long_raw = format!(r"C:\{}", "longsegment".repeat(25));
+        let long_verbatim = format!(r"\\?\{long_raw}");
+
+        // 1. Valid 8.3 short path (`\\?\C:\LONGSE~1\...` or `C:\LONGSE~1\...`) is accepted and stripped.
+        let mut seen_query = String::new();
+        let shortened = validate_windows_cmd_exe_workdir_with_shortener(&long_raw, |q| {
+            seen_query = q.to_string();
+            Some(r"\\?\C:\LONGSE~1\REPO".to_string())
+        })
+        .expect("8.3 short path < 248 chars must be accepted");
+        assert!(
+            seen_query.starts_with(r"\\?\C:\"),
+            "shortener must query via extended-length prefix: {seen_query}"
+        );
+        assert_eq!(shortened, r"C:\LONGSE~1\REPO");
+
+        let shortened_from_verbatim =
+            validate_windows_cmd_exe_workdir_with_shortener(&long_verbatim, |_| {
+                Some(r"C:\LONGSE~1\REPO".to_string())
+            })
+            .expect("8.3 short path from verbatim long input must be accepted");
+        assert_eq!(shortened_from_verbatim, r"C:\LONGSE~1\REPO");
+
+        // 2. If NTFS 8.3 short names are disabled on the volume (shortener returns >= 248 path), still fails closed.
+        let still_long = format!(r"C:\{}", "s".repeat(248));
+        let err = validate_windows_cmd_exe_workdir_with_shortener(&long_raw, |_| {
+            Some(still_long.clone())
+        })
+        .expect_err("unshortened >=248 return from GetShortPathNameW must fail closed");
+        assert!(err.contains("silently falls back to C:\\Windows"));
+
+        // 3. If shortener ever returned a UNC path, still fails closed.
+        let unc_err = validate_windows_cmd_exe_workdir_with_shortener(&long_raw, |_| {
+            Some(r"\\server\share\SHORT~1".to_string())
+        })
+        .expect_err("UNC return from shortener must fail closed");
+        assert!(unc_err.contains("silently falls back to C:\\Windows"));
+
+        // 4. True UNC input never attempts local-drive shortening and always fails closed.
+        let mut shortener_called = false;
+        let unc_input_err =
+            validate_windows_cmd_exe_workdir_with_shortener(r"\\?\UNC\server\share\repo", |_| {
+                shortener_called = true;
+                Some(r"C:\FAKE~1".to_string())
+            })
+            .expect_err("UNC input must fail closed without local drive shortening");
+        assert!(!shortener_called);
+        assert!(unc_input_err.contains("silently falls back to C:\\Windows"));
+    }
+
+    #[test]
+    fn is_windows_cmd_exe_shell_matches_cmd_variants_only() {
+        for yes in [
+            "cmd",
+            "CMD",
+            "cmd.exe",
+            "CMD.EXE",
+            r"C:\Windows\System32\cmd.exe",
+            r#""C:\Windows\System32\cmd.exe""#,
+            "/c/Windows/System32/cmd",
+        ] {
+            assert!(is_windows_cmd_exe_shell(yes), "expected true for {yes}");
+        }
+        for no in [
+            "powershell",
+            "powershell.exe",
+            "pwsh",
+            "pwsh.exe",
+            "/bin/sh",
+            "/bin/bash",
+            "cmdlet",
+        ] {
+            assert!(!is_windows_cmd_exe_shell(no), "expected false for {no}");
+        }
+    }
+}

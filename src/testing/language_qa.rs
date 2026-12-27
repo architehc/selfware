@@ -173,7 +173,29 @@ async fn run_stage_with_code(
     // (tool cancel/timeout upstream), the guard terminates the whole Unix
     // process group or Windows Job Object so `rustc`/test binaries/npm workers
     // do not outlive the check.
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+    let mut pg_guard =
+        match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                return (
+                    QaStageResult {
+                        stage,
+                        passed: false,
+                        duration_ms: start.elapsed().as_millis() as u64,
+                        output: format!(
+                            "Failed process containment for {} {:?}: {}",
+                            program, args, e
+                        ),
+                        error_count: 1,
+                        warning_count: 0,
+                        not_run: None,
+                    },
+                    None,
+                );
+            }
+        };
 
     // Drain stdout/stderr concurrently so a chatty stage can't deadlock on a
     // full pipe; keep only the display cap (matching the previous truncation).
@@ -226,6 +248,7 @@ async fn run_stage_with_code(
     let (status_before_drain, wait_timed_out) = match wait_result {
         Ok(Ok(status)) => (status, false),
         Ok(Err(e)) => {
+            pg_guard.kill();
             return (
                 QaStageResult {
                     stage,
@@ -237,7 +260,7 @@ async fn run_stage_with_code(
                     not_run: None,
                 },
                 None,
-            )
+            );
         }
         Err(_) => {
             // Timed out: kill the ENTIRE process group / Windows Job Object,
@@ -330,8 +353,18 @@ async fn run_stage_with_code(
         .as_ref()
         .is_some_and(std::process::ExitStatus::success);
     let exit_code = status.and_then(|status| status.code());
-    pg_guard.disarm();
     let timed_out = wait_timed_out || drain_timed_out;
+    let lingering_descendants = if timed_out {
+        pg_guard.kill();
+        false
+    } else if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
+        let _ = pg_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+        pg_guard.kill();
+        true
+    } else {
+        pg_guard.disarm();
+        false
+    };
     let duration_ms = start.elapsed().as_millis() as u64;
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
@@ -341,6 +374,29 @@ async fn run_stage_with_code(
     } else {
         format!("{}\n{}", stdout, stderr)
     };
+
+    if lingering_descendants {
+        let notice = format!(
+            "{} {:?} left lingering descendant processes or unverified job accounting after exit; process tree terminated",
+            program, args
+        );
+        return (
+            QaStageResult {
+                stage,
+                passed: false,
+                duration_ms,
+                output: if combined.trim().is_empty() {
+                    notice
+                } else {
+                    format!("{notice}\n{combined}")
+                },
+                error_count: 1,
+                warning_count: 0,
+                not_run: None,
+            },
+            None,
+        );
+    }
 
     if timed_out {
         return (

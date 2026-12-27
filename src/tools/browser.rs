@@ -160,13 +160,14 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
         None => child.wait().await?,
     };
 
-    if group_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(100)) {
+    if group_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
         let _ = group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(2));
+        group_guard.kill();
         if let Some(ref id) = entry {
             registry.release(id, "browser job tree terminated");
         }
         return Err(std::io::Error::other(
-            "headless browser left lingering descendant processes in job object after exit; process tree terminated",
+            "headless browser left lingering descendant processes or unverified job accounting in job object after exit; process tree terminated",
         ));
     }
 

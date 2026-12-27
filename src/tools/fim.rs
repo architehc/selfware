@@ -332,12 +332,13 @@ impl Tool for FileFimEdit {
                 {
                     Ok(Ok(out)) => {
                         if group_guard.has_active_job_processes_after_grace(
-                            std::time::Duration::from_millis(100),
+                            std::time::Duration::from_millis(150),
                         ) {
                             let _ = group_guard
                                 .kill_and_wait_bounded(std::time::Duration::from_secs(1));
+                            group_guard.kill();
                             return Err(anyhow!(
-                                "rustfmt syntax check left lingering descendant processes; process tree terminated"
+                                "rustfmt syntax check left lingering descendant processes or unverified job accounting; process tree terminated"
                             ));
                         }
                         group_guard.disarm();

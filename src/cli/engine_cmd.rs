@@ -19,8 +19,8 @@ use crate::boot::model::{
 };
 use crate::cli::args::{EngineCommands, ModelsCommands};
 use crate::engine::native_server::{
-    spawn_native_openai_server_with_config, NativeServerConfig, NativeStreamResult,
-    DEFAULT_PREFIX_CACHE_IDLE_SECS,
+    spawn_native_openai_server_with_device, validate_server_startup_device_preference,
+    NativeServerConfig, NativeStreamResult, DEFAULT_PREFIX_CACHE_IDLE_SECS,
 };
 use crate::engine::{
     inspect_gguf_file, plan_cohort_execution, probe_all_compute_backends,
@@ -346,14 +346,30 @@ pub(crate) fn is_compute_backend_effective_available(
     b.available && !is_compute_backend_cpu_isa_unsupported(hw, b)
 }
 
+pub(crate) fn is_compute_backend_verified_ready(
+    hw: &HardwareProfile,
+    b: &crate::engine::ComputeBackendReport,
+) -> bool {
+    is_compute_backend_effective_available(hw, b)
+        && !is_compute_backend_simulated(hw, b)
+        && !b.is_parity_skipped()
+        && (!b.kind.is_gpu() || b.parity_verified)
+}
+
 pub(crate) fn compute_backend_probe_badge(
     hw: &HardwareProfile,
     b: &crate::engine::ComputeBackendReport,
 ) -> &'static str {
-    if !is_compute_backend_effective_available(hw, b) {
+    if is_compute_backend_cpu_isa_unsupported(hw, b) {
         "OFF  "
-    } else if is_compute_backend_simulated(hw, b) {
+    } else if b.available && is_compute_backend_simulated(hw, b) {
         "SIM  "
+    } else if b.is_parity_skipped() || (!b.available && b.availability().is_degraded()) {
+        "DEGRADED"
+    } else if !is_compute_backend_effective_available(hw, b) {
+        "OFF  "
+    } else if b.kind.is_gpu() && !b.parity_verified {
+        "UNVERIFIED"
     } else {
         "READY"
     }
@@ -370,24 +386,25 @@ pub(crate) fn build_engine_probe_json(
         .map(|b| {
             let eff_avail = is_compute_backend_effective_available(hw, b);
             let sim = is_compute_backend_simulated(hw, b);
-            let ready = eff_avail && !sim;
+            let ready = is_compute_backend_verified_ready(hw, b);
             let badge = compute_backend_probe_badge(hw, b).trim();
             let mut val = serde_json::to_value(b).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("available".to_string(), json!(eff_avail));
                 obj.insert("simulated".to_string(), json!(sim));
                 obj.insert("ready".to_string(), json!(ready));
+                obj.insert("parity_verified".to_string(), json!(b.parity_verified));
+                obj.insert("parity_skipped".to_string(), json!(b.is_parity_skipped()));
                 obj.insert("status_badge".to_string(), json!(badge));
             }
             val
         })
         .collect();
     let selected_ready = !hw.simulated
-        && report.compute_backends.iter().any(|b| {
-            b.kind == selected_pure_rust
-                && is_compute_backend_effective_available(hw, b)
-                && !is_compute_backend_simulated(hw, b)
-        });
+        && report
+            .compute_backends
+            .iter()
+            .any(|b| b.kind == selected_pure_rust && is_compute_backend_verified_ready(hw, b));
     json!({
         "hardware": hw,
         "simulated": hw.simulated,
@@ -411,20 +428,29 @@ pub(crate) fn render_engine_probe_text(
 ) -> String {
     let hw = &report.hardware;
     let selected_pure_rust = report.selected_compute_backend;
-    let selected_avail = report
+    let selected_entry = report
         .compute_backends
         .iter()
-        .any(|b| b.kind == selected_pure_rust && is_compute_backend_effective_available(hw, b));
-    let selected_is_sim = hw.simulated
-        || report
-            .compute_backends
-            .iter()
-            .find(|b| b.kind == selected_pure_rust && is_compute_backend_effective_available(hw, b))
-            .is_some_and(|b| is_compute_backend_simulated(hw, b));
+        .filter(|b| b.kind == selected_pure_rust && is_compute_backend_effective_available(hw, b))
+        .max_by_key(|b| {
+            (
+                is_compute_backend_verified_ready(hw, b),
+                !b.is_parity_skipped(),
+                b.parity_verified,
+                b.memory_bytes,
+            )
+        });
+    let selected_avail = selected_entry.is_some();
+    let selected_is_sim =
+        hw.simulated || selected_entry.is_some_and(|b| is_compute_backend_simulated(hw, b));
     let selected_label = if !selected_avail {
         "none (unavailable)".to_string()
     } else if selected_is_sim {
         format!("{} [simulated]", selected_pure_rust.as_str())
+    } else if selected_entry.is_some_and(|b| b.is_parity_skipped()) {
+        format!("{} [degraded: parity skipped]", selected_pure_rust.as_str())
+    } else if selected_entry.is_some_and(|b| b.kind.is_gpu() && !b.parity_verified) {
+        format!("{} [unverified]", selected_pure_rust.as_str())
     } else {
         selected_pure_rust.as_str().to_string()
     };
@@ -569,6 +595,7 @@ pub(crate) fn render_engine_parity_text(
     for row in &report.receipts {
         let verified_ready = row.availability.is_ready()
             && row.smoke_vector_verified
+            && row.output_valid == Some(true)
             && row.hardware_verification_status
                 == crate::engine::HardwareVerificationStatus::MeasuredOnHost;
         let status = match &row.availability {
@@ -579,6 +606,8 @@ pub(crate) fn render_engine_parity_text(
         };
         let detail = row.availability.reason().unwrap_or(if verified_ready {
             "verified ready on current host"
+        } else if row.output_valid.is_none() {
+            "live smoke evaluation did not run on current host"
         } else {
             "live smoke vector not verified on current host"
         });
@@ -1508,7 +1537,7 @@ fn run_engine_command_inner(
             if *ctx_size == Some(0) {
                 bail!("requested context_length (`--ctx-size`) must be > 0 (got 0)");
             }
-            let pref = device.to_preference();
+            let pref = ComputeDevicePreference::try_resolve(Some(device.to_preference()))?;
             if pref != ComputeDevicePreference::Auto {
                 let probed = probe_all_compute_backends();
                 let _ = select_best_backend(pref, &probed)?;
@@ -1539,12 +1568,23 @@ fn run_engine_command_inner(
                 kv.to_kv_precision(),
                 ctx_explicit,
             )?;
+            validate_server_startup_device_preference(engine.as_ref(), Some(pref))?;
             let (result, compute_backend, cpu_isa) = run_engine_generation_sample_post_backend(
                 engine.as_mut(),
                 prompt,
                 *max_tokens,
                 *temperature,
             )?;
+            let cuda_device_ordinal = if compute_backend == ComputeBackendKind::NvidiaCuda {
+                engine.cuda_device_ordinal()
+            } else {
+                None
+            };
+            let cuda_device_name = if compute_backend == ComputeBackendKind::NvidiaCuda {
+                engine.cuda_device_name()
+            } else {
+                None
+            };
             let kv_stats = &result.kv_stats;
             let (measured_kv_ratio, codec_vs_f32, _) =
                 compute_effective_kv_compression_ratios(kv_stats, head_dim);
@@ -1561,6 +1601,8 @@ fn run_engine_command_inner(
                     "finish_reason": result.finish_reason,
                     "engine_kind": EngineKind::InProcessRust,
                     "compute_backend": compute_backend,
+                    "cuda_device_ordinal": cuda_device_ordinal,
+                    "cuda_device_name": cuda_device_name,
                     "cpu_isa": cpu_isa,
                     "kv_stats": kv_json,
                     "kv_cache": kv_json,
@@ -1604,7 +1646,7 @@ fn run_engine_command_inner(
             if *ctx_size == Some(0) {
                 bail!("requested context_length (`--ctx-size`) must be > 0 (got 0)");
             }
-            let pref = device.to_preference();
+            let pref = ComputeDevicePreference::try_resolve(Some(device.to_preference()))?;
             if pref != ComputeDevicePreference::Auto {
                 let probed = probe_all_compute_backends();
                 let _ = select_best_backend(pref, &probed)?;
@@ -1629,6 +1671,7 @@ fn run_engine_command_inner(
                 kv.to_kv_precision(),
                 ctx_explicit,
             )?;
+            validate_server_startup_device_preference(native_model.as_ref(), Some(pref))?;
             let kv_stats = native_model.kv_stats();
             let max_ctx = native_model.max_context();
             let model_supports_prefix_cache = native_model.supports_prefix_cache();
@@ -1659,11 +1702,12 @@ fn run_engine_command_inner(
                 .and_then(|s| s.to_str())
                 .map(str::to_string);
             run_async_for_cli(async move {
-                let handle = spawn_native_openai_server_with_config(
+                let handle = spawn_native_openai_server_with_device(
                     native_model,
                     &bind_host,
                     bind_port,
                     server_config,
+                    pref,
                 )
                 .await?;
                 if let Some(stem) = model_file_stem {
@@ -1680,6 +1724,8 @@ fn run_engine_command_inner(
                         "model_id": handle.model_id(),
                         "architecture": handle.architecture(),
                         "compute_backend": handle.compute_backend(),
+                        "cuda_device_ordinal": handle.cuda_device_ordinal(),
+                        "cuda_device_name": handle.cuda_device_name(),
                         "cpu_isa": handle.cpu_isa(),
                         "max_context": max_ctx,
                         "kv_precision": kv_stats.precision.to_string(),
@@ -5064,6 +5110,9 @@ mod tests {
                 kind: ComputeBackendKind::AppleMetal,
                 available: false,
                 device_name: "unavailable".into(),
+                device_ordinal: None,
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "runtime-msl-jit".into(),
                 unified_memory: false,
                 memory_bytes: 0,
@@ -5074,6 +5123,9 @@ mod tests {
                 kind: ComputeBackendKind::NvidiaCuda,
                 available: true,
                 device_name: "Sim GPU".into(),
+                device_ordinal: Some(0),
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "ptx-7.8-emitter".into(),
                 unified_memory: false,
                 memory_bytes: 8 * 1024 * 1024 * 1024,
@@ -5084,6 +5136,9 @@ mod tests {
                 kind: ComputeBackendKind::Vulkan,
                 available: true,
                 device_name: "llvmpipe (LLVM 17.0.6, 256 bits)".into(),
+                device_ordinal: Some(0),
+                parity_verified: false,
+                parity_skipped: false,
                 compiler_pipeline: "spirv-1.3-emitter".into(),
                 unified_memory: true,
                 memory_bytes: 8 * 1024 * 1024 * 1024,
@@ -5094,6 +5149,9 @@ mod tests {
                 kind: ComputeBackendKind::CpuSimd,
                 available: true,
                 device_name: "CPU (x86_64 AVX2+FMA)".into(),
+                device_ordinal: None,
+                parity_verified: true,
+                parity_skipped: false,
                 compiler_pipeline: "x86_64-avx2-fma+x4".into(),
                 unified_memory: true,
                 memory_bytes: 0,
@@ -5371,8 +5429,9 @@ mod tests {
             .expect("engine parity --json execution succeeded");
 
         // Defense-in-depth renderer check: even if a deserialized receipt carries
-        // `availability == Ready` with `smoke_vector_verified == false`, the CLI table
-        // must print `UNVERIFIED` and never `"READY"` or `"verified ready on current host"`.
+        // `availability == Ready` with `smoke_vector_verified == false` OR without a
+        // verified smoke output sample (`output_valid == None`), the CLI table must print
+        // `UNVERIFIED` and never `"READY"` or `"verified ready on current host"`.
         let mut forged_report = report.clone();
         forged_report.receipts[3].availability = crate::engine::BackendAvailability::Ready;
         forged_report.receipts[3].smoke_vector_verified = false;
@@ -5389,5 +5448,130 @@ mod tests {
             !upstream_line.contains("verified ready on current host"),
             "unverified Ready receipt must never claim verified ready: {upstream_line}"
         );
+
+        let mut forged_no_eval = report.clone();
+        forged_no_eval.receipts[0].output_valid = None;
+        let no_eval_text = render_engine_parity_text(&forged_no_eval);
+        let cpu_no_eval_line = no_eval_text
+            .lines()
+            .find(|l| l.contains("selfware-cpu"))
+            .expect("cpu lane line");
+        assert!(
+            cpu_no_eval_line.contains("UNVERIFIED"),
+            "Ready receipt without executed smoke sample (`output_valid == None`) must render UNVERIFIED: {cpu_no_eval_line}"
+        );
+        assert!(
+            !cpu_no_eval_line.contains("verified ready on current host"),
+            "Ready receipt without executed smoke sample must never claim verified ready: {cpu_no_eval_line}"
+        );
+    }
+
+    #[test]
+    fn engine_probe_never_badges_parity_skipped_or_unverified_accelerator_ready() {
+        use crate::engine::hardware_probe::PcCapabilityReport;
+        use crate::engine::ComputeBackendReport;
+
+        let mut live_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"Live Ryzen","cpu_cores":16,"cpu_isa":"X86Avx512Vnni","ram_total_mb":65536,"ram_available_mb":48000,"ram_available_measured":true,"gpus":[]}"#,
+        )
+        .unwrap();
+        live_hw.simulated = false;
+
+        let parity_skipped_cuda = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "cuda:0 — NVIDIA GeForce RTX 5090".into(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: true,
+            compiler_pipeline: "nvrtc-jit+ptx-8.7 (sm_120)".into(),
+            unified_memory: false,
+            memory_bytes: 31 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:0 NVIDIA GeForce RTX 5090 (parity_skipped=true)".into(),
+        };
+        let unverified_vulkan = ComputeBackendReport {
+            kind: ComputeBackendKind::Vulkan,
+            available: true,
+            device_name: "vulkan:0 — Radeon 890M".into(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: false,
+            compiler_pipeline: "spirv-1.3-emitter".into(),
+            unified_memory: true,
+            memory_bytes: 16 * 1024 * 1024 * 1024,
+            simd_width: 64,
+            detail: "vulkan:0 Radeon 890M".into(),
+        };
+        let failed_parity_cuda = ComputeBackendReport {
+            kind: ComputeBackendKind::AmdMlirHip,
+            available: false,
+            device_name: "amd-mlir:0 — RX 7900 XTX".into(),
+            device_ordinal: Some(0),
+            parity_verified: false,
+            parity_skipped: false,
+            compiler_pipeline: "mlir-amdgcn+hiprtc".into(),
+            unified_memory: false,
+            memory_bytes: 24 * 1024 * 1024 * 1024,
+            simd_width: 32,
+            detail: "[degraded] smoke parity gate failed".into(),
+        };
+        let cpu_ok = crate::engine::compute_backend::probe_cpu_simd_backend_for_host(
+            CpuIsa::X86Avx512Vnni,
+            None,
+        );
+
+        let report = PcCapabilityReport::from_hardware_and_backends(
+            live_hw,
+            vec![
+                parity_skipped_cuda,
+                unverified_vulkan,
+                failed_parity_cuda,
+                cpu_ok,
+            ],
+        );
+        let text = render_engine_probe_text(&report);
+        assert!(
+            text.contains("[DEGRADED] nvidia-cuda"),
+            "parity-skipped CUDA must render [DEGRADED], never [READY]:\n{text}"
+        );
+        assert!(
+            text.contains("[UNVERIFIED] vulkan-gpu"),
+            "unverified Vulkan must render [UNVERIFIED], never [READY]:\n{text}"
+        );
+        assert!(
+            text.contains("[DEGRADED] amd-mlir-hip"),
+            "failed-parity GPU must render [DEGRADED]:\n{text}"
+        );
+        assert!(
+            text.contains("(auto-selected: nvidia-cuda [degraded: parity skipped]):"),
+            "auto-selected label must disclose degraded parity-skipped state:\n{text}"
+        );
+
+        let doc = build_engine_probe_json(&report);
+        assert_eq!(
+            doc["ready"],
+            json!(false),
+            "top-level ready must be false when selected backend skipped parity: {doc}"
+        );
+        let by_kind: std::collections::HashMap<&str, &serde_json::Value> = doc
+            ["pure_rust_backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["kind"].as_str().unwrap(), b))
+            .collect();
+        assert_eq!(by_kind["nvidia-cuda"]["ready"], json!(false));
+        assert_eq!(by_kind["nvidia-cuda"]["parity_verified"], json!(false));
+        assert_eq!(by_kind["nvidia-cuda"]["parity_skipped"], json!(true));
+        assert_eq!(by_kind["nvidia-cuda"]["device_ordinal"], json!(0));
+        assert_eq!(by_kind["nvidia-cuda"]["status_badge"], json!("DEGRADED"));
+        assert_eq!(by_kind["vulkan"]["ready"], json!(false));
+        assert_eq!(by_kind["vulkan"]["parity_verified"], json!(false));
+        assert_eq!(by_kind["vulkan"]["status_badge"], json!("UNVERIFIED"));
+        assert_eq!(by_kind["amd-mlir-hip"]["ready"], json!(false));
+        assert_eq!(by_kind["amd-mlir-hip"]["status_badge"], json!("DEGRADED"));
+        assert_eq!(by_kind["cpu-simd"]["ready"], json!(true));
+        assert_eq!(by_kind["cpu-simd"]["status_badge"], json!("READY"));
     }
 }

@@ -64,7 +64,7 @@ use tokio::task::JoinHandle as TaskJoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use super::compute_backend::ComputeBackendKind;
+use super::compute_backend::{ComputeBackendKind, ComputeDevicePreference};
 use super::kv_cache::{KvCacheStats, KvPrecision};
 use super::quant_kernels::CpuIsa;
 use super::quant_repack::QuantRepackMode;
@@ -626,6 +626,27 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// `amd-mlir-hip`, or `cpu-simd`).
     fn compute_backend(&self) -> ComputeBackendKind {
         ComputeBackendKind::CpuSimd
+    }
+
+    /// Active zero-based NVIDIA CUDA device ordinal (`Some(0)`, `Some(1)`, ...)
+    /// when `self.compute_backend() == ComputeBackendKind::NvidiaCuda`; `None`
+    /// on CPU SIMD, Apple Metal, Vulkan, AMD ROCm/HIP, or OpenCL.
+    fn cuda_device_ordinal(&self) -> Option<u32> {
+        if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+            super::compute_backend::active_cuda_executor_identity().map(|(ord, _)| ord)
+        } else {
+            None
+        }
+    }
+
+    /// Active NVIDIA CUDA hardware device name when
+    /// `self.compute_backend() == ComputeBackendKind::NvidiaCuda`; `None` otherwise.
+    fn cuda_device_name(&self) -> Option<String> {
+        if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+            super::compute_backend::active_cuda_executor_identity().map(|(_, name)| name)
+        } else {
+            None
+        }
     }
 
     /// Maximum supported context window in tokens.
@@ -4292,17 +4313,35 @@ fn decode_compute_backend(raw: u8) -> ComputeBackendKind {
     }
 }
 
+fn sample_model_cuda_identity(model: &dyn NativeCausalModel) -> (Option<u32>, Option<String>) {
+    if model.compute_backend() == ComputeBackendKind::NvidiaCuda {
+        (model.cuda_device_ordinal(), model.cuda_device_name())
+    } else {
+        (None, None)
+    }
+}
+
 fn refresh_health_telemetry(
     model: &dyn NativeCausalModel,
     live_compute_backend: &AtomicU8,
+    live_cuda_device: &Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     update_prefix: impl FnOnce(&mut PrefixCacheTelemetry, usize),
 ) {
-    live_compute_backend.store(
-        encode_compute_backend(model.compute_backend()),
-        Ordering::Release,
-    );
+    let backend = model.compute_backend();
+    live_compute_backend.store(encode_compute_backend(backend), Ordering::Release);
+    let cuda_id = if backend == ComputeBackendKind::NvidiaCuda {
+        (model.cuda_device_ordinal(), model.cuda_device_name())
+    } else {
+        (None, None)
+    };
+    {
+        let mut cuda_guard = live_cuda_device
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cuda_guard = cuda_id;
+    }
     let refreshed_kv = model.kv_stats();
     let cached_tokens = model.cached_prefix_len();
     {
@@ -4353,6 +4392,7 @@ fn prompt_preopens_think(prompt: &str) -> bool {
 fn evict_idle_prefix(
     model: &mut dyn NativeCausalModel,
     live_compute_backend: &AtomicU8,
+    live_cuda_device: &Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     has_retained_prefix: &mut bool,
@@ -4368,6 +4408,7 @@ fn evict_idle_prefix(
     refresh_health_telemetry(
         model,
         live_compute_backend,
+        live_cuda_device,
         latest_kv_stats,
         prefix_telemetry,
         |t, cached| {
@@ -4386,6 +4427,7 @@ fn finalize_turn_kv_and_telemetry(
     >,
     was_cancelled: bool,
     live_compute_backend: &AtomicU8,
+    live_cuda_device: &Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: &Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     has_retained_prefix: &mut bool,
@@ -4404,6 +4446,7 @@ fn finalize_turn_kv_and_telemetry(
             refresh_health_telemetry(
                 model,
                 live_compute_backend,
+                live_cuda_device,
                 latest_kv_stats,
                 prefix_telemetry,
                 |t, cached| {
@@ -4443,6 +4486,7 @@ fn finalize_turn_kv_and_telemetry(
             refresh_health_telemetry(
                 model,
                 live_compute_backend,
+                live_cuda_device,
                 latest_kv_stats,
                 prefix_telemetry,
                 |t, cached| {
@@ -4465,6 +4509,7 @@ fn run_inference_worker(
     mut model: Box<dyn NativeCausalModel>,
     job_rx: std_mpsc::Receiver<InferenceJob>,
     live_compute_backend: Arc<AtomicU8>,
+    live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     worker_health: Arc<WorkerHealthTracker>,
@@ -4501,6 +4546,7 @@ fn run_inference_worker(
                 evict_idle_prefix(
                     model.as_mut(),
                     &live_compute_backend,
+                    &live_cuda_device,
                     &latest_kv_stats,
                     &prefix_telemetry,
                     &mut has_retained_prefix,
@@ -4517,6 +4563,7 @@ fn run_inference_worker(
                     evict_idle_prefix(
                         model.as_mut(),
                         &live_compute_backend,
+                        &live_cuda_device,
                         &latest_kv_stats,
                         &prefix_telemetry,
                         &mut has_retained_prefix,
@@ -4783,6 +4830,7 @@ fn run_inference_worker(
                     &outcome,
                     was_cancelled,
                     &live_compute_backend,
+                    &live_cuda_device,
                     &latest_kv_stats,
                     &prefix_telemetry,
                     &mut has_retained_prefix,
@@ -4947,6 +4995,7 @@ fn run_inference_worker(
                     &outcome,
                     was_cancelled,
                     &live_compute_backend,
+                    &live_cuda_device,
                     &latest_kv_stats,
                     &prefix_telemetry,
                     &mut has_retained_prefix,
@@ -5012,6 +5061,7 @@ struct ModelMetadata {
 struct ServerState {
     meta: Arc<ModelMetadata>,
     live_compute_backend: Arc<AtomicU8>,
+    live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     quant_repack: QuantRepackMode,
@@ -5132,6 +5182,8 @@ struct HealthResponse {
     model: String,
     cpu_isa: &'static str,
     compute_backend: &'static str,
+    cuda_device_ordinal: Option<u32>,
+    cuda_device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6487,6 +6539,16 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         .clone();
 
     let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+    let (cuda_device_ordinal, cuda_device_name) = if live_backend == ComputeBackendKind::NvidiaCuda
+    {
+        state
+            .live_cuda_device
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    } else {
+        (None, None)
+    };
     let (degraded, worker_error) = state.worker_health.snapshot(&state.worker_shutdown);
 
     let (http_status, status_str, neural_live) = if degraded {
@@ -6505,6 +6567,8 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         model: state.meta.model_id.clone(),
         cpu_isa: state.meta.cpu_isa.label(),
         compute_backend: live_backend.as_str(),
+        cuda_device_ordinal,
+        cuda_device_name,
         max_context: state.meta.reported_max_context,
         worker_error: if degraded { worker_error } else { None },
         kv_cache,
@@ -6522,6 +6586,8 @@ struct RuntimeQuantResponse {
     model_sha256: Option<String>,
     architecture: String,
     compute_backend: &'static str,
+    cuda_device_ordinal: Option<u32>,
+    cuda_device_name: Option<String>,
     cpu_isa: &'static str,
     quant_repack_mode: &'static str,
     supported_weight_formats: &'static [&'static str],
@@ -6546,6 +6612,16 @@ async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoRes
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+    let (cuda_device_ordinal, cuda_device_name) = if live_backend == ComputeBackendKind::NvidiaCuda
+    {
+        state
+            .live_cuda_device
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    } else {
+        (None, None)
+    };
     let ratio = match kv_cache.precision {
         KvPrecision::F32 => 0.5,
         KvPrecision::F16 => 1.0,
@@ -6562,6 +6638,8 @@ async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoRes
         model_sha256: state.meta.model_sha256.clone(),
         architecture: state.meta.architecture.clone(),
         compute_backend: live_backend.as_str(),
+        cuda_device_ordinal,
+        cuda_device_name,
         cpu_isa: state.meta.cpu_isa.label(),
         quant_repack_mode: state.quant_repack.as_str(),
         supported_weight_formats: &[
@@ -8509,6 +8587,7 @@ pub struct NativeServerHandle {
     port: u16,
     meta: Arc<ModelMetadata>,
     live_compute_backend: Arc<AtomicU8>,
+    live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     worker_health: Arc<WorkerHealthTracker>,
     terminal_shutdown_outcome: Arc<RwLock<Option<NativeServerShutdownOutcome>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -8654,6 +8733,33 @@ impl NativeServerHandle {
     /// fallback to CPU SIMD (`AGENTS.md` Rule 3).
     pub fn compute_backend(&self) -> ComputeBackendKind {
         decode_compute_backend(self.live_compute_backend.load(Ordering::Acquire))
+    }
+
+    /// Active zero-based CUDA device ordinal when running on NVIDIA CUDA;
+    /// `None` on CPU/Metal/Vulkan/AMD/OpenCL or after runtime fallback.
+    pub fn cuda_device_ordinal(&self) -> Option<u32> {
+        if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+            self.live_cuda_device
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .0
+        } else {
+            None
+        }
+    }
+
+    /// Active CUDA hardware device name when running on NVIDIA CUDA;
+    /// `None` on CPU/Metal/Vulkan/AMD/OpenCL or after runtime fallback.
+    pub fn cuda_device_name(&self) -> Option<String> {
+        if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+            self.live_cuda_device
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .1
+                .clone()
+        } else {
+            None
+        }
     }
 
     /// Whether multi-turn KV prefix reuse is active on this server instance
@@ -8928,6 +9034,116 @@ pub async fn spawn_native_openai_server(
     spawn_native_openai_server_with_config(model, host, port, NativeServerConfig::default()).await
 }
 
+/// Validate that `model`'s active backend and CUDA ordinal satisfy an explicit
+/// [`ComputeDevicePreference`] (or `SELFWARE_ENGINE_DEVICE`), failing closed at
+/// startup when `cuda:<ordinal>` is out of range, missing, or mismatched rather
+/// than silently serving on `cuda:0` or CPU SIMD (`AGENTS.md` Rule 3).
+pub fn validate_server_startup_device_preference(
+    model: &dyn NativeCausalModel,
+    explicit_preference: Option<ComputeDevicePreference>,
+) -> Result<()> {
+    let pref = ComputeDevicePreference::try_resolve(explicit_preference)?;
+    let observed_backend = model.compute_backend();
+    match pref {
+        ComputeDevicePreference::Auto => Ok(()),
+        ComputeDevicePreference::Cpu => {
+            if observed_backend != ComputeBackendKind::CpuSimd {
+                anyhow::bail!(
+                    "requested --device cpu, but model initialized on `{}`",
+                    observed_backend.as_str()
+                );
+            }
+            Ok(())
+        }
+        ComputeDevicePreference::Metal => {
+            if observed_backend != ComputeBackendKind::AppleMetal {
+                anyhow::bail!(
+                    "requested --device metal, but model initialized on `{}` (refusing silent fallback)",
+                    observed_backend.as_str()
+                );
+            }
+            Ok(())
+        }
+        ComputeDevicePreference::Cuda => {
+            if observed_backend != ComputeBackendKind::NvidiaCuda {
+                anyhow::bail!(
+                    "requested --device cuda, but model initialized on `{}` (refusing silent CPU substitution)",
+                    observed_backend.as_str()
+                );
+            }
+            Ok(())
+        }
+        ComputeDevicePreference::CudaOrdinal(req_ord) => {
+            let req_u32 = u32::try_from(req_ord).map_err(|_| {
+                anyhow::anyhow!("requested CUDA device ordinal {req_ord} overflows u32")
+            })?;
+            if observed_backend != ComputeBackendKind::NvidiaCuda {
+                anyhow::bail!(
+                    "requested --device cuda:{req_ord}, but model initialized on `{}` (refusing silent fallback to CPU or another accelerator)",
+                    observed_backend.as_str()
+                );
+            }
+            match model.cuda_device_ordinal() {
+                Some(obs_ord) if obs_ord == req_u32 => Ok(()),
+                Some(obs_ord) => anyhow::bail!(
+                    "requested --device cuda:{req_ord}, but model initialized on cuda:{obs_ord} (refusing silent ordinal substitution)"
+                ),
+                None => anyhow::bail!(
+                    "requested --device cuda:{req_ord}, but model did not report a verified cuda_device_ordinal (refusing unverified CUDA ordinal startup)"
+                ),
+            }
+        }
+        ComputeDevicePreference::AmdMlir | ComputeDevicePreference::AmdMlirOrdinal(_) => {
+            if observed_backend != ComputeBackendKind::AmdMlirHip {
+                anyhow::bail!(
+                    "requested --device {pref}, but model initialized on `{}` (refusing silent fallback)",
+                    observed_backend.as_str()
+                );
+            }
+            Ok(())
+        }
+        ComputeDevicePreference::Vulkan | ComputeDevicePreference::VulkanOrdinal(_) => {
+            if observed_backend != ComputeBackendKind::Vulkan {
+                anyhow::bail!(
+                    "requested --device {pref}, but model initialized on `{}` (refusing silent fallback)",
+                    observed_backend.as_str()
+                );
+            }
+            Ok(())
+        }
+        ComputeDevicePreference::OpenCl | ComputeDevicePreference::OpenClOrdinal(_) => {
+            if observed_backend != ComputeBackendKind::OpenCl {
+                anyhow::bail!(
+                    "requested --device {pref}, but model initialized on `{}` (refusing silent fallback)",
+                    observed_backend.as_str()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Like [`spawn_native_openai_server_with_config`], enforcing `device_preference`
+/// fail-closed before binding a TCP socket so out-of-range or mismatched
+/// `cuda:<ordinal>` requests never start serving on `cuda:0` or CPU.
+pub async fn spawn_native_openai_server_with_device(
+    model: Box<dyn NativeCausalModel>,
+    host: &str,
+    port: u16,
+    config: NativeServerConfig,
+    device_preference: ComputeDevicePreference,
+) -> Result<NativeServerHandle> {
+    validate_server_startup_device_preference(model.as_ref(), Some(device_preference))?;
+    spawn_native_openai_server_with_config_checked(
+        model,
+        host,
+        port,
+        config,
+        Some(device_preference),
+    )
+    .await
+}
+
 /// Spawn an in-process pure-Rust OpenAI-compatible HTTP server backed by
 /// `model` on `host:port` with an explicit [`NativeServerConfig`] controlling
 /// multi-turn KV prefix reuse and automatic idle eviction.
@@ -8941,6 +9157,18 @@ pub async fn spawn_native_openai_server_with_config(
     port: u16,
     config: NativeServerConfig,
 ) -> Result<NativeServerHandle> {
+    spawn_native_openai_server_with_config_checked(model, host, port, config, None).await
+}
+
+async fn spawn_native_openai_server_with_config_checked(
+    model: Box<dyn NativeCausalModel>,
+    host: &str,
+    port: u16,
+    config: NativeServerConfig,
+    explicit_device: Option<ComputeDevicePreference>,
+) -> Result<NativeServerHandle> {
+    validate_server_startup_device_preference(model.as_ref(), explicit_device)?;
+
     let bind_addr = format_bind_address(host, port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -8954,6 +9182,7 @@ pub async fn spawn_native_openai_server_with_config(
     let live_compute_backend = Arc::new(AtomicU8::new(encode_compute_backend(
         model.compute_backend(),
     )));
+    let live_cuda_device = Arc::new(RwLock::new(sample_model_cuda_identity(model.as_ref())));
     let meta = Arc::new(ModelMetadata {
         model_id: model.model_id().to_string(),
         model_sha256: model.model_sha256(),
@@ -8989,6 +9218,7 @@ pub async fn spawn_native_openai_server_with_config(
     let rt_handle = tokio::runtime::Handle::try_current().ok();
 
     let worker_backend = Arc::clone(&live_compute_backend);
+    let worker_cuda = Arc::clone(&live_cuda_device);
     let worker_kv = Arc::clone(&latest_kv_stats);
     let worker_prefix = Arc::clone(&prefix_telemetry);
     let worker_health_cl = Arc::clone(&worker_health);
@@ -9001,6 +9231,7 @@ pub async fn spawn_native_openai_server_with_config(
                 model,
                 job_rx,
                 worker_backend,
+                worker_cuda,
                 worker_kv,
                 worker_prefix,
                 worker_health_cl,
@@ -9019,6 +9250,7 @@ pub async fn spawn_native_openai_server_with_config(
     let state = ServerState {
         meta: Arc::clone(&meta),
         live_compute_backend: Arc::clone(&live_compute_backend),
+        live_cuda_device: Arc::clone(&live_cuda_device),
         latest_kv_stats,
         prefix_telemetry,
         quant_repack,
@@ -9043,6 +9275,7 @@ pub async fn spawn_native_openai_server_with_config(
         port: bound_port,
         meta,
         live_compute_backend,
+        live_cuda_device,
         worker_health,
         terminal_shutdown_outcome: Arc::new(RwLock::new(None)),
         shutdown_tx: Some(shutdown_tx),
@@ -9396,7 +9629,8 @@ impl NativeCausalModel for SubprocessCausalModel {
                             cfg.program.display()
                         ),
                     })?;
-                let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+                let mut pg_guard =
+                    crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
 
                 if let Some(mut stdin) = child.stdin.take() {
                     let write_timeout = cfg.stdin_write_timeout.max(Duration::from_millis(1));
@@ -9642,6 +9876,20 @@ impl NativeCausalModel for SubprocessCausalModel {
                         String::new()
                     }
                 };
+                if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(
+                    150,
+                )) {
+                    pg_guard.kill();
+                    if !cancelled && stream_err.is_none() {
+                        pg_guard.disarm();
+                        return Err(NativeInferenceError::SubprocessFailed {
+                            exit_code: status.code(),
+                            detail:
+                                "subprocess left lingering descendant processes after exit; process tree terminated"
+                                    .to_string(),
+                        });
+                    }
+                }
                 pg_guard.disarm();
 
                 if let Some(err) = stream_err {
@@ -22399,5 +22647,239 @@ mod tests {
         assert!(captured_bonsai_26.contains("\"tool_26_obscure_telemetry\""));
         assert!(captured_bonsai_26.contains("\"calendar_list_events\""));
         bonsai_26_handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w42_3_health_and_runtime_quant_surface_cuda_ordinal_identity_and_reject_oob_ordinal_startup(
+    ) {
+        struct CudaIdentityMockModel {
+            backend: Arc<AtomicU8>,
+            ordinal: u32,
+            dev_name: String,
+        }
+
+        impl NativeCausalModel for CudaIdentityMockModel {
+            fn model_id(&self) -> &str {
+                "cuda-ordinal-test-model"
+            }
+
+            fn model_sha256(&self) -> Option<String> {
+                Some("a".repeat(64))
+            }
+
+            fn architecture(&self) -> &str {
+                "gemma3"
+            }
+
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+
+            fn compute_backend(&self) -> ComputeBackendKind {
+                decode_compute_backend(self.backend.load(Ordering::Acquire))
+            }
+
+            fn cuda_device_ordinal(&self) -> Option<u32> {
+                if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+                    Some(self.ordinal)
+                } else {
+                    None
+                }
+            }
+
+            fn cuda_device_name(&self) -> Option<String> {
+                if self.compute_backend() == ComputeBackendKind::NvidiaCuda {
+                    Some(self.dev_name.clone())
+                } else {
+                    None
+                }
+            }
+
+            fn max_context(&self) -> usize {
+                4096
+            }
+
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: KvPrecision::GsqQ4_0,
+                    seq_len: 0,
+                    max_context: 4096,
+                    allocated_bytes: 0,
+                    logical_f32_bytes: 0,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 1.0,
+                    pages_allocated: 0,
+                    recurrent_state_bytes: 0,
+                }
+            }
+
+            fn reset_kv(&mut self) {}
+
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                let _ = on_piece("OK");
+                Ok(NativeStreamResult {
+                    text: "OK".to_string(),
+                    token_ids: vec![1],
+                    prompt_tokens: 4,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 100.0,
+                    decode_tps: 100.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+        }
+
+        // 1. Out-of-range / mismatched `cuda:2` when model initialized on `cuda:1` (or CPU) MUST fail closed at startup!
+        let mismatched_model = CudaIdentityMockModel {
+            backend: Arc::new(AtomicU8::new(encode_compute_backend(
+                ComputeBackendKind::NvidiaCuda,
+            ))),
+            ordinal: 1,
+            dev_name: "NVIDIA GeForce RTX 5090".to_string(),
+        };
+        let oob_err = match spawn_native_openai_server_with_device(
+            Box::new(mismatched_model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig::default(),
+            ComputeDevicePreference::CudaOrdinal(2),
+        )
+        .await
+        {
+            Ok(h) => {
+                h.shutdown().await;
+                panic!("expected out-of-range cuda:2 startup to fail closed");
+            }
+            Err(e) => e,
+        };
+        assert!(
+            oob_err.to_string().contains("cuda:2") && oob_err.to_string().contains("cuda:1"),
+            "unexpected oob error: {oob_err}"
+        );
+
+        let cpu_mock = MockNativeModel::new(vec!["OK"]);
+        let cpu_as_cuda_err = match spawn_native_openai_server_with_device(
+            Box::new(cpu_mock),
+            "127.0.0.1",
+            0,
+            NativeServerConfig::default(),
+            ComputeDevicePreference::CudaOrdinal(0),
+        )
+        .await
+        {
+            Ok(h) => {
+                h.shutdown().await;
+                panic!("expected CPU model with --device cuda:0 to fail closed at startup");
+            }
+            Err(e) => e,
+        };
+        assert!(
+            cpu_as_cuda_err.to_string().contains("cuda:0")
+                && cpu_as_cuda_err.to_string().contains("cpu-simd"),
+            "unexpected error: {cpu_as_cuda_err}"
+        );
+
+        // 2. Valid `cuda:1` startup exposes `"cuda_device_ordinal": 1` and `"cuda_device_name"` on
+        //    BOTH `/health` and `/v1/runtime/quant`, and switches both to `null` if runtime latches CPU fallback!
+        let backend_atom = Arc::new(AtomicU8::new(encode_compute_backend(
+            ComputeBackendKind::NvidiaCuda,
+        )));
+        let valid_cuda1 = CudaIdentityMockModel {
+            backend: Arc::clone(&backend_atom),
+            ordinal: 1,
+            dev_name: "NVIDIA GeForce RTX 5090".to_string(),
+        };
+        let handle = spawn_native_openai_server_with_device(
+            Box::new(valid_cuda1),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: false,
+                ..NativeServerConfig::default()
+            },
+            ComputeDevicePreference::CudaOrdinal(1),
+        )
+        .await
+        .expect("valid cuda:1 server startup");
+        assert_eq!(handle.cuda_device_ordinal(), Some(1));
+        assert_eq!(
+            handle.cuda_device_name().as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+
+        let client = reqwest::Client::new();
+        let h_json: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let q_json: Value = client
+            .get(format!("{}/runtime/quant", handle.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_json["compute_backend"], json!("nvidia-cuda"));
+        assert_eq!(h_json["cuda_device_ordinal"], json!(1));
+        assert_eq!(h_json["cuda_device_name"], json!("NVIDIA GeForce RTX 5090"));
+        assert_eq!(q_json["compute_backend"], json!("nvidia-cuda"));
+        assert_eq!(q_json["cuda_device_ordinal"], json!(1));
+        assert_eq!(q_json["cuda_device_name"], json!("NVIDIA GeForce RTX 5090"));
+
+        // Simulate runtime fallback latch to CPU SIMD and run one turn so telemetry refreshes.
+        backend_atom.store(
+            encode_compute_backend(ComputeBackendKind::CpuSimd),
+            Ordering::Release,
+        );
+        let _ = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 4
+            }))
+            .send()
+            .await
+            .unwrap();
+
+        let h_after: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let q_after: Value = client
+            .get(format!("{}/runtime/quant", handle.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h_after["compute_backend"], json!("cpu-simd"));
+        assert!(h_after["cuda_device_ordinal"].is_null(), "{h_after}");
+        assert!(h_after["cuda_device_name"].is_null(), "{h_after}");
+        assert_eq!(q_after["compute_backend"], json!("cpu-simd"));
+        assert!(q_after["cuda_device_ordinal"].is_null(), "{q_after}");
+        assert!(q_after["cuda_device_name"].is_null(), "{q_after}");
+
+        handle.shutdown().await;
     }
 }

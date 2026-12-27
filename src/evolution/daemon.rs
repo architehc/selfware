@@ -122,7 +122,15 @@ pub(crate) async fn run_cancellable_subprocess_with_stdin(
     }
 
     let mut child = cmd.spawn().map_err(SubprocessError::Io)?;
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+    let mut pg_guard =
+        match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                return Err(SubprocessError::Io(err));
+            }
+        };
     let child_stdin = child.stdin.take();
 
     let wait_fut = tokio::time::timeout(timeout, async move {
@@ -155,10 +163,15 @@ pub(crate) async fn run_cancellable_subprocess_with_stdin(
 
     match wait_res {
         Ok(Ok(output)) => {
-            pg_guard.disarm();
+            pg_guard
+                .disarm_if_no_lingering_job_processes(std::time::Duration::from_millis(150))
+                .map_err(SubprocessError::Io)?;
             Ok(output)
         }
-        Ok(Err(error)) => Err(SubprocessError::Io(error)),
+        Ok(Err(error)) => {
+            pg_guard.kill();
+            Err(SubprocessError::Io(error))
+        }
         Err(_) => {
             pg_guard.kill();
             Err(SubprocessError::Timeout)

@@ -1262,11 +1262,25 @@ async fn endpoint_is_reachable_quick(endpoint_v1: &str) -> bool {
     };
     let base = validated.trim_end_matches('/');
     let models_url = format!("{base}/models");
-    client
-        .get(&models_url)
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success())
+    let Ok(mut resp) = client.get(&models_url).send().await else {
+        return false;
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return false;
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if body.len().saturating_add(chunk.len()) > 512 * 1024 {
+            return false;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return false;
+    };
+    !crate::boot::model::is_stub_json_value(&val)
+        && (val.get("data").and_then(|v| v.as_array()).is_some()
+            || val.get("models").and_then(|v| v.as_array()).is_some())
 }
 
 fn render_upgraded_toml(

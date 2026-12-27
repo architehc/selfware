@@ -1000,6 +1000,12 @@ pub struct ProcessGroupGuard {
     containment: JobContainmentState,
     #[cfg(test)]
     simulated_active_job_processes: bool,
+    #[cfg(test)]
+    simulated_job_accounting_unknown: bool,
+    #[cfg(test)]
+    killed_for_test: bool,
+    #[cfg(test)]
+    disarmed_cleanly_for_test: bool,
     armed: bool,
 }
 
@@ -1054,6 +1060,12 @@ impl ProcessGroupGuard {
             containment,
             #[cfg(test)]
             simulated_active_job_processes: false,
+            #[cfg(test)]
+            simulated_job_accounting_unknown: false,
+            #[cfg(test)]
+            killed_for_test: false,
+            #[cfg(test)]
+            disarmed_cleanly_for_test: false,
             armed: true,
         }
     }
@@ -1092,6 +1104,12 @@ impl ProcessGroupGuard {
             containment,
             #[cfg(test)]
             simulated_active_job_processes: false,
+            #[cfg(test)]
+            simulated_job_accounting_unknown: false,
+            #[cfg(test)]
+            killed_for_test: false,
+            #[cfg(test)]
+            disarmed_cleanly_for_test: false,
             armed: true,
         }
     }
@@ -1133,6 +1151,12 @@ impl ProcessGroupGuard {
             containment,
             #[cfg(test)]
             simulated_active_job_processes: false,
+            #[cfg(test)]
+            simulated_job_accounting_unknown: false,
+            #[cfg(test)]
+            killed_for_test: false,
+            #[cfg(test)]
+            disarmed_cleanly_for_test: false,
             armed: true,
         }
     }
@@ -1180,10 +1204,12 @@ impl ProcessGroupGuard {
     }
 
     /// Returns `true` if the attached Windows Job Object currently reports one or more
-    /// active processes (`JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses > 0`, `P1.3`).
+    /// active processes (`JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses > 0`)
+    /// OR if querying job accounting failed (`None` -> fail-closed `true`, `P1.3`).
     pub fn has_active_job_processes(&self) -> bool {
         #[cfg(test)]
-        let simulated = self.simulated_active_job_processes;
+        let simulated =
+            self.simulated_active_job_processes || self.simulated_job_accounting_unknown;
         #[cfg(not(test))]
         let simulated = false;
 
@@ -1191,8 +1217,7 @@ impl ProcessGroupGuard {
         let native_active = self
             .win_job
             .as_ref()
-            .and_then(win_job::WindowsJob::active_processes)
-            .is_some_and(|n| n > 0);
+            .is_some_and(|job| !matches!(job.active_processes(), Some(0)));
         #[cfg(not(windows))]
         let native_active = false;
 
@@ -1200,18 +1225,20 @@ impl ProcessGroupGuard {
     }
 
     /// Fast-path check for lingering active Windows Job Object processes after child exit:
-    /// returns `false` immediately in 0ms if zero processes remain, or polls up to `grace`
-    /// so normal kernel process-object rundown after `Child::wait` never false-positives
-    /// while any genuine detached descendant still returns `true` (`P1.3`).
+    /// returns `false` immediately in 0ms if `active_processes()` is verified `Some(0)`,
+    /// polls up to `grace` when `Some(n > 0)` so normal kernel process-object rundown after
+    /// `Child::wait` never false-positives, and fails closed (`true`) if any descendant
+    /// remains OR if job accounting cannot be queried (`None`, `P1.3`).
     pub fn has_active_job_processes_after_grace(&self, grace: Duration) -> bool {
         #[cfg(test)]
-        let simulated = self.simulated_active_job_processes;
+        let simulated =
+            self.simulated_active_job_processes || self.simulated_job_accounting_unknown;
         #[cfg(not(test))]
         let simulated = false;
 
         #[cfg(windows)]
         let native_active = self.win_job.as_ref().is_some_and(|job| {
-            job.active_processes().is_some_and(|n| n > 0) && !job.wait_until_empty(grace)
+            !matches!(job.active_processes(), Some(0)) && !job.wait_until_empty(grace)
         });
         #[cfg(not(windows))]
         let native_active = {
@@ -1222,9 +1249,39 @@ impl ProcessGroupGuard {
         simulated || native_active
     }
 
+    /// Verify zero active processes remain in the attached Windows Job Object after `grace`
+    /// before disarming; if active descendants or unverified job accounting remain, terminate
+    /// the entire process group / Job Object immediately and fail closed (`AGENTS.md` Rule 3).
+    pub fn disarm_if_no_lingering_job_processes(&mut self, grace: Duration) -> std::io::Result<()> {
+        if self.has_active_job_processes_after_grace(grace) {
+            let _ = self.kill_and_wait_bounded(Duration::from_secs(1));
+            self.kill();
+            return Err(std::io::Error::other(
+                "subprocess left lingering descendant processes or unverified job accounting after exit; process tree terminated",
+            ));
+        }
+        self.disarm();
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_simulated_active_job_processes_for_test(&mut self, active: bool) {
         self.simulated_active_job_processes = active;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_simulated_job_accounting_unknown_for_test(&mut self, unknown: bool) {
+        self.simulated_job_accounting_unknown = unknown;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_killed_for_test(&self) -> bool {
+        self.killed_for_test
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_disarmed_cleanly_for_test(&self) -> bool {
+        self.disarmed_cleanly_for_test
     }
 
     #[cfg(test)]
@@ -1250,6 +1307,10 @@ impl ProcessGroupGuard {
 
     /// Disarm the guard when the process and its drains have completed cleanly.
     pub fn disarm(&mut self) {
+        #[cfg(test)]
+        if self.armed && !self.killed_for_test {
+            self.disarmed_cleanly_for_test = true;
+        }
         self.armed = false;
         #[cfg(windows)]
         if let Some(job) = self.win_job.take() {
@@ -1264,6 +1325,11 @@ impl ProcessGroupGuard {
 
     /// Explicitly terminate the entire process group / Windows Job Object now and disarm.
     pub fn kill(&mut self) {
+        #[cfg(test)]
+        {
+            self.killed_for_test = true;
+            self.disarmed_cleanly_for_test = false;
+        }
         if !self.armed {
             return;
         }
@@ -1274,6 +1340,11 @@ impl ProcessGroupGuard {
     /// Terminate the entire process group / Windows Job Object and wait up to
     /// `timeout` for kernel confirmation that zero descendant processes remain (`P1.7`).
     pub fn kill_and_wait_bounded(&mut self, timeout: Duration) -> bool {
+        #[cfg(test)]
+        {
+            self.killed_for_test = true;
+            self.disarmed_cleanly_for_test = false;
+        }
         #[cfg(unix)]
         {
             let pgid = self.pgid;
@@ -1427,6 +1498,12 @@ pub fn spawn_std_command_in_job_suspended(
             containment: JobContainmentState::Verified,
             #[cfg(test)]
             simulated_active_job_processes: false,
+            #[cfg(test)]
+            simulated_job_accounting_unknown: false,
+            #[cfg(test)]
+            killed_for_test: false,
+            #[cfg(test)]
+            disarmed_cleanly_for_test: false,
             armed: true,
         };
         if let Err(err) = win_job::resume_suspended_process_threads(pid) {
@@ -1869,10 +1946,10 @@ pub fn std_output_retry_etxtbsy_capped(
 
         let status = child.wait()?;
         *reaped_lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        if guard.has_active_job_processes_after_grace(Duration::from_millis(100)) {
+        if guard.has_active_job_processes_after_grace(Duration::from_millis(150)) {
             let _ = guard.kill_and_wait_bounded(Duration::from_secs(1));
             return Err(std::io::Error::other(
-                "grouped subprocess left lingering descendant processes in job object; tree terminated",
+                "grouped subprocess left lingering descendant processes or unverified job accounting in job object; tree terminated",
             ));
         }
         guard.disarm();
@@ -1938,10 +2015,10 @@ pub async fn output_in_process_group_capped(
     // pgid has already been reused by an unrelated process group.
     match wait_with_output_without_reaping_capped(&mut child, max_output_bytes).await {
         Ok(output) => {
-            if guard.has_active_job_processes_after_grace(Duration::from_millis(100)) {
+            if guard.has_active_job_processes_after_grace(Duration::from_millis(150)) {
                 let _ = guard.kill_and_wait_bounded(Duration::from_secs(1));
                 return Err(std::io::Error::other(
-                    "grouped subprocess left lingering descendant processes in job object; tree terminated",
+                    "grouped subprocess left lingering descendant processes or unverified job accounting in job object; tree terminated",
                 ));
             }
             guard.disarm();
@@ -2401,6 +2478,7 @@ pub(crate) fn process_has_exited_without_reaping(pid: u32) -> std::io::Result<bo
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TestGuardInjection {
     pub(crate) simulate_active_job_processes: bool,
+    pub(crate) simulate_job_accounting_unknown: bool,
     pub(crate) force_failed_closed: bool,
 }
 
@@ -2450,6 +2528,9 @@ pub(crate) async fn run_command_bounded_inner(
     if let Some(inj) = test_injection {
         if inj.simulate_active_job_processes {
             pg_guard.set_simulated_active_job_processes_for_test(true);
+        }
+        if inj.simulate_job_accounting_unknown {
+            pg_guard.set_simulated_job_accounting_unknown_for_test(true);
         }
         if inj.force_failed_closed {
             pg_guard.set_containment_state_for_test(JobContainmentState::FailedClosed {
@@ -2582,7 +2663,7 @@ pub(crate) async fn run_command_bounded_inner(
     // descendants remain active inside the Windows Job Object (`P1.3`) BEFORE
     // disarming (since disarming clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
     if !killed_descendants
-        && pg_guard.has_active_job_processes_after_grace(Duration::from_millis(100))
+        && pg_guard.has_active_job_processes_after_grace(Duration::from_millis(150))
     {
         killed_descendants = true;
         let _ = pg_guard.kill_and_wait_bounded(Duration::from_secs(1));
@@ -3661,6 +3742,7 @@ pub(crate) mod tests {
                 10_000,
                 Some(TestGuardInjection {
                     simulate_active_job_processes: false,
+                    simulate_job_accounting_unknown: false,
                     force_failed_closed: true,
                 }),
             )
@@ -3679,6 +3761,7 @@ pub(crate) mod tests {
                 10_000,
                 Some(TestGuardInjection {
                     simulate_active_job_processes: true,
+                    simulate_job_accounting_unknown: false,
                     force_failed_closed: false,
                 }),
             )
@@ -3689,6 +3772,76 @@ pub(crate) mod tests {
             assert_eq!(out.exit_code(), Some(-1));
             assert!(String::from_utf8_lossy(&out.stderr)
                 .contains("[process_guard] Process group had lingering descendant"));
+
+            // 3. Simulated Windows job-accounting query failure (None / unknown) ALSO fails closed,
+            //    triggers kill rather than disarm, and reports failure instead of false clean exit.
+            let unknown_out = run_command_bounded_inner(
+                make_echo(),
+                Duration::from_secs(5),
+                10_000,
+                Some(TestGuardInjection {
+                    simulate_active_job_processes: false,
+                    simulate_job_accounting_unknown: true,
+                    force_failed_closed: false,
+                }),
+            )
+            .await
+            .expect("unknown job accounting simulation should kill tree and report failure");
+            assert!(unknown_out.killed_descendants);
+            assert!(!unknown_out.success());
+            assert_eq!(unknown_out.exit_code(), Some(-1));
+            assert!(String::from_utf8_lossy(&unknown_out.stderr)
+                .contains("[process_guard] Process group had lingering descendant"));
+        }
+
+        #[test]
+        fn simulated_job_accounting_unknown_fails_closed_and_kills_instead_of_disarming() {
+            let mut clean = ProcessGroupGuard::new(None);
+            assert!(!clean.has_active_job_processes());
+            assert!(!clean.has_active_job_processes_after_grace(Duration::from_millis(10)));
+            clean
+                .disarm_if_no_lingering_job_processes(Duration::from_millis(10))
+                .expect("clean guard must disarm cleanly");
+            assert!(!clean.is_armed());
+            assert!(clean.was_disarmed_cleanly_for_test());
+            assert!(!clean.was_killed_for_test());
+
+            let mut unknown = ProcessGroupGuard::new(None);
+            unknown.set_simulated_job_accounting_unknown_for_test(true);
+            assert!(
+                unknown.has_active_job_processes(),
+                "unknown job accounting must fail closed (true) in has_active_job_processes"
+            );
+            assert!(
+                unknown.has_active_job_processes_after_grace(Duration::from_millis(10)),
+                "unknown job accounting must fail closed (true) in has_active_job_processes_after_grace"
+            );
+            let err = unknown
+                .disarm_if_no_lingering_job_processes(Duration::from_millis(10))
+                .expect_err("unknown job accounting must prevent disarm and return Err");
+            assert!(
+                err.to_string().contains("unverified job accounting"),
+                "unexpected error: {err}"
+            );
+            assert!(!unknown.is_armed());
+            assert!(
+                unknown.was_killed_for_test(),
+                "unknown job accounting must trigger kill()"
+            );
+            assert!(
+                !unknown.was_disarmed_cleanly_for_test(),
+                "unknown job accounting must NOT disarm cleanly"
+            );
+
+            let mut active = ProcessGroupGuard::new(None);
+            active.set_simulated_active_job_processes_for_test(true);
+            let err = active
+                .disarm_if_no_lingering_job_processes(Duration::from_millis(10))
+                .expect_err("active job descendants must prevent disarm and return Err");
+            assert!(err.to_string().contains("lingering descendant processes"));
+            assert!(!active.is_armed());
+            assert!(active.was_killed_for_test());
+            assert!(!active.was_disarmed_cleanly_for_test());
         }
 
         #[test]

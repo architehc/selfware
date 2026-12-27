@@ -865,6 +865,7 @@ impl HardwareProfile {
 #[serde(rename_all = "snake_case")]
 pub enum PlaneEligibilityStatus {
     Eligible,
+    Degraded,
     Failed,
     Unavailable,
     Unverified,
@@ -874,6 +875,7 @@ impl PlaneEligibilityStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Eligible => "eligible",
+            Self::Degraded => "degraded",
             Self::Failed => "failed",
             Self::Unavailable => "unavailable",
             Self::Unverified => "unverified",
@@ -978,6 +980,14 @@ pub struct CudaPlaneEligibility {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub device_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_device_ordinal: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_device_name: Option<String>,
+    #[serde(default)]
+    pub parity_verified: bool,
+    #[serde(default)]
+    pub parity_skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub driver_version: Option<(u32, u32)>,
     pub usable_vram_mb: u64,
     pub total_vram_mb: u64,
@@ -997,6 +1007,14 @@ pub struct VulkanPlaneEligibility {
     pub vulkan_available: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_device_ordinal: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub selected_device_name: Option<String>,
+    #[serde(default)]
+    pub parity_verified: bool,
+    #[serde(default)]
+    pub parity_skipped: bool,
     pub usable_memory_mb: u64,
     pub total_memory_mb: u64,
     pub memory_measured: bool,
@@ -1106,6 +1124,12 @@ pub struct PerPlaneProbeInputs {
     pub required_ram_mb: Option<u64>,
     pub required_vram_mb: Option<u64>,
     pub cuda_failure: Option<CudaPlaneFailureRecord>,
+    /// Optional probed [`ComputeBackendReport`] slice binding `cuda` and `vulkan`
+    /// plane eligibility to measured numeric smoke parity and exact device ordinals.
+    pub compute_backends: Option<Vec<ComputeBackendReport>>,
+    /// Optional live Vulkan canonical smoke-vector verdict (`Some(true)` when
+    /// `verify_canonical_cpu_vulkan_smoke_vector()` matched on host, `Some(false)` on failure).
+    pub vulkan_smoke_verified: Option<bool>,
     pub external_runtime_kind: Option<String>,
     pub external_endpoint: Option<String>,
     pub external_served_model: Option<String>,
@@ -1132,6 +1156,10 @@ pub struct PerPlaneHardwareEligibility {
     pub vulkan: VulkanPlaneEligibility,
     pub external_runtime: ExternalRuntimePlaneEligibility,
     pub selected_plane: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cuda_device_ordinal: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cuda_device_name: Option<String>,
     pub user_selected_override: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub user_override_backend: Option<String>,
@@ -1186,16 +1214,44 @@ fn normalize_plane_override_name(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed == "auto" {
         return None;
     }
-    Some(match trimmed.as_str() {
+    let family = trimmed
+        .split_once(':')
+        .map(|(prefix, _)| prefix.trim())
+        .unwrap_or(trimmed.as_str());
+    Some(match family {
         "cpu" | "cpu_ram" | "cpu-ram" | "cpu-simd" => "cpu_ram".to_string(),
-        "cuda" | "nvidia" | "nvidia_cuda" => "cuda".to_string(),
+        "cuda" | "nvidia" | "nvidia_cuda" | "ptx" => "cuda".to_string(),
         "vulkan" | "vk" => "vulkan".to_string(),
         "metal" | "apple_metal" | "apple-metal" => "metal".to_string(),
-        "rocm" | "hip" | "rocm-hip" => "rocm".to_string(),
+        "rocm" | "hip" | "rocm-hip" | "amd" | "amd-mlir" | "amd_mlir" => "rocm".to_string(),
         "external" | "external_runtime" | "external-runtime" | "llama-server" | "llama_server"
         | "ollama" | "vllm" | "prism" | "remote" | "openai" => "external_runtime".to_string(),
         other => other.to_string(),
     })
+}
+
+fn parse_requested_cuda_ordinal(raw: Option<&str>) -> Option<std::result::Result<u32, String>> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    let (prefix, suffix) = trimmed.split_once(':')?;
+    if !matches!(prefix.trim(), "cuda" | "nvidia" | "nvidia_cuda" | "ptx") {
+        return None;
+    }
+    let ord_str = suffix.trim();
+    if ord_str.is_empty() || !ord_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(Err(format!(
+            "invalid CUDA device ordinal `{ord_str}` in `{trimmed}`"
+        )));
+    }
+    match ord_str.parse::<u32>() {
+        Ok(ord) => Some(Ok(ord)),
+        Err(_) => Some(Err(format!(
+            "CUDA device ordinal `{ord_str}` overflows u32 in `{trimmed}`"
+        ))),
+    }
+}
+
+fn is_simulated_compute_report(hw: &HardwareProfile, rep: &ComputeBackendReport) -> bool {
+    hw.simulated || rep.detail.to_ascii_lowercase().contains("[simulated]")
 }
 
 /// Evaluate independent per-plane eligibility across `cpu_ram`, `cuda`, `vulkan`,
@@ -1274,155 +1330,565 @@ pub fn evaluate_per_plane_hardware_eligibility(
         }
     };
 
-    // 2. Plane: `cuda` (preserving init / parity / zero-token failure state)
+    // 2. Plane: `cuda` (preserving init / parity / zero-token failure state, exact CUDA ordinal
+    //    identity, and strict parity alignment so skipped/failed/unprobed CUDA is NEVER Eligible)
     let preserved_cuda = inputs
         .cuda_failure
         .clone()
         .or_else(current_cuda_plane_failure);
-    let best_nv = hw
-        .nvidia_gpus_indexed()
-        .into_iter()
-        .map(|(_, g)| g)
-        .max_by_key(|g| (g.usable_discrete_vram_mb(), g.vram_total_mb));
-    let cuda = match (best_nv, preserved_cuda) {
-        (nv_opt, Some(failure)) => {
-            let dev_name = failure
-                .device_name
-                .clone()
-                .or_else(|| nv_opt.map(|g| g.name.clone()));
-            let usable_vram = nv_opt.map_or(0, GpuDevice::usable_discrete_vram_mb);
-            let total_vram = nv_opt.map_or(0, |g| g.vram_total_mb);
-            let vram_measured = nv_opt.is_some_and(|g| g.vram_free_measured);
-            CudaPlaneEligibility {
-                status: PlaneEligibilityStatus::Failed,
-                eligible: false,
-                device_name: dev_name.clone(),
-                driver_version: hw.cuda_driver_version,
-                usable_vram_mb: usable_vram,
-                total_vram_mb: total_vram,
-                vram_measured,
-                failure_kind: Some(failure.kind),
-                preserved_failure: Some(failure.clone()),
-                summary: format!(
-                    "CUDA plane failed ({}) on `{}`: {}",
-                    failure.kind.as_str(),
-                    dev_name.as_deref().unwrap_or("nvidia-gpu"),
-                    failure.detail
-                ),
+    let cuda_skip_parity_env = std::env::var("SELFWARE_CUDA_SKIP_PARITY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let requested_cuda_ord = parse_requested_cuda_ordinal(inputs.user_selected_backend.as_deref());
+    let indexed_nv = hw.nvidia_gpus_indexed();
+    let supplied_cuda_reports: Vec<&ComputeBackendReport> = inputs
+        .compute_backends
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r.kind == ComputeBackendKind::NvidiaCuda)
+        .collect();
+
+    let best_nv_indexed: Option<(u32, &GpuDevice)> = match &requested_cuda_ord {
+        Some(Ok(req_ord)) => indexed_nv
+            .iter()
+            .copied()
+            .find(|&(idx, _)| u32::try_from(idx).ok() == Some(*req_ord))
+            .and_then(|(idx, g)| u32::try_from(idx).ok().map(|o| (o, g))),
+        Some(Err(_)) => None,
+        None => indexed_nv
+            .iter()
+            .copied()
+            .max_by_key(|&(idx, g)| {
+                (
+                    g.usable_discrete_vram_mb(),
+                    g.vram_total_mb,
+                    std::cmp::Reverse(idx),
+                )
+            })
+            .and_then(|(idx, g)| u32::try_from(idx).ok().map(|o| (o, g))),
+    };
+
+    let matching_cuda_report = |target_ord: Option<u32>| -> Option<&ComputeBackendReport> {
+        if supplied_cuda_reports.is_empty() {
+            return None;
+        }
+        if let Some(ord) = target_ord {
+            if let Some(exact) = supplied_cuda_reports
+                .iter()
+                .copied()
+                .find(|r| r.device_ordinal == Some(ord))
+            {
+                return Some(exact);
+            }
+            if supplied_cuda_reports
+                .iter()
+                .any(|r| r.device_ordinal.is_some())
+            {
+                return None;
             }
         }
-        (None, None) => CudaPlaneEligibility {
-            status: PlaneEligibilityStatus::Unavailable,
+        supplied_cuda_reports.iter().copied().max_by_key(|r| {
+            (
+                r.available && r.parity_verified && !r.is_parity_skipped(),
+                r.available,
+                r.memory_bytes,
+                std::cmp::Reverse(r.device_ordinal.unwrap_or(0)),
+            )
+        })
+    };
+
+    let cuda = if let Some(Err(ref bad_ord_msg)) = requested_cuda_ord {
+        CudaPlaneEligibility {
+            status: PlaneEligibilityStatus::Failed,
             eligible: false,
             device_name: None,
+            selected_device_ordinal: None,
+            selected_device_name: None,
+            parity_verified: false,
+            parity_skipped: false,
             driver_version: hw.cuda_driver_version,
             usable_vram_mb: 0,
             total_vram_mb: 0,
             vram_measured: false,
-            failure_kind: Some(CudaPlaneFailureKind::DeviceAbsent),
-            preserved_failure: None,
-            summary: "no NVIDIA CUDA device detected".to_string(),
-        },
-        (Some(nv), None) if hw.cuda_driver_version.is_none() => CudaPlaneEligibility {
-            status: PlaneEligibilityStatus::Failed,
-            eligible: false,
-            device_name: Some(nv.name.clone()),
-            driver_version: None,
-            usable_vram_mb: nv.usable_discrete_vram_mb(),
-            total_vram_mb: nv.vram_total_mb,
-            vram_measured: nv.vram_free_measured,
             failure_kind: Some(CudaPlaneFailureKind::InitFailure),
-            preserved_failure: None,
+            preserved_failure: preserved_cuda,
+            summary: bad_ord_msg.clone(),
+        }
+    } else if let Some(req_ord) = requested_cuda_ord
+        .as_ref()
+        .and_then(|r| r.as_ref().ok().copied())
+        .filter(|&req_ord| {
+            best_nv_indexed.is_none() && matching_cuda_report(Some(req_ord)).is_none()
+        })
+    {
+        let status = if indexed_nv.is_empty() && supplied_cuda_reports.is_empty() {
+            PlaneEligibilityStatus::Unavailable
+        } else {
+            PlaneEligibilityStatus::Failed
+        };
+        CudaPlaneEligibility {
+            status,
+            eligible: false,
+            device_name: None,
+            selected_device_ordinal: None,
+            selected_device_name: None,
+            parity_verified: false,
+            parity_skipped: false,
+            driver_version: hw.cuda_driver_version,
+            usable_vram_mb: 0,
+            total_vram_mb: 0,
+            vram_measured: false,
+            failure_kind: Some(if indexed_nv.is_empty() {
+                CudaPlaneFailureKind::DeviceAbsent
+            } else {
+                CudaPlaneFailureKind::InitFailure
+            }),
+            preserved_failure: preserved_cuda,
             summary: format!(
-                "NVIDIA `{}` detected ({} MiB total), but CUDA driver initialization is unavailable",
-                nv.name, nv.vram_total_mb
+                "requested CUDA device ordinal {req_ord} (`cuda:{req_ord}`) is out of range ({} NVIDIA GPU(s) detected)",
+                indexed_nv.len()
             ),
-        },
-        (Some(nv), None) => {
-            let usable = if nv.unified_memory {
-                hw.effective_memory_for_gpu(nv)
-            } else {
-                nv.usable_discrete_vram_mb()
-            };
-            if !nv.vram_free_measured {
+        }
+    } else {
+        match (best_nv_indexed, preserved_cuda) {
+            (nv_opt, Some(failure)) => {
+                let ord = nv_opt.map(|(o, _)| o);
+                let dev_name = failure
+                    .device_name
+                    .clone()
+                    .or_else(|| nv_opt.map(|(_, g)| g.name.clone()));
+                let usable_vram = nv_opt.map_or(0, |(_, g)| g.usable_discrete_vram_mb());
+                let total_vram = nv_opt.map_or(0, |(_, g)| g.vram_total_mb);
+                let vram_measured = nv_opt.is_some_and(|(_, g)| g.vram_free_measured);
+                let status = if failure.kind == CudaPlaneFailureKind::ParityFailure {
+                    PlaneEligibilityStatus::Degraded
+                } else {
+                    PlaneEligibilityStatus::Failed
+                };
                 CudaPlaneEligibility {
-                    status: PlaneEligibilityStatus::Unverified,
+                    status,
                     eligible: false,
-                    device_name: Some(nv.name.clone()),
+                    device_name: dev_name.clone(),
+                    selected_device_ordinal: ord,
+                    selected_device_name: dev_name.clone(),
+                    parity_verified: false,
+                    parity_skipped: cuda_skip_parity_env,
                     driver_version: hw.cuda_driver_version,
-                    usable_vram_mb: 0,
-                    total_vram_mb: nv.vram_total_mb,
-                    vram_measured: false,
-                    failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
-                    preserved_failure: None,
+                    usable_vram_mb: usable_vram,
+                    total_vram_mb: total_vram,
+                    vram_measured,
+                    failure_kind: Some(failure.kind),
+                    preserved_failure: Some(failure.clone()),
                     summary: format!(
-                        "NVIDIA `{}` detected ({} MiB total), free VRAM unmeasured",
-                        nv.name, nv.vram_total_mb
+                        "CUDA plane {} ({}) on `{}`: {}",
+                        status.as_str(),
+                        failure.kind.as_str(),
+                        dev_name.as_deref().unwrap_or("nvidia-gpu"),
+                        failure.detail
                     ),
                 }
-            } else if usable >= req_vram_mb {
-                let (maj, min) = hw.cuda_driver_version.unwrap_or((0, 0));
-                CudaPlaneEligibility {
-                    status: PlaneEligibilityStatus::Eligible,
-                    eligible: true,
-                    device_name: Some(nv.name.clone()),
-                    driver_version: hw.cuda_driver_version,
-                    usable_vram_mb: usable,
-                    total_vram_mb: nv.vram_total_mb,
-                    vram_measured: true,
-                    failure_kind: None,
-                    preserved_failure: None,
-                    summary: format!(
-                        "NVIDIA `{}` (CUDA {maj}.{min}) {} / {} MiB free VRAM (>= {} MiB required)",
-                        nv.name, usable, nv.vram_total_mb, req_vram_mb
-                    ),
+            }
+            (None, None) => {
+                let target_ord = requested_cuda_ord.and_then(std::result::Result::ok);
+                if let Some(rep) = matching_cuda_report(target_ord) {
+                    let ord = rep.device_ordinal.or(target_ord);
+                    let dev_name = rep.hardware_device_name().map(str::to_string);
+                    let usable_mb = rep.memory_bytes / (1024 * 1024);
+                    let rep_skipped = cuda_skip_parity_env || rep.is_parity_skipped();
+                    if is_simulated_compute_report(hw, rep) {
+                        CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Unverified,
+                            eligible: false,
+                            device_name: dev_name.clone(),
+                            selected_device_ordinal: ord,
+                            selected_device_name: dev_name,
+                            parity_verified: false,
+                            parity_skipped: rep_skipped,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable_mb,
+                            total_vram_mb: usable_mb,
+                            vram_measured: false,
+                            failure_kind: None,
+                            preserved_failure: None,
+                            summary:
+                                "simulated NVIDIA CUDA backend report — live numeric smoke parity not probed on this host"
+                                    .to_string(),
+                        }
+                    } else if rep_skipped || !rep.available || !rep.parity_verified {
+                        let status = if rep_skipped
+                            || rep.availability().is_degraded()
+                            || (rep.available && !rep.parity_verified)
+                        {
+                            PlaneEligibilityStatus::Degraded
+                        } else {
+                            PlaneEligibilityStatus::Unavailable
+                        };
+                        CudaPlaneEligibility {
+                            status,
+                            eligible: false,
+                            device_name: dev_name.clone(),
+                            selected_device_ordinal: ord,
+                            selected_device_name: dev_name,
+                            parity_verified: false,
+                            parity_skipped: rep_skipped,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable_mb,
+                            total_vram_mb: usable_mb,
+                            vram_measured: usable_mb > 0,
+                            failure_kind: Some(if status == PlaneEligibilityStatus::Degraded {
+                                CudaPlaneFailureKind::ParityFailure
+                            } else {
+                                CudaPlaneFailureKind::DeviceAbsent
+                            }),
+                            preserved_failure: None,
+                            summary: rep.detail.clone(),
+                        }
+                    } else if usable_mb >= req_vram_mb {
+                        CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Eligible,
+                            eligible: true,
+                            device_name: dev_name.clone(),
+                            selected_device_ordinal: ord,
+                            selected_device_name: dev_name.clone(),
+                            parity_verified: true,
+                            parity_skipped: false,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable_mb,
+                            total_vram_mb: usable_mb,
+                            vram_measured: true,
+                            failure_kind: None,
+                            preserved_failure: None,
+                            summary: format!(
+                                "NVIDIA `{}` (cuda:{}) {} MiB verified free VRAM (>= {} MiB required, parity_verified=true)",
+                                dev_name.as_deref().unwrap_or("CUDA GPU"),
+                                ord.unwrap_or(0),
+                                usable_mb,
+                                req_vram_mb
+                            ),
+                        }
+                    } else {
+                        CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Failed,
+                            eligible: false,
+                            device_name: dev_name.clone(),
+                            selected_device_ordinal: ord,
+                            selected_device_name: dev_name,
+                            parity_verified: true,
+                            parity_skipped: false,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable_mb,
+                            total_vram_mb: usable_mb,
+                            vram_measured: true,
+                            failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
+                            preserved_failure: None,
+                            summary: format!(
+                                "NVIDIA CUDA free VRAM {usable_mb} MiB < {req_vram_mb} MiB required"
+                            ),
+                        }
+                    }
+                } else {
+                    CudaPlaneEligibility {
+                        status: PlaneEligibilityStatus::Unavailable,
+                        eligible: false,
+                        device_name: None,
+                        selected_device_ordinal: None,
+                        selected_device_name: None,
+                        parity_verified: false,
+                        parity_skipped: false,
+                        driver_version: hw.cuda_driver_version,
+                        usable_vram_mb: 0,
+                        total_vram_mb: 0,
+                        vram_measured: false,
+                        failure_kind: Some(CudaPlaneFailureKind::DeviceAbsent),
+                        preserved_failure: None,
+                        summary: "no NVIDIA CUDA device detected".to_string(),
+                    }
                 }
-            } else {
-                CudaPlaneEligibility {
-                    status: PlaneEligibilityStatus::Failed,
-                    eligible: false,
-                    device_name: Some(nv.name.clone()),
-                    driver_version: hw.cuda_driver_version,
-                    usable_vram_mb: usable,
-                    total_vram_mb: nv.vram_total_mb,
-                    vram_measured: true,
-                    failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
-                    preserved_failure: None,
-                    summary: format!(
-                        "NVIDIA `{}` free VRAM {} MiB < {} MiB required",
-                        nv.name, usable, req_vram_mb
-                    ),
+            }
+            (Some((ord, nv)), None) if hw.cuda_driver_version.is_none() => CudaPlaneEligibility {
+                status: PlaneEligibilityStatus::Failed,
+                eligible: false,
+                device_name: Some(nv.name.clone()),
+                selected_device_ordinal: Some(ord),
+                selected_device_name: Some(nv.name.clone()),
+                parity_verified: false,
+                parity_skipped: false,
+                driver_version: None,
+                usable_vram_mb: nv.usable_discrete_vram_mb(),
+                total_vram_mb: nv.vram_total_mb,
+                vram_measured: nv.vram_free_measured,
+                failure_kind: Some(CudaPlaneFailureKind::InitFailure),
+                preserved_failure: None,
+                summary: format!(
+                    "NVIDIA `{}` (cuda:{ord}) detected ({} MiB total), but CUDA driver initialization is unavailable",
+                    nv.name, nv.vram_total_mb
+                ),
+            },
+            (Some((ord, nv)), None) => {
+                let usable = if nv.unified_memory {
+                    hw.effective_memory_for_gpu(nv)
+                } else {
+                    nv.usable_discrete_vram_mb()
+                };
+                let cuda_rep = matching_cuda_report(Some(ord));
+                let rep_ord = cuda_rep.and_then(|r| r.device_ordinal).unwrap_or(ord);
+                let rep_name = cuda_rep
+                    .and_then(|r| r.hardware_device_name().map(str::to_string))
+                    .unwrap_or_else(|| nv.name.clone());
+                let rep_skipped =
+                    cuda_skip_parity_env || cuda_rep.is_some_and(|r| r.is_parity_skipped());
+
+                if !nv.vram_free_measured {
+                    CudaPlaneEligibility {
+                        status: PlaneEligibilityStatus::Unverified,
+                        eligible: false,
+                        device_name: Some(rep_name.clone()),
+                        selected_device_ordinal: Some(rep_ord),
+                        selected_device_name: Some(rep_name),
+                        parity_verified: false,
+                        parity_skipped: rep_skipped,
+                        driver_version: hw.cuda_driver_version,
+                        usable_vram_mb: 0,
+                        total_vram_mb: nv.vram_total_mb,
+                        vram_measured: false,
+                        failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
+                        preserved_failure: None,
+                        summary: format!(
+                            "NVIDIA `{}` (cuda:{rep_ord}) detected ({} MiB total), free VRAM unmeasured",
+                            nv.name, nv.vram_total_mb
+                        ),
+                    }
+                } else if usable < req_vram_mb {
+                    CudaPlaneEligibility {
+                        status: PlaneEligibilityStatus::Failed,
+                        eligible: false,
+                        device_name: Some(rep_name.clone()),
+                        selected_device_ordinal: Some(rep_ord),
+                        selected_device_name: Some(rep_name),
+                        parity_verified: false,
+                        parity_skipped: rep_skipped,
+                        driver_version: hw.cuda_driver_version,
+                        usable_vram_mb: usable,
+                        total_vram_mb: nv.vram_total_mb,
+                        vram_measured: true,
+                        failure_kind: Some(CudaPlaneFailureKind::InsufficientOrUnmeasuredVram),
+                        preserved_failure: None,
+                        summary: format!(
+                            "NVIDIA `{}` (cuda:{rep_ord}) free VRAM {} MiB < {} MiB required",
+                            nv.name, usable, req_vram_mb
+                        ),
+                    }
+                } else if rep_skipped {
+                    CudaPlaneEligibility {
+                        status: PlaneEligibilityStatus::Degraded,
+                        eligible: false,
+                        device_name: Some(rep_name.clone()),
+                        selected_device_ordinal: Some(rep_ord),
+                        selected_device_name: Some(rep_name),
+                        parity_verified: false,
+                        parity_skipped: true,
+                        driver_version: hw.cuda_driver_version,
+                        usable_vram_mb: usable,
+                        total_vram_mb: nv.vram_total_mb,
+                        vram_measured: true,
+                        failure_kind: Some(CudaPlaneFailureKind::ParityFailure),
+                        preserved_failure: None,
+                        summary: format!(
+                            "NVIDIA `{}` (cuda:{rep_ord}) numeric smoke parity gate bypassed via SELFWARE_CUDA_SKIP_PARITY=1 (parity_skipped=true; plane degraded and ineligible for verified CUDA readiness)",
+                            nv.name
+                        ),
+                    }
+                } else if let Some(rep) = cuda_rep {
+                    if is_simulated_compute_report(hw, rep) {
+                        CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Unverified,
+                            eligible: false,
+                            device_name: Some(rep_name.clone()),
+                            selected_device_ordinal: Some(rep_ord),
+                            selected_device_name: Some(rep_name),
+                            parity_verified: false,
+                            parity_skipped: false,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable,
+                            total_vram_mb: nv.vram_total_mb,
+                            vram_measured: true,
+                            failure_kind: None,
+                            preserved_failure: None,
+                            summary: format!(
+                                "NVIDIA `{}` (cuda:{rep_ord}) comes from a simulated hardware profile; live CUDA numeric smoke parity not verified on this host",
+                                nv.name
+                            ),
+                        }
+                    } else if !rep.available || !rep.parity_verified {
+                        CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Degraded,
+                            eligible: false,
+                            device_name: Some(rep_name.clone()),
+                            selected_device_ordinal: Some(rep_ord),
+                            selected_device_name: Some(rep_name),
+                            parity_verified: false,
+                            parity_skipped: false,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable,
+                            total_vram_mb: nv.vram_total_mb,
+                            vram_measured: true,
+                            failure_kind: Some(CudaPlaneFailureKind::ParityFailure),
+                            preserved_failure: None,
+                            summary: format!(
+                                "NVIDIA `{}` (cuda:{rep_ord}) CUDA numeric smoke parity failed or unverified: {}",
+                                nv.name, rep.detail
+                            ),
+                        }
+                    } else {
+                        let (maj, min) = hw.cuda_driver_version.unwrap_or((0, 0));
+                        CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Eligible,
+                            eligible: true,
+                            device_name: Some(rep_name.clone()),
+                            selected_device_ordinal: Some(rep_ord),
+                            selected_device_name: Some(rep_name),
+                            parity_verified: true,
+                            parity_skipped: false,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable,
+                            total_vram_mb: nv.vram_total_mb,
+                            vram_measured: true,
+                            failure_kind: None,
+                            preserved_failure: None,
+                            summary: format!(
+                                "NVIDIA `{}` (cuda:{rep_ord}, CUDA {maj}.{min}) {} / {} MiB free VRAM (>= {} MiB required, parity_verified=true)",
+                                nv.name, usable, nv.vram_total_mb, req_vram_mb
+                            ),
+                        }
+                    }
+                } else if !hw.is_live_hardware_receipt() {
+                    CudaPlaneEligibility {
+                        status: PlaneEligibilityStatus::Unverified,
+                        eligible: false,
+                        device_name: Some(rep_name.clone()),
+                        selected_device_ordinal: Some(rep_ord),
+                        selected_device_name: Some(rep_name),
+                        parity_verified: false,
+                        parity_skipped: false,
+                        driver_version: hw.cuda_driver_version,
+                        usable_vram_mb: usable,
+                        total_vram_mb: nv.vram_total_mb,
+                        vram_measured: true,
+                        failure_kind: None,
+                        preserved_failure: None,
+                        summary: format!(
+                            "NVIDIA `{}` (cuda:{rep_ord}) present in simulated/unprobed profile; live CUDA numeric smoke parity not verified on current host",
+                            nv.name
+                        ),
+                    }
+                } else {
+                    match super::gpu_cuda::verify_cuda_device_smoke_parity_cached(rep_ord as usize)
+                    {
+                        Ok(()) => {
+                            let (maj, min) = hw.cuda_driver_version.unwrap_or((0, 0));
+                            CudaPlaneEligibility {
+                                status: PlaneEligibilityStatus::Eligible,
+                                eligible: true,
+                                device_name: Some(rep_name.clone()),
+                                selected_device_ordinal: Some(rep_ord),
+                                selected_device_name: Some(rep_name),
+                                parity_verified: true,
+                                parity_skipped: false,
+                                driver_version: hw.cuda_driver_version,
+                                usable_vram_mb: usable,
+                                total_vram_mb: nv.vram_total_mb,
+                                vram_measured: true,
+                                failure_kind: None,
+                                preserved_failure: None,
+                                summary: format!(
+                                    "NVIDIA `{}` (cuda:{rep_ord}, CUDA {maj}.{min}) {} / {} MiB free VRAM (>= {} MiB required, parity_verified=true)",
+                                    nv.name, usable, nv.vram_total_mb, req_vram_mb
+                                ),
+                            }
+                        }
+                        Err(reason) => CudaPlaneEligibility {
+                            status: PlaneEligibilityStatus::Degraded,
+                            eligible: false,
+                            device_name: Some(rep_name.clone()),
+                            selected_device_ordinal: Some(rep_ord),
+                            selected_device_name: Some(rep_name),
+                            parity_verified: false,
+                            parity_skipped: false,
+                            driver_version: hw.cuda_driver_version,
+                            usable_vram_mb: usable,
+                            total_vram_mb: nv.vram_total_mb,
+                            vram_measured: true,
+                            failure_kind: Some(CudaPlaneFailureKind::ParityFailure),
+                            preserved_failure: None,
+                            summary: format!(
+                                "NVIDIA `{}` (cuda:{rep_ord}) failed live CPU-vs-CUDA numeric smoke parity gate: {reason}",
+                                nv.name
+                            ),
+                        },
+                    }
                 }
             }
         }
     };
 
-    // 3. Plane: `vulkan` (independent of CUDA failure — e.g. Vulkan succeeds on RTX 5090 or AMD iGPU while CUDA fails)
+    // 3. Plane: `vulkan` (independent of CUDA failure, strictly bound to live SPIR-V smoke parity)
+    let vk_skip_parity_env = std::env::var("SELFWARE_VULKAN_SKIP_PARITY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let supplied_vk_report = inputs
+        .compute_backends
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r.kind == ComputeBackendKind::Vulkan)
+        .max_by_key(|r| {
+            (
+                r.available && r.parity_verified && !r.is_parity_skipped(),
+                r.available,
+                r.memory_bytes,
+                std::cmp::Reverse(r.device_ordinal.unwrap_or(0)),
+            )
+        });
     let best_vk_gpu = hw
         .gpus
         .iter()
         .filter(|g| g.vendor != GpuVendor::Apple)
-        .max_by_key(|g| {
+        .enumerate()
+        .max_by_key(|&(idx, g)| {
             let usable = if g.unified_memory && hw.ram_available_measured {
                 hw.ram_available_mb
                     .min(g.vram_total_mb.max(hw.ram_total_mb))
             } else {
                 g.usable_discrete_vram_mb()
             };
-            (usable, g.vram_total_mb)
-        });
+            (usable, g.vram_total_mb, std::cmp::Reverse(idx))
+        })
+        .and_then(|(idx, g)| u32::try_from(idx).ok().map(|o| (o, g)));
     let vulkan = if !hw.vulkan_available {
         VulkanPlaneEligibility {
             status: PlaneEligibilityStatus::Unavailable,
             eligible: false,
             vulkan_available: false,
-            device_name: best_vk_gpu.map(|g| g.name.clone()),
+            device_name: best_vk_gpu.map(|(_, g)| g.name.clone()),
+            selected_device_ordinal: None,
+            selected_device_name: None,
+            parity_verified: false,
+            parity_skipped: false,
             usable_memory_mb: 0,
-            total_memory_mb: best_vk_gpu.map_or(0, |g| g.vram_total_mb),
+            total_memory_mb: best_vk_gpu.map_or(0, |(_, g)| g.vram_total_mb),
             memory_measured: false,
             summary: "Vulkan ICD / compute runtime not available".to_string(),
         }
-    } else if let Some(vk_gpu) = best_vk_gpu {
+    } else if let Some((vk_idx, vk_gpu)) = best_vk_gpu {
+        let vk_ord = supplied_vk_report
+            .and_then(|r| r.device_ordinal)
+            .unwrap_or(vk_idx);
+        let vk_name = supplied_vk_report
+            .and_then(|r| r.hardware_device_name().map(str::to_string))
+            .unwrap_or_else(|| vk_gpu.name.clone());
+        let vk_skipped =
+            vk_skip_parity_env || supplied_vk_report.is_some_and(|r| r.is_parity_skipped());
         let (usable_vk_mb, vk_mem_measured) = if vk_gpu.unified_memory {
             if vk_gpu.vram_free_measured {
                 (hw.effective_memory_for_gpu(vk_gpu), true)
@@ -1443,7 +1909,11 @@ pub fn evaluate_per_plane_hardware_eligibility(
                 status: PlaneEligibilityStatus::Unverified,
                 eligible: false,
                 vulkan_available: true,
-                device_name: Some(vk_gpu.name.clone()),
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: false,
+                parity_skipped: vk_skipped,
                 usable_memory_mb: 0,
                 total_memory_mb: vk_gpu.vram_total_mb,
                 memory_measured: false,
@@ -1452,26 +1922,16 @@ pub fn evaluate_per_plane_hardware_eligibility(
                     vk_gpu.name, vk_gpu.vram_total_mb
                 ),
             }
-        } else if usable_vk_mb >= req_vram_mb {
-            VulkanPlaneEligibility {
-                status: PlaneEligibilityStatus::Eligible,
-                eligible: true,
-                vulkan_available: true,
-                device_name: Some(vk_gpu.name.clone()),
-                usable_memory_mb: usable_vk_mb,
-                total_memory_mb: vk_gpu.vram_total_mb,
-                memory_measured: true,
-                summary: format!(
-                    "Vulkan compute eligible on `{}` ({} / {} MiB usable >= {} MiB required)",
-                    vk_gpu.name, usable_vk_mb, vk_gpu.vram_total_mb, req_vram_mb
-                ),
-            }
-        } else {
+        } else if usable_vk_mb < req_vram_mb {
             VulkanPlaneEligibility {
                 status: PlaneEligibilityStatus::Failed,
                 eligible: false,
                 vulkan_available: true,
-                device_name: Some(vk_gpu.name.clone()),
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: false,
+                parity_skipped: vk_skipped,
                 usable_memory_mb: usable_vk_mb,
                 total_memory_mb: vk_gpu.vram_total_mb,
                 memory_measured: true,
@@ -1480,6 +1940,177 @@ pub fn evaluate_per_plane_hardware_eligibility(
                     vk_gpu.name, usable_vk_mb, req_vram_mb
                 ),
             }
+        } else if vk_skipped {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Degraded,
+                eligible: false,
+                vulkan_available: true,
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: false,
+                parity_skipped: true,
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan device `{}` SPIR-V numeric parity gate bypassed (parity_skipped=true; plane degraded)",
+                    vk_gpu.name
+                ),
+            }
+        } else if hw.simulated
+            || supplied_vk_report.is_some_and(|r| is_simulated_compute_report(hw, r))
+        {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Unverified,
+                eligible: false,
+                vulkan_available: true,
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: false,
+                parity_skipped: false,
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan device `{}` comes from a simulated profile; live SPIR-V smoke parity not verified on this host",
+                    vk_gpu.name
+                ),
+            }
+        } else if inputs.vulkan_smoke_verified == Some(false) {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Degraded,
+                eligible: false,
+                vulkan_available: true,
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: false,
+                parity_skipped: false,
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan device `{}` failed live SPIR-V canonical smoke vector parity check",
+                    vk_gpu.name
+                ),
+            }
+        } else if let Some(rep) = supplied_vk_report {
+            if !rep.available || !rep.parity_verified {
+                VulkanPlaneEligibility {
+                    status: PlaneEligibilityStatus::Degraded,
+                    eligible: false,
+                    vulkan_available: true,
+                    device_name: Some(vk_name.clone()),
+                    selected_device_ordinal: Some(vk_ord),
+                    selected_device_name: Some(vk_name),
+                    parity_verified: false,
+                    parity_skipped: false,
+                    usable_memory_mb: usable_vk_mb,
+                    total_memory_mb: vk_gpu.vram_total_mb,
+                    memory_measured: true,
+                    summary: format!(
+                        "Vulkan device `{}` SPIR-V parity failed or unverified: {}",
+                        vk_gpu.name, rep.detail
+                    ),
+                }
+            } else {
+                VulkanPlaneEligibility {
+                    status: PlaneEligibilityStatus::Eligible,
+                    eligible: true,
+                    vulkan_available: true,
+                    device_name: Some(vk_name.clone()),
+                    selected_device_ordinal: Some(vk_ord),
+                    selected_device_name: Some(vk_name),
+                    parity_verified: true,
+                    parity_skipped: false,
+                    usable_memory_mb: usable_vk_mb,
+                    total_memory_mb: vk_gpu.vram_total_mb,
+                    memory_measured: true,
+                    summary: format!(
+                        "Vulkan compute eligible on `{}` (vulkan:{vk_ord}, {} / {} MiB usable >= {} MiB required, parity_verified=true)",
+                        vk_gpu.name, usable_vk_mb, vk_gpu.vram_total_mb, req_vram_mb
+                    ),
+                }
+            }
+        } else if inputs.vulkan_smoke_verified == Some(true) {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Eligible,
+                eligible: true,
+                vulkan_available: true,
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: true,
+                parity_skipped: false,
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan compute eligible on `{}` (vulkan:{vk_ord}, {} / {} MiB usable >= {} MiB required, parity_verified=true)",
+                    vk_gpu.name, usable_vk_mb, vk_gpu.vram_total_mb, req_vram_mb
+                ),
+            }
+        } else if !hw.is_live_hardware_receipt() {
+            VulkanPlaneEligibility {
+                status: PlaneEligibilityStatus::Unverified,
+                eligible: false,
+                vulkan_available: true,
+                device_name: Some(vk_name.clone()),
+                selected_device_ordinal: Some(vk_ord),
+                selected_device_name: Some(vk_name),
+                parity_verified: false,
+                parity_skipped: false,
+                usable_memory_mb: usable_vk_mb,
+                total_memory_mb: vk_gpu.vram_total_mb,
+                memory_measured: true,
+                summary: format!(
+                    "Vulkan device `{}` present in simulated/unprobed profile; live SPIR-V smoke parity not verified on current host",
+                    vk_gpu.name
+                ),
+            }
+        } else {
+            let live_vk_ok = super::gpu_vulkan::verify_canonical_cpu_vulkan_smoke_vector()
+                .map(|s| s.vulkan_live_matched)
+                .unwrap_or(false);
+            if live_vk_ok {
+                VulkanPlaneEligibility {
+                    status: PlaneEligibilityStatus::Eligible,
+                    eligible: true,
+                    vulkan_available: true,
+                    device_name: Some(vk_name.clone()),
+                    selected_device_ordinal: Some(vk_ord),
+                    selected_device_name: Some(vk_name),
+                    parity_verified: true,
+                    parity_skipped: false,
+                    usable_memory_mb: usable_vk_mb,
+                    total_memory_mb: vk_gpu.vram_total_mb,
+                    memory_measured: true,
+                    summary: format!(
+                        "Vulkan compute eligible on `{}` (vulkan:{vk_ord}, {} / {} MiB usable >= {} MiB required, parity_verified=true)",
+                        vk_gpu.name, usable_vk_mb, vk_gpu.vram_total_mb, req_vram_mb
+                    ),
+                }
+            } else {
+                VulkanPlaneEligibility {
+                    status: PlaneEligibilityStatus::Degraded,
+                    eligible: false,
+                    vulkan_available: true,
+                    device_name: Some(vk_name.clone()),
+                    selected_device_ordinal: Some(vk_ord),
+                    selected_device_name: Some(vk_name),
+                    parity_verified: false,
+                    parity_skipped: false,
+                    usable_memory_mb: usable_vk_mb,
+                    total_memory_mb: vk_gpu.vram_total_mb,
+                    memory_measured: true,
+                    summary: format!(
+                        "Vulkan device `{}` detected, but live SPIR-V canonical smoke vector parity check did not pass",
+                        vk_gpu.name
+                    ),
+                }
+            }
         }
     } else {
         VulkanPlaneEligibility {
@@ -1487,6 +2118,10 @@ pub fn evaluate_per_plane_hardware_eligibility(
             eligible: false,
             vulkan_available: true,
             device_name: None,
+            selected_device_ordinal: None,
+            selected_device_name: None,
+            parity_verified: false,
+            parity_skipped: false,
             usable_memory_mb: 0,
             total_memory_mb: 0,
             memory_measured: false,
@@ -1646,6 +2281,9 @@ pub fn evaluate_per_plane_hardware_eligibility(
 
     let working_set_assessment = diagnose_working_set_rss_fit(hw, inputs.working_set_bytes);
 
+    let cuda_device_ordinal = cuda.selected_device_ordinal;
+    let cuda_device_name = cuda.selected_device_name.clone();
+
     PerPlaneHardwareEligibility {
         live_hardware_receipt: hw.is_live_hardware_receipt(),
         simulated_or_unprobed: !hw.is_live_hardware_receipt(),
@@ -1655,6 +2293,8 @@ pub fn evaluate_per_plane_hardware_eligibility(
         vulkan,
         external_runtime,
         selected_plane,
+        cuda_device_ordinal,
+        cuda_device_name,
         user_selected_override,
         user_override_backend: override_opt,
         preserved_failed_containment_summary,
@@ -1663,8 +2303,8 @@ pub fn evaluate_per_plane_hardware_eligibility(
 }
 
 /// Convenience helper probing per-plane eligibility on `hw` using environment
-/// backend override (`SELFWARE_BACKEND` / `SELFWARE_COMPUTE_DEVICE`) and optional
-/// scouted external endpoint metadata (`P1.8`).
+/// backend override (`SELFWARE_BACKEND` / `SELFWARE_COMPUTE_DEVICE` / `SELFWARE_ENGINE_DEVICE`)
+/// and optional scouted external endpoint metadata (`P1.8`).
 pub fn probe_per_plane_hardware_eligibility(
     hw: &HardwareProfile,
     external_runtime_kind: Option<String>,
@@ -1681,13 +2321,36 @@ pub fn probe_per_plane_hardware_eligibility(
             std::env::var("SELFWARE_COMPUTE_DEVICE")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("SELFWARE_ENGINE_DEVICE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
         });
+    let has_cuda_or_vk =
+        hw.vulkan_available || hw.gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia);
+    let (compute_backends, vulkan_smoke_verified) =
+        if hw.is_live_hardware_receipt() && has_cuda_or_vk {
+            let probed = Some(probe_all_compute_backends());
+            let vk_smoke = if hw.vulkan_available {
+                super::gpu_vulkan::verify_canonical_cpu_vulkan_smoke_vector()
+                    .ok()
+                    .map(|s| s.vulkan_live_matched)
+            } else {
+                None
+            };
+            (probed, vk_smoke)
+        } else {
+            (None, None)
+        };
     evaluate_per_plane_hardware_eligibility(
         hw,
         &PerPlaneProbeInputs {
             required_ram_mb: None,
             required_vram_mb: None,
             cuda_failure: None,
+            compute_backends,
+            vulkan_smoke_verified,
             external_runtime_kind,
             external_endpoint,
             external_served_model,
@@ -2251,6 +2914,9 @@ pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<Compu
             } else {
                 "unavailable".to_string()
             },
+            device_ordinal: metal_avail.then_some(0),
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: "runtime-msl-jit".to_string(),
             unified_memory: metal_avail,
             memory_bytes: if metal_avail { gpu_mem_bytes } else { 0 },
@@ -2271,6 +2937,9 @@ pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<Compu
             } else {
                 "unavailable".to_string()
             },
+            device_ordinal: cuda_avail.then_some(0),
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: "ptx-7.8-emitter+nvrtc".to_string(),
             unified_memory: false,
             memory_bytes: if cuda_avail { gpu_mem_bytes } else { 0 },
@@ -2291,6 +2960,9 @@ pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<Compu
             } else {
                 "unavailable".to_string()
             },
+            device_ordinal: amd_avail.then_some(0),
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: "mlir-amdgcn+hiprtc".to_string(),
             unified_memory: amd_avail && primary_gpu.is_some_and(|g| g.unified_memory),
             memory_bytes: if amd_avail { gpu_mem_bytes } else { 0 },
@@ -2305,6 +2977,9 @@ pub fn synthetic_compute_backends_for_profile(hw: &HardwareProfile) -> Vec<Compu
             kind: ComputeBackendKind::CpuSimd,
             available: true,
             device_name: hw.cpu_brand.clone(),
+            device_ordinal: None,
+            parity_verified: false,
+            parity_skipped: false,
             compiler_pipeline: hw.cpu_isa.label().to_string(),
             unified_memory: true,
             memory_bytes: if hw.ram_available_measured {
@@ -4363,20 +5038,49 @@ mod tests {
             "unprobed fixture must never display a live RTX 5090 receipt: {receipt_line}"
         );
 
-        // 2. Coexistence of CPU success, Vulkan success, CUDA failure (zero-token / parity),
-        //    and external-runtime success, PLUS user-selected backend override (`vulkan`)
-        //    recording `user_selected_override: true` WITHOUT erasing CUDA or containment failure!
+        // 2a. Unprobed fixture (`probed_in_process == false`) with NO live Vulkan smoke parity
+        //     evidence MUST report `vulkan` as `Unverified` (`eligible == false`), NEVER `Eligible`!
         record_cuda_plane_failure(
             CudaPlaneFailureKind::ZeroTokenFailure,
             "sm_120 PTX decode emitted 0 tokens",
             Some("NVIDIA GeForce RTX 5090".into()),
         );
+        let unprobed_diag = evaluate_per_plane_hardware_eligibility(
+            &unprobed_win_hw,
+            &PerPlaneProbeInputs {
+                required_ram_mb: Some(2_048),
+                required_vram_mb: Some(2_048),
+                cuda_failure: None,
+                compute_backends: None,
+                vulkan_smoke_verified: None,
+                external_runtime_kind: Some("llama-server".into()),
+                external_endpoint: Some("http://127.0.0.1:8080/v1".into()),
+                external_served_model: Some("functiongemma-270m-it".into()),
+                external_reachable: Some(true),
+                user_selected_backend: Some("vulkan".into()),
+                working_set_bytes: Some(0),
+                model_id_for_audit: Some("w39-lfm3-cuda".into()),
+                cache_dir_for_audit: Some(tmp.path().to_path_buf()),
+            },
+        );
+        assert!(!unprobed_diag.vulkan.eligible);
+        assert_eq!(
+            unprobed_diag.vulkan.status,
+            PlaneEligibilityStatus::Unverified
+        );
+
+        // 2b. Coexistence of CPU success, verified Vulkan smoke parity success, CUDA failure
+        //     (zero-token / parity), and external-runtime success, PLUS user-selected backend
+        //     override (`vulkan`) recording `user_selected_override: true` WITHOUT erasing CUDA
+        //     or containment failure!
         let diag = evaluate_per_plane_hardware_eligibility(
             &unprobed_win_hw,
             &PerPlaneProbeInputs {
                 required_ram_mb: Some(2_048),
                 required_vram_mb: Some(2_048),
                 cuda_failure: None,
+                compute_backends: None,
+                vulkan_smoke_verified: Some(true),
                 external_runtime_kind: Some("llama-server".into()),
                 external_endpoint: Some("http://127.0.0.1:8080/v1".into()),
                 external_served_model: Some("functiongemma-270m-it".into()),
@@ -4392,8 +5096,14 @@ mod tests {
         assert_eq!(diag.cpu_ram.status, PlaneEligibilityStatus::Eligible);
         assert!(diag.vulkan.eligible);
         assert_eq!(diag.vulkan.status, PlaneEligibilityStatus::Eligible);
+        assert!(diag.vulkan.parity_verified);
         assert!(!diag.cuda.eligible);
         assert_eq!(diag.cuda.status, PlaneEligibilityStatus::Failed);
+        assert_eq!(diag.cuda.selected_device_ordinal, Some(0));
+        assert_eq!(
+            diag.cuda.selected_device_name.as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
         assert_eq!(
             diag.cuda.failure_kind,
             Some(CudaPlaneFailureKind::ZeroTokenFailure)
@@ -4422,5 +5132,159 @@ mod tests {
             diag.working_set_assessment.explanation,
             "working set is 0 B (model not actively resident / unmeasured) — cannot infer live RSS fit from zero working set"
         );
+    }
+
+    #[test]
+    fn w42_3_per_plane_eligibility_aligns_with_cuda_vulkan_parity_and_preserves_cuda_ordinals() {
+        clear_cuda_plane_failure();
+        let dual_gpu_hw = HardwareProfile {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpu_brand: "AMD Ryzen 9 9950X".into(),
+            cpu_cores: 32,
+            cpu_isa: CpuIsa::X86Avx512Vnni,
+            ram_total_mb: 65_536,
+            ram_available_mb: 48_000,
+            ram_available_measured: true,
+            gpus: vec![
+                GpuDevice {
+                    vendor: GpuVendor::Nvidia,
+                    name: "NVIDIA GeForce RTX 3060".into(),
+                    vram_total_mb: 12_288,
+                    vram_free_mb: 11_000,
+                    vram_free_measured: true,
+                    unified_memory: false,
+                    arch_tag: Some("sm_86".into()),
+                },
+                GpuDevice {
+                    vendor: GpuVendor::Nvidia,
+                    name: "NVIDIA GeForce RTX 5090".into(),
+                    vram_total_mb: 32_768,
+                    vram_free_mb: 31_000,
+                    vram_free_measured: true,
+                    unified_memory: false,
+                    arch_tag: Some("sm_120".into()),
+                },
+            ],
+            cuda_driver_version: Some((12, 8)),
+            vulkan_available: true,
+            metal_tensor_disable_quirk: false,
+            metal_working_set_mb: None,
+            disk_available_mb: Some(256_000),
+            simulated: false,
+            probed_in_process: true,
+        };
+
+        // 1. Parity-skipped CUDA (`parity_skipped=true, parity_verified=false`) and failed
+        //    Vulkan live smoke (`vulkan_smoke_verified=Some(false)`) MUST report `Degraded`
+        //    with `eligible == false`, NEVER `Eligible`!
+        let skipped_cuda_rep = ComputeBackendReport {
+            kind: ComputeBackendKind::NvidiaCuda,
+            available: true,
+            device_name: "cuda:1 — NVIDIA GeForce RTX 5090".into(),
+            device_ordinal: Some(1),
+            parity_verified: false,
+            parity_skipped: true,
+            compiler_pipeline: "nvrtc-jit+ptx-8.7".into(),
+            unified_memory: false,
+            memory_bytes: 31_000 * 1024 * 1024,
+            simd_width: 32,
+            detail: "cuda:1 NVIDIA GeForce RTX 5090 (parity_skipped=true)".into(),
+        };
+        let skipped_diag = evaluate_per_plane_hardware_eligibility(
+            &dual_gpu_hw,
+            &PerPlaneProbeInputs {
+                required_ram_mb: Some(2_048),
+                required_vram_mb: Some(2_048),
+                compute_backends: Some(vec![skipped_cuda_rep]),
+                vulkan_smoke_verified: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!skipped_diag.cuda.eligible);
+        assert_eq!(skipped_diag.cuda.status, PlaneEligibilityStatus::Degraded);
+        assert!(skipped_diag.cuda.parity_skipped);
+        assert!(!skipped_diag.cuda.parity_verified);
+        assert_eq!(skipped_diag.cuda.selected_device_ordinal, Some(1));
+        assert_eq!(
+            skipped_diag.cuda.selected_device_name.as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+        assert!(!skipped_diag.vulkan.eligible);
+        assert_eq!(skipped_diag.vulkan.status, PlaneEligibilityStatus::Degraded);
+
+        // 2. Explicit `cuda:0` vs `cuda:1` vs out-of-range `cuda:2`:
+        let verified_both = vec![
+            ComputeBackendReport {
+                kind: ComputeBackendKind::NvidiaCuda,
+                available: true,
+                device_name: "cuda:0 — NVIDIA GeForce RTX 3060".into(),
+                device_ordinal: Some(0),
+                parity_verified: true,
+                parity_skipped: false,
+                compiler_pipeline: "ptx-7.1".into(),
+                unified_memory: false,
+                memory_bytes: 11_000 * 1024 * 1024,
+                simd_width: 32,
+                detail: "cuda:0".into(),
+            },
+            ComputeBackendReport {
+                kind: ComputeBackendKind::NvidiaCuda,
+                available: true,
+                device_name: "cuda:1 — NVIDIA GeForce RTX 5090".into(),
+                device_ordinal: Some(1),
+                parity_verified: true,
+                parity_skipped: false,
+                compiler_pipeline: "ptx-8.7".into(),
+                unified_memory: false,
+                memory_bytes: 31_000 * 1024 * 1024,
+                simd_width: 32,
+                detail: "cuda:1".into(),
+            },
+        ];
+
+        let diag_ord0 = evaluate_per_plane_hardware_eligibility(
+            &dual_gpu_hw,
+            &PerPlaneProbeInputs {
+                compute_backends: Some(verified_both.clone()),
+                user_selected_backend: Some("cuda:0".into()),
+                ..Default::default()
+            },
+        );
+        assert!(diag_ord0.cuda.eligible);
+        assert_eq!(diag_ord0.cuda.status, PlaneEligibilityStatus::Eligible);
+        assert_eq!(diag_ord0.cuda.selected_device_ordinal, Some(0));
+        assert_eq!(
+            diag_ord0.cuda.selected_device_name.as_deref(),
+            Some("NVIDIA GeForce RTX 3060")
+        );
+        assert_eq!(diag_ord0.cuda_device_ordinal, Some(0));
+        assert_eq!(diag_ord0.selected_plane, "cuda");
+
+        let diag_auto = evaluate_per_plane_hardware_eligibility(
+            &dual_gpu_hw,
+            &PerPlaneProbeInputs {
+                compute_backends: Some(verified_both.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(diag_auto.cuda.eligible);
+        assert_eq!(diag_auto.cuda.selected_device_ordinal, Some(1));
+        assert_eq!(
+            diag_auto.cuda.selected_device_name.as_deref(),
+            Some("NVIDIA GeForce RTX 5090")
+        );
+
+        let diag_oob = evaluate_per_plane_hardware_eligibility(
+            &dual_gpu_hw,
+            &PerPlaneProbeInputs {
+                compute_backends: Some(verified_both),
+                user_selected_backend: Some("cuda:2".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!diag_oob.cuda.eligible);
+        assert_eq!(diag_oob.cuda.status, PlaneEligibilityStatus::Failed);
+        assert_eq!(diag_oob.cuda.selected_device_ordinal, None);
     }
 }

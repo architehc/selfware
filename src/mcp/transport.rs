@@ -615,7 +615,20 @@ impl StdioTransport {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn MCP server: {} {:?}", safe_cmd, safe_args))?;
-        let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_tokio_child(&child);
+        let mut pg_guard =
+            match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let _ = child.kill().await;
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                    return Err(anyhow::Error::new(err)).with_context(|| {
+                        format!(
+                            "Failed to establish process containment for MCP server '{safe_server_name}'"
+                        )
+                    });
+                }
+            };
 
         // Session-owned, not task-owned: the server outlives the task that
         // happened to be running at connect time. Registered so it is listed
@@ -634,6 +647,7 @@ impl StdioTransport {
                 Err(err) => {
                     // Never leave an untracked MCP server running: tear down its
                     // process group and reap the child before propagating the error.
+                    pg_guard.kill();
                     kill_group_while_unreaped(&child, pgid);
                     let _ = child.start_kill();
                     let _ = child.wait().await;

@@ -5125,6 +5125,39 @@ impl NativeBonsaiEngine {
             self.reset_kv();
             return Err(non_finite_logits_fault(0, vocab_size));
         }
+        if logit_mask.is_none() && is_stop_token(next_tok, &self.tokenizer, &opts.stop_token_ids) {
+            let eog_logit = self
+                .scratch
+                .logits
+                .get(next_tok as usize)
+                .copied()
+                .unwrap_or(f32::INFINITY);
+            if eog_logit.is_finite()
+                && should_recover_step0_immediate_eog(&self.scratch.logits, next_tok, |id| {
+                    is_stop_token(id, &self.tokenizer, &opts.stop_token_ids)
+                })
+            {
+                for (idx, slot) in self.scratch.logits.iter_mut().enumerate() {
+                    if is_stop_token(idx as u32, &self.tokenizer, &opts.stop_token_ids) {
+                        *slot = f32::NEG_INFINITY;
+                    }
+                }
+                self.prefix_cache.last_logits_valid = false;
+                next_tok = sample_logits_with_scratch(
+                    &self.scratch.logits,
+                    opts.temperature,
+                    opts.top_k,
+                    opts.top_p,
+                    &mut rng,
+                    &mut self.scratch.sampling,
+                );
+                if is_non_finite_logits_halt(next_tok) {
+                    let vocab_size = self.scratch.logits.len();
+                    self.reset_kv();
+                    return Err(non_finite_logits_fault(0, vocab_size));
+                }
+            }
+        }
         let mut pos = prompt_tokens;
         let mut decoded_bytes: Vec<u8> = Vec::with_capacity(opts.max_tokens * 4);
         let mut emitted_bytes = 0usize;
@@ -5260,6 +5293,47 @@ pub fn format_bonsai_chat_prompt(
     prompt
 }
 
+/// Maximum step-0 EOG logit advantage (`eog_logit - max_non_eog`) eligible for
+/// single-step immediate-EOG suppression in [`NativeBonsaiEngine`].
+pub(crate) const STEP0_EOG_RECOVERY_MAX_MARGIN: f32 = 2.5;
+
+/// Fail-closed step-0 immediate-EOG recovery predicate: returns `true` iff
+/// 1. `finite_non_eog >= 2` finite non-stop tokens exist,
+/// 2. `(max_non_eog - min_non_eog) > 1e-4` (non-flat, non-zeroed, non-corrupted distribution), AND
+/// 3. `eog_logit.is_finite() && (eog_logit - max_non_eog) <= STEP0_EOG_RECOVERY_MAX_MARGIN`.
+pub(crate) fn should_recover_step0_immediate_eog(
+    logits: &[f32],
+    sampled_eog: u32,
+    is_stop: impl Fn(u32) -> bool,
+) -> bool {
+    let eog_logit = logits
+        .get(sampled_eog as usize)
+        .copied()
+        .unwrap_or(f32::INFINITY);
+    if !eog_logit.is_finite() {
+        return false;
+    }
+    let mut min_non_eog = f32::INFINITY;
+    let mut max_non_eog = f32::NEG_INFINITY;
+    let mut finite_non_eog = 0usize;
+    for (idx, &val) in logits.iter().enumerate() {
+        let tid = idx as u32;
+        if !val.is_finite() || is_stop(tid) {
+            continue;
+        }
+        finite_non_eog += 1;
+        if val < min_non_eog {
+            min_non_eog = val;
+        }
+        if val > max_non_eog {
+            max_non_eog = val;
+        }
+    }
+    finite_non_eog >= 2
+        && (max_non_eog - min_non_eog) > 1e-4
+        && (eog_logit - max_non_eog) <= STEP0_EOG_RECOVERY_MAX_MARGIN
+}
+
 #[inline]
 fn is_bonsai_wire_special_token(tok: &GgufTokenizer, id: u32) -> bool {
     tok.tokens.get(id as usize).is_some_and(|s| {
@@ -5289,6 +5363,26 @@ impl NativeCausalModel for NativeBonsaiEngine {
 
     fn compute_backend(&self) -> ComputeBackendKind {
         NativeBonsaiEngine::compute_backend(self)
+    }
+
+    fn cuda_device_ordinal(&self) -> Option<u32> {
+        if NativeBonsaiEngine::compute_backend(self) == ComputeBackendKind::NvidiaCuda {
+            self.gpu
+                .as_ref()
+                .and_then(GpuComputeExecutor::cuda_device_ordinal)
+        } else {
+            None
+        }
+    }
+
+    fn cuda_device_name(&self) -> Option<String> {
+        if NativeBonsaiEngine::compute_backend(self) == ComputeBackendKind::NvidiaCuda {
+            self.gpu
+                .as_ref()
+                .and_then(|g| g.cuda_device_name().map(str::to_string))
+        } else {
+            None
+        }
     }
 
     fn max_context(&self) -> usize {
@@ -8166,5 +8260,147 @@ mod tests {
             );
             assert_eq!(std::str::from_utf8(&decoded).unwrap(), wire_tok);
         }
+    }
+
+    #[test]
+    fn bonsai_step0_immediate_eog_recovery_enforces_margin_and_non_flat_distribution_fail_closed() {
+        // 1. Direct pure predicate checks across narrow margin, wide margin, and flat/degenerate distributions.
+        let mut narrow_logits = vec![1.0f32; 8];
+        narrow_logits[2] = 8.1; // best non-EOG
+        narrow_logits[7] = 8.4; // EOG (margin = 0.3 <= 2.5)
+        assert!(should_recover_step0_immediate_eog(
+            &narrow_logits,
+            7,
+            |id| id == 7
+        ));
+
+        // Exact boundary `margin == 2.5` recovers; `margin > 2.5` fails closed.
+        let mut exact_boundary = narrow_logits.clone();
+        exact_boundary[7] = 8.1 + STEP0_EOG_RECOVERY_MAX_MARGIN;
+        assert!(should_recover_step0_immediate_eog(
+            &exact_boundary,
+            7,
+            |id| id == 7
+        ));
+
+        let mut wide_logits = vec![1.0f32; 8];
+        wide_logits[2] = 8.1;
+        wide_logits[7] = 14.0; // margin = 5.9 > 2.5 -> legitimate immediate stop!
+        assert!(!should_recover_step0_immediate_eog(
+            &wide_logits,
+            7,
+            |id| id == 7
+        ));
+
+        let flat_zeros = vec![0.0f32; 8];
+        assert!(!should_recover_step0_immediate_eog(&flat_zeros, 7, |id| id == 7));
+
+        let mut near_flat = vec![3.0f32; 8];
+        near_flat[2] = 3.0 + 5e-5; // spread <= 1e-4
+        near_flat[7] = 3.1;
+        assert!(!should_recover_step0_immediate_eog(&near_flat, 7, |id| {
+            id == 7
+        }));
+
+        // Fewer than 2 finite non-stop tokens -> fail closed.
+        let single_non_eog = vec![f32::NEG_INFINITY, 8.1, 8.3];
+        assert!(!should_recover_step0_immediate_eog(
+            &single_non_eog,
+            2,
+            |id| id == 2
+        ));
+
+        // 2. End-to-end `NativeBonsaiEngine` step-0 generation verification on micro Bonsai GGUF:
+        let gguf = build_micro_bonsai_gguf_with_ctx(Some(128));
+        let mut engine = NativeBonsaiEngine::from_gguf_with_kv(gguf, 128, Some(KvPrecision::Q8_0))
+            .expect("load micro bonsai");
+        engine.gpu = None;
+
+        let eog_id = *engine.tokenizer.eog_ids().first().expect("bonsai eog id");
+        let target_tok: u32 = (0..engine.tokenizer.tokens.len() as u32)
+            .find(|&id| {
+                !engine.tokenizer.is_eog(id) && engine.tokenizer.tokens[id as usize].as_str() == "3"
+            })
+            .unwrap_or(0);
+        assert!(!engine.tokenizer.is_eog(target_tok));
+
+        // Prime prefix cache for `"hi"` with `max_tokens = 0` so we can inject exact step-0 logits
+        // cleanly via the retained prompt state.
+        let prime_opts = NativeGenOptions {
+            max_tokens: 0,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let gen_opts = NativeGenOptions {
+            max_tokens: 1,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut noop = |_s: &str| true;
+
+        // Case A: Narrow margin (`eog_logit = 8.4`, `max_non_eog = 8.1`, spread `> 1e-4`)
+        // -> recovers `target_tok` at step 0!
+        engine.reset_kv();
+        engine
+            .generate_streaming_internal_cancellable("hi", &prime_opts, &mut noop, true, None, None)
+            .expect("prime prefill narrow");
+        engine.scratch.logits.fill(1.0);
+        engine.scratch.logits[target_tok as usize] = 8.1;
+        engine.scratch.logits[eog_id as usize] = 8.4;
+        engine.prefix_cache.last_logits_valid = true;
+        let (res_narrow, _, _) = engine
+            .generate_streaming_internal_cancellable("hi", &gen_opts, &mut noop, true, None, None)
+            .expect("narrow margin step-0 recovery");
+        assert_eq!(res_narrow.token_ids, vec![target_tok]);
+        assert_eq!(res_narrow.text, "3");
+
+        // Case B: Wide margin (`eog_logit = 14.0`, `max_non_eog = 8.1`, `margin = 5.9 > 2.5`)
+        // -> does NOT mask EOG (legitimate immediate stop with 0 tokens)!
+        engine.reset_kv();
+        engine
+            .generate_streaming_internal_cancellable("hi", &prime_opts, &mut noop, true, None, None)
+            .expect("prime prefill wide");
+        engine.scratch.logits.fill(1.0);
+        engine.scratch.logits[target_tok as usize] = 8.1;
+        engine.scratch.logits[eog_id as usize] = 14.0;
+        engine.prefix_cache.last_logits_valid = true;
+        let (res_wide, _, _) = engine
+            .generate_streaming_internal_cancellable("hi", &gen_opts, &mut noop, true, None, None)
+            .expect("wide margin immediate stop");
+        assert!(
+            res_wide.token_ids.is_empty(),
+            "wide EOG margin must not mask EOG, got {:?}",
+            res_wide.token_ids
+        );
+        assert_eq!(res_wide.finish_reason, "stop");
+
+        // Case C: Flat/degenerate distribution (`all 0.0`) -> does NOT mask EOG (fails closed with 0 tokens)!
+        engine.reset_kv();
+        engine
+            .generate_streaming_internal_cancellable("hi", &prime_opts, &mut noop, true, None, None)
+            .expect("prime prefill flat");
+        engine.scratch.logits.fill(0.0);
+        engine.prefix_cache.last_logits_valid = true;
+        let flat_opts = NativeGenOptions {
+            stop_token_ids: vec![0],
+            ..gen_opts
+        };
+        let (res_flat, _, _) = engine
+            .generate_streaming_internal_cancellable("hi", &flat_opts, &mut noop, true, None, None)
+            .expect("flat distribution immediate stop");
+        assert!(
+            res_flat.token_ids.is_empty(),
+            "flat zeroed logits must never mask stop token, got {:?}",
+            res_flat.token_ids
+        );
+        assert_eq!(res_flat.finish_reason, "stop");
     }
 }

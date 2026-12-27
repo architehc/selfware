@@ -564,6 +564,38 @@ impl Drop for ShadowLockfileGuard {
     }
 }
 
+fn finalize_shadow_gate_guard(
+    gate_label: &str,
+    pg_guard: &mut crate::tools::process_guard::ProcessGroupGuard,
+) -> std::result::Result<(), CompileGate> {
+    if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
+        let _ = pg_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+        pg_guard.kill();
+        return Err(CompileGate::Unavailable(format!(
+            "{gate_label} left lingering descendant processes or unverified job accounting after exit; process tree terminated"
+        )));
+    }
+    pg_guard.disarm();
+    Ok(())
+}
+
+fn finalize_staged_apply_guard(
+    pg_guard: &mut crate::tools::process_guard::ProcessGroupGuard,
+    aborted_before_disarm: bool,
+) -> bool {
+    if aborted_before_disarm {
+        pg_guard.kill();
+        return false;
+    }
+    if pg_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
+        let _ = pg_guard.kill_and_wait_bounded(std::time::Duration::from_secs(1));
+        pg_guard.kill();
+        return true;
+    }
+    pg_guard.disarm();
+    false
+}
+
 /// Authoritative compile gate: run `cargo check` inside the shadow worktree
 /// with a sanitized environment, bounded to [`CARGO_CHECK_TIMEOUT`], before
 /// running [`cargo_test_shadow`].
@@ -594,7 +626,17 @@ async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileG
             return CompileGate::Unavailable(format!("compile gate failed to spawn cargo: {e}"));
         }
     };
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+    let mut pg_guard =
+        match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                return CompileGate::Unavailable(format!(
+                    "compile gate failed process containment setup: {e}"
+                ));
+            }
+        };
     let wait_fut = tokio::time::timeout(
         CARGO_CHECK_TIMEOUT,
         crate::tools::process_guard::wait_with_output_without_reaping(&mut child),
@@ -602,6 +644,7 @@ async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileG
     tokio::pin!(wait_fut);
     let wait_res = loop {
         if crate::is_shutdown_requested() {
+            pg_guard.kill();
             return CompileGate::Unavailable(
                 "compile gate aborted: shutdown requested".to_string(),
             );
@@ -611,22 +654,31 @@ async fn cargo_check_shadow(shadow_path: &Path, project_root: &Path) -> CompileG
             _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
         }
     };
-    if matches!(wait_res, Ok(Ok(_))) {
-        pg_guard.disarm();
-    }
     match wait_res {
-        Ok(Ok(output)) if output.status.success() => CompileGate::Passed,
         Ok(Ok(output)) => {
-            let raw_stderr = String::from_utf8_lossy(&output.stderr);
-            let redacted = redact_stream_segment(&raw_stderr, true);
-            let stderr: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
-            CompileGate::Failed(RejectReason::CompileFailed(stderr))
+            if let Err(gate_err) = finalize_shadow_gate_guard("compile gate", &mut pg_guard) {
+                return gate_err;
+            }
+            if output.status.success() {
+                CompileGate::Passed
+            } else {
+                let raw_stderr = String::from_utf8_lossy(&output.stderr);
+                let redacted = redact_stream_segment(&raw_stderr, true);
+                let stderr: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
+                CompileGate::Failed(RejectReason::CompileFailed(stderr))
+            }
         }
-        Ok(Err(e)) => CompileGate::Unavailable(format!("compile gate cargo wait failed: {e}")),
-        Err(_) => CompileGate::Unavailable(format!(
-            "compile gate timed out after {}s (cargo killed)",
-            CARGO_CHECK_TIMEOUT.as_secs()
-        )),
+        Ok(Err(e)) => {
+            pg_guard.kill();
+            CompileGate::Unavailable(format!("compile gate cargo wait failed: {e}"))
+        }
+        Err(_) => {
+            pg_guard.kill();
+            CompileGate::Unavailable(format!(
+                "compile gate timed out after {}s (cargo killed)",
+                CARGO_CHECK_TIMEOUT.as_secs()
+            ))
+        }
     }
 }
 
@@ -664,7 +716,17 @@ async fn cargo_test_shadow(shadow_path: &Path, project_root: &Path) -> CompileGa
             return CompileGate::Unavailable(format!("test gate failed to spawn cargo test: {e}"));
         }
     };
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
+    let mut pg_guard =
+        match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(&mut child) {
+            Ok(guard) => guard,
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+                return CompileGate::Unavailable(format!(
+                    "test gate failed process containment setup: {e}"
+                ));
+            }
+        };
     let wait_fut = tokio::time::timeout(
         CARGO_CHECK_TIMEOUT,
         crate::tools::process_guard::wait_with_output_without_reaping(&mut child),
@@ -672,6 +734,7 @@ async fn cargo_test_shadow(shadow_path: &Path, project_root: &Path) -> CompileGa
     tokio::pin!(wait_fut);
     let wait_res = loop {
         if crate::is_shutdown_requested() {
+            pg_guard.kill();
             return CompileGate::Unavailable("test gate aborted: shutdown requested".to_string());
         }
         tokio::select! {
@@ -679,30 +742,39 @@ async fn cargo_test_shadow(shadow_path: &Path, project_root: &Path) -> CompileGa
             _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
         }
     };
-    if matches!(wait_res, Ok(Ok(_))) {
-        pg_guard.disarm();
-    }
     match wait_res {
-        Ok(Ok(output)) if output.status.success() => CompileGate::Passed,
         Ok(Ok(output)) => {
-            let raw_stdout = String::from_utf8_lossy(&output.stdout);
-            let raw_stderr = String::from_utf8_lossy(&output.stderr);
-            let combined = if raw_stdout.trim().is_empty() {
-                raw_stderr.into_owned()
-            } else if raw_stderr.trim().is_empty() {
-                raw_stdout.into_owned()
+            if let Err(gate_err) = finalize_shadow_gate_guard("test gate", &mut pg_guard) {
+                return gate_err;
+            }
+            if output.status.success() {
+                CompileGate::Passed
             } else {
-                format!("{}\n{}", raw_stdout.trim_end(), raw_stderr.trim_start())
-            };
-            let redacted = redact_stream_segment(&combined, true);
-            let excerpt: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
-            CompileGate::Failed(RejectReason::TestFailed(excerpt))
+                let raw_stdout = String::from_utf8_lossy(&output.stdout);
+                let raw_stderr = String::from_utf8_lossy(&output.stderr);
+                let combined = if raw_stdout.trim().is_empty() {
+                    raw_stderr.into_owned()
+                } else if raw_stderr.trim().is_empty() {
+                    raw_stdout.into_owned()
+                } else {
+                    format!("{}\n{}", raw_stdout.trim_end(), raw_stderr.trim_start())
+                };
+                let redacted = redact_stream_segment(&combined, true);
+                let excerpt: String = redacted.chars().take(MAX_COMPILE_STDERR).collect();
+                CompileGate::Failed(RejectReason::TestFailed(excerpt))
+            }
         }
-        Ok(Err(e)) => CompileGate::Unavailable(format!("test gate cargo wait failed: {e}")),
-        Err(_) => CompileGate::Unavailable(format!(
-            "test gate timed out after {}s (cargo test killed)",
-            CARGO_CHECK_TIMEOUT.as_secs()
-        )),
+        Ok(Err(e)) => {
+            pg_guard.kill();
+            CompileGate::Unavailable(format!("test gate cargo wait failed: {e}"))
+        }
+        Err(_) => {
+            pg_guard.kill();
+            CompileGate::Unavailable(format!(
+                "test gate timed out after {}s (cargo test killed)",
+                CARGO_CHECK_TIMEOUT.as_secs()
+            ))
+        }
     }
 }
 
@@ -1288,9 +1360,32 @@ pub async fn spawn(
         }
     };
 
+    let mut pg_guard = match crate::tools::process_guard::ProcessGroupGuard::try_from_tokio_child(
+        &mut child,
+    ) {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
+            let cleanup_err = cleanup_terminal_shadow(&project_root, &staged.shadow_path);
+            if let Some(run) = registry.lock().await.get_mut(&id) {
+                run.status = ApplyStatus::Failed;
+                match &cleanup_err {
+                    None => run.shadow_path = None,
+                    Some(msg) => {
+                        tracing::warn!(run_id = %id, error = %msg, "failed to clean up apply shadow after containment failure");
+                        run.output
+                            .push_str(&format!("\n[worktree_cleanup_failed] {msg}\n"));
+                        cap_run_output(&mut run.output);
+                    }
+                }
+            }
+            set_worktree_cleanup_error(&registry, &id, cleanup_err);
+            return Err(ApplyError::Spawn(e).into());
+        }
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut pg_guard = crate::tools::process_guard::ProcessGroupGuard::new(child.id());
     let reg = registry.clone();
     let rid = id.clone();
     let shadow_for_verify = staged.shadow_path.clone();
@@ -1356,8 +1451,20 @@ pub async fn spawn(
             Some(status) => Some(status),
             None => child.wait().await.ok(),
         };
-        pg_guard.disarm();
-        let code = if timed_out || wait_failed || drain_timed_out {
+        let lingering_descendants =
+            finalize_staged_apply_guard(&mut pg_guard, timed_out || wait_failed || drain_timed_out);
+        if lingering_descendants {
+            tracing::warn!(
+                "staged apply run {rid}: child left lingering descendant processes or unverified job accounting; terminated process tree"
+            );
+            if let Some(run) = reg.lock().await.get_mut(&rid) {
+                run.output.push_str(
+                    "\n[process_containment_failed] child left lingering descendant processes or unverified job accounting after exit; process tree terminated\n",
+                );
+                cap_run_output(&mut run.output);
+            }
+        }
+        let code = if timed_out || wait_failed || drain_timed_out || lingering_descendants {
             None
         } else {
             status.and_then(|status| status.code())
@@ -5139,5 +5246,60 @@ mod tests {
             !scrubbed.contains("tok_live_abcdefghijklmnop"),
             "{scrubbed}"
         );
+    }
+
+    #[test]
+    fn apply_guard_finalizers_fail_closed_and_kill_on_lingering_descendants_or_unknown_accounting()
+    {
+        // 1. Clean shadow gate guard disarms cleanly.
+        let mut clean_gate = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        assert!(finalize_shadow_gate_guard("compile gate", &mut clean_gate).is_ok());
+        assert!(!clean_gate.is_armed());
+        assert!(clean_gate.was_disarmed_cleanly_for_test());
+        assert!(!clean_gate.was_killed_for_test());
+
+        // 2. Shadow gate guard with simulated active descendants kills instead of disarming and returns Unavailable.
+        let mut active_gate = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        active_gate.set_simulated_active_job_processes_for_test(true);
+        match finalize_shadow_gate_guard("compile gate", &mut active_gate) {
+            Err(CompileGate::Unavailable(msg)) => {
+                assert!(msg.contains("lingering descendant processes"), "{msg}");
+            }
+            _ => panic!("expected CompileGate::Unavailable"),
+        }
+        assert!(!active_gate.is_armed());
+        assert!(active_gate.was_killed_for_test());
+        assert!(!active_gate.was_disarmed_cleanly_for_test());
+
+        // 3. Shadow gate guard with simulated job-accounting failure ALSO kills and returns Unavailable.
+        let mut unknown_gate = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        unknown_gate.set_simulated_job_accounting_unknown_for_test(true);
+        match finalize_shadow_gate_guard("test gate", &mut unknown_gate) {
+            Err(CompileGate::Unavailable(msg)) => {
+                assert!(msg.contains("unverified job accounting"), "{msg}");
+            }
+            _ => panic!("expected CompileGate::Unavailable"),
+        }
+        assert!(!unknown_gate.is_armed());
+        assert!(unknown_gate.was_killed_for_test());
+        assert!(!unknown_gate.was_disarmed_cleanly_for_test());
+
+        // 4. Staged apply guard finalizer kills and flags failure on both active descendants and unknown accounting.
+        let mut staged_clean = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        assert!(!finalize_staged_apply_guard(&mut staged_clean, false));
+        assert!(staged_clean.was_disarmed_cleanly_for_test());
+        assert!(!staged_clean.was_killed_for_test());
+
+        let mut staged_active = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        staged_active.set_simulated_active_job_processes_for_test(true);
+        assert!(finalize_staged_apply_guard(&mut staged_active, false));
+        assert!(staged_active.was_killed_for_test());
+        assert!(!staged_active.was_disarmed_cleanly_for_test());
+
+        let mut staged_unknown = crate::tools::process_guard::ProcessGroupGuard::new(None);
+        staged_unknown.set_simulated_job_accounting_unknown_for_test(true);
+        assert!(finalize_staged_apply_guard(&mut staged_unknown, false));
+        assert!(staged_unknown.was_killed_for_test());
+        assert!(!staged_unknown.was_disarmed_cleanly_for_test());
     }
 }
