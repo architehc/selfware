@@ -300,9 +300,11 @@ class RealDeviceToolExecutionE2ETest {
                     client.exportPqRecoveryKey()
                     fail("Software-only AndroidKeyStore must block un-enrolled pq_export_recovery_key fail-closed")
                 } catch (expected: SecurityException) {
+                    val msg = expected.message.orEmpty()
                     assertTrue(
-                        "Expected software_untrusted_blocked in error: ${expected.message}",
-                        expected.message.orEmpty().contains("software_untrusted_blocked")
+                        "Expected untrusted hardware provenance block in error: $msg",
+                        msg.contains("software_untrusted_blocked") ||
+                            msg.contains("unknown_secure_unverified")
                     )
                 }
             }

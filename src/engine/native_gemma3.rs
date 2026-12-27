@@ -230,7 +230,9 @@ impl Gemma3Config {
             .tensor_info("token_embd.weight")
             .ok_or_else(|| anyhow::anyhow!("GGUF missing `token_embd.weight`"))?;
         ensure!(
-            embd_info.dims.len() == 2 && embd_info.dims[0] == n_embd as u64,
+            embd_info.dims.len() >= 2
+                && embd_info.dims[0] == n_embd as u64
+                && embd_info.dims[2..].iter().all(|&d| d == 1),
             "token_embd.weight shape {:?} does not match embedding_length {n_embd}",
             embd_info.dims
         );
@@ -335,9 +337,10 @@ impl MatrixRef {
     ) -> Result<Self> {
         let (info, range) = gguf.tensor_range(name)?;
         ensure!(
-            info.dims.len() == 2
+            info.dims.len() >= 2
                 && info.dims[0] == expected_in_cols as u64
-                && info.dims[1] == expected_out_rows as u64,
+                && info.dims[1] == expected_out_rows as u64
+                && info.dims[2..].iter().all(|&d| d == 1),
             "tensor `{name}` has dims {:?}, expected [{expected_in_cols}, {expected_out_rows}]",
             info.dims
         );
@@ -430,7 +433,9 @@ fn load_norm_vector_with_ref(
 ) -> Result<(Vec<f32>, DenseTensorRef)> {
     let (info, range) = gguf.tensor_range(name)?;
     ensure!(
-        info.dims.len() == 1 && info.dims[0] == expected_len as u64,
+        !info.dims.is_empty()
+            && info.dims[0] == expected_len as u64
+            && info.dims[1..].iter().all(|&d| d == 1),
         "norm tensor `{name}` has dims {:?}, expected [{expected_len}]",
         info.dims
     );
@@ -2729,20 +2734,33 @@ fn compute_causal_attention_token(
     let kv_layer = kv_cache.attention_layer(layer_idx)?;
     let attn_logit_softcap = (attn_cap > 0.0).then_some(attn_cap);
 
-    for h in 0..n_head {
-        let kv_h = h / gqa_group;
-        let q_head = &q[h * head_dim_k..(h + 1) * head_dim_k];
-        let out_head = &mut attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
-        kv_layer.flash_attention_head(
-            valid_range.clone(),
-            kv_h,
-            q_head,
+    if head_dim_k == head_dim_v {
+        kv_layer.flash_attention_heads(
+            valid_range,
+            n_head,
+            &q[..n_head * head_dim_k],
             attn_scale,
             attn_logit_softcap,
-            out_head,
-            kv_head_scratch,
+            &mut attn_ctx[..n_head * head_dim_v],
             isa,
+            1,
         )?;
+    } else {
+        for h in 0..n_head {
+            let kv_h = h / gqa_group;
+            let q_head = &q[h * head_dim_k..(h + 1) * head_dim_k];
+            let out_head = &mut attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
+            kv_layer.flash_attention_head(
+                valid_range.clone(),
+                kv_h,
+                q_head,
+                attn_scale,
+                attn_logit_softcap,
+                out_head,
+                kv_head_scratch,
+                isa,
+            )?;
+        }
     }
     Ok(())
 }

@@ -258,7 +258,9 @@ impl Gemma4Config {
             .tensor_info("token_embd.weight")
             .ok_or_else(|| anyhow::anyhow!("GGUF missing `token_embd.weight`"))?;
         ensure!(
-            embd_info.dims.len() == 2 && embd_info.dims[0] == n_embd as u64,
+            embd_info.dims.len() >= 2
+                && embd_info.dims[0] == n_embd as u64
+                && embd_info.dims[2..].iter().all(|&d| d == 1),
             "token_embd.weight shape {:?} does not match embedding_length {n_embd}",
             embd_info.dims
         );
@@ -495,9 +497,10 @@ impl MatrixRef {
             "tensor `{name}` has zero-byte data range"
         );
         ensure!(
-            info.dims.len() == 2
+            info.dims.len() >= 2
                 && info.dims[0] == expected_in_cols as u64
-                && info.dims[1] == expected_out_rows as u64,
+                && info.dims[1] == expected_out_rows as u64
+                && info.dims[2..].iter().all(|&d| d == 1),
             "tensor `{name}` has dims {:?}, expected [{expected_in_cols}, {expected_out_rows}]",
             info.dims
         );
@@ -595,7 +598,9 @@ fn load_norm_vector_with_ref(
     );
     let (info, range) = gguf.tensor_range(name)?;
     ensure!(
-        info.dims.len() == 1 && info.dims[0] == expected_len as u64,
+        !info.dims.is_empty()
+            && info.dims[0] == expected_len as u64
+            && info.dims[1..].iter().all(|&d| d == 1),
         "norm tensor `{name}` has dims {:?}, expected [{expected_len}]",
         info.dims
     );

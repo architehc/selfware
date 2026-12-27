@@ -2571,9 +2571,40 @@ pub(crate) fn try_sample_logits_with_scratch(
     if candidates.capacity() < logits.len() {
         candidates.reserve_exact(logits.len() - candidates.capacity());
     }
-    for (i, &v) in logits.iter().enumerate() {
-        if v.is_finite() {
-            candidates.push((i as u32, v * inv_temp));
+
+    // Large-vocabulary probability-mass fast path (e.g. Gemma 3's 262,144-token
+    // vocab): find the max finite raw logit in one linear scan, then only
+    // materialize tokens within 16.6 temperature-scaled nats of the peak
+    // (`exp(-16.6) < 6.2e-8`, below f32 probability epsilon). Eliminates ~99.9%
+    // of buffer writes and Quickselect work while preserving exact top-k/top-p
+    // distribution when enough probability mass survives.
+    let mut populated_via_prob_filter = false;
+    if logits.len() >= 4096 && top_k > 0 && top_k <= 256 {
+        let mut max_raw = f32::NEG_INFINITY;
+        for &v in logits {
+            if v.is_finite() && v > max_raw {
+                max_raw = v;
+            }
+        }
+        if max_raw.is_finite() {
+            let raw_floor = max_raw - 16.6 * temperature;
+            for (i, &v) in logits.iter().enumerate() {
+                if v.is_finite() && v >= raw_floor {
+                    candidates.push((i as u32, v * inv_temp));
+                }
+            }
+            if candidates.len() >= top_k || (top_p < 0.999_999 && !candidates.is_empty()) {
+                populated_via_prob_filter = true;
+            } else {
+                candidates.clear();
+            }
+        }
+    }
+    if !populated_via_prob_filter {
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() {
+                candidates.push((i as u32, v * inv_temp));
+            }
         }
     }
     if candidates.is_empty() {
@@ -3295,6 +3326,39 @@ mod tests {
                 sample_logits_with_scratch(&logits, 0.7, 40, 0.95, &mut rng, &mut reuse_scratch);
             assert_eq!(reuse_scratch.candidates.capacity(), cap_after_first);
             assert_eq!(reuse_scratch.candidates.as_ptr(), ptr_after_first);
+        }
+
+        // Large-vocabulary (16,384-token) probability-pruned fast path must match exact reference!
+        let mut big_logits = vec![-12.0f32; 16_384];
+        for &(idx, val) in &[
+            (17usize, 5.2f32),
+            (1024, 4.9),
+            (4099, 4.6),
+            (9999, 4.1),
+            (12345, 3.8),
+            (16000, f32::NAN),
+        ] {
+            big_logits[idx] = val;
+        }
+        let mut big_scratch = SamplingScratch::new();
+        for &(temp, top_k, top_p) in &[(0.15f32, 40usize, 0.92f32), (0.7, 40, 0.95)] {
+            let mut r_ref = SplitMix64::new(777);
+            let mut r_scr = SplitMix64::new(777);
+            for _ in 0..32 {
+                let expected = reference_sample_logits(&big_logits, temp, top_k, top_p, &mut r_ref);
+                let actual = sample_logits_with_scratch(
+                    &big_logits,
+                    temp,
+                    top_k,
+                    top_p,
+                    &mut r_scr,
+                    &mut big_scratch,
+                );
+                assert_eq!(
+                    actual, expected,
+                    "large-vocab prob filter mismatch temp={temp} top_k={top_k} top_p={top_p}"
+                );
+            }
         }
     }
 

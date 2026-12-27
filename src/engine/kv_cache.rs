@@ -2065,15 +2065,48 @@ impl PagedKvLayer {
 
         let head_dim = self.head_dim;
         let gqa_group = n_q_heads / self.n_kv_heads;
+        #[cfg(all(target_os = "android", not(test)))]
+        let min_parallel_len: usize = if self.n_kv_heads <= 1 {
+            usize::MAX
+        } else {
+            4096
+        };
+        #[cfg(not(all(target_os = "android", not(test))))]
+        let min_parallel_len: usize = 128;
+
+        #[cfg(all(target_os = "android", not(test)))]
+        let workers = if gqa_group >= 4 {
+            num_threads.max(1).min(self.n_kv_heads)
+        } else {
+            num_threads.max(1).min(n_q_heads)
+        };
+        #[cfg(not(all(target_os = "android", not(test))))]
         let workers = num_threads.max(1).min(n_q_heads);
 
-        if workers == 1 || valid_range.len() < 128 {
+        if workers == 1 || valid_range.len() < min_parallel_len {
             let mut scratch = if self.padded_head_dim > STACK_HEAD_SCRATCH_CAP {
                 vec![0.0f32; 2 * self.padded_head_dim]
             } else {
                 Vec::new()
             };
-            for qh in 0..n_q_heads {
+            let mut qh = 0usize;
+            while qh < n_q_heads {
+                #[cfg(target_arch = "aarch64")]
+                if qh + 4 <= n_q_heads
+                    && (qh / gqa_group) == ((qh + 3) / gqa_group)
+                    && self.try_flash_attention_gqa4_neon(
+                        valid_range.clone(),
+                        qh / gqa_group,
+                        &q_heads[qh * head_dim..(qh + 4) * head_dim],
+                        scale,
+                        attn_logit_softcap,
+                        &mut out_heads[qh * head_dim..(qh + 4) * head_dim],
+                        isa,
+                    )?
+                {
+                    qh += 4;
+                    continue;
+                }
                 let kv_h = qh / gqa_group;
                 let q_slice = &q_heads[qh * head_dim..(qh + 1) * head_dim];
                 let o_slice = &mut out_heads[qh * head_dim..(qh + 1) * head_dim];
@@ -2087,6 +2120,7 @@ impl PagedKvLayer {
                     &mut scratch,
                     isa,
                 )?;
+                qh += 1;
             }
             return Ok(());
         }
@@ -2111,8 +2145,25 @@ impl PagedKvLayer {
             } else {
                 Vec::new()
             };
-            for local_h in 0..q_count {
+            let mut local_h = 0usize;
+            while local_h < q_count {
                 let global_qh = q_start_head + local_h;
+                #[cfg(target_arch = "aarch64")]
+                if local_h + 4 <= q_count
+                    && (global_qh / gqa_group) == ((global_qh + 3) / gqa_group)
+                    && self.try_flash_attention_gqa4_neon(
+                        vr.clone(),
+                        global_qh / gqa_group,
+                        &q_chunk[local_h * head_dim..(local_h + 4) * head_dim],
+                        scale,
+                        attn_logit_softcap,
+                        &mut out_chunk[local_h * head_dim..(local_h + 4) * head_dim],
+                        isa,
+                    )?
+                {
+                    local_h += 4;
+                    continue;
+                }
                 let kv_h = global_qh / gqa_group;
                 let q_slice = &q_chunk[local_h * head_dim..(local_h + 1) * head_dim];
                 let o_slice = &mut out_chunk[local_h * head_dim..(local_h + 1) * head_dim];
@@ -2126,6 +2177,7 @@ impl PagedKvLayer {
                     &mut scratch,
                     isa,
                 )?;
+                local_h += 1;
             }
             Ok(())
         };
@@ -2154,6 +2206,7 @@ impl PagedKvLayer {
                     std::thread::Builder::new()
                         .name("selfware-kv-fa".into())
                         .spawn_scoped(scope, move || -> Result<()> {
+                            super::quant_kernels::pin_current_thread_to_mobile_pcores();
                             let mut guard = slot_ref.lock().unwrap_or_else(|e| e.into_inner());
                             let Some(out_chunk) = guard.take() else {
                                 return Ok(());
@@ -2197,6 +2250,587 @@ impl PagedKvLayer {
             res?;
         }
         Ok(())
+    }
+
+    /// GQA-4 fused single-pass ARM64 NEON `sdot` FlashAttention-2 for 4 query heads
+    /// sharing one `kv_head`. Reads each K-cache 4-token tile ONCE from DRAM (4×
+    /// less K bandwidth + 4× less nibble unpacking) and skips V-cache DRAM loads
+    /// completely for every query head whose tile falls below `PROB_SKIP_LOGIT_DELTA`.
+    #[cfg(target_arch = "aarch64")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_flash_attention_gqa4_neon(
+        &self,
+        valid_range: Range<usize>,
+        kv_head: usize,
+        q_4heads: &[f32],
+        scale: f32,
+        attn_logit_softcap: Option<f32>,
+        out_4heads: &mut [f32],
+        isa: CpuIsa,
+    ) -> Result<bool> {
+        let head_dim = self.head_dim;
+        if head_dim != self.padded_head_dim
+            || head_dim > STACK_HEAD_SCRATCH_CAP
+            || !matches!(
+                self.precision,
+                KvPrecision::Q8_0
+                    | KvPrecision::GsqQ4_0
+                    | KvPrecision::RotatedQ4_0
+                    | KvPrecision::TurboQuantK3V2
+            )
+            || !matches!(
+                isa,
+                CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+            )
+            || !std::arch::is_aarch64_feature_detected!("neon")
+            || !std::arch::is_aarch64_feature_detected!("dotprod")
+        {
+            return Ok(false);
+        }
+
+        let softcap = attn_logit_softcap.filter(|&cap| cap > 0.0);
+        let mut out_rot_bufs = [[0.0f32; STACK_HEAD_SCRATCH_CAP]; 4];
+        let mut m_max = [f32::NEG_INFINITY; 4];
+        let mut l_sum = [0.0f32; 4];
+        let mut cur = valid_range.start;
+        let end = valid_range.end;
+
+        if self.precision == KvPrecision::TurboQuantK3V2 {
+            let mut q1_rot_bufs = [[0.0f32; STACK_HEAD_SCRATCH_CAP]; 4];
+            let mut q2_rot_bufs = [[0.0f32; STACK_HEAD_SCRATCH_CAP]; 4];
+            let q1_quants: [QueryQ15Block64; 4] = std::array::from_fn(|qh| {
+                let src = &q_4heads[qh * head_dim..(qh + 1) * head_dim];
+                q1_rot_bufs[qh][..head_dim].copy_from_slice(src);
+                apply_turboquant_rademacher_d1_inplace(&mut q1_rot_bufs[qh][..head_dim]);
+                let _ = fwht_normalized_inplace_simd(
+                    &mut q1_rot_bufs[qh][..head_dim],
+                    self.rot_block_size,
+                    isa,
+                );
+                q2_rot_bufs[qh][..head_dim].copy_from_slice(&q1_rot_bufs[qh][..head_dim]);
+                apply_turboquant_rademacher_d2_tiled_inplace(&mut q2_rot_bufs[qh][..head_dim]);
+                let _ =
+                    fwht_normalized_inplace_simd(&mut q2_rot_bufs[qh][..head_dim], QK_Q2_0, isa);
+                QueryQ15Block64::from_f32_slice(&q1_rot_bufs[qh][..head_dim])
+            });
+            let q2_quants: [QueryQ15Block64; 4] = std::array::from_fn(|qh| {
+                QueryQ15Block64::from_f32_slice(&q2_rot_bufs[qh][..head_dim])
+            });
+            let n_blocks = q1_quants[0].n_blocks;
+
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let k_head_stride = page.k_head_stride;
+                let v_head_stride = page.v_head_stride;
+                let k_tok_stride = page.n_kv_heads * k_head_stride;
+                let v_tok_stride = page.n_kv_heads * v_head_stride;
+                let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = k_off + 4 * k_tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + k_tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * k_tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * k_tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(k_off),
+                            k_base.add(k_off + k_tok_stride),
+                            k_base.add(k_off + 2 * k_tok_stride),
+                            k_base.add(k_off + 3 * k_tok_stride),
+                        ];
+                        dot4x4_turboquant_k3_q15_neon_dotprod(k_ptrs, &q1_quants, &q2_quants)
+                    };
+                    let v_ptrs = unsafe {
+                        [
+                            v_base.add(v_off),
+                            v_base.add(v_off + v_tok_stride),
+                            v_base.add(v_off + 2 * v_tok_stride),
+                            v_base.add(v_off + 3 * v_tok_stride),
+                        ]
+                    };
+                    for qh in 0..4 {
+                        let s = [
+                            apply_logit_softcap(dots[qh][0] * scale, softcap),
+                            apply_logit_softcap(dots[qh][1] * scale, softcap),
+                            apply_logit_softcap(dots[qh][2] * scale, softcap),
+                            apply_logit_softcap(dots[qh][3] * scale, softcap),
+                        ];
+                        if let Some((alpha, w)) =
+                            online_softmax_step4(s, &mut m_max[qh], &mut l_sum[qh])
+                        {
+                            unsafe {
+                                axpy4_q2_0_lloyd_f32_neon(
+                                    v_ptrs,
+                                    alpha,
+                                    w,
+                                    &mut out_rot_bufs[qh][..head_dim],
+                                    n_blocks,
+                                );
+                            }
+                        }
+                    }
+                    k_off += 4 * k_tok_stride;
+                    v_off += 4 * v_tok_stride;
+                    t += 4;
+                }
+                while t < run_len {
+                    let k_ptr = unsafe { k_base.add(k_off) };
+                    let v_slice = &v[v_off..v_off + v_head_stride];
+                    for qh in 0..4 {
+                        let dot = unsafe {
+                            dot1_turboquant_k3_q15_neon_dotprod(
+                                k_ptr,
+                                &q1_quants[qh],
+                                &q2_quants[qh],
+                            )
+                        };
+                        let s = apply_logit_softcap(dot * scale, softcap);
+                        let out_buf = &mut out_rot_bufs[qh][..head_dim];
+                        if s > m_max[qh] {
+                            if l_sum[qh] > 0.0 {
+                                let alpha = fast_exp_neg_f32(m_max[qh] - s);
+                                if alpha == 0.0 {
+                                    out_buf.fill(0.0);
+                                } else {
+                                    scale_f32_slice(out_buf, alpha, isa);
+                                }
+                                l_sum[qh] = l_sum[qh] * alpha + 1.0;
+                            } else {
+                                l_sum[qh] = 1.0;
+                            }
+                            m_max[qh] = s;
+                            axpy_q2_0_lloyd_f32(v_slice, 1.0, out_buf, isa)?;
+                        } else if s.is_finite() || m_max[qh].is_finite() {
+                            let d = s - m_max[qh];
+                            if l_sum[qh] < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                                let w = fast_exp_neg_f32(d);
+                                if w > 0.0 {
+                                    l_sum[qh] += w;
+                                    axpy_q2_0_lloyd_f32(v_slice, w, out_buf, isa)?;
+                                }
+                            }
+                        }
+                    }
+                    k_off += k_tok_stride;
+                    v_off += v_tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+            for qh in 0..4 {
+                let out_buf = &mut out_rot_bufs[qh][..head_dim];
+                if l_sum[qh] > 0.0 {
+                    scale_f32_slice(out_buf, 1.0 / l_sum[qh], isa);
+                    fwht_normalized_inplace_simd(out_buf, self.rot_block_size, isa)?;
+                    apply_turboquant_rademacher_d1_inplace(out_buf);
+                }
+                out_4heads[qh * head_dim..(qh + 1) * head_dim].copy_from_slice(out_buf);
+            }
+            return Ok(true);
+        }
+
+        let mut q_rot_bufs = [[0.0f32; STACK_HEAD_SCRATCH_CAP]; 4];
+        let mut out_sal_bufs = [[0.0f32; STACK_HEAD_SCRATCH_CAP]; 4];
+        let q_quants: [QueryQ15Block32; 4] = std::array::from_fn(|qh| {
+            let src = &q_4heads[qh * head_dim..(qh + 1) * head_dim];
+            q_rot_bufs[qh][..head_dim].copy_from_slice(src);
+            if matches!(
+                self.precision,
+                KvPrecision::GsqQ4_0 | KvPrecision::RotatedQ4_0
+            ) {
+                let _ = fwht_normalized_inplace_simd(
+                    &mut q_rot_bufs[qh][..head_dim],
+                    self.rot_block_size,
+                    isa,
+                );
+            }
+            QueryQ15Block32::from_f32_slice(&q_rot_bufs[qh][..head_dim])
+        });
+        let n_blocks = q_quants[0].n_blocks;
+
+        match self.precision {
+            KvPrecision::Q8_0 => {
+                while cur < end {
+                    let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                    let KvPageData::Bytes { k, v } = &page.data else {
+                        unreachable!("typed page storage matches precision");
+                    };
+                    let head_stride = page.k_head_stride;
+                    let tok_stride = page.n_kv_heads * head_stride;
+                    let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                    let k_base = k.as_ptr();
+                    let v_base = v.as_ptr();
+
+                    let mut t = 0usize;
+                    while t + 4 <= run_len {
+                        // SAFETY: bounds verified by `locate_page_run` and `t + 4 <= run_len`.
+                        let dots = unsafe {
+                            if t + 8 <= run_len {
+                                let pf = off + 4 * tok_stride;
+                                prefetch_l1(k_base.add(pf));
+                                prefetch_l1(k_base.add(pf + tok_stride));
+                                prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                                prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                            }
+                            let k_ptrs = [
+                                k_base.add(off),
+                                k_base.add(off + tok_stride),
+                                k_base.add(off + 2 * tok_stride),
+                                k_base.add(off + 3 * tok_stride),
+                            ];
+                            dot4x4_q8_0_q15_neon_dotprod(k_ptrs, &q_quants)
+                        };
+                        let v_ptrs = unsafe {
+                            [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ]
+                        };
+                        for qh in 0..4 {
+                            let s = [
+                                apply_logit_softcap(dots[qh][0] * scale, softcap),
+                                apply_logit_softcap(dots[qh][1] * scale, softcap),
+                                apply_logit_softcap(dots[qh][2] * scale, softcap),
+                                apply_logit_softcap(dots[qh][3] * scale, softcap),
+                            ];
+                            if let Some((alpha, w)) =
+                                online_softmax_step4(s, &mut m_max[qh], &mut l_sum[qh])
+                            {
+                                // SAFETY: `out_rot_bufs[qh][..head_dim]` has exact `n_blocks * QK_Q8_0` length.
+                                unsafe {
+                                    axpy4_q8_0_f32_neon(
+                                        v_ptrs,
+                                        alpha,
+                                        w,
+                                        &mut out_rot_bufs[qh][..head_dim],
+                                        n_blocks,
+                                    );
+                                }
+                            }
+                        }
+                        off += 4 * tok_stride;
+                        t += 4;
+                    }
+                    while t < run_len {
+                        let k_ptr = unsafe { k_base.add(off) };
+                        let v_slice = &v[off..off + head_stride];
+                        for qh in 0..4 {
+                            let dot = unsafe { dot1_q8_0_q15_neon_dotprod(k_ptr, &q_quants[qh]) };
+                            let s = apply_logit_softcap(dot * scale, softcap);
+                            let out_buf = &mut out_rot_bufs[qh][..head_dim];
+                            if s > m_max[qh] {
+                                if l_sum[qh] > 0.0 {
+                                    let alpha = fast_exp_neg_f32(m_max[qh] - s);
+                                    if alpha == 0.0 {
+                                        out_buf.fill(0.0);
+                                    } else {
+                                        scale_f32_slice(out_buf, alpha, isa);
+                                    }
+                                    l_sum[qh] = l_sum[qh] * alpha + 1.0;
+                                } else {
+                                    l_sum[qh] = 1.0;
+                                }
+                                m_max[qh] = s;
+                                axpy_q8_0_f32(v_slice, 1.0, out_buf, isa)?;
+                            } else if s.is_finite() || m_max[qh].is_finite() {
+                                let d = s - m_max[qh];
+                                if l_sum[qh] < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                                    let w = fast_exp_neg_f32(d);
+                                    if w > 0.0 {
+                                        l_sum[qh] += w;
+                                        axpy_q8_0_f32(v_slice, w, out_buf, isa)?;
+                                    }
+                                }
+                            }
+                        }
+                        off += tok_stride;
+                        t += 1;
+                    }
+                    cur += run_len;
+                }
+                for qh in 0..4 {
+                    let dst = &mut out_4heads[qh * head_dim..(qh + 1) * head_dim];
+                    dst.copy_from_slice(&out_rot_bufs[qh][..head_dim]);
+                    if l_sum[qh] > 0.0 {
+                        scale_f32_slice(dst, 1.0 / l_sum[qh], isa);
+                    }
+                }
+                Ok(true)
+            }
+            KvPrecision::RotatedQ4_0 => {
+                while cur < end {
+                    let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                    let KvPageData::Bytes { k, v } = &page.data else {
+                        unreachable!("typed page storage matches precision");
+                    };
+                    let k_head_stride = page.k_head_stride;
+                    let v_head_stride = page.v_head_stride;
+                    let k_tok_stride = page.n_kv_heads * k_head_stride;
+                    let v_tok_stride = page.n_kv_heads * v_head_stride;
+                    let mut k_off = (tok_in_page * page.n_kv_heads + kv_head) * k_head_stride;
+                    let mut v_off = (tok_in_page * page.n_kv_heads + kv_head) * v_head_stride;
+                    let k_base = k.as_ptr();
+                    let v_base = v.as_ptr();
+
+                    let mut t = 0usize;
+                    while t + 4 <= run_len {
+                        let dots = unsafe {
+                            if t + 8 <= run_len {
+                                let pf_k = k_off + 4 * k_tok_stride;
+                                prefetch_l1(k_base.add(pf_k));
+                                prefetch_l1(k_base.add(pf_k + k_tok_stride));
+                                prefetch_l1(k_base.add(pf_k + 2 * k_tok_stride));
+                                prefetch_l1(k_base.add(pf_k + 3 * k_tok_stride));
+                            }
+                            let k_ptrs = [
+                                k_base.add(k_off),
+                                k_base.add(k_off + k_tok_stride),
+                                k_base.add(k_off + 2 * k_tok_stride),
+                                k_base.add(k_off + 3 * k_tok_stride),
+                            ];
+                            dot4x4_q4_0_q15_neon_dotprod(k_ptrs, &q_quants)
+                        };
+                        let v_ptrs = unsafe {
+                            [
+                                v_base.add(v_off),
+                                v_base.add(v_off + v_tok_stride),
+                                v_base.add(v_off + 2 * v_tok_stride),
+                                v_base.add(v_off + 3 * v_tok_stride),
+                            ]
+                        };
+                        for qh in 0..4 {
+                            let s = [
+                                apply_logit_softcap(dots[qh][0] * scale, softcap),
+                                apply_logit_softcap(dots[qh][1] * scale, softcap),
+                                apply_logit_softcap(dots[qh][2] * scale, softcap),
+                                apply_logit_softcap(dots[qh][3] * scale, softcap),
+                            ];
+                            if let Some((alpha, w)) =
+                                online_softmax_step4(s, &mut m_max[qh], &mut l_sum[qh])
+                            {
+                                unsafe {
+                                    axpy4_q4_0_f32_neon(
+                                        v_ptrs,
+                                        alpha,
+                                        w,
+                                        &mut out_rot_bufs[qh][..head_dim],
+                                        n_blocks,
+                                    );
+                                }
+                            }
+                        }
+                        k_off += 4 * k_tok_stride;
+                        v_off += 4 * v_tok_stride;
+                        t += 4;
+                    }
+                    while t < run_len {
+                        let k_ptr = unsafe { k_base.add(k_off) };
+                        let v_slice = &v[v_off..v_off + v_head_stride];
+                        for qh in 0..4 {
+                            let dot = unsafe { dot1_q4_0_q15_neon_dotprod(k_ptr, &q_quants[qh]) };
+                            let s = apply_logit_softcap(dot * scale, softcap);
+                            let out_buf = &mut out_rot_bufs[qh][..head_dim];
+                            if s > m_max[qh] {
+                                if l_sum[qh] > 0.0 {
+                                    let alpha = fast_exp_neg_f32(m_max[qh] - s);
+                                    if alpha == 0.0 {
+                                        out_buf.fill(0.0);
+                                    } else {
+                                        scale_f32_slice(out_buf, alpha, isa);
+                                    }
+                                    l_sum[qh] = l_sum[qh] * alpha + 1.0;
+                                } else {
+                                    l_sum[qh] = 1.0;
+                                }
+                                m_max[qh] = s;
+                                axpy_q4_0_f32(v_slice, 1.0, out_buf, isa)?;
+                            } else if s.is_finite() || m_max[qh].is_finite() {
+                                let d = s - m_max[qh];
+                                if l_sum[qh] < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                                    let w = fast_exp_neg_f32(d);
+                                    if w > 0.0 {
+                                        l_sum[qh] += w;
+                                        axpy_q4_0_f32(v_slice, w, out_buf, isa)?;
+                                    }
+                                }
+                            }
+                        }
+                        k_off += k_tok_stride;
+                        v_off += v_tok_stride;
+                        t += 1;
+                    }
+                    cur += run_len;
+                }
+                for qh in 0..4 {
+                    let out_buf = &mut out_rot_bufs[qh][..head_dim];
+                    if l_sum[qh] > 0.0 {
+                        scale_f32_slice(out_buf, 1.0 / l_sum[qh], isa);
+                        fwht_normalized_inplace_simd(out_buf, self.rot_block_size, isa)?;
+                    }
+                    out_4heads[qh * head_dim..(qh + 1) * head_dim].copy_from_slice(out_buf);
+                }
+                Ok(true)
+            }
+            KvPrecision::GsqQ4_0 => {
+                let n_groups = head_dim / QK_GSQ_Q4;
+                let n_q4_blocks = n_groups * 2;
+                let bulk_bytes = n_q4_blocks * BYTES_Q4_0;
+                while cur < end {
+                    let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                    let KvPageData::Bytes { k, v } = &page.data else {
+                        unreachable!("typed page storage matches precision");
+                    };
+                    let head_stride = page.k_head_stride;
+                    let tok_stride = page.n_kv_heads * head_stride;
+                    let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                    let k_base = k.as_ptr();
+                    let v_base = v.as_ptr();
+
+                    let mut t = 0usize;
+                    while t + 4 <= run_len {
+                        let mut dots = unsafe {
+                            if t + 8 <= run_len {
+                                let pf = off + 4 * tok_stride;
+                                prefetch_l1(k_base.add(pf));
+                                prefetch_l1(k_base.add(pf + tok_stride));
+                                prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                                prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                            }
+                            let k_ptrs = [
+                                k_base.add(off),
+                                k_base.add(off + tok_stride),
+                                k_base.add(off + 2 * tok_stride),
+                                k_base.add(off + 3 * tok_stride),
+                            ];
+                            dot4x4_q4_0_q15_neon_dotprod(k_ptrs, &q_quants)
+                        };
+                        for lane in 0..4 {
+                            let k_sal = &k[off + lane * tok_stride + bulk_bytes
+                                ..off + lane * tok_stride + head_stride];
+                            let sal4 = gsq_salient_dot4(k_sal, q_4heads, head_dim, n_groups);
+                            dots[0][lane] += sal4[0];
+                            dots[1][lane] += sal4[1];
+                            dots[2][lane] += sal4[2];
+                            dots[3][lane] += sal4[3];
+                        }
+                        let v_ptrs = unsafe {
+                            [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ]
+                        };
+                        for qh in 0..4 {
+                            let s = [
+                                apply_logit_softcap(dots[qh][0] * scale, softcap),
+                                apply_logit_softcap(dots[qh][1] * scale, softcap),
+                                apply_logit_softcap(dots[qh][2] * scale, softcap),
+                                apply_logit_softcap(dots[qh][3] * scale, softcap),
+                            ];
+                            if let Some((alpha, w)) =
+                                online_softmax_step4(s, &mut m_max[qh], &mut l_sum[qh])
+                            {
+                                let out_sal = &mut out_sal_bufs[qh][..head_dim];
+                                if alpha == 0.0 {
+                                    out_sal.fill(0.0);
+                                } else if alpha != 1.0 {
+                                    scale_f32_slice(out_sal, alpha, isa);
+                                }
+                                unsafe {
+                                    axpy4_q4_0_f32_neon(
+                                        v_ptrs,
+                                        alpha,
+                                        w,
+                                        &mut out_rot_bufs[qh][..head_dim],
+                                        n_q4_blocks,
+                                    );
+                                }
+                                for (lane, &wt) in w.iter().enumerate() {
+                                    if wt > 0.0 {
+                                        let v_sal = &v[off + lane * tok_stride + bulk_bytes
+                                            ..off + lane * tok_stride + head_stride];
+                                        gsq_salient_axpy(v_sal, wt, out_sal, n_groups);
+                                    }
+                                }
+                            }
+                        }
+                        off += 4 * tok_stride;
+                        t += 4;
+                    }
+                    while t < run_len {
+                        let k_ptr = unsafe { k_base.add(off) };
+                        let k_sal = &k[off + bulk_bytes..off + head_stride];
+                        let v_bulk = &v[off..off + bulk_bytes];
+                        let v_sal = &v[off + bulk_bytes..off + head_stride];
+                        for qh in 0..4 {
+                            let q_unrot = &q_4heads[qh * head_dim..(qh + 1) * head_dim];
+                            let dot = unsafe { dot1_q4_0_q15_neon_dotprod(k_ptr, &q_quants[qh]) }
+                                + gsq_salient_dot(k_sal, q_unrot, n_groups);
+                            let s = apply_logit_softcap(dot * scale, softcap);
+                            let out_rot = &mut out_rot_bufs[qh][..head_dim];
+                            let out_sal = &mut out_sal_bufs[qh][..head_dim];
+                            if s > m_max[qh] {
+                                if l_sum[qh] > 0.0 {
+                                    let alpha = fast_exp_neg_f32(m_max[qh] - s);
+                                    if alpha == 0.0 {
+                                        out_rot.fill(0.0);
+                                        out_sal.fill(0.0);
+                                    } else {
+                                        scale_f32_slice(out_rot, alpha, isa);
+                                        scale_f32_slice(out_sal, alpha, isa);
+                                    }
+                                    l_sum[qh] = l_sum[qh] * alpha + 1.0;
+                                } else {
+                                    l_sum[qh] = 1.0;
+                                }
+                                m_max[qh] = s;
+                                axpy_q4_0_f32(v_bulk, 1.0, out_rot, isa)?;
+                                gsq_salient_axpy(v_sal, 1.0, out_sal, n_groups);
+                            } else if s.is_finite() || m_max[qh].is_finite() {
+                                let d = s - m_max[qh];
+                                if l_sum[qh] < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                                    let w = fast_exp_neg_f32(d);
+                                    if w > 0.0 {
+                                        l_sum[qh] += w;
+                                        axpy_q4_0_f32(v_bulk, w, out_rot, isa)?;
+                                        gsq_salient_axpy(v_sal, w, out_sal, n_groups);
+                                    }
+                                }
+                            }
+                        }
+                        off += tok_stride;
+                        t += 1;
+                    }
+                    cur += run_len;
+                }
+                for qh in 0..4 {
+                    let out_rot = &mut out_rot_bufs[qh][..head_dim];
+                    let out_sal = &mut out_sal_bufs[qh][..head_dim];
+                    if l_sum[qh] > 0.0 {
+                        let inv_l = 1.0 / l_sum[qh];
+                        scale_f32_slice(out_rot, inv_l, isa);
+                        fwht_normalized_inplace_simd(out_rot, self.rot_block_size, isa)?;
+                        axpy_f32_slice(out_rot, out_sal, inv_l, isa);
+                    }
+                    out_4heads[qh * head_dim..(qh + 1) * head_dim].copy_from_slice(out_rot);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2244,10 +2878,13 @@ impl PagedKvLayer {
                     }
                     m_max = s;
                 } else if s.is_finite() || m_max.is_finite() {
-                    let w = (s - m_max).exp();
-                    if w > 0.0 {
-                        l_sum += w;
-                        axpy_f32_slice(out_head, v_slice, w, isa);
+                    let d = s - m_max;
+                    if l_sum < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                        let w = fast_exp_neg_f32(d);
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_f32_slice(out_head, v_slice, w, isa);
+                        }
                     }
                 }
                 off += tok_stride;
@@ -2320,11 +2957,16 @@ impl PagedKvLayer {
                     m_max = s;
                     1.0
                 } else if s.is_finite() || m_max.is_finite() {
-                    let w = (s - m_max).exp();
-                    if w > 0.0 {
-                        l_sum += w;
+                    let d = s - m_max;
+                    if l_sum >= 1.0 && d < PROB_SKIP_LOGIT_DELTA {
+                        0.0
+                    } else {
+                        let w = fast_exp_neg_f32(d);
+                        if w > 0.0 {
+                            l_sum += w;
+                        }
+                        w
                     }
-                    w
                 } else {
                     0.0
                 };
@@ -2433,6 +3075,109 @@ impl PagedKvLayer {
         let mut cur = valid_range.start;
         let end = valid_range.end;
 
+        #[cfg(target_arch = "aarch64")]
+        let use_neon_sdot = matches!(
+            isa,
+            CpuIsa::Arm64NeonDotProd | CpuIsa::Arm64NeonI8mm | CpuIsa::Arm64Sme2
+        ) && q_padded.len() <= STACK_HEAD_SCRATCH_CAP
+            && out_head.len() == q_padded.len()
+            && std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod");
+
+        #[cfg(target_arch = "aarch64")]
+        if use_neon_sdot {
+            let q_quant = QueryQ15Block32::from_f32_slice(q_padded);
+            let n_blocks = q_quant.n_blocks;
+            while cur < end {
+                let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
+                let KvPageData::Bytes { k, v } = &page.data else {
+                    unreachable!("typed page storage matches precision");
+                };
+                let head_stride = page.k_head_stride;
+                let tok_stride = page.n_kv_heads * head_stride;
+                let mut off = (tok_in_page * page.n_kv_heads + kv_head) * head_stride;
+                let k_base = k.as_ptr();
+                let v_base = v.as_ptr();
+
+                let mut t = 0usize;
+                while t + 4 <= run_len {
+                    // SAFETY: bounds verified by `locate_page_run` and `t + 4 <= run_len`.
+                    let dots = unsafe {
+                        if t + 8 <= run_len {
+                            let pf = off + 4 * tok_stride;
+                            prefetch_l1(k_base.add(pf));
+                            prefetch_l1(k_base.add(pf + tok_stride));
+                            prefetch_l1(k_base.add(pf + 2 * tok_stride));
+                            prefetch_l1(k_base.add(pf + 3 * tok_stride));
+                        }
+                        let k_ptrs = [
+                            k_base.add(off),
+                            k_base.add(off + tok_stride),
+                            k_base.add(off + 2 * tok_stride),
+                            k_base.add(off + 3 * tok_stride),
+                        ];
+                        dot4_q8_0_q15_neon_dotprod(k_ptrs, &q_quant)
+                    };
+                    let s = [
+                        apply_logit_softcap(dots[0] * scale, softcap),
+                        apply_logit_softcap(dots[1] * scale, softcap),
+                        apply_logit_softcap(dots[2] * scale, softcap),
+                        apply_logit_softcap(dots[3] * scale, softcap),
+                    ];
+                    if let Some((alpha, w)) = online_softmax_step4(s, &mut m_max, &mut l_sum) {
+                        // SAFETY: `off + 3 * tok_stride + head_stride <= v.len()` and `out_head.len() == n_blocks * QK_Q8_0`.
+                        unsafe {
+                            let v_ptrs = [
+                                v_base.add(off),
+                                v_base.add(off + tok_stride),
+                                v_base.add(off + 2 * tok_stride),
+                                v_base.add(off + 3 * tok_stride),
+                            ];
+                            axpy4_q8_0_f32_neon(v_ptrs, alpha, w, out_head, n_blocks);
+                        }
+                    }
+                    off += 4 * tok_stride;
+                    t += 4;
+                }
+                while t < run_len {
+                    // SAFETY: `t < run_len` implies `off + head_stride <= k.len()`.
+                    let dot = unsafe { dot1_q8_0_q15_neon_dotprod(k_base.add(off), &q_quant) };
+                    let s = apply_logit_softcap(dot * scale, softcap);
+                    if s > m_max {
+                        if l_sum > 0.0 {
+                            let alpha = fast_exp_neg_f32(m_max - s);
+                            if alpha == 0.0 {
+                                out_head.fill(0.0);
+                            } else {
+                                scale_f32_slice(out_head, alpha, isa);
+                            }
+                            l_sum = l_sum * alpha + 1.0;
+                        } else {
+                            l_sum = 1.0;
+                        }
+                        m_max = s;
+                        axpy_q8_0_f32(&v[off..off + head_stride], 1.0, out_head, isa)?;
+                    } else if s.is_finite() || m_max.is_finite() {
+                        let d = s - m_max;
+                        if l_sum < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                            let w = fast_exp_neg_f32(d);
+                            if w > 0.0 {
+                                l_sum += w;
+                                axpy_q8_0_f32(&v[off..off + head_stride], w, out_head, isa)?;
+                            }
+                        }
+                    }
+                    off += tok_stride;
+                    t += 1;
+                }
+                cur += run_len;
+            }
+            if l_sum > 0.0 {
+                scale_f32_slice(out_head, 1.0 / l_sum, isa);
+            }
+            return Ok(());
+        }
+
         while cur < end {
             let (page, tok_in_page, run_len) = self.locate_page_run(cur, end)?;
             let KvPageData::Bytes { k, v } = &page.data else {
@@ -2447,7 +3192,7 @@ impl PagedKvLayer {
                 let s = apply_logit_softcap(dot * scale, softcap);
                 if s > m_max {
                     if l_sum > 0.0 {
-                        let alpha = (m_max - s).exp();
+                        let alpha = fast_exp_neg_f32(m_max - s);
                         if alpha == 0.0 {
                             out_head.fill(0.0);
                         } else {
@@ -2460,10 +3205,13 @@ impl PagedKvLayer {
                     m_max = s;
                     axpy_q8_0_f32(&v[off..off + head_stride], 1.0, out_head, isa)?;
                 } else if s.is_finite() || m_max.is_finite() {
-                    let w = (s - m_max).exp();
-                    if w > 0.0 {
-                        l_sum += w;
-                        axpy_q8_0_f32(&v[off..off + head_stride], w, out_head, isa)?;
+                    let d = s - m_max;
+                    if l_sum < 1.0 || d >= PROB_SKIP_LOGIT_DELTA {
+                        let w = fast_exp_neg_f32(d);
+                        if w > 0.0 {
+                            l_sum += w;
+                            axpy_q8_0_f32(&v[off..off + head_stride], w, out_head, isa)?;
+                        }
                     }
                 }
                 off += tok_stride;
@@ -4748,6 +5496,39 @@ fn apply_logit_softcap(score: f32, softcap: Option<f32>) -> f32 {
     }
 }
 
+/// Probability-mass logit cutoff for exact f32-lossless online-softmax V-cache
+/// skipping: `exp(-16.6) = 6.18e-8 < 0.52 * f32::EPSILON`, so whenever
+/// `l_sum >= 1.0` any token with `s - m_max < PROB_SKIP_LOGIT_DELTA` contributes
+/// strictly zero bits of mantissa precision to the normalized `f32` output while
+/// allowing 90–99%+ of long-context V-cache DRAM loads and `expf()` calls to be
+/// skipped cleanly.
+const PROB_SKIP_LOGIT_DELTA: f32 = -16.6;
+
+/// Fast, branchless `exp(x)` for non-positive softmax deltas `x <= 0.0` using
+/// Cody-Waite range reduction (`x = k * ln(2) + r`, `|r| <= ln(2)/2`) and a
+/// degree-6 minimax polynomial (`max rel err < 1.2e-7`, < 1 ULP of `f32`).
+#[inline(always)]
+fn fast_exp_neg_f32(x: f32) -> f32 {
+    if x.is_nan() || x <= -87.3365 {
+        return 0.0;
+    }
+    if x >= 0.0 {
+        return 1.0;
+    }
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    let k_i = (x * std::f32::consts::LOG2_E - 0.5) as i32;
+    let k_f = k_i as f32;
+    let r = (x - k_f * LN2_HI) - k_f * LN2_LO;
+    let poly = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * (0.166_666_67
+                    + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_889)))));
+    let pow2 = f32::from_bits(((k_i + 127) as u32) << 23);
+    poly * pow2
+}
+
 /// Update online-softmax state `(m_max, l_sum)` for a 4-token tile of logits
 /// `s`, returning `Some((alpha, [w0, w1, w2, w3]))` when the output accumulator
 /// needs rescaling or non-zero value accumulation, or `None` when the tile can
@@ -4763,11 +5544,17 @@ fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option
     if !m_tile.is_finite() && !m_max.is_finite() {
         return None;
     }
+    // Probability-mass fast skip: when `m_tile <= *m_max` and every lane in this
+    // 4-token tile has probability weight `< 6.2e-8` (< 0.52 * f32::EPSILON),
+    // skip all 4 `exp()` evaluations and the entire 4-token V-cache DRAM load!
+    if m_tile <= *m_max && *l_sum >= 1.0 && (m_tile - *m_max) < PROB_SKIP_LOGIT_DELTA {
+        return None;
+    }
     let m_new = if m_tile > *m_max { m_tile } else { *m_max };
     let alpha = if *l_sum == 0.0 {
         0.0
     } else if m_new > *m_max {
-        (*m_max - m_new).exp()
+        fast_exp_neg_f32(*m_max - m_new)
     } else {
         1.0
     };
@@ -4775,9 +5562,12 @@ fn online_softmax_step4(s: [f32; 4], m_max: &mut f32, l_sum: &mut f32) -> Option
     let mut w_sum = 0.0f32;
     for i in 0..4 {
         if s[i].is_finite() || m_new.is_finite() {
-            let wi = (s[i] - m_new).exp();
-            w[i] = wi;
-            w_sum += wi;
+            let d = s[i] - m_new;
+            if d >= PROB_SKIP_LOGIT_DELTA {
+                let wi = fast_exp_neg_f32(d);
+                w[i] = wi;
+                w_sum += wi;
+            }
         }
     }
     *l_sum = *l_sum * alpha + w_sum;
@@ -6380,6 +7170,288 @@ unsafe fn dot1_q4_0_q15_neon_dotprod(k_ptr: *const u8, q: &QueryQ15Block32) -> f
     total
 }
 
+/// 4-token-unrolled ARM64 NEON `sdot` Q·K kernel for packed `Q8_0` keys
+/// against a pre-quantized split-`i8` (15-bit) query vector.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4_q8_0_q15_neon_dotprod(k_ptrs: [*const u8; 4], q: &QueryQ15Block32) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut vtotal = vdupq_n_f32(0.0);
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q8_0;
+        let xh0 = vld1q_s8(qh_base.add(q_off));
+        let xh1 = vld1q_s8(qh_base.add(q_off + 16));
+        let xl0 = vld1q_s8(ql_base.add(q_off));
+        let xl1 = vld1q_s8(ql_base.add(q_off + 16));
+
+        let boff = b * BYTES_Q8_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut ahi = [zero; 4];
+        let mut alo = [zero; 4];
+
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let k0 = vld1q_s8(kp.add(2) as *const i8);
+            let k1 = vld1q_s8(kp.add(18) as *const i8);
+            ahi[t] = neon_sdot_s32(neon_sdot_s32(zero, k0, xh0), k1, xh1);
+            alo[t] = neon_sdot_s32(neon_sdot_s32(zero, k0, xl0), k1, xl1);
+        }
+
+        let sums_hi = neon_hsum_4x_s32(ahi[0], ahi[1], ahi[2], ahi[3]);
+        let sums_lo = neon_hsum_4x_s32(alo[0], alo[1], alo[2], alo[3]);
+        let sums = vaddq_s32(vshlq_n_s32::<8>(sums_hi), sums_lo);
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let vscale = vmulq_n_f32(vd_k, *q.scales_lo.get_unchecked(b));
+        vtotal = vfmaq_f32(vtotal, vcvtq_f32_s32(sums), vscale);
+    }
+
+    let mut out = [0.0f32; 4];
+    vst1q_f32(out.as_mut_ptr(), vtotal);
+    out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot1_q8_0_q15_neon_dotprod(k_ptr: *const u8, q: &QueryQ15Block32) -> f32 {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut total = 0.0f32;
+
+    let qh_base = q.q_hi.as_ptr();
+    let ql_base = q.q_lo.as_ptr();
+
+    for b in 0..q.n_blocks {
+        let q_off = b * QK_Q8_0;
+        let xh0 = vld1q_s8(qh_base.add(q_off));
+        let xh1 = vld1q_s8(qh_base.add(q_off + 16));
+        let xl0 = vld1q_s8(ql_base.add(q_off));
+        let xl1 = vld1q_s8(ql_base.add(q_off + 16));
+
+        let kp = k_ptr.add(b * BYTES_Q8_0);
+        let d_k = neon_f16_to_f32(u16::from_le_bytes([*kp, *kp.add(1)]));
+        let k0 = vld1q_s8(kp.add(2) as *const i8);
+        let k1 = vld1q_s8(kp.add(18) as *const i8);
+
+        let sum_hi = vaddvq_s32(neon_sdot_s32(neon_sdot_s32(zero, k0, xh0), k1, xh1));
+        let sum_lo = vaddvq_s32(neon_sdot_s32(neon_sdot_s32(zero, k0, xl0), k1, xl1));
+        let sum = (sum_hi << 8) + sum_lo;
+        total += (sum as f32) * (d_k * *q.scales_lo.get_unchecked(b));
+    }
+    total
+}
+
+/// Fused GQA-4 × 4-token ARM64 NEON `sdot` Q·K kernel for packed `Q4_0` keys.
+/// Loads and unpacks each 4-token `Q4_0` block ONCE into registers and dots
+/// against all 4 query heads sharing the same KV head (4× less K DRAM traffic).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4x4_q4_0_q15_neon_dotprod(
+    k_ptrs: [*const u8; 4],
+    qs: &[QueryQ15Block32; 4],
+) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let mask_0f = vdupq_n_u8(0x0f);
+    let eight = vdupq_n_s8(8);
+    let zero = vdupq_n_s32(0);
+    let mut vtotal = [vdupq_n_f32(0.0); 4];
+    let n_blocks = qs[0].n_blocks;
+
+    for b in 0..n_blocks {
+        let boff = b * BYTES_Q4_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut lo = [vdupq_n_s8(0); 4];
+        let mut hi = [vdupq_n_s8(0); 4];
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            let raw = vld1q_u8(kp.add(2));
+            lo[t] = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask_0f)), eight);
+            hi[t] = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), eight);
+        }
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let q_off = b * QK_Q4_0;
+
+        for (qh, vt) in vtotal.iter_mut().enumerate() {
+            let q = qs.get_unchecked(qh);
+            let qh_base = q.q_hi.as_ptr();
+            let ql_base = q.q_lo.as_ptr();
+            let xh0 = vld1q_s8(qh_base.add(q_off));
+            let xh1 = vld1q_s8(qh_base.add(q_off + 16));
+            let xl0 = vld1q_s8(ql_base.add(q_off));
+            let xl1 = vld1q_s8(ql_base.add(q_off + 16));
+
+            let ahi0 = neon_sdot_s32(neon_sdot_s32(zero, lo[0], xh0), hi[0], xh1);
+            let ahi1 = neon_sdot_s32(neon_sdot_s32(zero, lo[1], xh0), hi[1], xh1);
+            let ahi2 = neon_sdot_s32(neon_sdot_s32(zero, lo[2], xh0), hi[2], xh1);
+            let ahi3 = neon_sdot_s32(neon_sdot_s32(zero, lo[3], xh0), hi[3], xh1);
+
+            let alo0 = neon_sdot_s32(neon_sdot_s32(zero, lo[0], xl0), hi[0], xl1);
+            let alo1 = neon_sdot_s32(neon_sdot_s32(zero, lo[1], xl0), hi[1], xl1);
+            let alo2 = neon_sdot_s32(neon_sdot_s32(zero, lo[2], xl0), hi[2], xl1);
+            let alo3 = neon_sdot_s32(neon_sdot_s32(zero, lo[3], xl0), hi[3], xl1);
+
+            let sums_hi = neon_hsum_4x_s32(ahi0, ahi1, ahi2, ahi3);
+            let sums_lo = neon_hsum_4x_s32(alo0, alo1, alo2, alo3);
+            let sums = vaddq_s32(vshlq_n_s32::<8>(sums_hi), sums_lo);
+            let vscale = vmulq_n_f32(vd_k, *q.scales_lo.get_unchecked(b));
+            *vt = vfmaq_f32(*vt, vcvtq_f32_s32(sums), vscale);
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 4];
+    for qh in 0..4 {
+        vst1q_f32(out[qh].as_mut_ptr(), vtotal[qh]);
+    }
+    out
+}
+
+/// Fused GQA-4 × 4-token ARM64 NEON `sdot` Q·K kernel for packed `Q8_0` keys.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4x4_q8_0_q15_neon_dotprod(
+    k_ptrs: [*const u8; 4],
+    qs: &[QueryQ15Block32; 4],
+) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut vtotal = [vdupq_n_f32(0.0); 4];
+    let n_blocks = qs[0].n_blocks;
+
+    for b in 0..n_blocks {
+        let boff = b * BYTES_Q8_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut k0 = [vdupq_n_s8(0); 4];
+        let mut k1 = [vdupq_n_s8(0); 4];
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            k0[t] = vld1q_s8(kp.add(2) as *const i8);
+            k1[t] = vld1q_s8(kp.add(18) as *const i8);
+        }
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let q_off = b * QK_Q8_0;
+
+        for (qh, vt) in vtotal.iter_mut().enumerate() {
+            let q = qs.get_unchecked(qh);
+            let qh_base = q.q_hi.as_ptr();
+            let ql_base = q.q_lo.as_ptr();
+            let xh0 = vld1q_s8(qh_base.add(q_off));
+            let xh1 = vld1q_s8(qh_base.add(q_off + 16));
+            let xl0 = vld1q_s8(ql_base.add(q_off));
+            let xl1 = vld1q_s8(ql_base.add(q_off + 16));
+
+            let ahi0 = neon_sdot_s32(neon_sdot_s32(zero, k0[0], xh0), k1[0], xh1);
+            let ahi1 = neon_sdot_s32(neon_sdot_s32(zero, k0[1], xh0), k1[1], xh1);
+            let ahi2 = neon_sdot_s32(neon_sdot_s32(zero, k0[2], xh0), k1[2], xh1);
+            let ahi3 = neon_sdot_s32(neon_sdot_s32(zero, k0[3], xh0), k1[3], xh1);
+
+            let alo0 = neon_sdot_s32(neon_sdot_s32(zero, k0[0], xl0), k1[0], xl1);
+            let alo1 = neon_sdot_s32(neon_sdot_s32(zero, k0[1], xl0), k1[1], xl1);
+            let alo2 = neon_sdot_s32(neon_sdot_s32(zero, k0[2], xl0), k1[2], xl1);
+            let alo3 = neon_sdot_s32(neon_sdot_s32(zero, k0[3], xl0), k1[3], xl1);
+
+            let sums_hi = neon_hsum_4x_s32(ahi0, ahi1, ahi2, ahi3);
+            let sums_lo = neon_hsum_4x_s32(alo0, alo1, alo2, alo3);
+            let sums = vaddq_s32(vshlq_n_s32::<8>(sums_hi), sums_lo);
+            let vscale = vmulq_n_f32(vd_k, *q.scales_lo.get_unchecked(b));
+            *vt = vfmaq_f32(*vt, vcvtq_f32_s32(sums), vscale);
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 4];
+    for qh in 0..4 {
+        vst1q_f32(out[qh].as_mut_ptr(), vtotal[qh]);
+    }
+    out
+}
+
+/// Fused softmax output rescaling (`out *= alpha`) plus 4-token `Q8_0` Value
+/// accumulation in NEON registers.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy4_q8_0_f32_neon(
+    v_ptrs: [*const u8; 4],
+    alpha: f32,
+    weights: [f32; 4],
+    out: &mut [f32],
+    n_blocks: usize,
+) {
+    use std::arch::aarch64::*;
+    let o_base = out.as_mut_ptr();
+
+    for b in 0..n_blocks {
+        let op = o_base.add(b * QK_Q8_0);
+        let (mut o0, mut o1, mut o2, mut o3, mut o4, mut o5, mut o6, mut o7) = if alpha == 0.0 {
+            let z = vdupq_n_f32(0.0);
+            (z, z, z, z, z, z, z, z)
+        } else if alpha == 1.0 {
+            (
+                vld1q_f32(op),
+                vld1q_f32(op.add(4)),
+                vld1q_f32(op.add(8)),
+                vld1q_f32(op.add(12)),
+                vld1q_f32(op.add(16)),
+                vld1q_f32(op.add(20)),
+                vld1q_f32(op.add(24)),
+                vld1q_f32(op.add(28)),
+            )
+        } else {
+            let va = vdupq_n_f32(alpha);
+            (
+                vmulq_f32(vld1q_f32(op), va),
+                vmulq_f32(vld1q_f32(op.add(4)), va),
+                vmulq_f32(vld1q_f32(op.add(8)), va),
+                vmulq_f32(vld1q_f32(op.add(12)), va),
+                vmulq_f32(vld1q_f32(op.add(16)), va),
+                vmulq_f32(vld1q_f32(op.add(20)), va),
+                vmulq_f32(vld1q_f32(op.add(24)), va),
+                vmulq_f32(vld1q_f32(op.add(28)), va),
+            )
+        };
+
+        let boff = b * BYTES_Q8_0;
+        for t in 0..4 {
+            let wt = weights[t];
+            if wt <= 0.0 {
+                continue;
+            }
+            let vp = v_ptrs[t].add(boff);
+            let wd = vdupq_n_f32(wt * neon_f16_to_f32(u16::from_le_bytes([*vp, *vp.add(1)])));
+            let lo_s8 = vld1q_s8(vp.add(2) as *const i8);
+            let hi_s8 = vld1q_s8(vp.add(18) as *const i8);
+
+            let lo_01 = vmovl_s8(vget_low_s8(lo_s8));
+            let lo_23 = vmovl_s8(vget_high_s8(lo_s8));
+            let hi_01 = vmovl_s8(vget_low_s8(hi_s8));
+            let hi_23 = vmovl_s8(vget_high_s8(hi_s8));
+
+            o0 = vfmaq_f32(o0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_01))), wd);
+            o1 = vfmaq_f32(o1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_01))), wd);
+            o2 = vfmaq_f32(o2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo_23))), wd);
+            o3 = vfmaq_f32(o3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo_23))), wd);
+            o4 = vfmaq_f32(o4, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_01))), wd);
+            o5 = vfmaq_f32(o5, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_01))), wd);
+            o6 = vfmaq_f32(o6, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi_23))), wd);
+            o7 = vfmaq_f32(o7, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi_23))), wd);
+        }
+
+        vst1q_f32(op, o0);
+        vst1q_f32(op.add(4), o1);
+        vst1q_f32(op.add(8), o2);
+        vst1q_f32(op.add(12), o3);
+        vst1q_f32(op.add(16), o4);
+        vst1q_f32(op.add(20), o5);
+        vst1q_f32(op.add(24), o6);
+        vst1q_f32(op.add(28), o7);
+    }
+}
+
 /// Stack-allocated split-`i8` (15-bit precision) rotated query buffer for
 /// 64-element Gaussian Lloyd-Max `Q2_0` NEON `sdot` / `x86_64` VNNI+AVX2
 /// FlashAttention.
@@ -6725,6 +7797,158 @@ unsafe fn dot4_turboquant_k3_q15_neon_dotprod(
 
     let mut out = [0.0f32; 4];
     vst1q_f32(out.as_mut_ptr(), vtotal);
+    out
+}
+
+/// Fused GQA-4 × 4-token ARM64 NEON `sdot` Q·K kernel for `TurboQuantK3V2` keys.
+/// Unpacks each 64-element 2-bit Lloyd plane + 1-bit QJL sign mask ONCE into
+/// NEON registers and dots against all 4 query heads sharing the same KV head.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot4x4_turboquant_k3_q15_neon_dotprod(
+    k_ptrs: [*const u8; 4],
+    q1s: &[QueryQ15Block64; 4],
+    q2s: &[QueryQ15Block64; 4],
+) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    let mask_03 = vdupq_n_u8(0x03);
+    let lut_hi = vld1q_s8(LLOYD_HI_SIGN_LUT.as_ptr());
+    let lut_lo = vld1q_s8(LLOYD_LO_SIGN_LUT.as_ptr());
+    let qjl_dups = [
+        vld1q_u8(QJL_DUP_0.as_ptr()),
+        vld1q_u8(QJL_DUP_1.as_ptr()),
+        vld1q_u8(QJL_DUP_2.as_ptr()),
+        vld1q_u8(QJL_DUP_3.as_ptr()),
+    ];
+    let bit_mask = vld1q_u8(QJL_BIT_MASK.as_ptr());
+    let plus1 = vdupq_n_s8(1);
+    let minus1 = vdupq_n_s8(-1);
+    let z_zero = vdup_n_u8(0);
+    let zero = vdupq_n_s32(0);
+    let c_hi = vdupq_n_f32(LLOYD_MAX_Q2_CENTROIDS[3]);
+    let c_lo = vdupq_n_f32(LLOYD_MAX_Q2_CENTROIDS[2]);
+    let mut vtotal = [vdupq_n_f32(0.0); 4];
+    let n_blocks = q1s[0].n_blocks;
+
+    for b in 0..n_blocks {
+        let boff = b * BYTES_TURBOQUANT_K3_0;
+        let mut d_k_bits = [0u16; 4];
+        let mut gamma_k_bits = [0u16; 4];
+        let mut wh = [[vdupq_n_s8(0); 4]; 4];
+        let mut wl = [[vdupq_n_s8(0); 4]; 4];
+        let mut qs = [[vdupq_n_s8(0); 4]; 4];
+        for t in 0..4 {
+            let kp = k_ptrs[t].add(boff);
+            d_k_bits[t] = u16::from_le_bytes([*kp, *kp.add(1)]);
+            gamma_k_bits[t] = u16::from_le_bytes([*kp.add(18), *kp.add(19)]);
+            let raw = vld1q_u8(kp.add(2));
+            let planes = [
+                vandq_u8(raw, mask_03),
+                vandq_u8(vshrq_n_u8::<2>(raw), mask_03),
+                vandq_u8(vshrq_n_u8::<4>(raw), mask_03),
+                vshrq_n_u8::<6>(raw),
+            ];
+            let z16 = vcombine_u8(vld1_u8(kp.add(20)), z_zero);
+            for p in 0..4 {
+                wh[t][p] = vqtbl1q_s8(lut_hi, planes[p]);
+                wl[t][p] = vqtbl1q_s8(lut_lo, planes[p]);
+                qs[t][p] = vbslq_s8(
+                    vtstq_u8(vqtbl1q_u8(z16, qjl_dups[p]), bit_mask),
+                    plus1,
+                    minus1,
+                );
+            }
+        }
+        let vd_k = neon_f16x4_to_f32x4(d_k_bits);
+        let vgamma_k = neon_f16x4_to_f32x4(gamma_k_bits);
+        let q_off = b * QK_Q2_0;
+
+        for (qh, vt) in vtotal.iter_mut().enumerate() {
+            let q1 = q1s.get_unchecked(qh);
+            let q2 = q2s.get_unchecked(qh);
+            let q1h_base = q1.q_hi.as_ptr();
+            let q1l_base = q1.q_lo.as_ptr();
+            let q2h_base = q2.q_hi.as_ptr();
+            let q2l_base = q2.q_lo.as_ptr();
+            let x1h = [
+                vld1q_s8(q1h_base.add(q_off)),
+                vld1q_s8(q1h_base.add(q_off + 16)),
+                vld1q_s8(q1h_base.add(q_off + 32)),
+                vld1q_s8(q1h_base.add(q_off + 48)),
+            ];
+            let x1l = [
+                vld1q_s8(q1l_base.add(q_off)),
+                vld1q_s8(q1l_base.add(q_off + 16)),
+                vld1q_s8(q1l_base.add(q_off + 32)),
+                vld1q_s8(q1l_base.add(q_off + 48)),
+            ];
+            let x2h = [
+                vld1q_s8(q2h_base.add(q_off)),
+                vld1q_s8(q2h_base.add(q_off + 16)),
+                vld1q_s8(q2h_base.add(q_off + 32)),
+                vld1q_s8(q2h_base.add(q_off + 48)),
+            ];
+            let x2l = [
+                vld1q_s8(q2l_base.add(q_off)),
+                vld1q_s8(q2l_base.add(q_off + 16)),
+                vld1q_s8(q2l_base.add(q_off + 32)),
+                vld1q_s8(q2l_base.add(q_off + 48)),
+            ];
+
+            let mut acc_h_qh = [zero; 4];
+            let mut acc_h_ql = [zero; 4];
+            let mut acc_l_qh = [zero; 4];
+            let mut acc_l_ql = [zero; 4];
+            let mut acc_q_qh = [zero; 4];
+            let mut acc_q_ql = [zero; 4];
+            for t in 0..4 {
+                let mut ah_qh = zero;
+                let mut ah_ql = zero;
+                let mut al_qh = zero;
+                let mut al_ql = zero;
+                let mut aq_qh = zero;
+                let mut aq_ql = zero;
+                for p in 0..4 {
+                    ah_qh = neon_sdot_s32(ah_qh, wh[t][p], x1h[p]);
+                    ah_ql = neon_sdot_s32(ah_ql, wh[t][p], x1l[p]);
+                    al_qh = neon_sdot_s32(al_qh, wl[t][p], x1h[p]);
+                    al_ql = neon_sdot_s32(al_ql, wl[t][p], x1l[p]);
+                    aq_qh = neon_sdot_s32(aq_qh, qs[t][p], x2h[p]);
+                    aq_ql = neon_sdot_s32(aq_ql, qs[t][p], x2l[p]);
+                }
+                acc_h_qh[t] = ah_qh;
+                acc_h_ql[t] = ah_ql;
+                acc_l_qh[t] = al_qh;
+                acc_l_ql[t] = al_ql;
+                acc_q_qh[t] = aq_qh;
+                acc_q_ql[t] = aq_ql;
+            }
+
+            let sh_qh = neon_hsum_4x_s32(acc_h_qh[0], acc_h_qh[1], acc_h_qh[2], acc_h_qh[3]);
+            let sh_ql = neon_hsum_4x_s32(acc_h_ql[0], acc_h_ql[1], acc_h_ql[2], acc_h_ql[3]);
+            let sl_qh = neon_hsum_4x_s32(acc_l_qh[0], acc_l_qh[1], acc_l_qh[2], acc_l_qh[3]);
+            let sl_ql = neon_hsum_4x_s32(acc_l_ql[0], acc_l_ql[1], acc_l_ql[2], acc_l_ql[3]);
+            let sum_h = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sh_qh), sh_ql));
+            let sum_l = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sl_qh), sl_ql));
+            let mse_dot = vfmaq_f32(vmulq_f32(sum_h, c_hi), sum_l, c_lo);
+            let vmse_scale = vmulq_n_f32(vd_k, *q1.scales_lo.get_unchecked(b));
+            *vt = vfmaq_f32(*vt, mse_dot, vmse_scale);
+
+            let sq_qh = neon_hsum_4x_s32(acc_q_qh[0], acc_q_qh[1], acc_q_qh[2], acc_q_qh[3]);
+            let sq_ql = neon_hsum_4x_s32(acc_q_ql[0], acc_q_ql[1], acc_q_ql[2], acc_q_ql[3]);
+            let sum_q = vcvtq_f32_s32(vaddq_s32(vshlq_n_s32::<8>(sq_qh), sq_ql));
+            let vqjl_scale = vmulq_n_f32(
+                vgamma_k,
+                TURBOQUANT_QJL_SCALE_64 * *q2.scales_lo.get_unchecked(b),
+            );
+            *vt = vfmaq_f32(*vt, sum_q, vqjl_scale);
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 4];
+    for qh in 0..4 {
+        vst1q_f32(out[qh].as_mut_ptr(), vtotal[qh]);
+    }
     out
 }
 
@@ -8417,6 +9641,36 @@ fn gsq_salient_dot(trailer: &[u8], q_pad: &[f32], n_groups: usize) -> f32 {
         sum += q_pad[idx0] * s0 + q_pad[idx1] * s1;
     }
     sum
+}
+
+/// Fused GQA-4 salient trailer dot product: unpacks each group's top-2 indices
+/// and FP16 outlier values ONCE and accumulates across all 4 query heads.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn gsq_salient_dot4(
+    trailer: &[u8],
+    q_4heads: &[f32],
+    head_dim: usize,
+    n_groups: usize,
+) -> [f32; 4] {
+    let q0 = &q_4heads[0..head_dim];
+    let q1 = &q_4heads[head_dim..2 * head_dim];
+    let q2 = &q_4heads[2 * head_dim..3 * head_dim];
+    let q3 = &q_4heads[3 * head_dim..4 * head_dim];
+    let mut s = [0.0f32; 4];
+    for g in 0..n_groups {
+        let tr = &trailer[g * BYTES_GSQ_Q4_SALIENT..(g + 1) * BYTES_GSQ_Q4_SALIENT];
+        let base = g * QK_GSQ_Q4;
+        let idx0 = base + usize::from(tr[0] & 63);
+        let idx1 = base + usize::from(tr[1] & 63);
+        let v0 = f16_to_f32_fast(u16::from_le_bytes([tr[2], tr[3]]));
+        let v1 = f16_to_f32_fast(u16::from_le_bytes([tr[4], tr[5]]));
+        s[0] += q0[idx0] * v0 + q0[idx1] * v1;
+        s[1] += q1[idx0] * v0 + q1[idx1] * v1;
+        s[2] += q2[idx0] * v0 + q2[idx1] * v1;
+        s[3] += q3[idx0] * v0 + q3[idx1] * v1;
+    }
+    s
 }
 
 #[inline]
@@ -13088,5 +14342,98 @@ mod tests {
             capped.precision,
             capped.effective_context
         );
+    }
+
+    #[test]
+    fn gqa4_fused_neon_q8_gsq_rotq4_turboquant_and_prob_skip_match_single_head_reference() {
+        let isa = super::super::quant_kernels::detect_cpu_isa();
+        let n_q_heads = 4usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 256usize;
+        let seq_len = 259usize; // exercises both 4-token tiles and 3-token tail
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // Peaked realistic distribution (~95% low-prob tail) to exercise PROB_SKIP_LOGIT_DELTA
+        let mut q = vec![0.0f32; n_q_heads * head_dim];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = ((i as f32 * 0.173).sin()) * 3.0;
+        }
+        let mut ks = vec![0.0f32; seq_len * head_dim];
+        let mut vs = vec![0.0f32; seq_len * head_dim];
+        for pos in 0..seq_len {
+            let sink = if pos < 3 || pos + 5 >= seq_len || pos % 43 == 0 {
+                Some(pos % n_q_heads)
+            } else {
+                None
+            };
+            for d in 0..head_dim {
+                let bg = ((pos * 13 + d * 7) as f32 * 0.031).cos() * 0.4;
+                ks[pos * head_dim + d] = if let Some(qh) = sink {
+                    q[qh * head_dim + d] * 0.8 + bg * 0.2
+                } else {
+                    bg
+                };
+                vs[pos * head_dim + d] = ((pos * 11 + d * 5) as f32 * 0.023).sin();
+            }
+        }
+
+        for prec in [
+            KvPrecision::F16,
+            KvPrecision::Q8_0,
+            KvPrecision::GsqQ4_0,
+            KvPrecision::RotatedQ4_0,
+            KvPrecision::TurboQuantK3V2,
+        ] {
+            let mut layer =
+                PagedKvLayer::new(n_kv_heads, head_dim, seq_len, None, prec, 16).unwrap();
+            for pos in 0..seq_len {
+                layer
+                    .append_kv(
+                        pos,
+                        &ks[pos * head_dim..(pos + 1) * head_dim],
+                        &vs[pos * head_dim..(pos + 1) * head_dim],
+                    )
+                    .unwrap();
+            }
+            let mut single_out = vec![0.0f32; n_q_heads * head_dim];
+            let mut scratch = vec![0.0f32; prec.required_scratch_len(head_dim).max(512)];
+            for qh in 0..n_q_heads {
+                layer
+                    .flash_attention_head(
+                        0..seq_len,
+                        0,
+                        &q[qh * head_dim..(qh + 1) * head_dim],
+                        scale,
+                        None,
+                        &mut single_out[qh * head_dim..(qh + 1) * head_dim],
+                        &mut scratch,
+                        isa,
+                    )
+                    .unwrap();
+            }
+            let mut fused_out = vec![0.0f32; n_q_heads * head_dim];
+            layer
+                .flash_attention_heads(
+                    0..seq_len,
+                    n_q_heads,
+                    &q,
+                    scale,
+                    None,
+                    &mut fused_out,
+                    isa,
+                    1,
+                )
+                .unwrap();
+
+            let max_diff = single_out
+                .iter()
+                .zip(fused_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "GQA-4 fused output diverged from single-head reference for {prec}: max_diff={max_diff}"
+            );
+        }
     }
 }

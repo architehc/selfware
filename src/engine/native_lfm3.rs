@@ -306,7 +306,9 @@ impl Lfm3Config {
             .tensor_info("token_embd.weight")
             .ok_or_else(|| anyhow::anyhow!("GGUF missing `token_embd.weight`"))?;
         ensure!(
-            embd_info.dims.len() == 2 && embd_info.dims[0] == n_embd as u64,
+            embd_info.dims.len() >= 2
+                && embd_info.dims[0] == n_embd as u64
+                && embd_info.dims[2..].iter().all(|&d| d == 1),
             "token_embd.weight shape {:?} does not match embedding_length {n_embd}",
             embd_info.dims
         );
@@ -431,9 +433,10 @@ impl MatrixRef {
     ) -> Result<Self> {
         let (info, range) = gguf.tensor_range(name)?;
         ensure!(
-            info.dims.len() == 2
+            info.dims.len() >= 2
                 && info.dims[0] == expected_in_cols as u64
-                && info.dims[1] == expected_out_rows as u64,
+                && info.dims[1] == expected_out_rows as u64
+                && info.dims[2..].iter().all(|&d| d == 1),
             "tensor `{name}` has dims {:?}, expected [{expected_in_cols}, {expected_out_rows}]",
             info.dims
         );
@@ -490,7 +493,9 @@ fn load_1d_f32_with_ref(
 ) -> Result<(Vec<f32>, DenseTensorRef)> {
     let (info, range) = gguf.tensor_range(name)?;
     ensure!(
-        info.dims.len() == 1 && info.dims[0] == expected_len as u64,
+        !info.dims.is_empty()
+            && info.dims[0] == expected_len as u64
+            && info.dims[1..].iter().all(|&d| d == 1),
         "1D tensor `{name}` has dims {:?}, expected [{expected_len}]",
         info.dims
     );
@@ -520,7 +525,10 @@ fn load_shortconv_kernel_tap_major(
     let (info, range) = gguf.tensor_range(name)?;
     let raw = &gguf.raw_bytes()[range.clone()];
     ensure!(
-        info.dims.len() == 2 && info.dims[0] == l_cache as u64 && info.dims[1] == n_embd as u64,
+        info.dims.len() >= 2
+            && info.dims[0] == l_cache as u64
+            && info.dims[1] == n_embd as u64
+            && info.dims[2..].iter().all(|&d| d == 1),
         "ShortConv kernel `{name}` has dims {:?}, expected [{l_cache}, {n_embd}]",
         info.dims
     );
@@ -4650,26 +4658,47 @@ impl NativeLfm3Engine {
                     let valid_range = self.kv_cache.valid_range(l, pos + 1);
                     let kv_layer = self.kv_cache.attention_layer(l)?;
 
-                    for h in 0..n_head {
-                        let kv_h = h / gqa_group;
-                        let q_head = &self.scratch.q[h * head_dim_k..(h + 1) * head_dim_k];
-                        let out_head =
-                            &mut self.scratch.attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
-                        kv_layer.flash_attention_head(
-                            valid_range.clone(),
-                            kv_h,
-                            q_head,
+                    if head_dim_k == head_dim_v {
+                        kv_layer.flash_attention_heads(
+                            valid_range,
+                            n_head,
+                            &self.scratch.q[..n_head * head_dim_k],
                             attn_scale,
                             None,
-                            out_head,
-                            &mut self.scratch.kv_head_scratch,
+                            &mut self.scratch.attn_ctx[..n_head * head_dim_v],
                             isa,
+                            1,
                         )?;
+                        for h in 0..n_head {
+                            let out_head =
+                                &mut self.scratch.attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
+                            let g = sigmoid(self.scratch.attn_gate[h]);
+                            for val in out_head.iter_mut() {
+                                *val *= g;
+                            }
+                        }
+                    } else {
+                        for h in 0..n_head {
+                            let kv_h = h / gqa_group;
+                            let q_head = &self.scratch.q[h * head_dim_k..(h + 1) * head_dim_k];
+                            let out_head =
+                                &mut self.scratch.attn_ctx[h * head_dim_v..(h + 1) * head_dim_v];
+                            kv_layer.flash_attention_head(
+                                valid_range.clone(),
+                                kv_h,
+                                q_head,
+                                attn_scale,
+                                None,
+                                out_head,
+                                &mut self.scratch.kv_head_scratch,
+                                isa,
+                            )?;
 
-                        // Per-head sigmoid attention gate (`ref_lfm3.cpp` lines 124-131).
-                        let g = sigmoid(self.scratch.attn_gate[h]);
-                        for val in out_head.iter_mut() {
-                            *val *= g;
+                            // Per-head sigmoid attention gate (`ref_lfm3.cpp` lines 124-131).
+                            let g = sigmoid(self.scratch.attn_gate[h]);
+                            for val in out_head.iter_mut() {
+                                *val *= g;
+                            }
                         }
                     }
 
