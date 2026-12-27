@@ -4918,7 +4918,26 @@ class V0923BridgeAndMeshConformanceUnitTest {
                         design.selfware.substrate.bridge.MobileThermalLevel.NOMINAL
                     )
                 )
-                assertTrue(client.probeDevice().recommendedMaxContext >= 32_768)
+                val postCritBareNomProbe = client.probeDevice()
+                assertTrue(
+                    "Bare FOREGROUND + NOMINAL after CRITICAL must keep Critical-thermal memory-pressure latch <= 8,192 until verified RAM+thermal recovery, got ${postCritBareNomProbe.recommendedMaxContext}",
+                    postCritBareNomProbe.recommendedMaxContext <= 8_192
+                )
+                val recoveryAck = client.recordEnergySnapshot(
+                    org.json.JSONObject()
+                        .put("thermal_status", "nominal")
+                        .put("thermal_measured", true)
+                        .put("available_ram_mb", 8_192)
+                        .put("ram_available_measured", true)
+                        .put("low_power_mode", false)
+                        .toString()
+                )
+                assertTrue("Verified cool+RAM recovery snapshot must succeed: $recoveryAck", recoveryAck.optBoolean("ok", false))
+                val recoveredProbe = client.probeDevice()
+                assertTrue(
+                    "Verified cool+RAM recovery after CRITICAL must restore >= 32,768 context on host, got ${recoveredProbe.recommendedMaxContext}",
+                    recoveredProbe.recommendedMaxContext >= 32_768
+                )
                 assertTrue(
                     client.notifyLifecycleUrgent(
                         design.selfware.substrate.bridge.MobileLifecycleEvent.THERMAL_CHANGE,
