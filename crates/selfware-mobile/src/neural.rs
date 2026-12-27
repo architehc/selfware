@@ -3878,7 +3878,16 @@ impl MobileNeuralRuntime {
             built
         };
 
-        let decode_budget = 1_400usize.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        // Bound Attempt 1 to 960 tokens (measured live valid bundles span 457-930 tokens)
+        // and bound Repair Attempt 2 to 768 tokens, skipping slow repair passes if Attempt 1
+        // already consumed >= 45 s wall time so slow mobile CPUs never stall for 2-7 minutes.
+        const ATTEMPT1_MAX_TOKENS: usize = 960;
+        const REPAIR_MAX_TOKENS: usize = 768;
+        const REPAIR_SKIP_AFTER_ATTEMPT1_MS: f64 = 45_000.0;
+        let decode_budget =
+            ATTEMPT1_MAX_TOKENS.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let repair_decode_budget =
+            REPAIR_MAX_TOKENS.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let max_loop_depth = self.applied_thermal_clamp.max_loop_depth.max(1);
         let cancel_token = Arc::clone(&self.cancel_token);
         let combined_cancel = CombinedCancel {
@@ -3951,7 +3960,8 @@ impl MobileNeuralRuntime {
             Err(err) => err,
         };
 
-        if max_loop_depth < 2 {
+        let attempt1_elapsed_ms = res1.prefill_ms + res1.decode_ms;
+        if max_loop_depth < 2 || attempt1_elapsed_ms >= REPAIR_SKIP_AFTER_ATTEMPT1_MS {
             self.last_grammar_stats = stats1;
             self.cumulative_grammar_stats.merge(stats1);
             let failed_tel = NeuralTelemetry {
@@ -3967,7 +3977,14 @@ impl MobileNeuralRuntime {
                 prompt_tps: res1.prompt_tps,
                 decode_tps: res1.decode_tps,
                 repair_attempts: 0,
-                fallback_reason: Some(first_err.clone()),
+                fallback_reason: Some(if attempt1_elapsed_ms >= REPAIR_SKIP_AFTER_ATTEMPT1_MS {
+                    format!(
+                        "{first_err} (repair skipped: attempt 1 elapsed {:.0} ms >= {:.0} ms budget)",
+                        attempt1_elapsed_ms, REPAIR_SKIP_AFTER_ATTEMPT1_MS
+                    )
+                } else {
+                    first_err.clone()
+                }),
                 peak_rss_mb: read_process_peak_rss_mb(),
                 pre_energy: None,
                 post_energy: None,
@@ -4002,7 +4019,7 @@ impl MobileNeuralRuntime {
         let (res2, reused2) = run_lfm3_json_generation(
             engine,
             &repair_prompt,
-            decode_budget,
+            repair_decode_budget,
             0.0,
             43,
             &combined_with_aux,
@@ -7260,6 +7277,21 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
         );
     }
 
+    // On Android, `LFM3-1.7B-GSQ-SLQ` (1.59 GB) loads via non-mmap immutable weights (`Arc<[u8]>`)
+    // co-resident with ggml tensor/KV buffers — empirically measured at 3,262-3,495 MiB peak RSS
+    // across OnePlus 13R, Pixel 8, and Galaxy S26 Ultra. On 8 GB Pixel 8 (~2,926 MiB MemAvailable),
+    // allowing SLQ at 2,077 MiB caused zRAM thrashing (0.67 tok/s). Enforce the measured 3,600 MiB
+    // Android floor so 6-8 GB Android phones cleanly refuse SLQ pre-download and route to 1 GB /
+    // deterministic synthesis without thrashing.
+    const ANDROID_SLQ_MIN_AVAILABLE_RAM_MB: u64 = 3_600;
+    let effective_required_ram_mb = if matches!(spec.kind, BenchmarkModelKind::Lfm3Slq)
+        && matches!(normalized_platform.as_str(), "android" | "android_emulator")
+    {
+        required_ram_mb.max(ANDROID_SLQ_MIN_AVAILABLE_RAM_MB)
+    } else {
+        required_ram_mb
+    };
+
     let Some(avail_mb) = available_ram_mb.filter(|&mb| mb > 0) else {
         return ModelFeasibilityReport {
             model_id: spec.model_id.to_string(),
@@ -7268,7 +7300,7 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
             platform: platform.to_string(),
             status: ModelFeasibilityStatus::Unsupported,
             fits: false,
-            required_ram_mb: Some(required_ram_mb),
+            required_ram_mb: Some(effective_required_ram_mb),
             available_ram_mb: None,
             total_ram_mb,
             gguf_inspected,
@@ -7277,7 +7309,9 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
         };
     };
 
-    if required_ram_mb > avail_mb || (total_ram_mb > 0 && required_ram_mb > total_ram_mb) {
+    if effective_required_ram_mb > avail_mb
+        || (total_ram_mb > 0 && effective_required_ram_mb > total_ram_mb)
+    {
         return ModelFeasibilityReport {
             model_id: spec.model_id.to_string(),
             size_bytes: spec.size_bytes,
@@ -7285,13 +7319,13 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
             platform: platform.to_string(),
             status: ModelFeasibilityStatus::OomPreflightRefused,
             fits: false,
-            required_ram_mb: Some(required_ram_mb),
+            required_ram_mb: Some(effective_required_ram_mb),
             available_ram_mb: Some(avail_mb),
             total_ram_mb,
             gguf_inspected,
             kv_precision: kv_label,
             refusal_reason: Some(format!(
-                "preflight refused {}: required ~{required_ram_mb} MiB exceeds available RAM {avail_mb} MiB (total RAM {total_ram_mb} MiB)",
+                "preflight refused {}: required ~{effective_required_ram_mb} MiB exceeds available RAM {avail_mb} MiB (total RAM {total_ram_mb} MiB)",
                 spec.model_id
             )),
         };
@@ -7303,7 +7337,7 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
         platform,
         total_ram_mb,
         avail_mb,
-        required_ram_mb,
+        effective_required_ram_mb,
         gguf_inspected,
         effective_kv,
         kv_label,
@@ -12388,5 +12422,55 @@ pub(crate) mod tests {
             mg_low_ram.status,
             ModelFeasibilityStatus::OomPreflightRefused
         );
+    }
+
+    #[test]
+    fn v0933_android_slq_preflight_refuses_8gb_pixel8_thrash_and_allows_12gb_oneplus13r() {
+        // Measured on physical Pixel 8 (7,605 MiB total / 2,926 MiB MemAvailable):
+        // loading 1.59 GB SLQ spiked to 3,365 MiB RSS and thrashed zRAM at 0.67 tok/s.
+        let pixel8_slq = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-slq",
+            None,
+            "Pixel 8",
+            "android",
+            7_605,
+            Some(2_926),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            !pixel8_slq.fits,
+            "8 GB Pixel 8 (2,926 MiB avail) must refuse 1.59 GB SLQ pre-download: {pixel8_slq:?}"
+        );
+        assert_eq!(
+            pixel8_slq.status,
+            ModelFeasibilityStatus::OomPreflightRefused
+        );
+        assert!(
+            pixel8_slq.required_ram_mb.unwrap_or(0) >= 3_600,
+            "Android SLQ required_ram_mb must reflect measured >= 3,600 MiB floor: {pixel8_slq:?}"
+        );
+
+        // Measured on physical OnePlus 13R (11,248 MiB total / 5,121 MiB MemAvailable):
+        // 1.59 GB SLQ ran cleanly at 17.4 tok/s decode / 3,262 MiB RSS.
+        let op13r_slq = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-slq",
+            None,
+            "CPH2691",
+            "android",
+            11_248,
+            Some(5_121),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            op13r_slq.fits,
+            "12 GB OnePlus 13R (5,121 MiB avail) must fit 1.59 GB SLQ: {op13r_slq:?}"
+        );
+        assert_eq!(op13r_slq.status, ModelFeasibilityStatus::Fits);
     }
 }

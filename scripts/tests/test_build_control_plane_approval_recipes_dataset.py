@@ -754,6 +754,31 @@ class TestControlPlaneApprovalRecipesDataset(unittest.TestCase):
         res_live_unm = cpar.verify_control_plane_p0p1_candidate(live_unmeasured)
         self.assertIn("mismatched_ram_recipe_or_plaintext_key", res_live_unm["rejection_reasons"])
 
+    def test_39_scorecard_png_and_markdown_fail_closed_without_contradictory_comparisons(self) -> None:
+        bad_val = copy.deepcopy(self.val_summary)
+        bad_val["status"] = "FAIL"
+        bad_val["leakage_audit"]["max_overall_external_jaccard"] = 0.75
+        bad_val["leakage_audit"]["fuzzy_leaks_ge_070"] = 2
+        bad_val["track1_router_metrics"]["train_anchor_share_pct"] = 30.0
+        bad_val["track3_dpo_metrics"]["min_score_margin"] = 50.0
+
+        with tempfile.TemporaryDirectory() as td:
+            png_path = Path(td) / "bad_scorecard.png"
+            with self.assertRaises(ValueError):
+                cpar.render_control_plane_p0p1_scorecard_png(bad_val, png_path)
+            self.assertFalse(png_path.exists())
+
+            md = cpar.render_control_plane_p0p1_report_md(
+                self.manifest,
+                bad_val,
+                {"path": str(png_path), "width": 0, "height": 0, "size_bytes": 0},
+            )
+            self.assertNotIn("0.7500 < 0.70", md)
+            self.assertIn("0.7500 >= [FAIL] 0.70", md)
+            self.assertNotIn("30.00% >= 42.0%", md)
+            self.assertIn("30.00% < [FAIL] 42.0%", md)
+            self.assertIn("50.0 < [FAIL] 70.0", md)
+
 
 if __name__ == "__main__":
     unittest.main()

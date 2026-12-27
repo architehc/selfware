@@ -5026,11 +5026,39 @@ class _FolioCanvas:
             cx += 6 * scale
 
 
+def _fmt_lt_threshold(val: float, limit: float, decimals: int = 4) -> str:
+    """Format a `< limit` check honestly so failing values never render contradictory text."""
+    op = "<" if float(val) < float(limit) else ">= [FAIL]"
+    return f"{float(val):.{decimals}f} {op} {float(limit):.2f}"
+
+
+def _fmt_ge_threshold(val: float, floor: float, decimals: int = 2, suffix: str = "%") -> str:
+    """Format a `>= floor` check honestly so failing values never render contradictory text."""
+    op = ">=" if float(val) >= float(floor) else "< [FAIL]"
+    return f"{float(val):.{decimals}f}{suffix} {op} {float(floor):.1f}{suffix}"
+
+
 def render_control_plane_p0p1_scorecard_png(
     val_summary: Mapping[str, Any],
     out_path: Path,
 ) -> Dict[str, Any]:
     """Render pure-stdlib 1680x1040 RGB24 Dual-Folio PNG `control_plane_p0p1_dataset_scorecard.png`."""
+    lk_pre = val_summary["leakage_audit"]
+    t1_pre = val_summary["track1_router_metrics"]
+    if (
+        val_summary.get("status") != "PASS"
+        or int(lk_pre.get("exact_leaks", 1)) != 0
+        or int(lk_pre.get("fuzzy_leaks_ge_070", 1)) != 0
+        or float(lk_pre.get("max_overall_external_jaccard", 1.0)) >= FUZZY_JACCARD_THRESHOLD
+        or float(t1_pre.get("train_anchor_share_pct", 0.0)) < 42.0
+    ):
+        raise ValueError(
+            "Refusing to render green PASS control-plane scorecard PNG for failing validation summary "
+            f"(status={val_summary.get('status')!r}, exact_leaks={lk_pre.get('exact_leaks')!r}, "
+            f"fuzzy_leaks_ge_070={lk_pre.get('fuzzy_leaks_ge_070')!r}, "
+            f"max_overall_external_jaccard={lk_pre.get('max_overall_external_jaccard')!r}, "
+            f"train_anchor_share_pct={t1_pre.get('train_anchor_share_pct')!r})"
+        )
     w, h = 1680, 1040
     d_bg = hex_to_rgb255("#F4EFE4")
     d_plate = hex_to_rgb255("#EEE7D7")
@@ -5077,18 +5105,21 @@ def render_control_plane_p0p1_scorecard_png(
     cv.press_card(860, 16, 1660, 96, n_plate, n_rule)
     cv.fill_rect(866, 22, 876, 90, n_gld)
     cv.draw_text(888, 28, "P0/P1 APPROVALS, AIR-GAP & ZERO-KEY RECIPES", n_ink, scale=2, max_px=752)
+    total_leaks_cnt = int(lk["exact_leaks"]) + int(lk["fuzzy_leaks_ge_070"])
+    max_ext_jaccard_str = _fmt_lt_threshold(lk["max_overall_external_jaccard"], FUZZY_JACCARD_THRESHOLD)
     cv.draw_text(
         888, 60,
-        f"#101210 NIGHT | {t2['min_night_primary_contrast']:.2f}:1 AAA | 0 LEAKS | MAX JACCARD {lk['max_overall_external_jaccard']:.4f} < 0.70",
+        f"#101210 NIGHT | {t2['min_night_primary_contrast']:.2f}:1 AAA | {total_leaks_cnt} LEAKS | MAX JACCARD {max_ext_jaccard_str}",
         n_sec, scale=1, max_px=752,
     )
 
     # Panel 1 (Top-Left, Day): Corpus Splits, Measured Tokens & FG v7 Router SFT
     cv.press_card(20, 114, 820, 556, d_plate, d_rule)
     cv.draw_text(40, 130, "1. CORPUS SPLITS & FG V7 ROUTER (100% VALID)", d_cob, scale=2, max_px=758)
+    valid_anchor_str = _fmt_ge_threshold(t1["valid_anchor_share_pct"], 42.0, decimals=2, suffix="%")
     cv.draw_text(
         40, 156,
-        f"TRAIN ANCHOR: {t1['train_anchor_share_pct']:.1f}% (270/600) | VALID ANCHOR: {t1['valid_anchor_share_pct']:.2f}% (68/150) >= 42%",
+        f"TRAIN ANCHOR: {t1['train_anchor_share_pct']:.1f}% ({t1['train_anchor_rows']}/{cnt['train_mlx']}) | VALID ANCHOR: {valid_anchor_str} ({t1['valid_anchor_rows']}/{cnt['valid_mlx']})",
         d_sec, scale=1, max_px=758,
     )
 
@@ -5205,7 +5236,7 @@ def render_control_plane_p0p1_scorecard_png(
     cv.stroke_rect(880, 938, 1640, 1004, n_gld, 1)
     cv.draw_text(
         894, 952,
-        f"MAX EXTERNAL JACCARD: {lk['max_overall_external_jaccard']:.4f} < 0.70 | TRAIN/VALID: {t1['max_train_valid_jaccard']:.4f} | B48 INT: {val_summary['bench_48_validation']['max_internal_jaccard']:.4f}",
+        f"MAX EXTERNAL JACCARD: {max_ext_jaccard_str} | TRAIN/VALID: {t1['max_train_valid_jaccard']:.4f} | B48 INT: {val_summary['bench_48_validation']['max_internal_jaccard']:.4f}",
         n_cel, scale=1, max_px=732,
     )
     cv.draw_text(
@@ -5240,16 +5271,19 @@ def render_control_plane_p0p1_report_md(
     lk = val_summary["leakage_audit"]
     b48 = val_summary["bench_48_validation"]
 
+    train_anchor_cmp = _fmt_ge_threshold(t1["train_anchor_share_pct"], 42.0, decimals=2, suffix="%")
+    max_ext_cmp = _fmt_lt_threshold(lk["max_overall_external_jaccard"], FUZZY_JACCARD_THRESHOLD, decimals=4)
+    dpo_margin_cmp = _fmt_ge_threshold(t3["min_score_margin"], 70.0, decimals=1, suffix="")
     lines: List[str] = [
         "# Synthetic Corpus #60 (`control_plane_approval_recipes_lora_v1`) & Sealed 48-Row OOD Benchmark #40 Report",
         "",
         f"- **Pack ID:** `{manifest['pack_id']}` (`{manifest['schema_version']}`, deterministic seed `{manifest['seed']}`)",
         f"- **Verification Status:** `{val_summary['status']}` (`{cnt['total_sft']}` SFT rows + `{cnt['dpo_pairs']}` DPO pairs + `{cnt['sealed_benchmark_48']}` sealed OOD benchmark rows = `{cnt['grand_total']}` grand total verified rows)",
         f"- **Estimated Tokens (Heuristic) & UTF-8 Bytes:** ~`{tok['grand_total']:,}` estimated tokens (`token_count_basis=estimated_heuristic_utf8_punct`, NOT exact BPE tokenization; `{tok['total_sft']:,}` SFT + `{tok['dpo_pairs']:,}` DPO + `{tok['sealed_benchmark_48']:,}` Bench-48) across `{val_summary['total_bytes']:,}` UTF-8 bytes",
-        f"- **Track 1 (`FunctionGemma-270M` v7 Router MLX SFT):** `{cnt['train_mlx']}` train (`{t1['train_anchor_rows']}` anchors = `{t1['train_anchor_share_pct']:.2f}% >= 42.0% >= 33.3%`, `330` domain rows across 8 families) + `{cnt['valid_mlx']}` valid (`{t1['valid_anchor_rows']}` anchors = `{t1['valid_anchor_share_pct']:.2f}%`, `82` holdout) = `750` rows (`100.0%` `fgv7.validate_fg_v7_call` valid across `{t1['v7_tools_covered']}/48` tools & `{t1['v7_refusals_covered']}/24` refusal codes)",
-        f"- **Track 2 (`tier2_planner_sft.jsonl`):** `{cnt['tier2_planner_sft']}` multi-turn Tier-2 planner trajectories (`125` Kaleido Archival Day `#F4EFE4` + `125` Nocturne Intaglio Night `#101210` across `Qwen3.5-0.8B-Q4_K_M`, `Ouro-1.4B`, and `Nanbeige-3B QAT-HAWQ`; `100.0%` P0/P1 policy & AAA HUD verifier pass rate)",
-        f"- **Track 3 (`dpo_pairs.jsonl`):** `{cnt['dpo_pairs']}` counterfactual P0/P1 preference pairs (`8` hard invariants x `25` pairs; `100.0` chosen score vs `<=30.0` rejected score, min `+{t3['min_score_margin']:.1f}` margin)",
-        f"- **Zero-Leakage Receipt:** `{lk['exact_leaks']}` exact leaks, `{lk['fuzzy_leaks_ge_070']}` fuzzy leaks (`max_overall_external_jaccard = {lk['max_overall_external_jaccard']:.4f} < 0.70`) across `{lk['sealed_benchmarks_checked_count']}` benchmark suites (`scripts/benchmarks/*.jsonl` + `sealed_bench_control_plane_approval_recipes_48.jsonl`) and `{len(lk['existing_lora_dirs_checked'])}` repo LoRA directories (`{lk['existing_lora_rows_checked']:,}` rows; `max_train_valid_jaccard = {t1['max_train_valid_jaccard']:.4f}`, `bench_48 max_internal_jaccard = {b48['max_internal_jaccard']:.4f}`)",
+        f"- **Track 1 (`FunctionGemma-270M` v7 Router MLX SFT):** `{cnt['train_mlx']}` train (`{t1['train_anchor_rows']}` anchors = `{train_anchor_cmp}`, `{cnt['train_mlx'] - t1['train_anchor_rows']}` domain rows across 8 families) + `{cnt['valid_mlx']}` valid (`{t1['valid_anchor_rows']}` anchors = `{t1['valid_anchor_share_pct']:.2f}%`, `{cnt['valid_mlx'] - t1['valid_anchor_rows']}` holdout) = `{cnt['train_mlx'] + cnt['valid_mlx']}` rows (`{t1['v7_tools_covered']}/48` tools & `{t1['v7_refusals_covered']}/24` refusal codes)",
+        f"- **Track 2 (`tier2_planner_sft.jsonl`):** `{cnt['tier2_planner_sft']}` multi-turn Tier-2 planner trajectories (`125` Kaleido Archival Day `#F4EFE4` + `125` Nocturne Intaglio Night `#101210` across `Qwen3.5-0.8B-Q4_K_M`, `Ouro-1.4B`, and `Nanbeige-3B QAT-HAWQ`; status `{val_summary['status']}`)",
+        f"- **Track 3 (`dpo_pairs.jsonl`):** `{cnt['dpo_pairs']}` counterfactual P0/P1 preference pairs (`8` hard invariants x `25` pairs; min score margin `{dpo_margin_cmp}`)",
+        f"- **Zero-Leakage Receipt:** `{lk['exact_leaks']}` exact leaks, `{lk['fuzzy_leaks_ge_070']}` fuzzy leaks (`max_overall_external_jaccard = {max_ext_cmp}`) across `{lk['sealed_benchmarks_checked_count']}` benchmark suites (`scripts/benchmarks/*.jsonl` + `sealed_bench_control_plane_approval_recipes_48.jsonl`) and `{len(lk['existing_lora_dirs_checked'])}` repo LoRA directories (`{lk['existing_lora_rows_checked']:,}` rows; `max_train_valid_jaccard = {t1['max_train_valid_jaccard']:.4f}`, `bench_48 max_internal_jaccard = {b48['max_internal_jaccard']:.4f}`)",
         f"- **Scorecard PNG:** `{scorecard_meta['path']}` (`{scorecard_meta['width']}x{scorecard_meta['height']}` px, `{scorecard_meta['size_bytes']:,}` B)",
         "",
         "## 1. Per-Family Coverage Matrix (8 Capability & P0/P1 Security Families)",

@@ -1036,19 +1036,20 @@ fn test_rollback_fault_app_hook() -> &'static Mutex<Option<String>> {
 }
 
 #[cfg(test)]
-fn test_voice_route_override_slot() -> &'static Mutex<Option<NeuralRouteOutcome>> {
-    static HOOK: OnceLock<Mutex<Option<NeuralRouteOutcome>>> = OnceLock::new();
-    HOOK.get_or_init(|| Mutex::new(None))
+thread_local! {
+    static TEST_VOICE_ROUTE_OVERRIDE: std::cell::RefCell<Option<NeuralRouteOutcome>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Install or clear a one-shot synthetic [`NeuralRouteOutcome`] override consumed by the next live
-/// `sw_mobile_voice_command*` call so tests can drive arbitrary raw FunctionGemma emissions
-/// (multi-call chains, forbidden tools, spoofed bypass args) through the live C99 voice FFI boundary (`P1-1`).
+/// Install or clear a one-shot thread-local synthetic [`NeuralRouteOutcome`] override consumed by
+/// the next live `sw_mobile_voice_command*` call on the current thread so tests can drive arbitrary
+/// raw FunctionGemma emissions (multi-call chains, forbidden tools, spoofed bypass args) through
+/// the live C99 voice FFI boundary (`P1-1`) without racing parallel test threads.
 #[cfg(test)]
 pub fn set_voice_route_override_once_for_test(outcome: Option<NeuralRouteOutcome>) {
-    *test_voice_route_override_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = outcome;
+    TEST_VOICE_ROUTE_OVERRIDE.with(|slot| {
+        *slot.borrow_mut() = outcome;
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -4662,10 +4663,7 @@ fn execute_voice_command_ffi(
             let injected_override_opt: Option<NeuralRouteOutcome> = {
                 #[cfg(test)]
                 {
-                    test_voice_route_override_slot()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
+                    TEST_VOICE_ROUTE_OVERRIDE.with(|slot| slot.borrow_mut().take())
                 }
                 #[cfg(not(test))]
                 {
@@ -15339,6 +15337,47 @@ fn build_deterministic_streaming_chunks(bundle: &MicroAppBundle) -> Vec<String> 
     chunks
 }
 
+fn emit_token_chunk_unlocked(
+    inner: &Arc<SwMobileHandleInner>,
+    op_cancel: &RegisteredOpGuard<'_>,
+    token_cb: TokenCallback,
+    chunk: &str,
+) -> Result<(), SynthesisError> {
+    if current_thread_held_state_locks() != 0 {
+        return Err(SynthesisError::Other(
+            "internal invariant violation: state mutex held before foreign callback".to_string(),
+        ));
+    }
+    op_cancel.check_synthesis()?;
+    if matches!(token_cb, TokenCallback::None) {
+        return Ok(());
+    }
+    let sanitized = chunk.replace('\0', "");
+    if let Ok(cstr) = CString::new(sanitized) {
+        let _cb_guard = ActiveCallbackGuard::enter(inner.handle_id);
+        match token_cb {
+            TokenCallback::None => {}
+            TokenCallback::V1(cb, user_data) => {
+                // SAFETY: `state` mutex is NOT held (`current_thread_held_state_locks() == 0`),
+                // `cstr` is a valid NUL-terminated UTF-8 buffer alive for this call, and
+                // `_cb_guard` tracks active callback re-entry/self-destroy on this thread.
+                unsafe {
+                    cb(cstr.as_ptr(), user_data);
+                }
+            }
+            TokenCallback::V2(cb, user_data) => {
+                // SAFETY: Same invariants as V1; boolean return signals caller cancellation.
+                let keep_going = unsafe { cb(cstr.as_ptr(), user_data) };
+                if !keep_going {
+                    return Err(SynthesisError::CancelledByCallback);
+                }
+            }
+        }
+    }
+    op_cancel.check_synthesis()?;
+    Ok(())
+}
+
 fn stream_chunks_unlocked(
     inner: &Arc<SwMobileHandleInner>,
     op_cancel: &RegisteredOpGuard<'_>,
@@ -15355,30 +15394,7 @@ fn stream_chunks_unlocked(
         return Ok(());
     }
     for chunk in chunks {
-        op_cancel.check_synthesis()?;
-        let sanitized = chunk.replace('\0', "");
-        if let Ok(cstr) = CString::new(sanitized) {
-            let _cb_guard = ActiveCallbackGuard::enter(inner.handle_id);
-            match token_cb {
-                TokenCallback::None => {}
-                TokenCallback::V1(cb, user_data) => {
-                    // SAFETY: `state` mutex is NOT held (`current_thread_held_state_locks() == 0`),
-                    // `cstr` is a valid NUL-terminated UTF-8 buffer alive for this call, and
-                    // `_cb_guard` tracks active callback re-entry/self-destroy on this thread.
-                    unsafe {
-                        cb(cstr.as_ptr(), user_data);
-                    }
-                }
-                TokenCallback::V2(cb, user_data) => {
-                    // SAFETY: Same invariants as V1; boolean return signals caller cancellation.
-                    let keep_going = unsafe { cb(cstr.as_ptr(), user_data) };
-                    if !keep_going {
-                        return Err(SynthesisError::CancelledByCallback);
-                    }
-                }
-            }
-        }
-        op_cancel.check_synthesis()?;
+        emit_token_chunk_unlocked(inner, op_cancel, token_cb, chunk)?;
     }
     Ok(())
 }
@@ -15478,8 +15494,9 @@ fn synthesize_and_persist_via_handle(
     };
     // `MutexGuard<MobileRuntimeState>` is strictly dropped here!
 
+    const DETERMINISTIC_LOCAL_BUILDER_MODEL_ID: &str = "deterministic-local-builder";
     let lfm3_attempt = if let Some(mut checkout) = neural_checkout_opt {
-        let mut lfm3_chunks = Vec::new();
+        let mut live_stream_err: Option<SynthesisError> = None;
         let res = checkout
             .as_mut()
             .synthesize_micro_app_with_lfm3_with_cancel(
@@ -15488,26 +15505,42 @@ fn synthesize_and_persist_via_handle(
                 Some(op_cancel.cancel_flag()),
                 None,
                 |chunk| {
-                    lfm3_chunks.push(chunk.to_string());
+                    if live_stream_err.is_some() {
+                        return;
+                    }
+                    // Deliver every live LFM3 token incrementally while the state mutex is unlocked.
+                    // If `on_token_v2` returns `false` (or cancellation trips), immediately set the
+                    // lock-free per-op cancel flag so decode aborts on the next token rather than
+                    // buffering the entire response.
+                    if let Err(err) =
+                        emit_token_chunk_unlocked(&op_guard.inner, op_cancel, token_cb, chunk)
+                    {
+                        op_cancel.cancel_flag().store(true, Ordering::Release);
+                        live_stream_err = Some(err);
+                    }
                 },
             );
         {
             let mut state = op_guard.lock_state().map_err(SynthesisError::Other)?;
             checkout.checkin_into_locked(&mut state);
         }
+        if let Some(err) = live_stream_err {
+            return Err(err);
+        }
         if matches!(res, Err(NeuralError::Cancelled { .. })) {
             return Err(SynthesisError::CancelledByFlag);
         }
-        Some((res, lfm3_chunks))
+        Some(res)
     } else {
         None
     };
 
-    // Phase 2: Unlocked candidate resolution, validation, and foreign callback streaming.
+    // Phase 2: Unlocked candidate resolution, validation, and foreign callback streaming
+    // (deterministic fallback streams here; live LFM3 tokens were already streamed incrementally).
     op_cancel.check_synthesis()?;
     let (candidate_bundle, inference_mode, builder_telemetry, chunks, use_put_or_upgrade) =
         match lfm3_attempt {
-            Some((Ok(outcome), lfm3_chunks)) => {
+            Some(Ok(outcome)) => {
                 if let Some(prev) = &existing_bundle {
                     if is_layout_locked_app_id(&prev.id) {
                         return Err(SynthesisError::LayoutLocked(prev.id.clone()));
@@ -15522,15 +15555,15 @@ fn synthesize_and_persist_via_handle(
                     outcome.bundle,
                     mode,
                     Some(outcome.telemetry),
-                    lfm3_chunks,
+                    Vec::new(),
                     true,
                 )
             }
-            Some((Err(err), mut lfm3_chunks)) => {
+            Some(Err(err)) => {
                 let mut bundle = synthesize_micro_app_with_kv(
                     prompt,
                     existing_bundle.as_ref(),
-                    TIER2_BUILDER_MODEL_ID,
+                    DETERMINISTIC_LOCAL_BUILDER_MODEL_ID,
                     &active_builder_kv_label,
                 );
                 if let Some(prev) = &existing_bundle {
@@ -15547,11 +15580,11 @@ fn synthesize_and_persist_via_handle(
                 }
                 validate_micro_app_bundle(&bundle, privacy_mode)
                     .map_err(|e| SynthesisError::Other(e.to_string()))?;
-                lfm3_chunks.extend(build_deterministic_streaming_chunks(&bundle));
+                let det_chunks = build_deterministic_streaming_chunks(&bundle);
                 let telemetry = match err {
                     NeuralError::ValidationFailed { telemetry, .. } => *telemetry,
                     other => NeuralTelemetry::deterministic_fallback(
-                        "deterministic-local-builder",
+                        DETERMINISTIC_LOCAL_BUILDER_MODEL_ID,
                         other.to_string(),
                     ),
                 };
@@ -15559,7 +15592,7 @@ fn synthesize_and_persist_via_handle(
                     bundle,
                     InferenceMode::DeterministicFallback,
                     Some(telemetry),
-                    lfm3_chunks,
+                    det_chunks,
                     existing_bundle.is_none(),
                 )
             }
@@ -15582,7 +15615,7 @@ fn synthesize_and_persist_via_handle(
                     _ => synthesize_micro_app_with_kv(
                         prompt,
                         existing_bundle.as_ref(),
-                        TIER2_BUILDER_MODEL_ID,
+                        DETERMINISTIC_LOCAL_BUILDER_MODEL_ID,
                         &active_builder_kv_label,
                     ),
                 };
@@ -15603,7 +15636,7 @@ fn synthesize_and_persist_via_handle(
                 let chunks = build_deterministic_streaming_chunks(&bundle);
                 let telemetry = match persist_strategy {
                     PersistStrategy::PutOrUpgrade => Some(NeuralTelemetry::deterministic_fallback(
-                        "deterministic-local-builder",
+                        DETERMINISTIC_LOCAL_BUILDER_MODEL_ID,
                         "LFM3-1.7B GGUF weights not loaded".to_string(),
                     )),
                     PersistStrategy::SaveWithRollbackUnlessLiveLfm3 => None,
@@ -15619,7 +15652,9 @@ fn synthesize_and_persist_via_handle(
             }
         };
 
-    stream_chunks_unlocked(&op_guard.inner, op_cancel, token_cb, &chunks)?;
+    if !chunks.is_empty() {
+        stream_chunks_unlocked(&op_guard.inner, op_cancel, token_cb, &chunks)?;
+    }
 
     // Phase 3: Re-acquire state mutex AND exclusive `.vault.lock` transaction at commit time,
     // verify `!destroying`, `!cancelled`, central execution policy, `layout_lock`, `op_generation`
@@ -36341,6 +36376,67 @@ mod tests {
                 "destructive utterance '{utt}' must escalate or abstain: {dest_res}"
             );
         }
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn v0933_deterministic_fallback_stamps_honest_model_provenance_and_supports_callback_cancel() {
+        let sb = FfiSandbox::new("v0933_honest_fallback_provenance");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x7au8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        let prompt = CString::new("Create an offline daily hydration tracker").unwrap();
+        let empty = CString::new("").unwrap();
+        let res = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                h,
+                prompt.as_ptr(),
+                empty.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["inference_mode"], "deterministic_fallback", "{res}");
+        assert_eq!(
+            res["bundle"]["created_by_model"], "deterministic-local-builder",
+            "Deterministic fallback MUST never stamp lfm3-1.7b-gsq-1gb provenance: {res}"
+        );
+
+        // Returning false on chunk 2 from on_token_v2 must abort without mutating the vault.
+        extern "C" fn cancel_on_second_chunk(
+            _chunk: *const c_char,
+            user_data: *mut c_void,
+        ) -> bool {
+            let counter = unsafe { &*(user_data as *const std::sync::atomic::AtomicUsize) };
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            n < 2
+        }
+        let chunks_seen = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_prompt = CString::new("Create an offline pantry inventory tracker").unwrap();
+        let cancel_res = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app_v2(
+                h,
+                cancel_prompt.as_ptr(),
+                empty.as_ptr(),
+                ptr::null(),
+                Some(cancel_on_second_chunk),
+                (&chunks_seen as *const std::sync::atomic::AtomicUsize) as *mut c_void,
+            )
+        });
+        assert_eq!(cancel_res["ok"], false, "{cancel_res}");
+        assert_eq!(chunks_seen.load(Ordering::SeqCst), 2);
+
+        let list_res = take_c_json(unsafe { sw_mobile_list_micro_apps_json(h) });
+        assert_eq!(
+            list_res["apps"].as_array().map(Vec::len),
+            Some(1),
+            "Cancelled build must not leave partial bundle in vault: {list_res}"
+        );
 
         unsafe { sw_mobile_destroy(h) };
     }

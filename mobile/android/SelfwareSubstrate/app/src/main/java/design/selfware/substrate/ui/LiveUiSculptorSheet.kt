@@ -179,11 +179,11 @@ data class ArchetypeQuickPreview(
     val defaultDensity: DensityOption = DensityOption.COZY,
     val heroMetricLabel: String,
     val heroMetricValue: String,
-    val chartSummary: String = "7-day local trend · 0 B cloud",
+    val chartSummary: String = "7-day sample trend · preview",
     val quickAddLabel: String = "Quick Add $referenceIconName",
     val sampleItems: List<String> = listOf(
-        "$referenceIconName: Primary local record",
-        "${family.displayName} · Verified offline",
+        "$referenceIconName: Sample preview record",
+        "${family.displayName} · Preview preset (unmeasured)",
         "Tap any card to emit sel=<slot>"
     ),
     val bottomCtaLabel: String,

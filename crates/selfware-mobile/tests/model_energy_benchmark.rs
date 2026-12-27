@@ -194,26 +194,23 @@ fn ios_simulator_is_strictly_gated_from_jetsam_feasibility_and_never_fabricates_
 fn seeker_and_physical_ios_preflight_refuse_oversized_models_with_null_tps() {
     // Solana Seeker: 7,478 MiB total, 2,717 MiB MemAvailable.
     // Without measured thermal, catalog feasibility fails closed to Unsupported + TurboQuantK3V2
-    // for models within RAM, and OomPreflightRefused for oversized 27B/Inkling models
-    // (AGENTS.md Rule-2 sign-off (Ivo): unmeasured thermal never claims status=fits or cool KV).
+    // for models within RAM (FunctionGemma-270M & LFM3-1.7B-1GB), and OomPreflightRefused for
+    // oversized 1.59 GB SLQ (measured >=3,600 MiB Android non-mmap floor; Rule-2/Rule-4 sign-off
+    // from physical Pixel 8 0.67 tok/s zRAM thrash @ 2,926 MiB avail) and 27B/Inkling models.
     let seeker_unmeasured =
         evaluate_catalog_feasibility(None, "Seeker", "android", 7_478, Some(2_717), None, 4_096);
     assert_eq!(seeker_unmeasured.len(), BENCHMARK_CATALOG_MODEL_IDS.len());
-    for entry in &seeker_unmeasured[0..=2] {
+    for entry in &seeker_unmeasured[0..=1] {
         assert!(!entry.fits);
         assert_eq!(entry.status, ModelFeasibilityStatus::Unsupported);
         assert_eq!(entry.kv_precision, "TurboQuantK3V2");
     }
-    assert_eq!(
-        seeker_unmeasured[3].status,
-        ModelFeasibilityStatus::OomPreflightRefused
-    );
-    assert_eq!(
-        seeker_unmeasured[4].status,
-        ModelFeasibilityStatus::OomPreflightRefused
-    );
+    for entry in &seeker_unmeasured[2..=4] {
+        assert!(!entry.fits);
+        assert_eq!(entry.status, ModelFeasibilityStatus::OomPreflightRefused);
+    }
 
-    // With measured Nominal thermal, Seeker fits FunctionGemma + LFM3 1GB/SLQ and refuses 27B/Inkling.
+    // With measured Nominal thermal, Seeker fits FunctionGemma + LFM3 1GB and refuses 1.59 GB SLQ/27B/Inkling.
     let seeker_catalog = evaluate_catalog_feasibility_with_thermal(
         None,
         "Seeker",
@@ -227,9 +224,12 @@ fn seeker_and_physical_ios_preflight_refuse_oversized_models_with_null_tps() {
     assert_eq!(seeker_catalog.len(), BENCHMARK_CATALOG_MODEL_IDS.len());
     assert!(seeker_catalog[0].fits); // FunctionGemma-270M
     assert!(seeker_catalog[1].fits); // LFM3-1.7B-IQ4_XS_RCO
-    assert!(seeker_catalog[2].fits); // LFM3-1.7B-Q6_K_SLQ (1820 <= 2717)
+    assert!(!seeker_catalog[2].fits); // LFM3-1.7B-Q6_K_SLQ (3,600 MiB measured Android floor > 2,717 MiB)
+    assert_eq!(
+        seeker_catalog[2].status,
+        ModelFeasibilityStatus::OomPreflightRefused
+    );
     assert_eq!(seeker_catalog[1].kv_precision, "TurboQuantK3V2"); // 2,717 MiB < 3,584 MiB builder threshold
-    assert_eq!(seeker_catalog[2].kv_precision, "TurboQuantK3V2");
     assert_eq!(
         seeker_catalog[3].status,
         ModelFeasibilityStatus::OomPreflightRefused
@@ -238,6 +238,23 @@ fn seeker_and_physical_ios_preflight_refuse_oversized_models_with_null_tps() {
         seeker_catalog[4].status,
         ModelFeasibilityStatus::OomPreflightRefused
     ); // Inkling-2-Mini
+
+    // 12 GB Android flagship (e.g. OnePlus 13R: 11,248 MiB total, 5,121 MiB avail) fits LFM3-1.7B-Q6_K_SLQ.
+    let flagship_android_catalog = evaluate_catalog_feasibility_with_thermal(
+        None,
+        "CPH2691",
+        "android",
+        11_248,
+        Some(5_121),
+        None,
+        4_096,
+        Some(ThermalState::Nominal),
+    );
+    assert!(flagship_android_catalog[2].fits);
+    assert_eq!(
+        flagship_android_catalog[2].status,
+        ModelFeasibilityStatus::Fits
+    );
 
     // iPhone 13 physical iOS (1,600 MiB Jetsam available): FunctionGemma + 1GB fit, SLQ/Bonsai/Inkling refused.
     let iphone13_slq = evaluate_model_feasibility(

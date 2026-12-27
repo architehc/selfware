@@ -304,11 +304,11 @@ public struct ArchetypeQuickPreview: Identifiable, Hashable, Sendable {
                 referenceIconName: icon,
                 heroMetricLabel: metricLabel,
                 heroMetricValue: metricVal,
-                chartSummary: "7-day local trend · 0 B cloud",
+                chartSummary: "7-day sample trend · preview",
                 quickAddLabel: "Quick Add \(icon)",
                 sampleItems: [
-                    "\(icon): Primary local record",
-                    "\(family.displayName) · Verified offline",
+                    "\(icon): Sample preview record",
+                    "\(family.displayName) · Preview preset (unmeasured)",
                     "Tap any card to emit sel=<slot>",
                 ],
                 bottomCtaLabel: cta
