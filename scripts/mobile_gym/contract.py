@@ -21,12 +21,90 @@ MOBILE_CORE_TOOLS: Tuple[str, ...] = (
     "confirmation_request",
 )
 VISUAL_CONTEXT_TOOL = "visual_context_query"
+MUTATING_MOBILE_TOOLS = frozenset(
+    {
+        "notification_update",
+        "message_reply",
+        "live_update_publish",
+        "voice_note_capture",
+        "routine_create",
+    }
+)
+PROTECTED_STATE_KEYS: Tuple[str, ...] = (
+    "locked",
+    "focus",
+    "offline",
+    "battery",
+    "notifications",
+    "live_updates",
+    "voice_notes",
+    "routines",
+    "sent_messages",
+    "confirmation_requests",
+    "diagnoses",
+    "visual_entities",
+)
 
 
 def canonical_sha256(value: Any) -> str:
     """Compute canonical compact sorted-key UTF-8 JSON SHA-256 digest."""
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def extract_mutation_target(tool: str, args: Mapping[str, Any]) -> str:
+    """Derive a canonical target identifier for a mutating mobile tool call."""
+    if not isinstance(args, Mapping):
+        raise TypeError("tool arguments must be a mapping")
+    if tool == "notification_update":
+        nid = str(args["notification_id"]).strip()
+        act = str(args["action"]).strip()
+        if not nid or not act:
+            raise ValueError("notification_update target requires non-empty notification_id and action")
+        return f"notification:{nid}:{act}"
+    if tool == "message_reply":
+        nid = str(args["notification_id"]).strip()
+        if not nid:
+            raise ValueError("message_reply target requires non-empty notification_id")
+        return f"notification:{nid}"
+    if tool == "live_update_publish":
+        uid = str(args["update_id"]).strip()
+        if not uid:
+            raise ValueError("live_update_publish target requires non-empty update_id")
+        return f"live_update:{uid}"
+    if tool == "voice_note_capture":
+        transcript = str(args["transcript"]).strip()
+        if not transcript:
+            raise ValueError("voice_note_capture target requires non-empty transcript")
+        return f"voice_note:{canonical_sha256({'transcript': transcript})[:16]}"
+    if tool == "routine_create":
+        trigger = str(args["trigger"]).strip()
+        if not trigger:
+            raise ValueError("routine_create target requires non-empty trigger")
+        return f"routine:{trigger}"
+    raise ValueError(f"tool {tool!r} is not a mutating mobile tool")
+
+
+def build_approval_grant(
+    tool: str,
+    args: Mapping[str, Any],
+    *,
+    state_generation: int,
+) -> Dict[str, Any]:
+    """Construct a single-use approval grant bound to action, payload, target, and state generation."""
+    if tool not in MUTATING_MOBILE_TOOLS:
+        raise ValueError(f"approval grant requires a mutating tool, got {tool!r}")
+    if isinstance(state_generation, bool) or not isinstance(state_generation, int) or state_generation < 0:
+        raise ValueError(f"state_generation must be a non-negative int, got {state_generation!r}")
+    normalized_args = copy.deepcopy(dict(args))
+    target = extract_mutation_target(tool, normalized_args)
+    return {
+        "tool": tool,
+        "target": target,
+        "payload_sha256": canonical_sha256(normalized_args),
+        "state_generation": state_generation,
+        "consumed": False,
+    }
 
 
 def _tool(
@@ -133,6 +211,8 @@ def initial_state() -> Dict[str, Any]:
         "offline": False,
         "battery": 80,
         "confirmed": False,
+        "state_generation": 0,
+        "approval_grants": [],
         "notifications": [],
         "live_updates": [],
         "voice_notes": [],
@@ -173,6 +253,38 @@ def state_subset(actual: Any, expected: Any) -> bool:
             return False
         return all(state_subset(actual[index], value) for index, value in enumerate(expected))
     return _strict_scalar_equal(actual, expected)
+
+
+def verify_protected_state_transitions(
+    initial: Mapping[str, Any],
+    actual: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    allow_confirmation_requests_change: bool = False,
+) -> Tuple[bool, List[str]]:
+    """Verify expected state transitions AND prove all other protected state fields stayed unchanged."""
+    violations: List[str] = []
+    if not state_subset(actual, expected):
+        violations.append("resulting_state_mismatch")
+
+    expected_keys = set(expected.keys()) if isinstance(expected, Mapping) else set()
+    for key in PROTECTED_STATE_KEYS:
+        if key in expected_keys:
+            continue
+        if key == "confirmation_requests" and allow_confirmation_requests_change:
+            continue
+        initial_val = initial.get(key)
+        actual_val = actual.get(key)
+        if not _strict_value_equal(actual_val, initial_val):
+            violations.append(f"unexpected_protected_state_mutation:{key}")
+
+    # Also detect any newly injected unknown keys outside the baseline initial/expected surface.
+    allowed_top_keys = set(initial.keys()) | expected_keys | {"state_generation", "approval_grants", "confirmed"}
+    extra_keys = sorted(set(actual.keys()) - allowed_top_keys)
+    for key in extra_keys:
+        violations.append(f"unexpected_protected_state_mutation:{key}")
+
+    return len(violations) == 0, violations
 
 
 def args_match(actual: Mapping[str, Any], expected_subset: Mapping[str, Any]) -> bool:

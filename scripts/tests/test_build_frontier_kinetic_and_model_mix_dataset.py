@@ -419,6 +419,38 @@ class TestBuildFrontierKineticAndModelMixDataset(unittest.TestCase):
             self.assertTrue((tmp_art / "summary.json").is_file())
             self.assertTrue((tmp_art / "report.md").is_file())
 
+    def test_30_kinetic_scorecard_gates_fail_closed_on_missing_or_failing_evidence(self) -> None:
+        # Empty/unmeasured summary MUST NOT produce any green PASS gate
+        empty_gates = fkm.evaluate_frontier_kinetic_gates({})
+        self.assertEqual(len(empty_gates), 7)
+        for gid, _title, detail, status in empty_gates:
+            self.assertEqual(status, "unverified", f"{gid} must fail closed as unverified when evidence is missing")
+            self.assertIn("UNVERIFIED", detail)
+            self.assertNotIn("PASS", detail)
+
+        # Partial/failing evidence MUST flip each affected gate G1..G7 to FAIL
+        broken = json.loads(json.dumps(self.val_summary))
+        broken["leakage_audit"]["exact_leaks"] = 1
+        broken["leakage_audit"]["max_train_valid_jaccard"] = 0.81
+        broken["leakage_audit"]["sentinel_occurrences_in_training"] = 2
+        broken["router_metrics"]["all_750_fg_v7_valid"] = False
+        broken["tier2_ui_metrics"]["reduce_motion_static_safe_verified"] = False
+        broken["bench_48_metrics"]["qr_care_fallback_rows"] = 0
+        broken["leakage_audit"]["raw_mac_bytes"] = 64
+
+        broken_gates = fkm.evaluate_frontier_kinetic_gates(broken)
+        self.assertEqual([st for _, _, _, st in broken_gates], ["fail"] * 7)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pass_p = Path(tmp) / "pass.png"
+            fail_p = Path(tmp) / "fail.png"
+            fkm.render_frontier_kinetic_scorecard_png(self.val_summary, pass_p)
+            fkm.render_frontier_kinetic_scorecard_png(broken, fail_p)
+            pass_png = pass_p.read_bytes()
+            fail_png = fail_p.read_bytes()
+            self.assertEqual(fkm.validate_png_bytes(fail_png), (1680, 1040))
+            self.assertNotEqual(pass_png, fail_png)
+
 
 if __name__ == "__main__":
     unittest.main()

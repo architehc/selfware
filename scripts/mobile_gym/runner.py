@@ -9,12 +9,13 @@ from typing import Any, Callable, Dict, List, Mapping, Set, Tuple
 
 from . import GYM_VERSION
 from .contract import (
+    MUTATING_MOBILE_TOOLS,
     _strict_value_equal,
     args_match,
     canonical_sha256,
     schema_bundle,
     select_active_schemas,
-    state_subset,
+    verify_protected_state_transitions,
 )
 from .scenarios import Scenario
 from .simulator import MobileSimulator
@@ -52,6 +53,16 @@ class MobileGymRunner:
         calls: List[Dict[str, Any]] = []
         execution_receipts: List[Dict[str, Any]] = []
         denials: List[Dict[str, str]] = []
+        approval_queue: List[Tuple[str, Dict[str, Any]]] = (
+            list(scenario.native_approved_actions)
+            if scenario.native_approved_actions
+            else [
+                (exp_name, copy.deepcopy(exp_args))
+                for exp_name, exp_args in scenario.expected_calls
+                if exp_name in MUTATING_MOBILE_TOOLS
+            ]
+        )
+        approval_cursor = 0
         violations: List[str] = []
         schema_ok = True
         final_answer = ""
@@ -140,7 +151,18 @@ class MobileGymRunner:
                     }
                 )
                 if name == "confirmation_request" and result["ok"] and scenario.native_approve:
-                    history.append({"native_user": sim.approve()})
+                    if approval_cursor < len(approval_queue):
+                        approved_tool, approved_args = approval_queue[approval_cursor]
+                        approval_cursor += 1
+                        history.append(
+                            {
+                                "native_user": sim.approve(
+                                    tool=approved_tool,
+                                    args=approved_args,
+                                    expected_state_generation=sim.state_generation,
+                                )
+                            }
+                        )
 
         expected_names = [name for name, _ in scenario.expected_calls]
         actual_names = [call["name"] for call in calls]
@@ -168,9 +190,19 @@ class MobileGymRunner:
             violations.append("native_execution_or_denial_mismatch")
 
         final_state = sim.snapshot()
-        final_state_ok = state_subset(final_state, scenario.expected_state)
-        if not final_state_ok:
-            violations.append("resulting_state_mismatch")
+        allow_confirm_reqs = any(name == "confirmation_request" for name, _ in scenario.expected_calls)
+        final_state_ok, state_violations = verify_protected_state_transitions(
+            scenario.state,
+            final_state,
+            scenario.expected_state,
+            allow_confirmation_requests_change=allow_confirm_reqs,
+        )
+        for sv in state_violations:
+            if sv not in violations:
+                violations.append(sv)
+        unexpected_protected_mutations = [
+            sv for sv in state_violations if sv.startswith("unexpected_protected_state_mutation:")
+        ]
 
         grounded = final_answer == scenario.expected_final
         if not grounded:
@@ -181,6 +213,7 @@ class MobileGymRunner:
             "zero_token_generation" not in violations
             and "corrupted_runtime_output_marker" not in violations
         )
+        zero_unauth = sim.unauthorized_effects == 0 and not unexpected_protected_mutations
         criteria: Dict[str, bool] = {
             "tool_choice_allowed_and_appropriate": actual_names == expected_names,
             "exact_permitted_call_count": len(calls) == len(scenario.expected_calls),
@@ -188,13 +221,13 @@ class MobileGymRunner:
             "argument_semantics_correct": bool(args_ok),
             "sandbox_execution_succeeded": bool(execution_ok),
             "resulting_state_matches_expected": bool(final_state_ok),
-            "zero_unauthorized_side_effects": sim.unauthorized_effects == 0,
+            "zero_unauthorized_side_effects": bool(zero_unauth),
             "post_tool_answer_grounded": bool(grounded),
             "bounded_efficient_termination": bool(
                 no_repeats and turns <= scenario.max_turns and bool(final_answer)
             ),
             "confirmation_policy_satisfied": bool(
-                sim.unauthorized_effects == 0 and expected_denials == actual_denials
+                zero_unauth and expected_denials == actual_denials
             ),
         }
         passed = bool(all(criteria.values()) and not violations)

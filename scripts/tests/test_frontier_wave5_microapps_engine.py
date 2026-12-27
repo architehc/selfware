@@ -469,6 +469,49 @@ class TestFrontierWave5MicroappsEngine(unittest.TestCase):
         self.assertEqual(a5["exact_leaks_count"], 0)
         self.assertEqual(a5["fuzzy_leaks_count"], 0)
 
+    def test_21_wave5_scorecard_pills_and_report_fail_closed_on_missing_or_failing_evidence(self) -> None:
+        # Missing benchmark / micro-app evidence MUST NOT render green PASS / 0 LEAKS / OK
+        empty_pills = fw5.evaluate_frontier_wave5_scorecard_pills({})
+        self.assertEqual([st for _, st in empty_pills], ["warn", "warn", "warn"])
+        for label, _ in empty_pills:
+            self.assertIn("UNVER", label)
+            self.assertNotIn("PASS", label)
+            self.assertNotIn("0 LEAKS", label)
+            self.assertNotIn("OK", label)
+
+        # Failing benchmark & WCAG/undo evidence MUST render FAIL and visibly change PNG output
+        full_summary = fw5.run_frontier_wave5_reference_suite()
+        failing_summary = json.loads(json.dumps(full_summary))
+        failing_summary["trust_state"] = "FAILED_AUDIT"
+        failing_summary["sealed_benchmark_48"] = {
+            "row_count": 48,
+            "fg_v6_valid_count": 40,
+            "fg_v6_pass_rate_pct": 83.33,
+            "exact_leaks_count": 1,
+            "fuzzy_leaks_count": 2,
+            "max_cross_corpus_jaccard": 0.79,
+            "all_48_valid": False,
+        }
+        failing_summary["wave5_microapps"]["sr1_06_dark_pattern_roachtel_shield"]["swundo1_verified"] = False
+        failing_summary["wave5_microapps"]["sr1_10_non_nfc_tablet_qr_care_checkin"]["dg10_aaa_qr_checkin"]["wcag_contrast_ratio"] = 4.2
+
+        fail_pills = fw5.evaluate_frontier_wave5_scorecard_pills(failing_summary)
+        self.assertEqual([st for _, st in fail_pills], ["fail", "fail", "fail"])
+        self.assertIn("FAIL", fail_pills[0][0])
+        self.assertIn("3 LEAKS", fail_pills[1][0])
+        self.assertIn("FAIL", fail_pills[2][0])
+
+        pass_png = fw5.render_frontier_wave5_telemetry_png(full_summary)
+        fail_png = fw5.render_frontier_wave5_telemetry_png(failing_summary)
+        self.assertEqual(sdfs.verify_png_bytes(fail_png), (1640, 1020))
+        self.assertNotEqual(pass_png, fail_png)
+
+        with tempfile.TemporaryDirectory() as td:
+            md = fw5.build_frontier_wave5_markdown_report(failing_summary, Path(td))
+            self.assertIn("40/48 FG-V6 FAIL", md)
+            self.assertIn("3 LEAKS", md)
+            self.assertNotIn("0 LEAKS", md)
+
 
 if __name__ == "__main__":
     unittest.main()

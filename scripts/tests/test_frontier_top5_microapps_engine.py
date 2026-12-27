@@ -478,6 +478,42 @@ class TestFrontierTop5MicroappsEngine(unittest.TestCase):
             self.assertEqual(loaded["zero_cloud_egress_bytes"], 0)
             self.assertTrue(loaded["sealed_benchmark_48"]["ok"])
 
+    def test_21_scorecard_pills_and_report_fail_closed_on_missing_or_failing_evidence(self) -> None:
+        # Missing benchmark / micro-app evidence MUST NOT render green PASS / 0 LEAKS / OK
+        empty_pills = fte.evaluate_frontier_top5_scorecard_pills({})
+        self.assertEqual([st for _, _, st in empty_pills], ["unverified", "unverified", "unverified"])
+        for _key, label, _st in empty_pills:
+            self.assertIn("UNVER", label)
+            self.assertNotIn("PASS", label)
+            self.assertNotIn("0 LEAKS", label)
+            self.assertNotIn("OK", label)
+
+        # Failing benchmark evidence MUST render FAIL and visibly change rendered PNG output
+        full_summary = fte.run_frontier_top5_reference_suite()
+        failing_summary = json.loads(json.dumps(full_summary))
+        failing_summary["trust_state"] = "FAILED_AUDIT"
+        failing_summary["sealed_benchmark_48"] = {
+            "ok": False,
+            "row_count": 48,
+            "fg_v6_valid_count": 41,
+            "exact_leaks_count": 2,
+            "fuzzy_leaks_count": 1,
+            "max_cross_corpus_jaccard": 0.84,
+        }
+        failing_summary["swqr1_multi_qr_codec"]["out_of_order_verified"] = False
+        failing_summary["swqr1_multi_qr_codec"]["tamper_1bit_crc_rejected"] = False
+
+        fail_pills = fte.evaluate_frontier_top5_scorecard_pills(failing_summary)
+        self.assertEqual([st for _, _, st in fail_pills], ["fail", "fail", "fail"])
+        self.assertIn("FAIL", fail_pills[0][1])
+        self.assertIn("FAIL", fail_pills[1][1])
+        self.assertIn("FAIL", fail_pills[2][1])
+
+        pass_png = fte.render_frontier_top5_telemetry_png(full_summary)
+        fail_png = fte.render_frontier_top5_telemetry_png(failing_summary)
+        self.assertEqual(sdfs.verify_png_bytes(fail_png), (1640, 1040))
+        self.assertNotEqual(pass_png, fail_png)
+
 
 if __name__ == "__main__":
     unittest.main()

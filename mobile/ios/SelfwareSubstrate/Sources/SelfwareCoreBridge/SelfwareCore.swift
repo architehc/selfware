@@ -5783,6 +5783,149 @@ public struct LoadedModelsReport: Codable, Equatable, Sendable {
     }
 }
 
+/// Deterministic, Rust-authored approval metadata for sensitive voice tool calls (`P1-1`).
+public struct BoundedVoiceApprovalDescriptor: Codable, Equatable, Sendable {
+    public let canonicalAction: String
+    public let targetScope: String
+    public let riskClass: String
+    public let approvalBindingSha256: String
+    public let title: String
+    public let approvalText: String
+    public let modelAuthoredProseExcluded: Bool
+
+    public init(
+        canonicalAction: String,
+        targetScope: String,
+        riskClass: String,
+        approvalBindingSha256: String,
+        title: String,
+        approvalText: String,
+        modelAuthoredProseExcluded: Bool = true
+    ) {
+        self.canonicalAction = canonicalAction
+        self.targetScope = targetScope
+        self.riskClass = riskClass
+        self.approvalBindingSha256 = approvalBindingSha256
+        self.title = title
+        self.approvalText = approvalText
+        self.modelAuthoredProseExcluded = modelAuthoredProseExcluded
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case canonicalAction, canonical_action
+        case targetScope, target_scope
+        case riskClass, risk_class
+        case approvalBindingSha256, approval_binding_sha256
+        case title
+        case approvalText, approval_text
+        case modelAuthoredProseExcluded, model_authored_prose_excluded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.canonicalAction = c.decodeFirst(String.self, forKeys: [.canonical_action, .canonicalAction]) ?? ""
+        self.targetScope = c.decodeFirst(String.self, forKeys: [.target_scope, .targetScope]) ?? ""
+        self.riskClass = c.decodeFirst(String.self, forKeys: [.risk_class, .riskClass]) ?? "high"
+        self.approvalBindingSha256 = c.decodeFirst(String.self, forKeys: [.approval_binding_sha256, .approvalBindingSha256]) ?? ""
+        self.title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? "Confirm \(canonicalAction)"
+        self.approvalText = c.decodeFirst(String.self, forKeys: [.approval_text, .approvalText])
+            ?? "Review and confirm \(canonicalAction) on \(targetScope) before anything changes."
+        self.modelAuthoredProseExcluded = c.decodeFirst(Bool.self, forKeys: [.model_authored_prose_excluded, .modelAuthoredProseExcluded]) ?? true
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(canonicalAction, forKey: .canonical_action)
+        try c.encode(targetScope, forKey: .target_scope)
+        try c.encode(riskClass, forKey: .risk_class)
+        try c.encode(approvalBindingSha256, forKey: .approval_binding_sha256)
+        try c.encode(title, forKey: .title)
+        try c.encode(approvalText, forKey: .approval_text)
+        try c.encode(modelAuthoredProseExcluded, forKey: .model_authored_prose_excluded)
+    }
+}
+
+/// One-time core-staged approval prompt returned when a voice tool call needs explicit user confirmation.
+public struct BoundedVoiceApprovalPrompt: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { approvalId }
+    public let approvalId: String
+    public let approvalBindingSha256: String
+    public let canonicalAction: String
+    public let targetScope: String
+    public let opGeneration: UInt64
+    public let descriptor: BoundedVoiceApprovalDescriptor
+    public let appId: String?
+    public let targetVersion: UInt64?
+    public let originalTranscript: String
+    public let activeAppId: String?
+    public let activeWorkspaceId: String?
+
+    public init(
+        approvalId: String,
+        approvalBindingSha256: String,
+        canonicalAction: String,
+        targetScope: String,
+        opGeneration: UInt64,
+        descriptor: BoundedVoiceApprovalDescriptor,
+        appId: String? = nil,
+        targetVersion: UInt64? = nil,
+        originalTranscript: String = "",
+        activeAppId: String? = nil,
+        activeWorkspaceId: String? = nil
+    ) {
+        self.approvalId = approvalId
+        self.approvalBindingSha256 = approvalBindingSha256
+        self.canonicalAction = canonicalAction
+        self.targetScope = targetScope
+        self.opGeneration = opGeneration
+        self.descriptor = descriptor
+        self.appId = appId
+        self.targetVersion = targetVersion
+        self.originalTranscript = originalTranscript
+        self.activeAppId = activeAppId
+        self.activeWorkspaceId = activeWorkspaceId
+    }
+
+    public func withContext(
+        originalTranscript: String,
+        activeAppId: String?,
+        activeWorkspaceId: String?
+    ) -> BoundedVoiceApprovalPrompt {
+        BoundedVoiceApprovalPrompt(
+            approvalId: approvalId,
+            approvalBindingSha256: approvalBindingSha256,
+            canonicalAction: canonicalAction,
+            targetScope: targetScope,
+            opGeneration: opGeneration,
+            descriptor: descriptor,
+            appId: appId,
+            targetVersion: targetVersion,
+            originalTranscript: originalTranscript,
+            activeAppId: activeAppId,
+            activeWorkspaceId: activeWorkspaceId
+        )
+    }
+
+    /// Build the exact `host_approval` JSON dictionary consumed by Rust `extract_host_bounded_approval`.
+    public func hostApprovalDictionary(approved: Bool = true) -> [String: Any] {
+        var obj: [String: Any] = [
+            "approved": approved,
+            "approval_id": approvalId,
+            "approval_binding_sha256": approvalBindingSha256,
+            "canonical_action": canonicalAction,
+            "target_scope": targetScope,
+            "op_generation": opGeneration,
+        ]
+        if let appId, !appId.isEmpty {
+            obj["app_id"] = appId
+        }
+        if let targetVersion {
+            obj["target_version"] = targetVersion
+        }
+        return obj
+    }
+}
+
 /// Response from `sw_mobile_voice_command(handle, transcript_utf8, active_app_id_utf8, on_token, user_data)`.
 public struct VoiceCommandResult: Codable, Equatable, Sendable {
     public let ok: Bool
@@ -5809,6 +5952,13 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
     // §4.2 native operation ID & privacy-epoch fencing tags
     public let operationId: UInt64?
     public let privacyEpoch: UInt64?
+    // v0.9.32 bounded sensitive-tool approval metadata (`P1-1`)
+    public let executed: Bool
+    public let decision: String?
+    public let requiresUserApproval: Bool
+    public let boundedApproval: BoundedVoiceApprovalPrompt?
+    public let opGeneration: UInt64?
+    public let errorCode: String?
 
     public init(
         ok: Bool,
@@ -5832,7 +5982,13 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         vaultSecurityPayload: VaultSecurityPayload? = nil,
         chainResult: ChainedVoiceDispatchResult? = nil,
         operationId: UInt64? = nil,
-        privacyEpoch: UInt64? = nil
+        privacyEpoch: UInt64? = nil,
+        executed: Bool? = nil,
+        decision: String? = nil,
+        requiresUserApproval: Bool = false,
+        boundedApproval: BoundedVoiceApprovalPrompt? = nil,
+        opGeneration: UInt64? = nil,
+        errorCode: String? = nil
     ) {
         self.ok = ok
         self.inferenceMode = inferenceMode
@@ -5856,6 +6012,12 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         self.chainResult = chainResult
         self.operationId = operationId
         self.privacyEpoch = privacyEpoch
+        self.executed = executed ?? (ok && !requiresUserApproval)
+        self.decision = decision
+        self.requiresUserApproval = requiresUserApproval
+        self.boundedApproval = boundedApproval
+        self.opGeneration = opGeneration
+        self.errorCode = errorCode
     }
 
     /// Stamps explicit native `operationId` and `privacyEpoch` correlation identifiers onto this result (`§4.2`).
@@ -5882,7 +6044,13 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
             vaultSecurityPayload: vaultSecurityPayload,
             chainResult: chainResult,
             operationId: operationId ?? self.operationId,
-            privacyEpoch: privacyEpoch ?? self.privacyEpoch
+            privacyEpoch: privacyEpoch ?? self.privacyEpoch,
+            executed: executed,
+            decision: decision,
+            requiresUserApproval: requiresUserApproval,
+            boundedApproval: boundedApproval,
+            opGeneration: opGeneration,
+            errorCode: errorCode
         )
     }
 
@@ -5903,6 +6071,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         case router_telemetry, builder_telemetry
         case snapshot_versions
         case error
+        case errorCode, error_code, rejectionCode, rejection_code
         case safetyAbstained, safety_abstained
         case abstainedReason, abstained_reason
         case chainExecuted, chain_executed
@@ -5912,6 +6081,16 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         case chainResult, chain_result
         case operationId, operation_id
         case privacyEpoch, privacy_epoch
+        case executed, decision
+        case requiresUserApproval, requires_user_approval
+        case approvalId, approval_id
+        case approvalBindingSha256, approval_binding_sha256
+        case approvalDescriptor, approval_descriptor
+        case canonicalAction, canonical_action
+        case targetScope, target_scope
+        case opGeneration, op_generation
+        case appId, app_id
+        case targetVersion, target_version
     }
 
     public init(from decoder: Decoder) throws {
@@ -6052,6 +6231,49 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         }
         self.operationId = c.decodeFirst(UInt64.self, forKeys: [.operation_id, .operationId])
         self.privacyEpoch = c.decodeFirst(UInt64.self, forKeys: [.privacy_epoch, .privacyEpoch])
+        self.decision = try? c.decodeIfPresent(String.self, forKey: .decision)
+        let rawReqApproval = c.decodeFirst(Bool.self, forKeys: [.requires_user_approval, .requiresUserApproval]) ?? false
+        let reqApproval = rawReqApproval || (self.decision?.lowercased() == "requires_user_approval")
+        self.requiresUserApproval = reqApproval
+        self.executed = (try? c.decodeIfPresent(Bool.self, forKey: .executed)) ?? (self.ok && !reqApproval)
+        self.opGeneration = c.decodeFirst(UInt64.self, forKeys: [.op_generation, .opGeneration])
+        self.errorCode = c.decodeFirst(String.self, forKeys: [.error_code, .errorCode, .rejection_code, .rejectionCode])
+
+        let decodedDesc = c.decodeFirst(BoundedVoiceApprovalDescriptor.self, forKeys: [.approval_descriptor, .approvalDescriptor])
+        let decodedApprovalId = c.decodeFirst(String.self, forKeys: [.approval_id, .approvalId])
+        let decodedBindingSha = c.decodeFirst(String.self, forKeys: [.approval_binding_sha256, .approvalBindingSha256])
+            ?? decodedDesc?.approvalBindingSha256
+        if reqApproval,
+           let aid = decodedApprovalId, !aid.isEmpty,
+           let sha = decodedBindingSha, !sha.isEmpty
+        {
+            let action = decodedDesc?.canonicalAction
+                ?? c.decodeFirst(String.self, forKeys: [.canonical_action, .canonicalAction])
+                ?? self.toolName
+            let scope = decodedDesc?.targetScope
+                ?? c.decodeFirst(String.self, forKeys: [.target_scope, .targetScope])
+                ?? "local_runtime:\(action)"
+            let descriptor = decodedDesc ?? BoundedVoiceApprovalDescriptor(
+                canonicalAction: action,
+                targetScope: scope,
+                riskClass: "high",
+                approvalBindingSha256: sha,
+                title: "Confirm \(action)",
+                approvalText: "Review and confirm \(action) on \(scope) before anything changes."
+            )
+            self.boundedApproval = BoundedVoiceApprovalPrompt(
+                approvalId: aid,
+                approvalBindingSha256: sha,
+                canonicalAction: action,
+                targetScope: scope,
+                opGeneration: self.opGeneration ?? 1,
+                descriptor: descriptor,
+                appId: c.decodeFirst(String.self, forKeys: [.app_id, .appId]),
+                targetVersion: c.decodeFirst(UInt64.self, forKeys: [.target_version, .targetVersion])
+            )
+        } else {
+            self.boundedApproval = nil
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -6068,6 +6290,7 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         if reusedPrefixTokens > 0 { try c.encode(reusedPrefixTokens, forKey: .reused_prefix_tokens) }
         if generatedTokens > 0 { try c.encode(generatedTokens, forKey: .generated_tokens) }
         try c.encodeIfPresent(error, forKey: .error)
+        try c.encodeIfPresent(errorCode, forKey: .error_code)
         if safetyAbstained { try c.encode(safetyAbstained, forKey: .safety_abstained) }
         try c.encodeIfPresent(abstainedReason, forKey: .abstained_reason)
         try c.encodeIfPresent(clarificationPayload, forKey: .clarification_payload)
@@ -6076,6 +6299,17 @@ public struct VoiceCommandResult: Codable, Equatable, Sendable {
         try c.encodeIfPresent(chainResult, forKey: .chain_result)
         try c.encodeIfPresent(operationId, forKey: .operation_id)
         try c.encodeIfPresent(privacyEpoch, forKey: .privacy_epoch)
+        try c.encode(executed, forKey: .executed)
+        try c.encodeIfPresent(decision, forKey: .decision)
+        if requiresUserApproval { try c.encode(requiresUserApproval, forKey: .requires_user_approval) }
+        try c.encodeIfPresent(opGeneration, forKey: .op_generation)
+        if let approval = boundedApproval {
+            try c.encode(approval.approvalId, forKey: .approval_id)
+            try c.encode(approval.approvalBindingSha256, forKey: .approval_binding_sha256)
+            try c.encode(approval.canonicalAction, forKey: .canonical_action)
+            try c.encode(approval.targetScope, forKey: .target_scope)
+            try c.encode(approval.descriptor, forKey: .approval_descriptor)
+        }
     }
 }
 

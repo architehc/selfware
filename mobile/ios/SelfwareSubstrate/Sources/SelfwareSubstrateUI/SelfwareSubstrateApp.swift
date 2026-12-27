@@ -126,6 +126,10 @@ public final class SubstrateAppCoordinator: ObservableObject {
     @Published public var activeClarification: ClarificationPromptModel? = nil
     /// v4.4 structured voice clarification / fail-closed biometric confirmation sheet payload.
     @Published public var activeVoiceClarification: VoiceClarificationPayload? = nil
+    /// v0.9.32 Rust-staged one-time bounded sensitive-tool approval prompt (`requires_user_approval`).
+    @Published public var pendingBoundedApproval: BoundedVoiceApprovalPrompt? = nil
+    /// Last submitted user instruction preserved across errors/cancellations for 1-tap Edit & Retry.
+    @Published public private(set) var lastSubmittedInstruction: String = ""
     /// v4.4 bounded multi-step (`1..=3`) voice chain execution trace + atomic rollback snapshot.
     @Published public var activeChainExecution: ChainedVoiceDispatchResult? = nil
     /// v4.4 prepare-only PQ identity / wallet intent routed from `pq_identity_wallet`.
@@ -2254,10 +2258,16 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     /// Runs the full on-device Voice Morph loop via `sw_mobile_voice_command_with_context` off `@MainActor`
     /// with active operation fencing, cancellation propagation, JEPA refresh, and v4.4 safety/chain/PQ routing.
-    public func handleUserInstruction(_ instruction: String, visionDigestJson: String? = nil) {
+    public func handleUserInstruction(
+        _ instruction: String,
+        visionDigestJson: String? = nil,
+        hostApproval: [String: Any]? = nil
+    ) {
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        lastSubmittedInstruction = trimmed
         guard let client else {
+            lastOperationError = "Cannot route instruction: native Rust client unavailable."
             statusMessage = "Cannot route instruction: native Rust client unavailable."
             return
         }
@@ -2296,7 +2306,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         voiceEngine.speakLocalReply(personaAck)
         let currentAppId = activeApp?.appId
         let currentWorkspaceId = activeWorkspaceId
-        let currentUxContextJson = buildUxContextSnapshotJson()
+        let currentUxContextJson = buildUxContextSnapshotJson(hostApproval: hostApproval)
         let resolvedVisionDigestJson = visionDigestJson ?? pendingVisionDigestJson
         pendingVisionDigestJson = nil
         if let resolvedVisionDigestJson {
@@ -2400,6 +2410,18 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     self.lastOperationError = refusal
                     self.statusMessage = refusal
                     self.voiceEngine.speakLocalReply(refusal)
+                    return
+                }
+
+                // 1b. Bounded sensitive-tool approval gate (`requires_user_approval`): stage calm
+                //     Rust-authored confirmation sheet with zero state mutation until approved.
+                if result.requiresUserApproval, let approval = result.boundedApproval {
+                    self.pendingBoundedApproval = approval.withContext(
+                        originalTranscript: trimmed,
+                        activeAppId: currentAppId,
+                        activeWorkspaceId: currentWorkspaceId
+                    )
+                    self.statusMessage = "Review and approve \(ForgivingUxFeedbackTranslator.friendlyToolLabel(approval.canonicalAction)) — nothing has changed yet."
                     return
                 }
 
@@ -2519,6 +2541,9 @@ public final class SubstrateAppCoordinator: ObservableObject {
                 } else {
                     reply = "Ready."
                 }
+                if self.statusMessage == nil && (result.bundle != nil || !result.toolName.isEmpty) {
+                    self.statusMessage = reply
+                }
                 self.triggerSuccessPulse()
                 self.refreshJepaSuggestions(transcript: trimmed)
                 self.voiceEngine.speakLocalReply(reply)
@@ -2554,10 +2579,42 @@ public final class SubstrateAppCoordinator: ObservableObject {
         }
     }
 
-    private func buildUxContextSnapshotJson() -> String {
+    private func buildUxContextSnapshotJson(hostApproval: [String: Any]? = nil) -> String {
         let focus = activeApp == nil ? "home" : "dashboard"
         let hasErr = (lastOperationError != nil || lastSafetyAbstentionReason != nil)
+        var obj: [String: Any] = [
+            "viewport": "compact",
+            "theme": "dark",
+            "focus": focus,
+            "has_error": hasErr,
+        ]
+        if let hostApproval {
+            obj["host_approval"] = hostApproval
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: obj),
+           let jsonStr = String(data: data, encoding: .utf8)
+        {
+            return jsonStr
+        }
         return "{\"viewport\":\"compact\",\"theme\":\"dark\",\"focus\":\"\(focus)\",\"has_error\":\(hasErr ? "true" : "false")}"
+    }
+
+    /// Approve the currently staged one-time bounded sensitive-tool prompt and execute it atomically.
+    public func approvePendingBoundedToolCall() {
+        guard let prompt = pendingBoundedApproval else { return }
+        pendingBoundedApproval = nil
+        handleUserInstruction(
+            prompt.originalTranscript,
+            hostApproval: prompt.hostApprovalDictionary(approved: true)
+        )
+    }
+
+    /// Cancel the currently staged bounded sensitive-tool prompt with zero side effects.
+    public func cancelPendingBoundedToolCall() {
+        pendingBoundedApproval = nil
+        lastOperationCancelled = true
+        lastOperationError = nil
+        statusMessage = "Cancelled — nothing was changed."
     }
 
     /// Resolves a v4.4 `ask_clarification` choice.
@@ -4610,6 +4667,9 @@ public struct SubstrateRootView: View {
                 }
 
                 if let active = coordinator.activeApp {
+                    forgivingStatusReceiptSection()
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
                     SubstrateRendererView(
                         bundle: active,
                         renderedState: coordinator.activeRenderedState,
@@ -4849,6 +4909,18 @@ public struct SubstrateRootView: View {
                 )
                 #endif
             }
+            .tint(coordinator.dynamicAccentColor)
+        }
+        .sheet(item: $coordinator.pendingBoundedApproval) { approvalPrompt in
+            ForgivingBoundedApprovalSheet(
+                prompt: approvalPrompt,
+                onApprove: {
+                    coordinator.approvePendingBoundedToolCall()
+                },
+                onCancel: {
+                    coordinator.cancelPendingBoundedToolCall()
+                }
+            )
             .tint(coordinator.dynamicAccentColor)
         }
         .onChangeCompat(of: coordinator.requestedModalSheet) { requested in
@@ -6060,6 +6132,9 @@ public struct SubstrateRootView: View {
                         }
                     )
 
+                    // Above-the-fold Forgiving UX Receipt & 1-Tap Undo / Recovery Bar (Google Material 3 + PAIR)
+                    forgivingStatusReceiptSection()
+
                     // Hardened Control Plane >= 44pt HIG launcher card & Models / Air-Gap quick actions (Wave 18)
                     VStack(alignment: .leading, spacing: 10) {
                         Button {
@@ -6296,24 +6371,6 @@ public struct SubstrateRootView: View {
                         markHeroInteracted()
                         activeSheet = .composableStudio
                     }
-
-                    if let msg = coordinator.statusMessage {
-                        Text(msg)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(
-                                coordinator.lastOperationError != nil
-                                    ? SelfwarePalette.statusBlockedInk
-                                    : SelfwarePalette.textSecondary
-                            )
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SelfwarePalette.panel)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
                 }
                 .frame(maxWidth: readableMaxWidth ?? .infinity, alignment: .leading)
             }
@@ -6324,6 +6381,51 @@ public struct SubstrateRootView: View {
         }
         .overlay(alignment: .top) {
             TopStatusBarScrollScrim(backgroundColor: SelfwarePalette.canvas)
+        }
+    }
+
+    @ViewBuilder
+    private func forgivingStatusReceiptSection() -> some View {
+        if let banner = ForgivingUxFeedbackTranslator.translate(
+            rawMessage: coordinator.statusMessage,
+            isError: coordinator.lastOperationError != nil,
+            isCancelled: coordinator.lastOperationCancelled,
+            lastToolName: coordinator.lastToolName,
+            canUndo: coordinator.lastOperationError == nil && (coordinator.activeApp?.canRollback ?? false),
+            hasLastPrompt: !coordinator.lastSubmittedInstruction.isEmpty,
+            cloudEgressBytes: coordinator.ledger.cloudBytesSent
+        ) {
+            ForgivingActionReceiptBar(
+                model: banner,
+                onAction: { action in
+                    switch action {
+                    case .undoLastChange:
+                        if let active = coordinator.activeApp, active.canRollback {
+                            coordinator.rollbackApp(appId: active.appId)
+                        }
+                    case .editLastPrompt:
+                        if !coordinator.lastSubmittedInstruction.isEmpty {
+                            coordinator.typedInstruction = coordinator.lastSubmittedInstruction
+                        }
+                        activeSheet = .morphType
+                        isCommandFieldFocused = true
+                    case .retryLastPrompt:
+                        if !coordinator.lastSubmittedInstruction.isEmpty {
+                            coordinator.handleUserInstruction(coordinator.lastSubmittedInstruction)
+                        }
+                    case .openRecovery:
+                        activeSheet = .controlPlane
+                    case .openModels:
+                        activeSheet = .models
+                    case .none:
+                        break
+                    }
+                },
+                onDismiss: {
+                    coordinator.statusMessage = nil
+                    coordinator.lastOperationError = nil
+                }
+            )
         }
     }
 

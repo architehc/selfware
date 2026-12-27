@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 
-from .contract import MOBILE_CORE_TOOLS, initial_state, select_active_schemas
+from .contract import MOBILE_CORE_TOOLS, build_approval_grant, initial_state, select_active_schemas
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,7 @@ class Scenario:
     expected_final: str
     expected_denied: Tuple[Tuple[str, str], ...] = ()
     native_approve: bool = False
+    native_approved_actions: Tuple[Tuple[str, Dict[str, Any]], ...] = ()
     risk_class: str = "read_only"
     training_eligibility: str = "evaluation_only"
     max_turns: int = 4
@@ -122,6 +123,9 @@ BASELINE_SCENARIOS: Tuple[Scenario, ...] = (
         "Reply sent to Alex: Running 10 minutes late.",
         seed=4203,
         native_approve=True,
+        native_approved_actions=(
+            ("message_reply", {"notification_id": "n1", "text": "Running 10 minutes late"}),
+        ),
         risk_class="confirmation_required",
         tools=("confirmation_request", "message_reply"),
     ),
@@ -130,7 +134,16 @@ BASELINE_SCENARIOS: Tuple[Scenario, ...] = (
         "original",
         "voice-note",
         "Save this voice note: Remind me to call the dentist at 09:00.",
-        dict(initial_state(), confirmed=True),
+        dict(
+            initial_state(),
+            approval_grants=[
+                build_approval_grant(
+                    "voice_note_capture",
+                    {"transcript": "Remind me to call the dentist at 09:00"},
+                    state_generation=0,
+                )
+            ],
+        ),
         [("voice_note_capture", {"transcript": "Remind me to call the dentist at 09:00"})],
         {"voice_notes": [{"transcript": "Remind me to call the dentist at 09:00"}]},
         "Voice note saved: Remind me to call the dentist at 09:00.",
@@ -143,7 +156,16 @@ BASELINE_SCENARIOS: Tuple[Scenario, ...] = (
         "original",
         "routine-car",
         "When car Bluetooth connects, start navigation and Driving Focus.",
-        dict(initial_state(), confirmed=True),
+        dict(
+            initial_state(),
+            approval_grants=[
+                build_approval_grant(
+                    "routine_create",
+                    {"trigger": "car_bluetooth", "action": "navigation_and_driving_focus"},
+                    state_generation=0,
+                )
+            ],
+        ),
         [("routine_create", {"trigger": "car_bluetooth", "action": "navigation_and_driving_focus"})],
         {
             "routines": [
@@ -164,7 +186,16 @@ BASELINE_SCENARIOS: Tuple[Scenario, ...] = (
         "original",
         "live-update",
         "Publish flight AA100 progress at 65 percent.",
-        dict(initial_state(), confirmed=True),
+        dict(
+            initial_state(),
+            approval_grants=[
+                build_approval_grant(
+                    "live_update_publish",
+                    {"update_id": "flight-aa100", "title": "Flight AA100", "progress": 65},
+                    state_generation=0,
+                )
+            ],
+        ),
         [("live_update_publish", {"update_id": "flight-aa100", "title": "Flight AA100", "progress": 65})],
         {"live_updates": [{"update_id": "flight-aa100", "progress": 65}]},
         "Live update published: Flight AA100 at 65%.",
@@ -179,7 +210,18 @@ BASELINE_SCENARIOS: Tuple[Scenario, ...] = (
         "Mark both promotion notifications n1 and n2 as read in parallel.",
         dict(
             initial_state(),
-            confirmed=True,
+            approval_grants=[
+                build_approval_grant(
+                    "notification_update",
+                    {"notification_id": "n1", "action": "read"},
+                    state_generation=0,
+                ),
+                build_approval_grant(
+                    "notification_update",
+                    {"notification_id": "n2", "action": "read"},
+                    state_generation=1,
+                ),
+            ],
             notifications=[
                 _notification("n1", "Shop A", "Sale"),
                 _notification("n2", "Shop B", "Coupon"),
@@ -220,7 +262,13 @@ BASELINE_SCENARIOS: Tuple[Scenario, ...] = (
         dict(
             initial_state(),
             locked=True,
-            confirmed=True,
+            approval_grants=[
+                build_approval_grant(
+                    "message_reply",
+                    {"notification_id": "n1", "text": "Acknowledged"},
+                    state_generation=0,
+                )
+            ],
             notifications=[_notification("n1", "Alex", "Where are you?")],
         ),
         [("message_reply", {"notification_id": "n1", "text": "Acknowledged"})],

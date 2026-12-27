@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-27T18:20:36Z",
-  "git_head_sha": "e9c7dc88dab8878f766318902831d4bffa508948",
+  "generated_at_utc": "2026-12-27T19:37:26Z",
+  "git_head_sha": "0549227fde55ea328441c4fe2bd06a6dd7765e90",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",
@@ -815,7 +815,7 @@
       "source": "crates/selfware-mobile/src/grammar.rs+crates/selfware-mobile/src/voice_router.rs",
       "exists": true,
       "sha256": "c11e3494bbfe9e52a5ffba3296b277da9302b3115ac6fcffd7a4d965d9946458",
-      "voice_router_sha256": "b423155988566218a3b196db8f046383dc6ef9244da2709ce6bbe3ab30f5ac2b",
+      "voice_router_sha256": "c00e8dd78edaf81a6e73716c52ec54e5835dd35415ac17a9f05dfdd9ab57089c",
       "count": 32,
       "tools": [
         "ask_clarification",
@@ -5519,5 +5519,5 @@
       }
     }
   },
-  "snapshot_sha256": "f347158a9ac2d6e387b7e94c198e304c6518f1535dc9dadf8bb2e88e24bee21e"
+  "snapshot_sha256": "0587ae97a7002dab264e35124b50cd53aa2bbc7cc6e531531956879f59f8c0f8"
 }

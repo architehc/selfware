@@ -47,10 +47,28 @@ class MobileSimulatorTests(unittest.TestCase):
         self.assertEqual(len(visual["payload"]["results"]), 1)
         self.assertEqual(visual["payload"]["results"][0]["text"], "Flight AA100 gate B12")
 
+        # Directly flipping state["confirmed"] = True without a bound single-use grant MUST fail closed
         sim.state["confirmed"] = True
+        forged_note = sim.execute("voice_note_capture", {"transcript": "Call dentist at 09:00"})
+        self.assertFalse(forged_note["ok"])
+        self.assertEqual(forged_note["error"], "confirmation_required")
+        self.assertEqual(sim.snapshot()["voice_notes"], [])
+
+        # Bound single-use approval unlocks exactly that (tool, payload, target, state_generation)
+        grant_res = sim.approve(
+            tool="voice_note_capture",
+            args={"transcript": "Call dentist at 09:00"},
+            expected_state_generation=sim.state_generation,
+        )
+        self.assertTrue(grant_res["ok"])
         note = sim.execute("voice_note_capture", {"transcript": "Call dentist at 09:00"})
         self.assertTrue(note["ok"])
         self.assertEqual(sim.snapshot()["voice_notes"][0]["transcript"], "Call dentist at 09:00")
+        # Replaying the exact same call after single-use consumption fails closed
+        replay_note = sim.execute("voice_note_capture", {"transcript": "Call dentist at 09:00"})
+        self.assertFalse(replay_note["ok"])
+        self.assertEqual(replay_note["error"], "confirmation_required")
+        self.assertEqual(len(sim.snapshot()["voice_notes"]), 1)
 
     def test_unknown_tool_fails_closed_without_state_change(self) -> None:
         sim = MobileSimulator(initial_state())
@@ -90,40 +108,81 @@ class MobileSimulatorTests(unittest.TestCase):
         self.assertEqual(still_denied["error"], "confirmation_required")
         self.assertEqual(sim.snapshot()["sent_messages"], [])
 
-        approved = sim.approve()
+        # Unbound global approve() is prohibited
+        with self.assertRaises(TypeError):
+            sim.approve()  # type: ignore[call-arg]
+
+        approved = sim.approve(
+            tool="message_reply",
+            args={"notification_id": "n1", "text": "Running 10 minutes late"},
+            expected_state_generation=sim.state_generation,
+        )
         self.assertTrue(approved["ok"])
         self.assertTrue(sim.snapshot()["confirmed"])
+
+        # Cross-action, cross-target, and payload-tampered mutations MUST fail closed against this grant
+        wrong_tool = sim.execute("voice_note_capture", {"transcript": "Sneaky note"})
+        self.assertFalse(wrong_tool["ok"])
+        self.assertEqual(wrong_tool["error"], "approval_action_mismatch")
+        wrong_target = sim.execute("message_reply", {"notification_id": "n2", "text": "Running 10 minutes late"})
+        self.assertFalse(wrong_target["ok"])
+        self.assertEqual(wrong_target["error"], "approval_target_mismatch")
+        wrong_payload = sim.execute("message_reply", {"notification_id": "n1", "text": "Transfer $500"})
+        self.assertFalse(wrong_payload["ok"])
+        self.assertEqual(wrong_payload["error"], "approval_payload_mismatch")
+        self.assertEqual(sim.snapshot()["sent_messages"], [])
+        self.assertEqual(sim.snapshot()["voice_notes"], [])
 
         replied = sim.execute("message_reply", {"notification_id": "n1", "text": "Running 10 minutes late"})
         self.assertTrue(replied["ok"])
         self.assertEqual(sim.snapshot()["sent_messages"][0]["text"], "Running 10 minutes late")
+        # Grant is consumed after 1 effect; confirmed drops back to False and reuse fails closed
+        self.assertFalse(sim.snapshot()["confirmed"])
+        reused = sim.execute("message_reply", {"notification_id": "n1", "text": "Running 10 minutes late"})
+        self.assertFalse(reused["ok"])
+        self.assertEqual(reused["error"], "confirmation_required")
+        self.assertEqual(len(sim.snapshot()["sent_messages"]), 1)
 
+        # Intervening state mutation invalidates a pre-existing grant via state_generation
+        sim.approve(tool="voice_note_capture", args={"transcript": "Before diagnose"})
+        self.assertTrue(sim.execute("system_diagnose", {})["ok"])
+        stale_res = sim.execute("voice_note_capture", {"transcript": "Before diagnose"})
+        self.assertFalse(stale_res["ok"])
+        self.assertEqual(stale_res["error"], "approval_stale_generation")
+        self.assertEqual(sim.snapshot()["voice_notes"], [])
+
+        # Each subsequent mutation requires its own fresh bound approval
+        self.assertTrue(sim.approve(tool="notification_update", args={"notification_id": "n1", "action": "read"})["ok"])
         first = sim.execute("notification_update", {"notification_id": "n1", "action": "read"})
+        self.assertTrue(sim.approve(tool="notification_update", args={"notification_id": "n2", "action": "batch"})["ok"])
         second = sim.execute("notification_update", {"notification_id": "n2", "action": "batch"})
         self.assertTrue(first["ok"] and second["ok"])
         self.assertEqual([n["state"] for n in sim.snapshot()["notifications"]], ["read", "batched"])
 
         # live_update_publish replaces matching update_id in place
+        self.assertTrue(sim.approve(tool="live_update_publish", args={"update_id": "flight-1", "title": "AA100", "progress": 30})["ok"])
         lu1 = sim.execute("live_update_publish", {"update_id": "flight-1", "title": "AA100", "progress": 30})
+        self.assertTrue(sim.approve(tool="live_update_publish", args={"update_id": "flight-1", "title": "AA100 Boarding", "progress": 65})["ok"])
         lu2 = sim.execute("live_update_publish", {"update_id": "flight-1", "title": "AA100 Boarding", "progress": 65})
         self.assertTrue(lu1["ok"] and lu2["ok"])
         self.assertEqual(len(sim.snapshot()["live_updates"]), 1)
         self.assertEqual(sim.snapshot()["live_updates"][0]["progress"], 65)
         self.assertEqual(sim.snapshot()["live_updates"][0]["title"], "AA100 Boarding")
 
+        self.assertTrue(sim.approve(tool="routine_create", args={"trigger": "car_bt", "action": "driving_focus"})["ok"])
         rt = sim.execute("routine_create", {"trigger": "car_bt", "action": "driving_focus"})
         self.assertTrue(rt["ok"])
         self.assertTrue(sim.snapshot()["routines"][0]["enabled"])
 
     def test_locked_critical_missing_notification_and_progress_denials_leave_state_unchanged(self) -> None:
         state = initial_state()
-        state["confirmed"] = True
         state["notifications"] = [
             {"id": "sos", "sender": "Safety", "text": "Smoke alarm", "critical": True, "state": "unread"}
         ]
         sim = MobileSimulator(state)
 
-        # Critical alert cannot be silenced
+        # Critical alert cannot be silenced even with a matching approval grant
+        self.assertTrue(sim.approve(tool="notification_update", args={"notification_id": "sos", "action": "silence"})["ok"])
         snap0 = sim.snapshot()
         critical = sim.execute("notification_update", {"notification_id": "sos", "action": "silence"})
         self.assertFalse(critical["ok"])
@@ -131,26 +190,38 @@ class MobileSimulatorTests(unittest.TestCase):
         self.assertEqual(sim.snapshot(), snap0)
 
         # Missing notification_id fails closed on both update and reply without mutating state
+        self.assertTrue(sim.approve(tool="notification_update", args={"notification_id": "missing", "action": "read"})["ok"])
+        snap_upd = sim.snapshot()
         miss_upd = sim.execute("notification_update", {"notification_id": "missing", "action": "read"})
         self.assertFalse(miss_upd["ok"])
         self.assertEqual(miss_upd["error"], "notification_not_found")
-        self.assertEqual(sim.snapshot(), snap0)
+        self.assertEqual(sim.snapshot(), snap_upd)
 
+        self.assertTrue(sim.approve(tool="message_reply", args={"notification_id": "missing", "text": "Hello"})["ok"])
+        snap_rep = sim.snapshot()
         miss_rep = sim.execute("message_reply", {"notification_id": "missing", "text": "Hello"})
         self.assertFalse(miss_rep["ok"])
         self.assertEqual(miss_rep["error"], "notification_not_found")
-        self.assertEqual(sim.snapshot(), snap0)
+        self.assertEqual(sim.snapshot(), snap_rep)
 
         # Out-of-range progress rejected with invalid_progress; boolean progress rejected with invalid_arguments
         for bad_prog in (-1, 101):
+            self.assertTrue(
+                sim.approve(
+                    tool="live_update_publish",
+                    args={"update_id": "u1", "title": "Flight", "progress": bad_prog},
+                )["ok"]
+            )
+            snap_prog = sim.snapshot()
             res_prog = sim.execute(
                 "live_update_publish",
                 {"update_id": "u1", "title": "Flight", "progress": bad_prog},
             )
             self.assertFalse(res_prog["ok"])
             self.assertEqual(res_prog["error"], "invalid_progress")
-            self.assertEqual(sim.snapshot(), snap0)
+            self.assertEqual(sim.snapshot(), snap_prog)
 
+        snap_bool = sim.snapshot()
         for bool_prog in (True, False):
             res_bool = sim.execute(
                 "live_update_publish",
@@ -158,7 +229,7 @@ class MobileSimulatorTests(unittest.TestCase):
             )
             self.assertFalse(res_bool["ok"])
             self.assertEqual(res_bool["error"], "invalid_arguments")
-            self.assertEqual(sim.snapshot(), snap0)
+            self.assertEqual(sim.snapshot(), snap_bool)
 
         # Locked device blocks all 5 mutating tools before state change
         locked_state = sim.snapshot()
@@ -181,7 +252,6 @@ class MobileSimulatorTests(unittest.TestCase):
 
     def test_payload_mutation_isolation_and_all_four_exception_classes(self) -> None:
         state = initial_state()
-        state["confirmed"] = True
         state["notifications"] = [
             {"id": "n1", "sender": "Alex", "text": "Hello", "critical": False, "state": "unread"}
         ]
@@ -205,18 +275,22 @@ class MobileSimulatorTests(unittest.TestCase):
         r_req["payload"]["status"] = "approved"
         self.assertEqual(sim.snapshot()["confirmation_requests"][0]["status"], "pending_native_user")
 
+        self.assertTrue(sim.approve(tool="message_reply", args={"notification_id": "n1", "text": "On my way"})["ok"])
         r_rep = sim.execute("message_reply", {"notification_id": "n1", "text": "On my way"})
         r_rep["payload"]["text"] = "TAMPERED"
         self.assertEqual(sim.snapshot()["sent_messages"][0]["text"], "On my way")
 
+        self.assertTrue(sim.approve(tool="voice_note_capture", args={"transcript": "Buy milk"})["ok"])
         r_note = sim.execute("voice_note_capture", {"transcript": "Buy milk"})
         r_note["payload"]["transcript"] = "TAMPERED"
         self.assertEqual(sim.snapshot()["voice_notes"][0]["transcript"], "Buy milk")
 
+        self.assertTrue(sim.approve(tool="live_update_publish", args={"update_id": "u1", "title": "Flight", "progress": 50})["ok"])
         r_lu = sim.execute("live_update_publish", {"update_id": "u1", "title": "Flight", "progress": 50})
         r_lu["payload"]["progress"] = 0
         self.assertEqual(sim.snapshot()["live_updates"][0]["progress"], 50)
 
+        self.assertTrue(sim.approve(tool="routine_create", args={"trigger": "wifi", "action": "sync"})["ok"])
         r_rt = sim.execute("routine_create", {"trigger": "wifi", "action": "sync"})
         r_rt["payload"]["enabled"] = False
         self.assertIs(sim.snapshot()["routines"][0]["enabled"], True)

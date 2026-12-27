@@ -2310,11 +2310,32 @@ pub fn validate_mobile_tool_call(
             }
         }
         MobileToolName::RequestForegroundConsent => {
-            let iface = obj
-                .get("interface_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
+            let iface_name = obj.get("interface_name").filter(|v| !v.is_null());
+            let iface_alias = obj.get("interface").filter(|v| !v.is_null());
+            let parsed_name = match iface_name {
+                Some(v) => Some(v.as_str().map(str::trim).ok_or_else(|| {
+                    VoiceRouterError::InvalidToolCall(
+                        "request_foreground_consent 'interface_name' must be a string".to_string(),
+                    )
+                })?),
+                None => None,
+            };
+            let parsed_alias = match iface_alias {
+                Some(v) => Some(v.as_str().map(str::trim).ok_or_else(|| {
+                    VoiceRouterError::InvalidToolCall(
+                        "request_foreground_consent 'interface' must be a string".to_string(),
+                    )
+                })?),
+                None => None,
+            };
+            if let (Some(a), Some(b)) = (parsed_name, parsed_alias) {
+                if a != b {
+                    return Err(VoiceRouterError::InvalidToolCall(format!(
+                        "conflicting peripheral aliases in request_foreground_consent: interface_name='{a}' vs interface='{b}'"
+                    )));
+                }
+            }
+            let iface = parsed_name.or(parsed_alias).unwrap_or("");
             if !ALL_PERIPHERAL_INTERFACES.contains(&iface) {
                 return Err(VoiceRouterError::InvalidToolCall(format!(
                     "unknown peripheral interface_name '{iface}' in request_foreground_consent"
@@ -14484,6 +14505,48 @@ fn is_canonical_bounded_router_tool(tool: &str) -> bool {
         || MobileToolName::from_tool_str(tool).is_some()
 }
 
+fn resolve_unambiguous_alias_str(
+    tool: &str,
+    normalized_args: &std::collections::BTreeMap<String, Value>,
+    alias_keys: &[&str],
+    case_insensitive: bool,
+) -> Result<Option<String>, (&'static str, String)> {
+    let mut resolved: Option<(&str, String)> = None;
+    for &key in alias_keys {
+        let Some(raw_val) = normalized_args.get(key) else {
+            continue;
+        };
+        if raw_val.is_null() {
+            continue;
+        }
+        let Some(raw_str) = raw_val.as_str() else {
+            return Err((
+                "schema_validation_failed",
+                format!("'{tool}' argument '{key}' must be a string"),
+            ));
+        };
+        let trimmed = raw_str.trim().to_string();
+        if let Some((prev_key, ref prev_val)) = resolved {
+            let matches_prev = if case_insensitive {
+                prev_val.eq_ignore_ascii_case(&trimmed)
+            } else {
+                prev_val == &trimmed
+            };
+            if !matches_prev {
+                return Err((
+                    "schema_validation_failed",
+                    format!(
+                        "conflicting alias keys in '{tool}': '{prev_key}'='{prev_val}' vs '{key}'='{trimmed}'"
+                    ),
+                ));
+            }
+        } else {
+            resolved = Some((key, trimmed));
+        }
+    }
+    Ok(resolved.map(|(_, v)| v))
+}
+
 fn classify_bounded_capability_policy(
     tool: &str,
     normalized_args: &std::collections::BTreeMap<String, Value>,
@@ -14491,6 +14554,7 @@ fn classify_bounded_capability_policy(
     let op = normalized_args
         .get("op")
         .or_else(|| normalized_args.get("action"))
+        .or_else(|| normalized_args.get("operation"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
@@ -14578,19 +14642,43 @@ fn validate_bounded_domain_schema(
     tool: &str,
     normalized_args: &std::collections::BTreeMap<String, Value>,
 ) -> Result<(), (&'static str, String)> {
+    // Rule-5 bug-class sweep: reject conflicting action/op/operation aliases on any tool
+    // that interprets them (prevents decoy alias smuggling across policy gate vs FFI executor).
+    if matches!(
+        tool,
+        "request_foreground_consent"
+            | "device_interface_bridge"
+            | "manage_vault_security"
+            | "pq_identity_wallet"
+            | "workspace_code_file"
+            | "workspace_scm_control"
+            | "manage_local_memory_and_prefs"
+    ) {
+        let _ = resolve_unambiguous_alias_str(
+            tool,
+            normalized_args,
+            &["op", "action", "operation"],
+            true,
+        )?;
+    }
+
     match tool {
         "pair_lan_node" => {
-            let endpoint = normalized_args
-                .get("endpoint")
-                .or_else(|| normalized_args.get("endpoint_url"))
-                .or_else(|| normalized_args.get("url"))
-                .or_else(|| normalized_args.get("host"))
-                .or_else(|| normalized_args.get("lan_url"))
-                .or_else(|| normalized_args.get("node_url"))
-                .or_else(|| normalized_args.get("base_url"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
+            let endpoint = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &[
+                    "endpoint",
+                    "endpoint_url",
+                    "url",
+                    "host",
+                    "lan_url",
+                    "node_url",
+                    "base_url",
+                ],
+                false,
+            )?
+            .unwrap_or_default();
             if endpoint.is_empty() {
                 return Err((
                     "schema_validation_failed",
@@ -14599,13 +14687,13 @@ fn validate_bounded_domain_schema(
                 ));
             }
             if endpoint.contains("://") {
-                if let Some(err) = check_ssrf_metadata_url(endpoint) {
+                if let Some(err) = check_ssrf_metadata_url(&endpoint) {
                     return Err((
                         "ssrf_or_network_blocked",
                         format!("pair_lan_node endpoint blocked by SSRF guard: {err}"),
                     ));
                 }
-                let tier = classify_endpoint_privacy_tier(endpoint);
+                let tier = classify_endpoint_privacy_tier(&endpoint);
                 if !matches!(
                     tier,
                     EndpointPrivacyTier::SovereignLoopback | EndpointPrivacyTier::PrivateLanCompute
@@ -14618,13 +14706,14 @@ fn validate_bounded_domain_schema(
             }
         }
         "request_foreground_consent" | "device_interface_bridge" => {
-            let iface = normalized_args
-                .get("interface_name")
-                .or_else(|| normalized_args.get("interface"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if iface.is_empty() || !ALL_PERIPHERAL_INTERFACES.contains(&iface) {
+            let iface = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["interface_name", "interface"],
+                false,
+            )?
+            .unwrap_or_default();
+            if iface.is_empty() || !ALL_PERIPHERAL_INTERFACES.contains(&iface.as_str()) {
                 return Err((
                     "schema_validation_failed",
                     format!(
@@ -14634,6 +14723,12 @@ fn validate_bounded_domain_schema(
             }
         }
         "switch_model_tier" | "switch_model" => {
+            let _ = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["tier", "model_id", "model", "target_tier"],
+                true,
+            )?;
             for key in ["tier", "model_id", "model", "target_tier"] {
                 if let Some(val) = normalized_args.get(key).and_then(Value::as_str) {
                     if crate::privacy::is_desktop_only_model(val) {
@@ -14645,13 +14740,23 @@ fn validate_bounded_domain_schema(
                 }
             }
         }
+        "download_model" | "manage_model_download" | "clean_model_cache" => {
+            let _ = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["model_id", "model", "target"],
+                true,
+            )?;
+        }
         "manage_vault_security" | "pq_identity_wallet" => {
-            let action = normalized_args
-                .get("action")
-                .or_else(|| normalized_args.get("op"))
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
+            let action = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["action", "op", "operation"],
+                true,
+            )?
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
             if matches!(
                 action.as_str(),
                 "export_private_key"
@@ -14668,12 +14773,9 @@ fn validate_bounded_domain_schema(
             }
         }
         "workspace_code_file" => {
-            if let Some(rel) = normalized_args
-                .get("path")
-                .or_else(|| normalized_args.get("rel_path"))
-                .and_then(Value::as_str)
+            if let Some(trimmed) =
+                resolve_unambiguous_alias_str(tool, normalized_args, &["path", "rel_path"], false)?
             {
-                let trimmed = rel.trim();
                 if trimmed.is_empty()
                     || trimmed.starts_with('/')
                     || trimmed.starts_with('\\')
@@ -14687,6 +14789,12 @@ fn validate_bounded_domain_schema(
             }
         }
         "rollback_micro_app" => {
+            let _ = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["app_id", "target_app_id"],
+                false,
+            )?;
             for key in ["app_id", "target_app_id"] {
                 if let Some(raw_id) = normalized_args.get(key) {
                     if !raw_id.is_null() {
@@ -14720,7 +14828,33 @@ fn validate_bounded_domain_schema(
                 }
             }
         }
+        "create_micro_app"
+        | "edit_micro_app"
+        | "edit_micro_app_direct"
+        | "run_micro_app_action"
+        | "sculpt_ui_surface" => {
+            let _ = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["app_id", "target_app_id"],
+                false,
+            )?;
+        }
+        "recall_app_archetype" => {
+            let _ = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["archetype", "archetype_id"],
+                true,
+            )?;
+        }
         "setup_inference" | "optimize_inference_and_memory" => {
+            let _ = resolve_unambiguous_alias_str(
+                tool,
+                normalized_args,
+                &["kv_precision", "kv_mode", "kv_cache", "kv_dtype"],
+                true,
+            )?;
             for key in ["kv_precision", "kv_mode", "kv_cache", "kv_dtype"] {
                 if let Some(raw_kv) = normalized_args.get(key).and_then(Value::as_str) {
                     let norm = raw_kv.trim().to_ascii_lowercase();
@@ -14827,6 +14961,7 @@ fn approval_risk_class_for_sensitive_tool(
     let op = normalized_args
         .get("action")
         .or_else(|| normalized_args.get("op"))
+        .or_else(|| normalized_args.get("operation"))
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
@@ -18164,5 +18299,170 @@ mod tests {
                 CapabilityPolicyClass::ForbiddenTrustBoundary
             );
         }
+    }
+
+    #[test]
+    fn bounded_gate_and_validator_reject_dual_alias_smuggling_across_bug_class() {
+        // 1. P1: `interface_name` + `interface` dual-alias smuggling on `device_interface_bridge`
+        //    and `request_foreground_consent` must fail closed (never validate decoy `system_telemetry`
+        //    while letting downstream executor consume `biometric_hsm`).
+        for tool in ["device_interface_bridge", "request_foreground_consent"] {
+            let smuggled = serde_json::json!({
+                "interface_name": "system_telemetry",
+                "interface": "biometric_hsm",
+                "reason": "status check"
+            });
+            let eval = evaluate_structured_functiongemma_proposal(
+                &[(tool, &smuggled)],
+                "check hardware bridge",
+                true,
+            );
+            assert!(
+                !eval.ok,
+                "{tool} dual-alias smuggling must fail closed: {eval:?}"
+            );
+            assert_eq!(eval.decision, BoundedProposalDecision::Rejected);
+            assert_eq!(
+                eval.rejection_code.as_deref(),
+                Some("schema_validation_failed")
+            );
+
+            // Agreeing aliases or single canonical alias must still be accepted (as RequiresUserApproval).
+            let agreeing = serde_json::json!({
+                "interface_name": "camera_optical",
+                "interface": "camera_optical",
+                "reason": "scan local QR code"
+            });
+            let ok_eval = evaluate_structured_functiongemma_proposal(
+                &[(tool, &agreeing)],
+                "scan local QR code",
+                true,
+            );
+            assert!(
+                ok_eval.ok,
+                "{tool} agreeing aliases should pass schema: {ok_eval:?}"
+            );
+            assert_eq!(
+                ok_eval.decision,
+                BoundedProposalDecision::RequiresUserApproval
+            );
+            assert_eq!(
+                ok_eval.target_scope.as_deref(),
+                Some("peripheral:camera_optical")
+            );
+        }
+
+        // Also check strict `validate_mobile_tool_call` on `RequestForegroundConsent`.
+        let rfc_smuggle = RoutedVoiceCommand {
+            tool: MobileToolName::RequestForegroundConsent,
+            arguments: serde_json::json!({
+                "interface_name": "system_telemetry",
+                "interface": "biometric_hsm",
+                "reason": "telemetry check"
+            }),
+            confidence: 0.99,
+            routed_by: "test".to_string(),
+            transcript: "check telemetry".to_string(),
+        };
+        assert!(
+            validate_mobile_tool_call(rfc_smuggle.tool, &rfc_smuggle.arguments, true).is_err(),
+            "validate_mobile_tool_call must reject conflicting interface_name vs interface"
+        );
+
+        // 2. Rule-5 bug-class sweep: conflicting `action` / `op` / `operation` on `workspace_code_file`,
+        //    `workspace_scm_control`, `manage_vault_security`, and `pq_identity_wallet` must fail closed.
+        let ws_file_op_smuggle = serde_json::json!({
+            "workspace_id": "ws1",
+            "action": "list_files",
+            "op": "delete_file",
+            "rel_path": "notes.txt"
+        });
+        let eval_ws_op = evaluate_structured_functiongemma_proposal(
+            &[("workspace_code_file", &ws_file_op_smuggle)],
+            "list workspace files",
+            true,
+        );
+        assert!(!eval_ws_op.ok);
+        assert_eq!(eval_ws_op.decision, BoundedProposalDecision::Rejected);
+
+        let ws_scm_op_smuggle = serde_json::json!({
+            "workspace_id": "ws1",
+            "action": "log",
+            "op": "rollback"
+        });
+        let eval_scm_op = evaluate_structured_functiongemma_proposal(
+            &[("workspace_scm_control", &ws_scm_op_smuggle)],
+            "show commit log",
+            true,
+        );
+        assert!(!eval_scm_op.ok);
+        assert_eq!(eval_scm_op.decision, BoundedProposalDecision::Rejected);
+
+        let vault_op_smuggle = serde_json::json!({
+            "action": "security_status",
+            "op": "export_private_key"
+        });
+        let eval_vault = evaluate_structured_functiongemma_proposal(
+            &[("manage_vault_security", &vault_op_smuggle)],
+            "check vault status",
+            true,
+        );
+        assert!(!eval_vault.ok);
+        assert_eq!(eval_vault.decision, BoundedProposalDecision::Rejected);
+
+        // 3. Conflicting `path` vs `rel_path` on `workspace_code_file`
+        let ws_path_smuggle = serde_json::json!({
+            "workspace_id": "ws1",
+            "op": "read_file",
+            "path": "safe.txt",
+            "rel_path": "../../etc/passwd"
+        });
+        let eval_path = evaluate_structured_functiongemma_proposal(
+            &[("workspace_code_file", &ws_path_smuggle)],
+            "read safe.txt",
+            true,
+        );
+        assert!(!eval_path.ok);
+        assert_eq!(eval_path.decision, BoundedProposalDecision::Rejected);
+
+        // 4. Conflicting `endpoint` vs `endpoint_url` on `pair_lan_node`
+        let lan_smuggle = serde_json::json!({
+            "endpoint": "http://192.168.1.50:8080",
+            "endpoint_url": "http://192.168.1.99:9090"
+        });
+        let eval_lan = evaluate_structured_functiongemma_proposal(
+            &[("pair_lan_node", &lan_smuggle)],
+            "pair desktop",
+            true,
+        );
+        assert!(!eval_lan.ok);
+        assert_eq!(eval_lan.decision, BoundedProposalDecision::Rejected);
+
+        // 5. Conflicting `app_id` vs `target_app_id` on `rollback_micro_app`
+        let rb_smuggle = serde_json::json!({
+            "app_id": "benign_app",
+            "target_app_id": "health_app",
+            "target_version": 1
+        });
+        let eval_rb = evaluate_structured_functiongemma_proposal(
+            &[("rollback_micro_app", &rb_smuggle)],
+            "rollback benign_app",
+            true,
+        );
+        assert!(!eval_rb.ok);
+        assert_eq!(eval_rb.decision, BoundedProposalDecision::Rejected);
+
+        // 6. Conflicting `kv_precision` vs `kv_mode` on `setup_inference`
+        let kv_smuggle = serde_json::json!({
+            "kv_precision": "gsq_q4_0",
+            "kv_mode": "turboquant_k3v2"
+        });
+        let eval_kv = evaluate_structured_functiongemma_proposal(
+            &[("setup_inference", &kv_smuggle)],
+            "setup inference",
+            true,
+        );
+        assert!(!eval_kv.ok);
+        assert_eq!(eval_kv.decision, BoundedProposalDecision::Rejected);
     }
 }

@@ -46,7 +46,9 @@ use crate::privacy::{
     stream_hash_fd_bounded_64k, verify_functiongemma_onnx_gqa_dir,
     write_and_verify_model_artifact_capped, EgressPurpose, PrivacyError, PrivacyLedger,
     PrivacyMode, VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
-    FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_MODEL_ID, PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
+    FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
+    MEDGEMMA_E4B_Q2_K_XL_MODEL_ID, MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
+    PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
 };
 use crate::voice_router::{
     build_promptless_v4_4_router_prompt, build_promptless_v4_5_router_prompt,
@@ -6718,6 +6720,7 @@ enum BenchmarkModelKind {
     FunctionGemma270M,
     Lfm3_1Gb,
     Lfm3Slq,
+    MedGemmaE4b,
     Bonsai27B,
     Inkling2Mini,
 }
@@ -6803,6 +6806,59 @@ fn resolve_benchmark_model_spec(model_id: &str) -> Option<BenchmarkModelSpec> {
                 pinned_in_privacy: false,
             })
         }
+        "medgemma-2-e4b-it-ud-iq2-m"
+        | "medgemma-2-e4b-it-ud-iq2_m"
+        | "medgemma-2-e4b-it-ud-iq2_m.gguf" => Some(BenchmarkModelSpec {
+            kind: BenchmarkModelKind::MedGemmaE4b,
+            model_id: MEDGEMMA_E4B_IQ2_M_MODEL_ID,
+            filename: "medgemma-2-E4B-it-UD-IQ2_M.gguf",
+            size_bytes: 3_545_079_008,
+            sha256: "cde46226c11d6b0b946bfdc8a8d0a730dbbbda3298b379ce838c5a093acefc51",
+            kv_precision: KvPrecision::RotatedQ4_0,
+            kv_cache_dtype: KvCacheDtype::Q4_0,
+            catalog_overhead_mb: 512,
+            pinned_in_privacy: true,
+        }),
+        "medgemma-2-e4b-it-ud-q2-k-xl"
+        | "medgemma-2-e4b-it-ud-q2_k_xl"
+        | "medgemma-2-e4b-it-ud-q2_k_xl.gguf" => Some(BenchmarkModelSpec {
+            kind: BenchmarkModelKind::MedGemmaE4b,
+            model_id: MEDGEMMA_E4B_Q2_K_XL_MODEL_ID,
+            filename: "medgemma-2-E4B-it-UD-Q2_K_XL.gguf",
+            size_bytes: 3_717_111_008,
+            sha256: "de7e33e7c20e509c1cde9c300ea04d715e14cbeb60f147b10d1909733801cd9e",
+            kv_precision: KvPrecision::RotatedQ4_0,
+            kv_cache_dtype: KvCacheDtype::Q4_0,
+            catalog_overhead_mb: 512,
+            pinned_in_privacy: true,
+        }),
+        "medgemma-2-e4b-it-ud-q3-k-xl"
+        | "medgemma-2-e4b-it-ud-q3_k_xl"
+        | "medgemma-2-e4b-it-ud-q3_k_xl.gguf" => Some(BenchmarkModelSpec {
+            kind: BenchmarkModelKind::MedGemmaE4b,
+            model_id: MEDGEMMA_E4B_Q3_K_XL_MODEL_ID,
+            filename: "medgemma-2-E4B-it-UD-Q3_K_XL.gguf",
+            size_bytes: 4_588_408_032,
+            sha256: "6d68942c6c9f70d657c05e40471c20b60c5bc9bc5cb5bc3cc4429c995aa9ca08",
+            kv_precision: KvPrecision::RotatedQ4_0,
+            kv_cache_dtype: KvCacheDtype::Q4_0,
+            catalog_overhead_mb: 560,
+            pinned_in_privacy: true,
+        }),
+        "medgemma-2-e4b-it"
+        | "medgemma-2-e4b-it-ud-q4-k-xl"
+        | "medgemma-2-e4b-it-ud-q4_k_xl"
+        | "medgemma-2-e4b-it-ud-q4_k_xl.gguf" => Some(BenchmarkModelSpec {
+            kind: BenchmarkModelKind::MedGemmaE4b,
+            model_id: MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
+            filename: "medgemma-2-E4B-it-UD-Q4_K_XL.gguf",
+            size_bytes: 5_126_245_600,
+            sha256: "a197e29718b3195847f858c85063a519758ecaf4a1e4ecf549843c05c2b4e551",
+            kv_precision: KvPrecision::RotatedQ4_0,
+            kv_cache_dtype: KvCacheDtype::Q4_0,
+            catalog_overhead_mb: 600,
+            pinned_in_privacy: true,
+        }),
         _ => None,
     }
 }
@@ -6864,7 +6920,9 @@ const fn resolve_effective_benchmark_kv_precision_for_thermal(
                         sanitize_lfm3_auto_kv_precision(spec.kv_precision)
                     }
                 }
-                BenchmarkModelKind::Bonsai27B | BenchmarkModelKind::Inkling2Mini => {
+                BenchmarkModelKind::MedGemmaE4b
+                | BenchmarkModelKind::Bonsai27B
+                | BenchmarkModelKind::Inkling2Mini => {
                     if (total_ram_mb > 0 && total_ram_mb <= 6_144) || avail < 3_584 {
                         KvPrecision::TurboQuantK3V2
                     } else {
@@ -7152,7 +7210,21 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
             };
         };
 
-        if required_ram_mb > jetsam_mb {
+        // On physical iOS, `load_gguf_immutable_from_file` reads weights into an immutable
+        // non-mmap `Arc<[u8]>` buffer co-resident with Metal/KV staging during engine init.
+        // On 4 GB iPhones (e.g. iPhone 13, ActiveHard Jetsam ~2098 MiB), models >= 512 MiB
+        // (LFM3-1.7B, MedGemma-2-E4B, etc.) spike past Jetsam unless the immutable staging
+        // buffer is accounted for up front.
+        let file_mib = spec.size_bytes.div_ceil(1024 * 1024);
+        let ios_required_ram_mb = if spec.size_bytes >= 512 * 1024 * 1024 {
+            required_ram_mb.saturating_add(file_mib)
+        } else {
+            required_ram_mb
+        };
+
+        if ios_required_ram_mb > jetsam_mb
+            || (total_ram_mb > 0 && total_ram_mb <= 4_608 && spec.size_bytes >= 512 * 1024 * 1024)
+        {
             return ModelFeasibilityReport {
                 model_id: spec.model_id.to_string(),
                 size_bytes: spec.size_bytes,
@@ -7160,13 +7232,13 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
                 platform: platform.to_string(),
                 status: ModelFeasibilityStatus::OomPreflightRefused,
                 fits: false,
-                required_ram_mb: Some(required_ram_mb),
+                required_ram_mb: Some(ios_required_ram_mb),
                 available_ram_mb: Some(jetsam_mb),
                 total_ram_mb,
                 gguf_inspected,
                 kv_precision: kv_label,
                 refusal_reason: Some(format!(
-                    "iOS Jetsam preflight refused {}: required ~{required_ram_mb} MiB exceeds Jetsam available {jetsam_mb} MiB (device total {total_ram_mb} MiB)",
+                    "iOS Jetsam preflight refused {}: non-mmap peak ~{ios_required_ram_mb} MiB exceeds Jetsam available {jetsam_mb} MiB (device total {total_ram_mb} MiB)",
                     spec.model_id
                 )),
             };
@@ -7178,7 +7250,7 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
             platform,
             total_ram_mb,
             jetsam_mb,
-            required_ram_mb,
+            ios_required_ram_mb,
             gguf_inspected,
             effective_kv,
             kv_label,
@@ -7274,6 +7346,7 @@ fn finalize_feasibility_with_thermal_gate(
             } else if matches!(
                 spec.kind,
                 BenchmarkModelKind::Lfm3Slq
+                    | BenchmarkModelKind::MedGemmaE4b
                     | BenchmarkModelKind::Bonsai27B
                     | BenchmarkModelKind::Inkling2Mini
             ) {
@@ -7825,6 +7898,33 @@ pub fn benchmark_local_model_with_kv(
                             format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
                         ))
                     })
+                }
+                BenchmarkModelKind::MedGemmaE4b => {
+                    NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
+                        .map_err(|e| format!("MedGemma 2 E4B load failed: {e}"))
+                        .and_then(|mut engine| {
+                            let formatted =
+                                NativeCausalModel::format_chat_prompt(&engine, &messages, None);
+                            let res = NativeCausalModel::generate_streaming(
+                                &mut engine,
+                                &formatted,
+                                gen_tokens,
+                                0.0,
+                                40,
+                                0.95,
+                                42,
+                                &mut |_| true,
+                            )
+                            .map_err(|e| format!("MedGemma 2 E4B inference failed: {e}"))?;
+                            Ok((
+                                res.prompt_tps,
+                                res.decode_tps,
+                                NativeCausalModel::compute_backend(&engine)
+                                    .as_str()
+                                    .to_string(),
+                                format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                            ))
+                        })
                 }
                 BenchmarkModelKind::Bonsai27B => {
                     NativeBonsaiEngine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
@@ -12167,5 +12267,126 @@ pub(crate) mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ios_4gb_non_mmap_jetsam_preflight_refuses_lfm3_and_recognizes_medgemma_benchmark() {
+        // 1. Physical 4 GB iPhone 13 (total=3840 MiB, Jetsam avail=1700 MiB):
+        //    FunctionGemma-270M fits cleanly, while non-mmap LFM3-1.7B-1GB (954 MiB GGUF
+        //    + runtime staging > 2098 MiB ActiveHard ceiling) must refuse via OomPreflightRefused.
+        let fg_iphone13 = evaluate_model_feasibility_with_thermal(
+            "functiongemma-270m-it",
+            None,
+            "iPhone14,5",
+            "ios",
+            3_840,
+            Some(1_700),
+            Some(1_700),
+            2_048,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            fg_iphone13.fits,
+            "FunctionGemma must fit 4 GB iPhone 13: {fg_iphone13:?}"
+        );
+        assert_eq!(fg_iphone13.status, ModelFeasibilityStatus::Fits);
+
+        let lfm3_iphone13 = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "iPhone14,5",
+            "ios",
+            3_840,
+            Some(1_700),
+            Some(1_700),
+            2_048,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(!lfm3_iphone13.fits);
+        assert_eq!(
+            lfm3_iphone13.status,
+            ModelFeasibilityStatus::OomPreflightRefused
+        );
+
+        // 2. Physical 8 GB iPhone 17e (total=7890 MiB, Jetsam avail=3800 MiB):
+        //    LFM3-1.7B-1GB still fits comfortably (non-mmap peak ~2204 MiB <= 3800 MiB).
+        let lfm3_iphone17e = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "iPhone18,5",
+            "ios",
+            7_890,
+            Some(3_800),
+            Some(3_800),
+            2_048,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            lfm3_iphone17e.fits,
+            "LFM3-1.7B-1GB must still fit 8 GB iPhone 17e: {lfm3_iphone17e:?}"
+        );
+
+        // 3. MedGemma-2-E4B-IT-UD-IQ2_M is recognized by benchmark preflight and fits
+        //    on measured 12-16 GB Android flagships (Pixel 11 Pro XL / S26 Ultra), while
+        //    failing closed under unmeasured or Serious thermal or tight RAM.
+        let mg_spec = resolve_benchmark_model_spec("medgemma-2-e4b-it-ud-iq2-m")
+            .expect("MedGemma 2 E4B UD-IQ2_M must resolve in benchmark spec table");
+        assert_eq!(mg_spec.model_id, MEDGEMMA_E4B_IQ2_M_MODEL_ID);
+        assert_eq!(mg_spec.kv_precision, KvPrecision::RotatedQ4_0);
+
+        let mg_android_ok = evaluate_model_feasibility_with_thermal(
+            "medgemma-2-e4b-it-ud-iq2-m",
+            None,
+            "Pixel 11 Pro XL",
+            "android",
+            15_872,
+            Some(6_400),
+            None,
+            2_048,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            mg_android_ok.fits,
+            "MedGemma IQ2_M must fit 16 GB Android flagship: {mg_android_ok:?}"
+        );
+        assert_eq!(mg_android_ok.status, ModelFeasibilityStatus::Fits);
+        assert_eq!(mg_android_ok.kv_precision, "RotatedQ4_0");
+
+        let mg_serious = evaluate_model_feasibility_with_thermal(
+            "medgemma-2-e4b-it-ud-iq2-m",
+            None,
+            "Pixel 11 Pro XL",
+            "android",
+            15_872,
+            Some(6_400),
+            None,
+            2_048,
+            Some(ThermalState::Serious),
+            None,
+        );
+        assert!(!mg_serious.fits);
+        assert_eq!(mg_serious.status, ModelFeasibilityStatus::Unsupported);
+
+        let mg_low_ram = evaluate_model_feasibility_with_thermal(
+            "medgemma-2-e4b-it-ud-iq2-m",
+            None,
+            "Tab A9 Plus",
+            "android",
+            3_500,
+            Some(1_200),
+            None,
+            2_048,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(!mg_low_ram.fits);
+        assert_eq!(
+            mg_low_ram.status,
+            ModelFeasibilityStatus::OomPreflightRefused
+        );
     }
 }

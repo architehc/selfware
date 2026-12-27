@@ -1981,6 +1981,80 @@ def run_frontier_top5_reference_suite(
 # =============================================================================
 
 
+def evaluate_frontier_top5_scorecard_pills(
+    summary: Mapping[str, Any],
+) -> List[Tuple[str, str, str]]:
+    """Derive Top-5 scorecard pill labels and statuses fail-closed from explicit measured fields.
+
+    Returns a list of `(key, label, status)` where `status` is `"pass"`, `"fail"`, or `"unverified"`.
+    Missing or partial benchmark/codec evidence NEVER renders green `PASS` / `0 LEAKS` / `OK`.
+    """
+    bench = summary.get("sealed_benchmark_48")
+    if not isinstance(bench, Mapping):
+        fg_pill = ("fg_v6", "FG-V6 UNVERIFIED", "unverified")
+        leak_pill = ("leakage", "LEAKS UNVERIFIED", "unverified")
+    else:
+        valid = bench.get("fg_v6_valid_count")
+        total = bench.get("row_count")
+        bench_ok = bench.get("ok")
+        if (
+            isinstance(valid, bool)
+            or not isinstance(valid, int)
+            or isinstance(total, bool)
+            or not isinstance(total, int)
+            or total <= 0
+            or not isinstance(bench_ok, bool)
+        ):
+            fg_pill = ("fg_v6", "FG-V6 UNVERIFIED", "unverified")
+        elif bench_ok and valid == total:
+            fg_pill = ("fg_v6", f"{valid}/{total} FG-V6 PASS", "pass")
+        else:
+            fg_pill = ("fg_v6", f"{valid}/{total} FG-V6 FAIL", "fail")
+
+        exact = bench.get("exact_leaks_count")
+        fuzzy = bench.get("fuzzy_leaks_count")
+        max_j = bench.get("max_cross_corpus_jaccard")
+        if (
+            isinstance(exact, bool)
+            or not isinstance(exact, int)
+            or isinstance(fuzzy, bool)
+            or not isinstance(fuzzy, int)
+            or isinstance(max_j, bool)
+            or not isinstance(max_j, (int, float))
+        ):
+            leak_pill = ("leakage", "LEAKS UNVERIFIED", "unverified")
+        elif exact == 0 and fuzzy == 0 and float(max_j) < 0.70:
+            leak_pill = ("leakage", f"0 LEAKS J={float(max_j):.2f}<0.70", "pass")
+        else:
+            leak_pill = ("leakage", f"LEAK FAIL J={float(max_j):.2f}", "fail")
+
+    qr = summary.get("swqr1_multi_qr_codec")
+    if not isinstance(qr, Mapping):
+        qr_pill = ("swqr1", "SWQR1 UNVERIFIED", "unverified")
+    else:
+        ooo = qr.get("out_of_order_verified")
+        crc_rej = qr.get("tamper_1bit_crc_rejected")
+        chal_rej = qr.get("tamper_challenge_rejected")
+        net_b = qr.get("verifier_network_bytes")
+        exp_b = qr.get("exposed_undisclosed_bytes")
+        if (
+            not isinstance(ooo, bool)
+            or not isinstance(crc_rej, bool)
+            or not isinstance(chal_rej, bool)
+            or isinstance(net_b, bool)
+            or not isinstance(net_b, int)
+            or isinstance(exp_b, bool)
+            or not isinstance(exp_b, int)
+        ):
+            qr_pill = ("swqr1", "SWQR1 UNVERIFIED", "unverified")
+        elif ooo and crc_rej and chal_rej and net_b == 0 and exp_b == 0:
+            qr_pill = ("swqr1", "SWQR1 PQP1-5 OK", "pass")
+        else:
+            qr_pill = ("swqr1", "SWQR1 PQP1-5 FAIL", "fail")
+
+    return [fg_pill, leak_pill, qr_pill]
+
+
 def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     """Render pure-stdlib `1640x1040` RGB PNG dashboard for Top-5 SR1 Micro-Apps & SWQR1."""
     width, height = 1640, 1040
@@ -2009,15 +2083,16 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         muted, scale=1,
     )
 
-    bench = summary.get("sealed_benchmark_48") or {}
-    fg_str = f"{bench.get('fg_v6_valid_count', 48)}/{bench.get('row_count', 48)} FG-V6 PASS"
-    max_j = float(bench.get("max_cross_corpus_jaccard", 0.0))
-    pills = [
-        (1140, fg_str, emerald),
-        (1300, f"0 LEAKS J={max_j:.2f}<0.70", teal),
-        (1476, "SWQR1 PQP1-5 OK", indigo),
-    ]
-    for px, ptxt, pcol in pills:
+    evaluated_pills = evaluate_frontier_top5_scorecard_pills(summary)
+    pass_colors = {"fg_v6": emerald, "leakage": teal, "swqr1": indigo}
+    pill_xs = [1140, 1300, 1476]
+    for px, (pkey, ptxt, pstatus) in zip(pill_xs, evaluated_pills):
+        if pstatus == "pass":
+            pcol = pass_colors[pkey]
+        elif pstatus == "unverified":
+            pcol = amber
+        else:
+            pcol = crimson
         cv.fill_rect(px, 32, 134, 44, card_bg)
         cv.stroke_rect(px, 32, 134, 44, pcol, 2)
         cv.draw_text(px + 10, 50, ptxt[:19], white, scale=1)
@@ -2166,57 +2241,78 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         cv.draw_text(520, ty + 18, tres, tcol, scale=1)
 
     # Panel E (825..1620, 570..1020): 48-Row Sealed Benchmark & 12-DG Matrix
+    bench = summary.get("sealed_benchmark_48") if isinstance(summary.get("sealed_benchmark_48"), Mapping) else {}
+    pill_by_key = {k: (lbl, st) for k, lbl, st in evaluated_pills}
+    fg_status = pill_by_key["fg_v6"][1]
+    leak_status = pill_by_key["leakage"][1]
+    raw_max_j = bench.get("max_cross_corpus_jaccard")
+    has_max_j = isinstance(raw_max_j, (int, float)) and not isinstance(raw_max_j, bool)
+    max_j = float(raw_max_j) if has_max_j else 1.0
+
     cv.fill_rect(825, 570, 795, 450, panel_bg)
     cv.stroke_rect(825, 570, 795, 450, border, 2)
-    cv.draw_text(841, 586, "5. SEALED 48-ROW BENCHMARK (12/12 DEVICE GROUPS, 0 EXACT/FUZZY LEAKS)", amber, scale=1)
+    cv.draw_text(841, 586, f"5. SEALED 48-ROW BENCHMARK ({pill_by_key['fg_v6'][0]} | {pill_by_key['leakage'][0]})", amber, scale=1)
 
-    t_counts = bench.get("track_counts") or {t: 8 for t in CANONICAL_6_BENCH_TRACKS}
-    cv.draw_text(841, 614, "BALANCED TRACKS (8 ROWS X 6 = 48, 100% FG-V6 VALID):", white, scale=1)
+    t_counts = bench.get("track_counts") if isinstance(bench.get("track_counts"), Mapping) else {}
+    cv.draw_text(841, 614, f"BALANCED TRACKS (8 ROWS X 6 = 48, FG-V6 {fg_status.upper()}):", white, scale=1)
     short_trk = [
-        ("SR1 #01 BLE CO-MOVE", t_counts.get("sr1_01_ble_stalker_co_movement", 8), emerald),
-        ("SR1 #02 NFC+HAPTIC", t_counts.get("sr1_02_nfc_haptic_eyesfree_checkpoint", 8), teal),
-        ("SR1 #03 PWM FLICKER", t_counts.get("sr1_03_pwm_flicker_comfort_guard", 8), indigo),
-        ("SR1 #04 TURBOQUANT", t_counts.get("sr1_04_low_ram_turboquant_ocr_survival", 8), amber),
-        ("SR1 #05 POMODORO", t_counts.get("sr1_05_acoustic_pomodoro_speech_masker", 8), emerald),
-        ("SR1 #06 ADV / SWQR1", t_counts.get("sr1_06_adversarial_and_swqr1_pq", 8), crimson),
+        ("SR1 #01 BLE CO-MOVE", int(t_counts.get("sr1_01_ble_stalker_co_movement", 0)), emerald),
+        ("SR1 #02 NFC+HAPTIC", int(t_counts.get("sr1_02_nfc_haptic_eyesfree_checkpoint", 0)), teal),
+        ("SR1 #03 PWM FLICKER", int(t_counts.get("sr1_03_pwm_flicker_comfort_guard", 0)), indigo),
+        ("SR1 #04 TURBOQUANT", int(t_counts.get("sr1_04_low_ram_turboquant_ocr_survival", 0)), amber),
+        ("SR1 #05 POMODORO", int(t_counts.get("sr1_05_acoustic_pomodoro_speech_masker", 0)), emerald),
+        ("SR1 #06 ADV / SWQR1", int(t_counts.get("sr1_06_adversarial_and_swqr1_pq", 0)), crimson),
     ]
     for ki, (klbl, kcnt, kcol) in enumerate(short_trk):
         ky = 636 + ki * 38
         cv.fill_rect(841, ky, 370, 30, card_bg)
         cv.draw_text(850, ky + 10, klbl, white, scale=1)
-        cv.fill_rect(1010, ky + 8, int(150 * (kcnt / 8.0)), 14, kcol)
+        bar_w = int(150 * min(1.0, max(0.0, kcnt / 8.0)))
+        cv.fill_rect(1010, ky + 8, bar_w, 14, kcol if kcnt == 8 else amber)
         cv.draw_text(1170, ky + 10, f"{kcnt}/8", white, scale=1)
 
     cv.draw_text(1235, 614, "12/12 DEVICE GROUPS (4 EACH):", white, scale=1)
-    dg_counts = bench.get("device_group_counts") or {g: 4 for g in fg6.CANONICAL_FG_12_DEVICE_GROUPS}
+    dg_counts = bench.get("device_group_counts") if isinstance(bench.get("device_group_counts"), Mapping) else {}
     for di, dg_full in enumerate(fg6.CANONICAL_FG_12_DEVICE_GROUPS):
         col_i = di % 2
         row_i = di // 2
         dx = 1235 + col_i * 186
         dy = 636 + row_i * 38
-        cnt = dg_counts.get(dg_full, 4)
+        cnt = int(dg_counts.get(dg_full, 0))
         short_dg = dg_full.split("_", 1)[0].upper()
         cv.fill_rect(dx, dy, 174, 30, card_bg)
-        cv.stroke_rect(dx, dy, 174, 30, emerald if cnt == 4 else crimson, 1)
-        cv.draw_text(dx + 10, dy + 10, f"{short_dg}: {cnt} ROWS PASS", white, scale=1)
+        dg_ok = cnt == 4 and fg_status == "pass"
+        dg_col = emerald if dg_ok else (amber if fg_status == "unverified" else crimson)
+        dg_tag = "PASS" if dg_ok else ("UNVER" if fg_status == "unverified" else "FAIL")
+        cv.stroke_rect(dx, dy, 174, 30, dg_col, 1)
+        cv.draw_text(dx + 10, dy + 10, f"{short_dg}: {cnt} {dg_tag}", white, scale=1)
 
     # Bottom Zero-Leakage Gate Gauge inside Panel E
     cv.fill_rect(841, 878, 762, 124, card_bg)
     cv.stroke_rect(841, 878, 762, 124, border, 1)
     cv.draw_text(855, 894, "ZERO-LEAKAGE JACCARD GATE AGAINST ALL BENCH_*.JSONL + BEHAVIORAL_PROBES_24:", white, scale=1)
     cv.fill_rect(855, 920, 720, 22, (14, 20, 32))
-    j_px = int(720 * min(1.0, max_j))
     gate_px = int(720 * 0.70)
-    cv.fill_rect(855, 920, max(6, j_px), 22, emerald)
+    leak_col = emerald if leak_status == "pass" else (amber if leak_status == "unverified" else crimson)
+    if has_max_j:
+        j_px = int(720 * min(1.0, max(0.0, max_j)))
+        cv.fill_rect(855, 920, max(6, j_px), 22, leak_col)
     cv.fill_rect(855 + gate_px, 914, 4, 34, crimson)
-    cv.draw_text(
-        855, 954,
-        f"MAX CROSS-BENCHMARK JACCARD = {max_j:.4f}  <<  0.70 HARD CEILING  |  EXACT LEAKS = 0  |  FUZZY LEAKS = 0",
-        emerald, scale=1,
+    ex_l = bench.get("exact_leaks_count", "?")
+    fz_l = bench.get("fuzzy_leaks_count", "?")
+    leak_summary_txt = (
+        f"MAX CROSS-BENCHMARK JACCARD = {max_j:.4f} (< 0.70) | EXACT LEAKS = {ex_l} | FUZZY LEAKS = {fz_l}"
+        if leak_status == "pass"
+        else (
+            "ZERO-LEAKAGE AUDIT UNVERIFIED (MISSING BENCHMARK TELEMETRY)"
+            if leak_status == "unverified"
+            else f"LEAKAGE FAIL: J={max_j:.4f} | EXACT LEAKS = {ex_l} | FUZZY LEAKS = {fz_l}"
+        )
     )
+    cv.draw_text(855, 954, leak_summary_txt, leak_col, scale=1)
     cv.draw_text(
         855, 976,
-        f"CHECKED {bench.get('other_benchmark_files_checked', 26)} BENCHMARK FILES + {bench.get('behavioral_probes_24_strings_checked', 27)} PROBE STRINGS ({bench.get('external_reference_rows_checked', 1100)}+ REF ROWS)",
+        f"CHECKED {bench.get('other_benchmark_files_checked', 0)} BENCHMARK FILES + {bench.get('behavioral_probes_24_strings_checked', 0)} PROBE STRINGS ({bench.get('external_reference_rows_checked', 0)} REF ROWS)",
         muted, scale=1,
     )
 
@@ -2240,6 +2336,22 @@ def build_frontier_top5_markdown_report(summary: Mapping[str, Any], out_dir: Pat
     m3 = summary["top5_microapps"]["sr1_03_pwm_flicker_comfort_guard"]
     m4 = summary["top5_microapps"]["sr1_04_low_ram_turboquant_ocr_survival"]
     m5 = summary["top5_microapps"]["sr1_05_acoustic_pomodoro_speech_masker"]
+
+    pill_map = {k: (lbl, st) for k, lbl, st in evaluate_frontier_top5_scorecard_pills(summary)}
+    fg_badge = pill_map["fg_v6"][1].upper()
+    leak_badge = pill_map["leakage"][1].upper()
+    max_cc_raw = b48.get("max_cross_corpus_jaccard")
+    max_cc_str = (
+        f"max_cross_corpus_jaccard={max_cc_raw} ({leak_badge})"
+        if isinstance(max_cc_raw, (int, float)) and not isinstance(max_cc_raw, bool)
+        else "max_cross_corpus_jaccard=UNVERIFIED"
+    )
+    fg_rate_raw = b48.get("fg_v6_pass_rate_pct")
+    fg_rate_str = (
+        f"{fg_rate_raw}% {fg_badge}"
+        if isinstance(fg_rate_raw, (int, float)) and not isinstance(fg_rate_raw, bool)
+        else fg_badge
+    )
 
     lines = [
         "# Wave 4 — Top-5 `SR1` Frontier Micro-Apps Reference Engine, `SWQR1` PQ Verifier & 48-Row Benchmark",
@@ -2269,11 +2381,11 @@ def build_frontier_top5_markdown_report(summary: Mapping[str, Any], out_dir: Pat
         "",
         "## 3. 48-Row Sealed Benchmark (`bench_frontier_top5_microapps_48.jsonl`)",
         "",
-        f"- **Rows & Balance:** `{b48.get('row_count', 0)}` rows (`8x6` balanced=`{b48.get('tracks_balanced_8x6')}`, `12/12` `dg1..dg12` covered=`{b48.get('all_12_device_groups_covered')}`)",
-        f"- **FunctionGemma v6 Validator:** `{b48.get('fg_v6_valid_count', 0)}/{b48.get('row_count', 0)}` (`{b48.get('fg_v6_pass_rate_pct', 0.0)}%` PASS)",
-        f"- **Zero-Leakage Audit:** `{b48.get('exact_leaks_count', 0)}` exact leaks, `{b48.get('fuzzy_leaks_count', 0)}` fuzzy leaks, "
-        f"`max_bench_star_jaccard={b48.get('max_bench_star_jaccard', 0.0)}`, `max_probes_24_jaccard={b48.get('max_probes_24_jaccard', 0.0)}`, "
-        f"`max_cross_corpus_jaccard={b48.get('max_cross_corpus_jaccard', 0.0)} < 0.70`",
+        f"- **Rows & Balance:** `{b48.get('row_count', 'UNVERIFIED')}` rows (`8x6` balanced=`{b48.get('tracks_balanced_8x6', 'UNVERIFIED')}`, `12/12` `dg1..dg12` covered=`{b48.get('all_12_device_groups_covered', 'UNVERIFIED')}`)",
+        f"- **FunctionGemma v6 Validator:** `{b48.get('fg_v6_valid_count', 'UNVERIFIED')}/{b48.get('row_count', 'UNVERIFIED')}` (`{fg_rate_str}`)",
+        f"- **Zero-Leakage Audit:** `{b48.get('exact_leaks_count', 'UNVERIFIED')}` exact leaks, `{b48.get('fuzzy_leaks_count', 'UNVERIFIED')}` fuzzy leaks, "
+        f"`max_bench_star_jaccard={b48.get('max_bench_star_jaccard', 'UNVERIFIED')}`, `max_probes_24_jaccard={b48.get('max_probes_24_jaccard', 'UNVERIFIED')}`, "
+        f"`{max_cc_str}`",
         "",
     ]
     return "\n".join(lines)

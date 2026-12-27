@@ -972,6 +972,44 @@ data class LoadedModelsReport(
     ): String = InferenceMode.formatComputeBadge(mode = mode, backend = backend)
 }
 
+/** Deterministic, Rust-authored approval metadata for sensitive voice tool calls (`P1-1`). */
+data class BoundedVoiceApprovalDescriptor(
+    val canonicalAction: String,
+    val targetScope: String,
+    val riskClass: String,
+    val approvalBindingSha256: String,
+    val title: String,
+    val approvalText: String,
+    val modelAuthoredProseExcluded: Boolean = true
+)
+
+/** One-time core-staged approval prompt returned when a voice tool call needs explicit user confirmation. */
+data class BoundedVoiceApprovalPrompt(
+    val approvalId: String,
+    val approvalBindingSha256: String,
+    val canonicalAction: String,
+    val targetScope: String,
+    val opGeneration: Long,
+    val descriptor: BoundedVoiceApprovalDescriptor,
+    val appId: String? = null,
+    val targetVersion: Long? = null,
+    val originalTranscript: String = "",
+    val activeAppId: String? = null,
+    val activeWorkspaceId: String? = null
+) {
+    /** Serialize the exact `host_approval` JSON object expected by Rust `extract_host_bounded_approval`. */
+    fun toHostApprovalJson(approved: Boolean = true): JSONObject = JSONObject().apply {
+        put("approved", approved)
+        put("approval_id", approvalId)
+        put("approval_binding_sha256", approvalBindingSha256)
+        put("canonical_action", canonicalAction)
+        put("target_scope", targetScope)
+        put("op_generation", opGeneration)
+        if (!appId.isNullOrBlank()) put("app_id", appId)
+        if (targetVersion != null) put("target_version", targetVersion)
+    }
+}
+
 /** Response from `sw_mobile_voice_command` / `sw_mobile_voice_command_with_context`. */
 data class VoiceCommandResult(
     val ok: Boolean,
@@ -995,7 +1033,13 @@ data class VoiceCommandResult(
     val clarificationPayload: VoiceClarificationPayload? = null,
     val pqWalletPayload: PqIdentityWalletPayload? = null,
     val vaultSecurityPayload: VaultSecurityPayload? = null,
-    val chainResult: ChainedVoiceDispatchResult? = null
+    val chainResult: ChainedVoiceDispatchResult? = null,
+    val executed: Boolean = ok,
+    val decision: String? = null,
+    val requiresUserApproval: Boolean = false,
+    val boundedApproval: BoundedVoiceApprovalPrompt? = null,
+    val opGeneration: Long? = null,
+    val errorCode: String? = null
 )
 
 /** Point-in-time battery, current/energy, thermal, and RAM headroom snapshot (`0 B` egress invariant). */
@@ -4063,8 +4107,59 @@ object SelfwareJsonParser {
             V44SubstrateJsonParser.parseVaultSecurityPayload(it)
         }
 
+        val decision = obj.firstNonBlankString("decision")
+        val requiresUserApproval = obj.optBoolean(
+            "requires_user_approval",
+            obj.optBoolean("requiresUserApproval", false)
+        ) || decision.equals("requires_user_approval", ignoreCase = true)
+        val opGeneration = obj.firstNullableLong("op_generation", "opGeneration")
+        val errorCode = obj.firstNonBlankString("error_code", "errorCode", "rejection_code", "rejectionCode")
+        val approvalObj = obj.optJSONObject("approval_descriptor") ?: obj.optJSONObject("approvalDescriptor")
+        val approvalId = obj.firstNonBlankString("approval_id", "approvalId")
+        val approvalBindingSha = obj.firstNonBlankString("approval_binding_sha256", "approvalBindingSha256")
+            ?: approvalObj?.firstNonBlankString("approval_binding_sha256", "approvalBindingSha256")
+        val boundedApproval = if (requiresUserApproval && !approvalId.isNullOrBlank() && !approvalBindingSha.isNullOrBlank()) {
+            val canonicalAction = approvalObj?.firstNonBlankString("canonical_action", "canonicalAction")
+                ?: obj.firstNonBlankString("canonical_action", "canonicalAction")
+                ?: effectiveTool
+            val targetScope = approvalObj?.firstNonBlankString("target_scope", "targetScope")
+                ?: obj.firstNonBlankString("target_scope", "targetScope")
+                ?: "local_runtime:$canonicalAction"
+            val riskClass = approvalObj?.firstNonBlankString("risk_class", "riskClass") ?: "high"
+            val title = approvalObj?.firstNonBlankString("title")
+                ?: "Confirm $canonicalAction"
+            val approvalText = approvalObj?.firstNonBlankString("approval_text", "approvalText")
+                ?: "Review and confirm $canonicalAction on $targetScope before anything changes."
+            val desc = BoundedVoiceApprovalDescriptor(
+                canonicalAction = canonicalAction,
+                targetScope = targetScope,
+                riskClass = riskClass,
+                approvalBindingSha256 = approvalBindingSha,
+                title = title,
+                approvalText = approvalText,
+                modelAuthoredProseExcluded = approvalObj?.optBoolean(
+                    "model_authored_prose_excluded",
+                    approvalObj.optBoolean("modelAuthoredProseExcluded", true)
+                ) ?: true
+            )
+            BoundedVoiceApprovalPrompt(
+                approvalId = approvalId,
+                approvalBindingSha256 = approvalBindingSha,
+                canonicalAction = canonicalAction,
+                targetScope = targetScope,
+                opGeneration = opGeneration ?: 1L,
+                descriptor = desc,
+                appId = obj.firstNonBlankString("app_id", "appId"),
+                targetVersion = obj.firstNullableLong("target_version", "targetVersion")
+            )
+        } else {
+            null
+        }
+        val okVal = obj.optBoolean("ok", false)
+        val executedVal = obj.firstNullableBool("executed") ?: (okVal && !requiresUserApproval)
+
         return VoiceCommandResult(
-            ok = obj.optBoolean("ok", false),
+            ok = okVal,
             inferenceMode = effectiveInferenceMode,
             routerInferenceMode = routerMode,
             toolName = resolvedToolName,
@@ -4087,7 +4182,13 @@ object SelfwareJsonParser {
             clarificationPayload = clarificationPayload,
             pqWalletPayload = pqWalletPayload,
             vaultSecurityPayload = vaultSecurityPayload,
-            chainResult = chainResult
+            chainResult = chainResult,
+            executed = executedVal,
+            decision = decision,
+            requiresUserApproval = requiresUserApproval,
+            boundedApproval = boundedApproval,
+            opGeneration = opGeneration,
+            errorCode = errorCode
         )
     }
 

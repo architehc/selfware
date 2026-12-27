@@ -149,6 +149,7 @@ import design.selfware.substrate.bridge.AndroidLocalVisionFastOcr
 import design.selfware.substrate.bridge.AndroidOnDeviceTextRecognizerBridge
 import design.selfware.substrate.bridge.AndroidOfflineSpeechRecognizer
 import design.selfware.substrate.bridge.BiometricApprovalProofModel
+import design.selfware.substrate.bridge.BoundedVoiceApprovalPrompt
 import design.selfware.substrate.bridge.ChainRollbackState
 import design.selfware.substrate.bridge.ChainedVoiceDispatchResult
 import design.selfware.substrate.bridge.ClinicalModelRoutingResult
@@ -215,6 +216,10 @@ import design.selfware.substrate.ui.CustomizeAppSheet
 import design.selfware.substrate.ui.DeepAssistantAndMigrationsScreen
 import design.selfware.substrate.ui.FloatingPhiOrbController
 import design.selfware.substrate.ui.FloatingPhiOrbOverlay
+import design.selfware.substrate.ui.ForgivingActionReceiptBar
+import design.selfware.substrate.ui.ForgivingBoundedApprovalSheet
+import design.selfware.substrate.ui.ForgivingRecoveryAction
+import design.selfware.substrate.ui.ForgivingUxFeedbackTranslator
 import design.selfware.substrate.ui.FullPixelSpatialLayout
 import design.selfware.substrate.ui.HardwareSetupAndHumanPqScreen
 import design.selfware.substrate.ui.HardwareSetupAndHumanPqState
@@ -396,6 +401,10 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var activeClarification by mutableStateOf<ClarificationPromptModel?>(null)
     private var activeWorkspaceId by mutableStateOf<String?>(null)
     private var activeVoiceClarification by mutableStateOf<VoiceClarificationPayload?>(null)
+    private var pendingBoundedApproval by mutableStateOf<BoundedVoiceApprovalPrompt?>(null)
+    private var lastExecutedToolName by mutableStateOf<String?>(null)
+    private var lastExecutedCloudEgressBytes by mutableStateOf(0L)
+    private var requestOpenMorphTypeSheet by mutableStateOf(false)
     private var activeChainExecution by mutableStateOf<ChainedVoiceDispatchResult?>(null)
     private var pendingPqWalletIntent by mutableStateOf<PqIdentityWalletPayload?>(null)
     private var activeVaultSecurityPayload by mutableStateOf<VaultSecurityPayload?>(null)
@@ -1493,6 +1502,26 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         }
                     }
 
+                    // v0.9.32 Forgiving Bounded Tool Approval Sheet (`requires_user_approval`, Rust-authored)
+                    pendingBoundedApproval?.let { approvalPrompt ->
+                        ForgivingBoundedApprovalSheet(
+                            prompt = approvalPrompt,
+                            onApprove = {
+                                pendingBoundedApproval = null
+                                handleInstruction(
+                                    instruction = approvalPrompt.originalTranscript,
+                                    hostApprovalJson = approvalPrompt.toHostApprovalJson(approved = true)
+                                )
+                            },
+                            onCancel = {
+                                pendingBoundedApproval = null
+                                lastOperationCancelled = true
+                                lastOperationFailed = false
+                                statusMessage = "Cancelled — nothing was changed."
+                            }
+                        )
+                    }
+
                     // v4.4 Voice Clarification & Fail-Closed Biometric Confirmation Sheet
                     activeVoiceClarification?.let { clarPayload ->
                         val modalAccent = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -1939,6 +1968,15 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 }
             }
 
+            LaunchedEffect(requestOpenMorphTypeSheet) {
+                if (requestOpenMorphTypeSheet) {
+                    orbController.openSheet(OrbSheet.MORPH_TYPE)
+                    delay(120L)
+                    runCatching { composerFocusRequester.requestFocus() }
+                    requestOpenMorphTypeSheet = false
+                }
+            }
+
             val canvasPhiMood = resolvePhiMood(
                 isPrivacySheetOpen = false,
                 voiceState = voiceState,
@@ -2147,6 +2185,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     }
                                 }
                             }
+                            ForgivingStatusReceiptSection(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                            )
                             SubstrateRenderer(
                                 bundle = currentBundle,
                                 renderedState = activeRenderedState,
@@ -3048,6 +3089,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     showCaptionCard = false
                 )
 
+                // Above-the-fold Forgiving UX Receipt & 1-Tap Undo / Recovery Bar (Google Material 3 + PAIR)
+                ForgivingStatusReceiptSection()
+
                 // Wave 18: Crisp >= 48dp M3 touch-target Hardened Control Plane launcher card & quick actions
                 Card(
                     colors = CardDefaults.cardColors(containerColor = SelfwareColors.Panel.copy(alpha = 0.96f)),
@@ -3774,16 +3818,64 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         }
                     }
                 }
-
-                statusMessage?.let { msg ->
-                    Text(
-                        text = msg,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        color = if (lastOperationFailed) HonestStatusLevel.BLOCKED.textColor() else SelfwareColors.TextSecondary
-                    )
-                }
             }
+        }
+    }
+
+    @Composable
+    private fun ForgivingStatusReceiptSection(modifier: Modifier = Modifier) {
+        val forgivingBanner = ForgivingUxFeedbackTranslator.translate(
+            rawMessage = statusMessage,
+            isError = lastOperationFailed,
+            isCancelled = lastOperationCancelled,
+            lastToolName = lastExecutedToolName,
+            canUndo = lastOperationSucceeded && activeApp?.canRollback == true,
+            hasLastPrompt = !lastVoiceTranscript.isNullOrBlank(),
+            cloudEgressBytes = lastExecutedCloudEgressBytes
+        )
+        forgivingBanner?.let { banner ->
+            ForgivingActionReceiptBar(
+                model = banner,
+                modifier = modifier,
+                onAction = { action ->
+                    when (action) {
+                        ForgivingRecoveryAction.UNDO_LAST_CHANGE -> {
+                            activeApp?.takeIf { it.canRollback }?.let { rollbackApp(it.appId) }
+                        }
+                        ForgivingRecoveryAction.SWITCH_TO_ASK_FIRST_AND_RETRY -> {
+                            selectedExecutionMode = ExecutionMode.ASK_FIRST
+                            lastOperationFailed = false
+                            statusMessage = null
+                            lastVoiceTranscript?.takeIf { it.isNotBlank() }?.let {
+                                handleInstruction(it)
+                            }
+                        }
+                        ForgivingRecoveryAction.EDIT_LAST_PROMPT -> {
+                            lastVoiceTranscript?.takeIf { it.isNotBlank() }?.let {
+                                typedInstruction = it
+                            }
+                            requestOpenMorphTypeSheet = true
+                        }
+                        ForgivingRecoveryAction.RETRY_LAST_PROMPT -> {
+                            lastVoiceTranscript?.takeIf { it.isNotBlank() }?.let {
+                                handleInstruction(it)
+                            }
+                        }
+                        ForgivingRecoveryAction.OPEN_RECOVERY -> {
+                            showControlPlaneSheet = true
+                        }
+                        ForgivingRecoveryAction.OPEN_MODELS -> {
+                            showHardenedModelsSheet = true
+                        }
+                        ForgivingRecoveryAction.NONE -> {}
+                    }
+                },
+                onDismiss = {
+                    statusMessage = null
+                    lastOperationFailed = false
+                    lastOperationCancelled = false
+                }
+            )
         }
     }
 
@@ -5247,7 +5339,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
     }
 
-    private fun buildUxContextJson(): String = JSONObject().apply {
+    private fun buildUxContextJson(hostApprovalJson: JSONObject? = null): String = JSONObject().apply {
         activeApp?.let { app ->
             put("active_app_id", app.appId)
             put("active_app_name", app.name)
@@ -5262,6 +5354,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             Configuration.UI_MODE_NIGHT_YES
         put("dark_mode", isDarkUi)
         put("thermal_level", thermalLevel.label.lowercase(Locale.US))
+        if (hostApprovalJson != null) {
+            put("host_approval", hostApprovalJson)
+        }
     }.toString()
 
     private fun buildPqWalletCallbacks(): PqSovereignWalletCallbacks {
@@ -5540,10 +5635,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private fun handleInstruction(
         instruction: String,
-        visionDigestOverride: VisionContextDigest? = null
+        visionDigestOverride: VisionContextDigest? = null,
+        hostApprovalJson: JSONObject? = null
     ) {
         val trimmed = instruction.trim()
         if (trimmed.isEmpty()) return
+        lastVoiceTranscript = trimmed
         if (selectedExecutionMode == ExecutionMode.SAFE && isMutatingInstructionInSafeMode(trimmed)) {
             lastOperationSucceeded = false
             lastOperationFailed = true
@@ -5580,7 +5677,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         speakProgressIfReadAloudEnabled(speakableAck, maxWords = 24)
         val currentAppId = activeApp?.appId
         val currentWsId = activeWorkspaceId
-        val uxContextJson = buildUxContextJson()
+        val uxContextJson = buildUxContextJson(hostApprovalJson = hostApprovalJson)
         val resolvedVisionDigest = visionDigestOverride ?: pendingVisionDigest
         val visionDigestJson = resolvedVisionDigest?.toJsonString()
         if (visionDigestOverride == null && pendingVisionDigest != null) {
@@ -5665,6 +5762,24 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         return@withContext
                     }
 
+                    // 1b. Bounded sensitive-tool approval gate (`requires_user_approval`): stage calm
+                    //     Rust-authored confirmation sheet with ZERO state mutation until approved.
+                    if (result.requiresUserApproval && result.boundedApproval != null) {
+                        pendingBoundedApproval = result.boundedApproval.copy(
+                            originalTranscript = trimmed,
+                            activeAppId = currentAppId,
+                            activeWorkspaceId = currentWsId
+                        )
+                        lastExecutedToolName = result.toolName.ifBlank { result.boundedApproval.canonicalAction }
+                        lastExecutedCloudEgressBytes = result.cloudEgressBytes
+                        lastOperationSucceeded = false
+                        lastOperationFailed = false
+                        statusMessage = "Review and approve ${ForgivingUxFeedbackTranslator.friendlyToolLabel(result.boundedApproval.canonicalAction)} — nothing has changed yet."
+                        return@withContext
+                    }
+
+                    lastExecutedToolName = result.toolName
+                    lastExecutedCloudEgressBytes = result.cloudEgressBytes
                     lastOperationSucceeded = true
                     lastOperationFailed = false
 
@@ -5744,6 +5859,9 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     }
 
                     val spoken = result.spokenReply.ifEmpty { "Ready." }
+                    if (statusMessage == null && (morphed != null || result.toolName.isNotBlank())) {
+                        statusMessage = spoken
+                    }
                     refreshJepaSuggestions(trimmed)
                     speakIfReadAloudEnabled(spoken)
                 }

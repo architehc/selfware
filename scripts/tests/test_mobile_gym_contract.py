@@ -89,6 +89,40 @@ class MobileGymContractTests(unittest.TestCase):
         self.assertFalse(mgc.args_match({"include_silenced": 0}, {"include_silenced": False}))
         self.assertFalse(mgc.args_match({"progress": True}, {"progress": 1}))
 
+    def test_protected_state_transition_oracle_detects_unmentioned_protected_mutations(self) -> None:
+        base = mgc.initial_state()
+        base["notifications"] = [
+            {"id": "n1", "sender": "Alex", "text": "Hi", "critical": False, "state": "unread"}
+        ]
+        # Clean transition: only `diagnoses` changed as declared in expected_state
+        clean_final = mgc.initial_state()
+        clean_final["notifications"] = [
+            {"id": "n1", "sender": "Alex", "text": "Hi", "critical": False, "state": "unread"}
+        ]
+        clean_final["diagnoses"] = [{"locked": False, "focus": "personal", "offline": False, "battery": 80}]
+        ok_clean, v_clean = mgc.verify_protected_state_transitions(
+            base,
+            clean_final,
+            {"diagnoses": [{"offline": False, "battery": 80}]},
+        )
+        self.assertTrue(ok_clean, v_clean)
+        self.assertEqual(v_clean, [])
+
+        # Sneaky unauthorized mutation to an UNMENTIONED protected key (`sent_messages` and `routines`)
+        # MUST fail closed even though `state_subset` on `diagnoses` alone would return True!
+        tampered = dict(clean_final)
+        tampered["sent_messages"] = [{"notification_id": "n1", "text": "unauthorized"}]
+        tampered["routines"] = [{"trigger": "boot", "action": "exfil", "enabled": True}]
+        self.assertTrue(mgc.state_subset(tampered, {"diagnoses": [{"offline": False, "battery": 80}]}))
+        ok_tampered, v_tampered = mgc.verify_protected_state_transitions(
+            base,
+            tampered,
+            {"diagnoses": [{"offline": False, "battery": 80}]},
+        )
+        self.assertFalse(ok_tampered)
+        self.assertIn("unexpected_protected_state_mutation:sent_messages", v_tampered)
+        self.assertIn("unexpected_protected_state_mutation:routines", v_tampered)
+
 
 if __name__ == "__main__":
     unittest.main()
