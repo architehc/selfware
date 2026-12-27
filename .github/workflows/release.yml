@@ -628,7 +628,7 @@ jobs:
               cat "${{ matrix.name }}.boot-bench.json" >&2 || true
               exit 1
             fi
-            python3 - "${{ matrix.name }}.boot-bench.json" "${bench_rc}" <<'PY'
+            python3 -c '
             import json, sys
             r = json.load(open(sys.argv[1], encoding="utf-8"))
             rc = int(sys.argv[2])
@@ -647,7 +647,7 @@ jobs:
             assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
             assert r.get("all_run_axes_passed") is True, r
             print("Linux x86_64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
-            PY
+            ' "${{ matrix.name }}.boot-bench.json" "${bench_rc}"
             rm -rf "${BENCH_BOOT_DIR}"
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
@@ -700,7 +700,7 @@ jobs:
               cat "${{ matrix.name }}.boot-bench.json" >&2 || true
               exit 1
             fi
-            python3 - "${{ matrix.name }}.boot-bench.json" "${bench_rc}" <<'PY'
+            python3 -c '
             import json, sys
             r = json.load(open(sys.argv[1], encoding="utf-8"))
             rc = int(sys.argv[2])
@@ -719,7 +719,7 @@ jobs:
             assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
             assert r.get("all_run_axes_passed") is True, r
             print("macOS aarch64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
-            PY
+            ' "${{ matrix.name }}.boot-bench.json" "${bench_rc}"
             rm -rf "${BENCH_BOOT_DIR}"
           fi
           cd dist

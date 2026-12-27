@@ -1736,7 +1736,7 @@ fun ControlPlaneScreen(
                 }
             }
 
-            // 0B. Actionable Recovery Guidance Card (`v0.9.29 P1-5`)
+            // 0B. Actionable Recovery Guidance Card (`v0.9.30 P1-5`)
             val effectiveControlRecoveryGuidance: AndroidRecoveryGuidance? = localRecoveryGuidance
                 ?: coordinator.activeRecoveryGuidance
                 ?: (blockedBanner ?: coordinator.displayedErrorNote)?.takeIf { !previewMode && it.isNotBlank() }?.let { errText ->

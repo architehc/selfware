@@ -167,7 +167,7 @@ jobs:
 
   test-macos-extras:
     name: Test macos-15 / extras
-    needs: [lint]
+    needs: [lint, test-macos-default]
     runs-on: macos-26
     timeout-minutes: 180
 

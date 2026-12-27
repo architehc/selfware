@@ -707,8 +707,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.29"' in k8s_text
-        assert 'image: ghcr.io/architehc/selfware:v0.9.29' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.30"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.30' in k8s_text
         assert "imagePullPolicy: IfNotPresent" in k8s_text
         assert "allowPrivilegeEscalation: false" in k8s_text
         assert "readOnlyRootFilesystem: true" in k8s_text
@@ -3031,8 +3031,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             ("k8s/README.md", k8s_readme_text),
         ):
             self.assertIn("/releases/latest/download/install.sh", doc_body, doc_label)
-            self.assertIn("--version v0.9.29", doc_body, doc_label)
-        self.assertNotIn('git rev-parse --short=12 v0.9.29)', k8s_readme_text)
+            self.assertIn("--version v0.9.30", doc_body, doc_label)
+        self.assertNotIn('git rev-parse --short=12 v0.9.30)', k8s_readme_text)
 
         tracked_docs = [
             p
@@ -3211,6 +3211,52 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 ln.rstrip(" \t"),
                 f"Trailing whitespace on docs/SELFWARE_DESIGN_WEBSITE_GUIDELINES.md:{line_no}",
             )
+
+        # 6. Every non-PowerShell `run: |` script in `.github/workflows/release.yml` passes `bash -n`
+        #    (guards against indented heredoc terminators inside `if ... fi` blocks).
+        rel_lines = rel_text.splitlines()
+        idx = 0
+        checked_blocks = 0
+        while idx < len(rel_lines):
+            stripped = rel_lines[idx].lstrip()
+            if stripped.startswith("run: |"):
+                indent = len(rel_lines[idx]) - len(stripped)
+                header_ctx = "\n".join(rel_lines[max(0, idx - 4) : idx + 1]).lower()
+                start_line = idx + 1
+                idx += 1
+                block = []
+                base_indent = None
+                while idx < len(rel_lines):
+                    raw_ln = rel_lines[idx]
+                    if raw_ln.strip() == "":
+                        block.append("")
+                        idx += 1
+                        continue
+                    cur_indent = len(raw_ln) - len(raw_ln.lstrip())
+                    if cur_indent <= indent:
+                        break
+                    if base_indent is None:
+                        base_indent = cur_indent
+                    block.append(raw_ln[base_indent:] if len(raw_ln) >= base_indent else "")
+                    idx += 1
+                if "shell: pwsh" in header_ctx or "shell: powershell" in header_ctx:
+                    continue
+                import textwrap
+                script = textwrap.dedent("\n".join(block)).replace("${{", "X").replace("}}", "X")
+                syntax_res = subprocess.run(
+                    ["bash", "-n"],
+                    input=script.encode("utf-8"),
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    syntax_res.returncode,
+                    0,
+                    f"bash -n failed for release.yml run block at line {start_line}: {syntax_res.stderr.decode('utf-8', errors='replace')}",
+                )
+                checked_blocks += 1
+            else:
+                idx += 1
+        self.assertGreaterEqual(checked_blocks, 6)
 
 
 if __name__ == "__main__":
