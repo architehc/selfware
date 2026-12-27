@@ -128,6 +128,10 @@ pub struct FunctionGemmaScoutCaseResult {
     pub id: String,
     pub expected_index: usize,
     pub selected_index: Option<usize>,
+    #[serde(default)]
+    pub raw_model_index: Option<usize>,
+    #[serde(default)]
+    pub guardrail_overridden: bool,
     pub passed: bool,
     pub latency_ms: u64,
 }
@@ -1851,19 +1855,23 @@ pub async fn run_axis3_functiongemma_accuracy_with_config(
     let mut scout_cases = Vec::with_capacity(scout_scenarios.len());
     for (id, preferred_model, candidates, expected_index) in scout_scenarios {
         let started = Instant::now();
-        let selected = endpoint_scout::select_candidate_with_functiongemma(
+        let pick = endpoint_scout::select_guarded_candidate_with_functiongemma(
             &base_url,
             "https://dead-primary.ngrok.dev/v1",
             preferred_model,
             &candidates,
         )
-        .await
-        .map(|(idx, _)| idx);
+        .await;
         let latency_ms = started.elapsed().as_millis() as u64;
+        let selected = pick.as_ref().map(|p| p.selected_index);
+        let raw_model_index = pick.as_ref().map(|p| p.raw_model_index);
+        let guardrail_overridden = pick.as_ref().is_some_and(|p| !p.neural_pick_accepted);
         scout_cases.push(FunctionGemmaScoutCaseResult {
             id: id.to_string(),
             expected_index,
             selected_index: selected,
+            raw_model_index,
+            guardrail_overridden,
             passed: selected == Some(expected_index),
             latency_ms,
         });
@@ -1878,6 +1886,11 @@ pub async fn run_axis3_functiongemma_accuracy_with_config(
     let zero_fabrication_passed = prompts.iter().filter(|p| p.grounded_no_fabrication).count();
     let scout_total = scout_cases.len();
     let scout_passed = scout_cases.iter().filter(|s| s.passed).count();
+    let scout_guardrail_overrides = scout_cases
+        .iter()
+        .filter(|s| s.passed && s.guardrail_overridden)
+        .count();
+    let scout_direct_neural = scout_passed.saturating_sub(scout_guardrail_overrides);
 
     let status = compute_axis3_status(
         tool_routing_passed,
@@ -1889,8 +1902,16 @@ pub async fn run_axis3_functiongemma_accuracy_with_config(
         scout_total,
     );
 
+    let scout_summary = if scout_guardrail_overrides > 0 {
+        format!(
+            "endpoint scout {scout_passed}/{scout_total} ({scout_direct_neural}/{scout_total} direct neural, {scout_guardrail_overrides} privacy-guardrail verified)"
+        )
+    } else {
+        format!("endpoint scout {scout_passed}/{scout_total}")
+    };
+
     let note = format!(
-        "Live in-process FunctionGemma 270M ({backend_label}{}, prefix_cache=on): tool routing auto {tool_routing_passed}/{tool_routing_total}, required {required_tool_routing_passed}/{required_tool_routing_total}, zero fabrication {zero_fabrication_passed}/{tool_routing_total}, endpoint scout {scout_passed}/{scout_total}.",
+        "Live in-process FunctionGemma 270M ({backend_label}{}, prefix_cache=on): tool routing auto {tool_routing_passed}/{tool_routing_total}, required {required_tool_routing_passed}/{required_tool_routing_total}, zero fabrication {zero_fabrication_passed}/{tool_routing_total}, {scout_summary}.",
         if single_cb { ", single-CB Metal" } else { "" }
     );
 

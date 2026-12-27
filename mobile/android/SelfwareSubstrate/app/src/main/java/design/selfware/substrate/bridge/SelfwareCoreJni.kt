@@ -2303,7 +2303,7 @@ object HardwareBiometricIntentProofBuilder {
 }
 
 /**
- * Exhaustive enrollment & recovery transaction boundary stages (`v0.9.30 P0-1`).
+ * Exhaustive enrollment & recovery transaction boundary stages (`v0.9.31 P0-1`).
  * Every forward boundary is WAL-protected and compensated atomically back to exact
  * pre-mutation state on fault; compensation failure latches durable repair mode.
  */
@@ -2323,7 +2323,7 @@ enum class AndroidEnrollmentTransactionStage {
 
 /**
  * Explicit reason why the StrongBox/TEE biometric signing key entered a fail-closed
- * revoked/invalidated locked state (`v0.9.30 P0-2`).
+ * revoked/invalidated locked state (`v0.9.31 P0-2`).
  */
 enum class AndroidBiometricRevocationReason(
     val wireCode: String,
@@ -2349,7 +2349,7 @@ enum class AndroidBiometricRevocationReason(
 
 /**
  * Locked revocation state latched when hardware StrongBox/TEE keys are invalidated, deleted,
- * or aborted during attestation (`v0.9.30 P0-2`). Blocks all protected tool effects fail-closed.
+ * or aborted during attestation (`v0.9.31 P0-2`). Blocks all protected tool effects fail-closed.
  */
 data class AndroidBiometricRevocationState(
     val locked: Boolean = false,
@@ -2527,7 +2527,7 @@ data class AndroidScopedRecoveryResetResult(
 
 /**
  * Durable WAL record persisted to `<vaultDir>/android_enrollment_intent_wal.json` BEFORE
- * mutating AndroidKeyStore or native encrypted vault files (`v0.9.30 P0-1`).
+ * mutating AndroidKeyStore or native encrypted vault files (`v0.9.31 P0-1`).
  * Captures exact pre-mutation ciphertext bytes (AES-256-GCM SWMV v1 blobs) and versioned
  * active/staging aliases (`previousActiveAlias = A`, `stagingAlias = B`) — zero plaintext secrets.
  */
@@ -2680,7 +2680,7 @@ data class AndroidEnrollmentWalRecord(
 }
 
 /**
- * Structured outcome returned by [SelfwareSubstrateClient.repairEnrollmentState] (`v0.9.30 P0-1`).
+ * Structured outcome returned by [SelfwareSubstrateClient.repairEnrollmentState] (`v0.9.31 P0-1`).
  */
 data class AndroidEnrollmentRepairResult(
     val ok: Boolean,
@@ -2695,7 +2695,7 @@ data class AndroidEnrollmentRepairResult(
 )
 
 /**
- * Monotonic generation & concurrency ownership audit snapshot (`v0.9.30 P0-2`).
+ * Monotonic generation & concurrency ownership audit snapshot (`v0.9.31 P0-2`).
  */
 data class AndroidEnrollmentGenerationAudit(
     val currentGeneration: Long,
@@ -2710,7 +2710,7 @@ data class AndroidEnrollmentGenerationAudit(
 /**
  * Durable WAL + exclusive transaction gate coordinating Android hardware biometric enrollment,
  * compensation, crash-relaunch WAL convergence, repair-latch fencing, monotonic generation
- * ownership, and revocation locking (`v0.9.30 P0-1` & `P0-2`).
+ * ownership, and revocation locking (`v0.9.31 P0-1` & `P0-2`).
  */
 class AndroidEnrollmentTransactionCoordinator(
     private val vaultDir: File,
@@ -3360,7 +3360,7 @@ class AndroidEnrollmentTransactionCoordinator(
     }
 
     /**
-     * Cold-open startup WAL convergence (`v0.9.30 P0-1`, P2 fail-closed):
+     * Cold-open startup WAL convergence (`v0.9.31 P0-1`, P2 fail-closed):
      * - Unsafe/symlinked/non-regular/corrupt WAL ALWAYS fails closed and latches `enrollmentRepairRequired = true`
      *   (NEVER treated as Absent!).
      * - If an existing WAL already latched `enrollment_repair_required == true`, keeps repair mode
@@ -3457,7 +3457,7 @@ class AndroidEnrollmentTransactionCoordinator(
     }
 
     /**
-     * Explicit non-destructive operator/UI repair path (`v0.9.30 P0-1`, P2 fail-closed) reconciling
+     * Explicit non-destructive operator/UI repair path (`v0.9.31 P0-1`, P2 fail-closed) reconciling
      * a repair-latched or pending `android_enrollment_intent_wal.json` back to verified pre-mutation
      * state and unlocking enrollment. Refuses to clear the repair latch if the WAL, active-alias
      * pointer, or revocation lock file is a symlink, non-regular file, or corrupted JSON.
@@ -4134,26 +4134,26 @@ class SelfwareSubstrateClient private constructor(
     private val cachedMicroApps = java.util.concurrent.ConcurrentHashMap<String, MicroAppBundle>()
     private val latestKnownOpGeneration = java.util.concurrent.atomic.AtomicLong(1L)
 
-    /** Durable WAL + exclusive generation coordinator for enrollment, recovery, and revocation (`v0.9.30 P0-1/P0-2`). */
+    /** Durable WAL + exclusive generation coordinator for enrollment, recovery, and revocation (`v0.9.31 P0-1/P0-2`). */
     val enrollmentCoordinator: AndroidEnrollmentTransactionCoordinator =
         AndroidEnrollmentTransactionCoordinator(
             vaultDir = vaultDir,
             currentObservedOpGeneration = { lastObservedOpGeneration }
         )
 
-    /** True whenever an enrollment compensation failure latched repair mode (`v0.9.30 P0-1`). */
+    /** True whenever an enrollment compensation failure latched repair mode (`v0.9.31 P0-1`). */
     val isEnrollmentRepairRequired: Boolean
         get() = enrollmentCoordinator.enrollmentRepairRequired
 
-    /** True whenever hardware biometric key invalidation/deletion/abort latched revocation lock (`v0.9.30 P0-2`). */
+    /** True whenever hardware biometric key invalidation/deletion/abort latched revocation lock (`v0.9.31 P0-2`). */
     val isBiometricKeyRevokedLocked: Boolean
         get() = enrollmentCoordinator.isBiometricKeyRevokedLocked
 
-    /** Live revocation lock posture & blocked-effect counter (`v0.9.30 P0-2`). */
+    /** Live revocation lock posture & blocked-effect counter (`v0.9.31 P0-2`). */
     val biometricRevocationState: AndroidBiometricRevocationState
         get() = enrollmentCoordinator.revocationState
 
-    /** Strictly monotonic generation owned by enrollment, rollback, and recovery transactions (`v0.9.30 P0-2`). */
+    /** Strictly monotonic generation owned by enrollment, rollback, and recovery transactions (`v0.9.31 P0-2`). */
     val enrollmentOpGeneration: Long
         get() = enrollmentCoordinator.enrollmentOpGeneration
 
@@ -4679,7 +4679,7 @@ class SelfwareSubstrateClient private constructor(
 
     /**
      * Checks that neither an enrollment repair latch nor a hardware biometric key revocation lock
-     * blocks protected operations, and verifies StrongBox/TEE alias presence when tracked (`v0.9.30 P0-1/P0-2`).
+     * blocks protected operations, and verifies StrongBox/TEE alias presence when tracked (`v0.9.31 P0-1/P0-2`).
      */
     internal fun ensureEnrollmentAndKeyNotLockedOrThrow(operationName: String) {
         enrollmentCoordinator.ensureProtectedOperationAllowed(operationName)
@@ -4689,7 +4689,7 @@ class SelfwareSubstrateClient private constructor(
     /**
      * Inspects the tracked StrongBox/TEE Keystore alias when a hardware biometric key is enrolled.
      * If the alias was deleted from AndroidKeyStore or its public key diverged from `enrolledBiometricPubkeyHex`,
-     * immediately latches fail-closed durable revocation lock with zero protected tool effects (`v0.9.30 P0-2`).
+     * immediately latches fail-closed durable revocation lock with zero protected tool effects (`v0.9.31 P0-2`).
      */
     fun verifyTrackedHardwareBiometricAliasOrLatchRevocation(
         operationName: String = "verify_hardware_biometric_key"
@@ -4743,7 +4743,7 @@ class SelfwareSubstrateClient private constructor(
 
     /**
      * Latches fail-closed durable revocation lock when hardware attestation aborts due to network/transport loss,
-     * biometric invalidation, or alias deletion (`v0.9.30 P0-2`, `P1` durable across restarts).
+     * biometric invalidation, or alias deletion (`v0.9.31 P0-2`, `P1` durable across restarts).
      */
     fun latchBiometricRevocationLock(
         reason: AndroidBiometricRevocationReason,
@@ -4756,7 +4756,7 @@ class SelfwareSubstrateClient private constructor(
     )
 
     /**
-     * Explicit user-confirmed reset after a hardware biometric key revocation lock (`v0.9.30 P0-2`, `P1`).
+     * Explicit user-confirmed reset after a hardware biometric key revocation lock (`v0.9.31 P0-2`, `P1`).
      * Refuses fail-closed unless `confirmedByUser == true`.
      * Retires the revoked Keystore alias(es), clears vault biometric binding + active-alias pointer +
      * attestation receipt, and deletes the durable revocation lock file ONLY on explicit confirmation
@@ -4815,7 +4815,7 @@ class SelfwareSubstrateClient private constructor(
 
     /**
      * Reconciles a repair-latched or pending `android_enrollment_intent_wal.json` transaction back to
-     * verified pre-mutation state and clears `isEnrollmentRepairRequired` (`v0.9.30 P0-1`, `P2` fail-closed).
+     * verified pre-mutation state and clears `isEnrollmentRepairRequired` (`v0.9.31 P0-1`, `P2` fail-closed).
      */
     fun repairEnrollmentState(
         faultInjector: ((AndroidEnrollmentTransactionStage) -> Unit)? = null
@@ -5383,7 +5383,7 @@ class SelfwareSubstrateClient private constructor(
     }
 
     /**
-     * Production enrollment path (`P0 #2`, `P1 #11`, `v0.9.30 P0-1/P0-2`, P0 versioned staging aliases):
+     * Production enrollment path (`P0 #2`, `P1 #11`, `v0.9.31 P0-1/P0-2`, P0 versioned staging aliases):
      * accepts ONLY an Android Key Attestation X.509 certificate chain verified against Google's official
      * pinned Hardware Attestation Root CAs, protected by a durable pre-mutation WAL (`previousActiveAlias = A`,
      * `stagingAlias = B`), atomic active-alias pointer switch (`AFTER_ALIAS_SWITCH`), old-alias deletion ONLY
@@ -8800,7 +8800,7 @@ class SelfwareSubstrateClient private constructor(
                     }
                     recordKnownOpGenerationFromRawJson(raw)
                     val parsed = WorkspaceAndCompatibilityJsonParser.parseWorkspaceRollbackRecoveryResult(raw)
-                    // v0.9.30 P0-1/P0-2: failed rollback recovery MUST always advance op_generation cleanly!
+                    // v0.9.31 P0-1/P0-2: failed rollback recovery MUST always advance op_generation cleanly!
                     val effectiveGen = if ((!parsed.ok || parsed.recoveryPending) && parsed.opGeneration <= prevObserved) {
                         prevObserved + 1L
                     } else if (parsed.opGeneration > 0L) {

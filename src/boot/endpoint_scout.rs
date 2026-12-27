@@ -1346,6 +1346,7 @@ pub fn build_functiongemma_scout_prompt(
         ],
         "tools": tools,
         "tool_choice": "required",
+        "parallel_tool_calls": false,
         "temperature": 0.0,
         "max_tokens": 96,
         "stream": false
@@ -1795,6 +1796,117 @@ pub async fn select_candidate_with_functiongemma(
     Some((idx, reply))
 }
 
+/// Verified outcome of the full pre-ranked + privacy-guarded FunctionGemma
+/// Endpoint Scout selection pipeline ([`select_guarded_candidate_with_functiongemma`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedFunctionGemmaScoutPick {
+    /// Final selected index into the caller's original `candidates` slice.
+    pub selected_index: usize,
+    /// Raw index into the caller's original `candidates` slice chosen by
+    /// FunctionGemma before privacy/locality guardrail verification.
+    pub raw_model_index: usize,
+    /// `true` when FunctionGemma's raw pick passed both SSRF/tool-boundary
+    /// screening and [`validate_functiongemma_candidate_pick`]; `false` when
+    /// the deterministic privacy/locality guardrail overrode an unsafe pick.
+    pub neural_pick_accepted: bool,
+    /// Grounded audit rationale (either FunctionGemma's tool-call summary or
+    /// the explicit `"guardrail override: ..."` audit note).
+    pub rationale: String,
+}
+
+/// Execute the full production Endpoint Scout selection pipeline against a live
+/// neural FunctionGemma 270M server at `gemma_base_url`:
+/// 1. Pre-ranks `candidates` in descending deterministic [`rank_best_candidate_index`]
+///    order while retaining the permutation back to the caller's indices.
+/// 2. Queries neural FunctionGemma via [`select_candidate_with_functiongemma`]
+///    (returning `None` fail-closed when the server is unreachable, returns a
+///    stub payload, or emits no valid allowlisted `select_endpoint` pick).
+/// 3. Enforces [`crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call`]
+///    and [`validate_functiongemma_candidate_pick`], falling back to
+///    [`rank_best_candidate_index`] with `neural_pick_accepted = false` when
+///    the model attempts an unsafe cloud/boot-assistant/model downgrade.
+pub async fn select_guarded_candidate_with_functiongemma(
+    gemma_base_url: &str,
+    failed_endpoint: &str,
+    preferred_model: &str,
+    candidates: &[ScoutedEndpoint],
+) -> Option<GuardedFunctionGemmaScoutPick> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        candidate_rank_key(&candidates[b], preferred_model)
+            .cmp(&candidate_rank_key(&candidates[a], preferred_model))
+    });
+    let ordered: Vec<ScoutedEndpoint> = order.iter().map(|&i| candidates[i].clone()).collect();
+
+    let (sorted_idx, reply) = select_candidate_with_functiongemma(
+        gemma_base_url,
+        failed_endpoint,
+        preferred_model,
+        &ordered,
+    )
+    .await?;
+    let raw_orig_idx = *order.get(sorted_idx)?;
+
+    let endpoint_guardrail_ok = ordered.get(sorted_idx).is_some_and(|c| {
+        crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
+            "select_endpoint",
+            &serde_json::json!({
+                "endpoint": c.endpoint,
+                "candidate_index": sorted_idx,
+            })
+            .to_string(),
+        )
+        .is_allowed()
+    });
+
+    if endpoint_guardrail_ok
+        && validate_functiongemma_candidate_pick(&ordered, preferred_model, sorted_idx)
+    {
+        Some(GuardedFunctionGemmaScoutPick {
+            selected_index: raw_orig_idx,
+            raw_model_index: raw_orig_idx,
+            neural_pick_accepted: true,
+            rationale: reply,
+        })
+    } else {
+        let fallback_sorted_idx = rank_best_candidate_index(&ordered, preferred_model)?;
+        let fallback_orig_idx = *order.get(fallback_sorted_idx)?;
+        let picked_desc = ordered
+            .get(sorted_idx)
+            .map(|c| {
+                format!(
+                    "[{}] {} ({})",
+                    sorted_idx,
+                    crate::config::redact_endpoint(&c.endpoint),
+                    c.model
+                )
+            })
+            .unwrap_or_else(|| format!("[{sorted_idx}] (out of bounds)"));
+        let fallback_desc = ordered
+            .get(fallback_sorted_idx)
+            .map(|c| {
+                format!(
+                    "[{}] {} ({})",
+                    fallback_sorted_idx,
+                    crate::config::redact_endpoint(&c.endpoint),
+                    c.model
+                )
+            })
+            .unwrap_or_else(|| "none".to_string());
+        Some(GuardedFunctionGemmaScoutPick {
+            selected_index: fallback_orig_idx,
+            raw_model_index: raw_orig_idx,
+            neural_pick_accepted: false,
+            rationale: format!(
+                "guardrail override: rejected FunctionGemma pick {picked_desc} in favor of deterministic best {fallback_desc} (raw: {reply})"
+            ),
+        })
+    }
+}
+
 /// Run the full FunctionGemma Endpoint Scout:
 /// 1. Optionally boot/connect to local neural FunctionGemma 270M IT (`127.0.0.1:8787`).
 /// 2. Probe all candidate endpoints for `config` concurrently with a fast timeout.
@@ -1937,7 +2049,7 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
     let mut selected_index = None;
 
     if let Some(ref base_url) = gemma_url {
-        if let Some((idx, reply)) = select_candidate_with_functiongemma(
+        if let Some(pick) = select_guarded_candidate_with_functiongemma(
             base_url,
             &config.endpoint,
             &config.model,
@@ -1945,53 +2057,9 @@ pub async fn scout_and_select_endpoint_with_gemma_url(
         )
         .await
         {
-            let endpoint_guardrail_ok = reachable.get(idx).is_some_and(|c| {
-                crate::safety::functiongemma_guardrail::validate_functiongemma_model_tool_call(
-                    "select_endpoint",
-                    &serde_json::json!({
-                        "endpoint": c.endpoint,
-                        "candidate_index": idx,
-                    })
-                    .to_string(),
-                )
-                .is_allowed()
-            });
-            if endpoint_guardrail_ok
-                && validate_functiongemma_candidate_pick(&reachable, &config.model, idx)
-            {
-                functiongemma_used = true;
-                functiongemma_rationale = Some(reply);
-                selected_index = Some(idx);
-            } else {
-                let fallback_idx = rank_best_candidate_index(&reachable, &config.model);
-                let picked_desc = reachable
-                    .get(idx)
-                    .map(|c| {
-                        format!(
-                            "[{}] {} ({})",
-                            idx,
-                            crate::config::redact_endpoint(&c.endpoint),
-                            c.model
-                        )
-                    })
-                    .unwrap_or_else(|| format!("[{idx}] (out of bounds)"));
-                let fallback_desc = fallback_idx
-                    .and_then(|fi| reachable.get(fi).map(|c| (fi, c)))
-                    .map(|(fi, c)| {
-                        format!(
-                            "[{}] {} ({})",
-                            fi,
-                            crate::config::redact_endpoint(&c.endpoint),
-                            c.model
-                        )
-                    })
-                    .unwrap_or_else(|| "none".to_string());
-                functiongemma_used = false;
-                functiongemma_rationale = Some(format!(
-                    "guardrail override: rejected FunctionGemma pick {picked_desc} in favor of deterministic best {fallback_desc} (raw: {reply})"
-                ));
-                selected_index = fallback_idx;
-            }
+            functiongemma_used = pick.neural_pick_accepted;
+            functiongemma_rationale = Some(pick.rationale);
+            selected_index = Some(pick.selected_index);
         }
     }
 
@@ -4525,5 +4593,118 @@ mod tests {
         assert!(candidates
             .iter()
             .any(|(_, endpoint, _, _, _)| endpoint == "http://127.0.0.1:18080/v1"));
+    }
+
+    #[tokio::test]
+    async fn select_guarded_candidate_maps_original_indices_and_fails_closed_when_server_unreachable(
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let candidates = vec![
+            ScoutedEndpoint {
+                provider: "External Cloud A".to_string(),
+                endpoint: "https://cloud-a.example/v1".to_string(),
+                model: "other".to_string(),
+                context_length: Some(32_768),
+                latency_ms: 50,
+                profile_name: None,
+                health_verified: false,
+            },
+            ScoutedEndpoint {
+                provider: "External Cloud B".to_string(),
+                endpoint: "https://cloud-b.example/v1".to_string(),
+                model: "other2".to_string(),
+                context_length: Some(32_768),
+                latency_ms: 40,
+                profile_name: None,
+                health_verified: false,
+            },
+            ScoutedEndpoint {
+                provider: "Loopback Native".to_string(),
+                endpoint: "http://127.0.0.1:8788/v1".to_string(),
+                model: "lfm3-1.7b-gsq-1gb".to_string(),
+                context_length: Some(65_536),
+                latency_ms: 2,
+                profile_name: None,
+                health_verified: false,
+            },
+        ];
+
+        let prompt = build_functiongemma_scout_prompt(
+            "https://dead-primary.ngrok.dev/v1",
+            "lfm3-1.7b-gsq-1gb",
+            &candidates,
+        );
+        assert_eq!(prompt["parallel_tool_calls"], serde_json::json!(false));
+
+        // 1. Unreachable FunctionGemma server MUST return None (never fabricate a selection).
+        assert!(select_guarded_candidate_with_functiongemma(
+            "http://127.0.0.1:9/v1",
+            "https://dead-primary.ngrok.dev/v1",
+            "lfm3-1.7b-gsq-1gb",
+            &candidates,
+        )
+        .await
+        .is_none());
+
+        // 2. Neural pick of sorted index 0 (Loopback Native, original index 2) is accepted directly.
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = direct_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c0","type":"function","function":{"name":"select_endpoint","arguments":"{\"candidate_index\":0}"}}]}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let direct_pick = select_guarded_candidate_with_functiongemma(
+            &format!("http://{direct_addr}/v1"),
+            "https://dead-primary.ngrok.dev/v1",
+            "lfm3-1.7b-gsq-1gb",
+            &candidates,
+        )
+        .await
+        .expect("direct neural pick of top-ranked candidate should succeed");
+        assert_eq!(direct_pick.selected_index, 2);
+        assert_eq!(direct_pick.raw_model_index, 2);
+        assert!(direct_pick.neural_pick_accepted);
+
+        // 3. Unsafe neural pick of sorted index 1 (External Cloud B, original index 1) is
+        //    overridden by the privacy/locality guardrail back to original index 2 with
+        //    `neural_pick_accepted == false`.
+        let unsafe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unsafe_addr = unsafe_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = unsafe_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"select_endpoint","arguments":"{\"candidate_index\":1}"}}]}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let guarded_pick = select_guarded_candidate_with_functiongemma(
+            &format!("http://{unsafe_addr}/v1"),
+            "https://dead-primary.ngrok.dev/v1",
+            "lfm3-1.7b-gsq-1gb",
+            &candidates,
+        )
+        .await
+        .expect("guardrail-verified pick should return original Loopback Native index");
+        assert_eq!(guarded_pick.selected_index, 2);
+        assert_eq!(guarded_pick.raw_model_index, 1);
+        assert!(!guarded_pick.neural_pick_accepted);
+        assert!(guarded_pick.rationale.contains("guardrail override"));
     }
 }

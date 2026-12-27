@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-27T08:12:44Z",
-  "git_head_sha": "fc7395230013a77e79f261799efbb4bfc151c842",
+  "generated_at_utc": "2026-12-27T13:15:10Z",
+  "git_head_sha": "e564589f0007eb381445ccfde09376fc34bf9548",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",
@@ -181,7 +181,7 @@
       "source": "src/boot/chat.rs+src/boot/endpoint_scout.rs",
       "exists": true,
       "sha256": "c75f2bb406b48363cc27268f1c74cefc5abd017bcbe54f4f1f74018d4af9857e",
-      "endpoint_scout_sha256": "60f153eab973f2a16440ba071026bbc105cd7a1ad28f17e4c84ff50f1e13a140",
+      "endpoint_scout_sha256": "008c290a69efd0ccc3ea5474b26077a938818d3b27854f93135b1a9876122af6",
       "count": 33,
       "tools": [
         "access_check",
@@ -2595,7 +2595,7 @@
       "source": "src/tools/**/*.rs",
       "exists": true,
       "files_scanned": 57,
-      "tree_sha256": "b6dbcf71061411d7a37afdf191387392ec51312ef893c157ea5048200e3d74f7",
+      "tree_sha256": "164452ad09e78233e033d52f647a9070df5a06de30aaed93d05c2d7744538ccf",
       "count": 120,
       "tools": [
         "access_check",
@@ -5519,5 +5519,5 @@
       }
     }
   },
-  "snapshot_sha256": "92f8ab62ebbd7c837106ee5f7342fe33cab61856f6072a1258219fd83f28240c"
+  "snapshot_sha256": "dc21a74b476a82ed274dbbd65a49b8853579756eb27307760d86bd8d6b2d913f"
 }

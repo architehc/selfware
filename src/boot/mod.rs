@@ -70,8 +70,9 @@ pub use endpoint_scout::{
     classify_endpoint_privacy_tier, ensure_functiongemma_scout_server,
     format_cross_platform_provider_commands, is_endpoint_down_error,
     parse_functiongemma_selected_index, parse_functiongemma_tool_call_index, probe_openai_endpoint,
-    rank_best_candidate_index, scout_and_select_endpoint, validate_functiongemma_candidate_pick,
-    EndpointScoutReport, PrivacyTier, ScoutedEndpoint,
+    rank_best_candidate_index, scout_and_select_endpoint,
+    select_guarded_candidate_with_functiongemma, validate_functiongemma_candidate_pick,
+    EndpointScoutReport, GuardedFunctionGemmaScoutPick, PrivacyTier, ScoutedEndpoint,
 };
 pub use env_doctor::{
     diagnose_endpoint_live, render_environment_report, render_repair_plan,
