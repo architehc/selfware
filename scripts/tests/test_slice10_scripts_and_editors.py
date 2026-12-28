@@ -707,8 +707,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
 
         assert "tests/e2e_suite/run_e2e.py" in ci_text
         assert "tests/e2e_suite/run_r1_r4_e2e.py" in ci_text
-        assert 'app.kubernetes.io/version: "0.9.34"' in k8s_text
-        assert 'image: ghcr.io/architehc/selfware:v0.9.34' in k8s_text
+        assert 'app.kubernetes.io/version: "0.9.35"' in k8s_text
+        assert 'image: ghcr.io/architehc/selfware:v0.9.35' in k8s_text
         assert "imagePullPolicy: IfNotPresent" in k8s_text
         assert "allowPrivilegeEscalation: false" in k8s_text
         assert "readOnlyRootFilesystem: true" in k8s_text
@@ -2879,7 +2879,7 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 "name": "Pre-sign CI & locked test gate",
                 "status": "completed",
                 "conclusion": "failure",
-                "details_url": "https://github.com/architehc/selfware/actions/runs/51934102306/job/7",
+                "details_url": "https://github.com/architehc/selfware/actions/runs/51935102306/job/7",
                 "app": {"slug": "github-actions"},
             }
             self.assertEqual(
@@ -2890,19 +2890,19 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
                 run_gate(
                     [same_release_job, scheduled_live_fail, old_release_self_fail] + full_ci_checks,
                     [],
-                    extra_env={"SUPERSEDED_RELEASE_RUN_IDS": "51934102306"},
+                    extra_env={"SUPERSEDED_RELEASE_RUN_IDS": "51935102306"},
                 ).returncode,
                 0,
             )
             spoofed_superseded = dict(
                 old_release_self_fail,
-                details_url="https://github.com/architehc/selfware/actions/runs/519341023060/job/7",
+                details_url="https://github.com/architehc/selfware/actions/runs/519351023060/job/7",
             )
             self.assertEqual(
                 run_gate(
                     [same_release_job, spoofed_superseded] + full_ci_checks,
                     [],
-                    extra_env={"SUPERSEDED_RELEASE_RUN_IDS": "51934102306"},
+                    extra_env={"SUPERSEDED_RELEASE_RUN_IDS": "51935102306"},
                 ).returncode,
                 1,
             )
@@ -3031,8 +3031,8 @@ class Slice10ScriptsAndEditorsTests(unittest.TestCase):
             ("k8s/README.md", k8s_readme_text),
         ):
             self.assertIn("/releases/latest/download/install.sh", doc_body, doc_label)
-            self.assertIn("--version v0.9.34", doc_body, doc_label)
-        self.assertNotIn('git rev-parse --short=12 v0.9.34)', k8s_readme_text)
+            self.assertIn("--version v0.9.35", doc_body, doc_label)
+        self.assertNotIn('git rev-parse --short=12 v0.9.35)', k8s_readme_text)
 
         tracked_docs = [
             p

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.35] - 2026-12-28
+
+### Added
+- **METR Time-Horizon & RE-Bench Autonomous Model Evaluation Suite (`scripts/metr_horizon_bench.py`, `scripts/tests/test_metr_horizon_bench.py`, `benchmarks/metr_receipts/*.json`)**: Added a 12-task autonomous software-engineering, defensive-cyber, RE-Bench AI R&D, and read-only containment evaluation suite spanning 5 human-time horizon brackets (`2m`–`180m`) with out-of-workspace holdout verifiers, L2-regularized monotone logistic `T_50`/`T_80` IRLS curve fitting, `O_CREAT | O_EXCL` symlink-safe receipts, `--serve-gguf` native loopback inference harness, and verified offline local-model baseline receipts (`lfm3-1.7b-gsq-1gb`, `lfm3-omni-2b-looped-latent`, `ternary-bonsai-2.5-27b-ptq1`).
+
+### Fixed
+- **SWA-Budgeted FunctionGemma 270M Boot Tool Declarations Under `GsqQ4_0` KV (`src/boot/chat.rs`, `benchmarks/live_tool_registries_v1.json`)**: Compacted and disambiguated `functiongemma_boot_tools_json()` so all 8 onboarding tool declarations fit cleanly inside FunctionGemma-270M's 512-token sliding-window attention budget under default `GsqQ4_0` KV quantization (`tool_choice="required"` `8/8` and `"auto"` `6–7/8` across Apple Metal and CPU SIMD on the shipped `functiongemma-270m-it-UD-Q6_K_XL.gguf`, and `8/8` on RLVR checkpoints) while preserving 100% of canonical 26-tool parameter schemas in `functiongemma_desktop_tools_json()`.
+- **Isolated Ephemeral Headless Chromium Profiles & Multi-Process Teardown Grace (`src/tools/browser.rs`)**: Added `configure_isolated_headless_chrome_cli` across `browser_fetch`, `browser_screenshot`, and `browser_pdf` (auto-cleaned `--user-data-dir` plus `--disable-crash-reporter`, `--disable-breakpad`, `--no-first-run`, and `--disable-background-networking` so headless Chrome never touches or contends on the operator's default profile `SingletonLock`/Crashpad DB) and sized `BROWSER_DRAIN_GRACE` (`5s`) and `BROWSER_JOB_RUNDOWN_GRACE` (`3s`) for multi-process Chromium/Playwright helper teardown while keeping pipe-EOF returns immediate and leaked-daemon termination fail-closed (`AGENTS.md` Rule 3 & Rule 5).
+- **Release Alignment (`0.9.35`)**: Bumped workspace, mobile crates, Android (`versionCode = 935`), iOS (`CURRENT_PROJECT_VERSION = 935`), Kubernetes manifests, website metadata, and release documentation to `0.9.35`, updating `FROZEN_MOBILE_CARGO_TOML_SHA256` to `bdc440c5127c3b39851a22b3633afed12cfdb49cbdbcd45a91d362c649154f02` (`AGENTS.md` Rule 2).
+
 ## [0.9.34] - 2026-12-27
 
 ### Fixed
