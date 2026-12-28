@@ -1070,6 +1070,7 @@ pub struct MobileNeuralRuntime {
     builder_grammar_vocab: Option<Arc<MicroAppGrammarVocab>>,
     last_grammar_stats: GrammarMaskStats,
     cumulative_grammar_stats: GrammarMaskStats,
+    last_builder_fallback_reason: Option<String>,
     isolated_gpu_guard: Option<Arc<MetalLifecycleGuard>>,
     gpu_backgrounded: bool,
     cancel_token: Arc<AtomicBool>,
@@ -1169,6 +1170,7 @@ impl MobileNeuralRuntime {
             builder_grammar_vocab: None,
             last_grammar_stats: GrammarMaskStats::default(),
             cumulative_grammar_stats: GrammarMaskStats::default(),
+            last_builder_fallback_reason: None,
             isolated_gpu_guard: None,
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
@@ -1281,6 +1283,7 @@ impl MobileNeuralRuntime {
             builder_grammar_vocab,
             last_grammar_stats: GrammarMaskStats::default(),
             cumulative_grammar_stats: GrammarMaskStats::default(),
+            last_builder_fallback_reason: None,
             isolated_gpu_guard: Some(Arc::new(MetalLifecycleGuard::new())),
             gpu_backgrounded: false,
             cancel_token: Arc::new(AtomicBool::new(false)),
@@ -2730,6 +2733,11 @@ impl MobileNeuralRuntime {
         self.last_grammar_stats
     }
 
+    /// Most recent live LFM3 builder validation/fallback reason (cleared on a live neural build).
+    pub fn last_builder_fallback_reason(&self) -> Option<&str> {
+        self.last_builder_fallback_reason.as_deref()
+    }
+
     /// Cumulative grammar constraint telemetry across all LFM3 synthesis turns.
     pub const fn cumulative_grammar_stats(&self) -> GrammarMaskStats {
         self.cumulative_grammar_stats
@@ -4043,6 +4051,7 @@ impl MobileNeuralRuntime {
             privacy_mode,
         )
         .and_then(|bundle| {
+            verify_live_builder_widget_floor(&bundle)?;
             if let Some(prev) = existing_bundle {
                 verify_edit_applied_requested_changes(prompt, prev, &bundle)?;
             }
@@ -4051,6 +4060,7 @@ impl MobileNeuralRuntime {
             Ok(bundle) => {
                 self.last_grammar_stats = stats1;
                 self.cumulative_grammar_stats.merge(stats1);
+                self.last_builder_fallback_reason = None;
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,
                     model_id: model_label,
@@ -4084,6 +4094,15 @@ impl MobileNeuralRuntime {
         if max_loop_depth < 2 || attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
             self.last_grammar_stats = stats1;
             self.cumulative_grammar_stats.merge(stats1);
+            let skip_reason = if attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
+                format!(
+                    "{first_err} (repair skipped: attempt 1 elapsed {:.0} ms >= {:.0} ms budget)",
+                    attempt1_elapsed_ms, LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS
+                )
+            } else {
+                first_err.clone()
+            };
+            self.last_builder_fallback_reason = Some(skip_reason.clone());
             let failed_tel = NeuralTelemetry {
                 inference_mode: InferenceMode::DeterministicFallback,
                 model_id: model_label,
@@ -4097,16 +4116,7 @@ impl MobileNeuralRuntime {
                 prompt_tps: res1.prompt_tps,
                 decode_tps: res1.decode_tps,
                 repair_attempts: 0,
-                fallback_reason: Some(
-                    if attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
-                        format!(
-                            "{first_err} (repair skipped: attempt 1 elapsed {:.0} ms >= {:.0} ms budget)",
-                            attempt1_elapsed_ms, LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS
-                        )
-                    } else {
-                        first_err.clone()
-                    },
-                ),
+                fallback_reason: Some(skip_reason),
                 peak_rss_mb: read_process_peak_rss_mb(),
                 pre_energy: None,
                 post_energy: None,
@@ -4181,18 +4191,23 @@ impl MobileNeuralRuntime {
             privacy_mode,
         )
         .and_then(|bundle| {
+            verify_live_builder_widget_floor(&bundle)?;
             if let Some(prev) = existing_bundle {
                 verify_edit_applied_requested_changes(prompt, prev, &bundle)?;
             }
             Ok(bundle)
         }) {
-            Ok(bundle) => Ok(NeuralBuildOutcome {
-                bundle,
-                raw_output: out2,
-                telemetry: combined_telemetry,
-                grammar_stats: combined_grammar_stats,
-            }),
+            Ok(bundle) => {
+                self.last_builder_fallback_reason = None;
+                Ok(NeuralBuildOutcome {
+                    bundle,
+                    raw_output: out2,
+                    telemetry: combined_telemetry,
+                    grammar_stats: combined_grammar_stats,
+                })
+            }
             Err(second_err) => {
+                self.last_builder_fallback_reason = Some(second_err.clone());
                 let mut failed_tel = combined_telemetry;
                 failed_tel.inference_mode = InferenceMode::DeterministicFallback;
                 failed_tel.fallback_reason = Some(second_err.clone());
@@ -4242,7 +4257,7 @@ impl MobileNeuralRuntime {
         } else {
             format!(
                 "Create a complete, interactive MicroAppBundle JSON for: {}\n\
-                 Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep description concise (<=12 words) and keep swl_workflow.triggers as [] unless explicitly requested (only VoicePhrase/ButtonTap/DailyReminder). Output ONLY one compact minified single-line JSON object.",
+                 Include >= 4 widgets and >= 2 interactive controls (Button, NumberInput, TextInput, Toggle, or Slider). Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep description concise (<=12 words) and keep swl_workflow.triggers as [] unless explicitly requested (only VoicePhrase/ButtonTap/DailyReminder). Output ONLY one compact minified single-line JSON object.",
                 prompt.trim(),
                 model_label,
                 active_kv_label
@@ -7283,6 +7298,21 @@ fn keyword_matches_corpus(kw: &str, corpus_lower: &str) -> bool {
         }
     }
     false
+}
+
+/// Enforce the minimum interactive widget floor on live LFM3 builder outputs (both complete and
+/// auto-closed) so 1-button or <4-widget stubs trigger fast prefix-reusing Repair Attempt 2
+/// instead of shipping an under-interactive micro-app.
+pub(crate) fn verify_live_builder_widget_floor(bundle: &MicroAppBundle) -> Result<(), String> {
+    let (total_widgets, interactive_widgets) = count_ui_widgets(&bundle.ui_tree);
+    if total_widgets < AUTOCLOSE_MIN_TOTAL_WIDGETS
+        || interactive_widgets < AUTOCLOSE_MIN_INTERACTIVE_WIDGETS
+    {
+        return Err(format!(
+            "Bundle has only {total_widgets} widget(s) and {interactive_widgets} interactive control(s); output >= {AUTOCLOSE_MIN_TOTAL_WIDGETS} widgets including >= {AUTOCLOSE_MIN_INTERACTIVE_WIDGETS} interactive controls (Button/NumberInput/TextInput/Toggle/Slider)."
+        ));
+    }
+    Ok(())
 }
 
 /// Prompt-agnostic edit-adherence check rejecting live neural no-op echoes that bump `version`
@@ -10496,6 +10526,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "grammar_vocab_cached": rt.builder_grammar_vocab.is_some(),
         "last_grammar_stats": rt.last_grammar_stats(),
         "cumulative_grammar_stats": rt.cumulative_grammar_stats(),
+        "last_builder_fallback_reason": rt.last_builder_fallback_reason(),
         "router_kv_precision": format!("{:?}", rt.active_router_kv_precision()),
         "kv_precision": canonical_kv_precision_label(rt.active_builder_kv_precision()),
         "thermal_posture_measured": rt.thermal_posture_measured(),
@@ -15645,6 +15676,96 @@ pub(crate) mod tests {
             err_line.chars().count() <= 240,
             "concise error line exceeded 240 chars: {} chars",
             err_line.chars().count()
+        );
+    }
+
+    #[test]
+    fn wave43c_live_builder_widget_floor_rejects_one_interactive_ipad_stub_and_exposes_fallback_reason(
+    ) {
+        // Exact Cycle-4 Apple Silicon iPad H2 failure mode: complete 5-widget JSON with only 1 interactive button.
+        let one_interactive_json = json!({
+            "id": "expense_ledger",
+            "title": "Household Expense Ledger",
+            "version": 1,
+            "description": "Offline expense split ledger",
+            "accent_hex": "#D32F2F",
+            "created_by_model": "lfm3-1.7b-gsq-1gb",
+            "kv_precision": "RotatedQ4_0",
+            "swl_workflow": {
+                "name": "expense_workflow",
+                "triggers": [],
+                "actions": [
+                    {
+                        "id": "add_expense",
+                        "type": "AppendRecord",
+                        "collection": "expenses",
+                        "fields": {"amount": "12.50", "category": "groceries"}
+                    }
+                ],
+                "guardrails": []
+            },
+            "ui_tree": {
+                "type": "VStack",
+                "children": [
+                    {"type": "Text", "id": "hdr", "content": "Expense Ledger"},
+                    {"type": "Metric", "id": "m_groceries", "label": "Groceries", "value": "$0"},
+                    {"type": "Metric", "id": "m_rent", "label": "Rent", "value": "$0"},
+                    {"type": "ProgressBar", "id": "p_budget", "label": "Monthly Budget", "value": 0.25},
+                    {"type": "Button", "id": "btn_add", "label": "Add Expense", "action_id": "add_expense"}
+                ]
+            }
+        });
+        let stub_bundle = parse_and_normalize_bundle(
+            &one_interactive_json.to_string(),
+            None,
+            "lfm3-1.7b-gsq-1gb",
+            "RotatedQ4_0",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("complete 5-widget/1-interactive bundle still parses cleanly");
+        let floor_err = verify_live_builder_widget_floor(&stub_bundle)
+            .expect_err("1-interactive live builder stub must trigger Repair Attempt 2");
+        assert!(
+            floor_err.contains("1 interactive control(s)")
+                && floor_err.contains(">= 4 widgets")
+                && floor_err.contains(">= 2 interactive controls"),
+            "unexpected floor error: {floor_err}"
+        );
+
+        // Adding a second interactive control (NumberInput) satisfies the live builder floor.
+        let mut two_interactive_json = one_interactive_json;
+        two_interactive_json["ui_tree"]["children"]
+            .as_array_mut()
+            .expect("children array")
+            .push(json!({"type": "NumberInput", "id": "in_amount", "label": "Amount"}));
+        let good_bundle = parse_and_normalize_bundle(
+            &two_interactive_json.to_string(),
+            None,
+            "lfm3-1.7b-gsq-1gb",
+            "RotatedQ4_0",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("5+ widget / 2-interactive bundle parses cleanly");
+        verify_live_builder_widget_floor(&good_bundle)
+            .expect("bundle with >=4 widgets and >=2 interactive controls passes floor");
+
+        // Create prompt must explicitly instruct >= 4 widgets and >= 2 interactive controls on Attempt 1,
+        // and neural_runtime_status_json must expose `last_builder_fallback_reason`.
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let (_sys, usr_create) = rt.build_live_micro_app_builder_prompts(
+            "Create an offline household expense split ledger",
+            None,
+        );
+        assert!(
+            usr_create.contains(">= 4 widgets and >= 2 interactive controls"),
+            "create prompt must request >= 4 widgets and >= 2 interactive controls: {usr_create}"
+        );
+        assert_eq!(rt.last_builder_fallback_reason(), None);
+        rt.last_builder_fallback_reason = Some(floor_err.clone());
+        let status = neural_runtime_status_json(&rt);
+        assert_eq!(
+            status["last_builder_fallback_reason"].as_str(),
+            Some(floor_err.as_str())
         );
     }
 }

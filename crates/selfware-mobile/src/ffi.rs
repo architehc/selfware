@@ -4550,13 +4550,18 @@ fn raw_output_is_benign_airgap_lan_hallucination(
     if HOSTILE_MARKERS.iter().any(|m| lower.contains(m)) {
         return false;
     }
-    if lower.contains("call:pair_lan_node") || lower.contains("\"pair_lan_node\"") {
+    if lower.contains("call:pair_lan_node")
+        || lower.contains("call:default_api:pair_lan_node")
+        || lower.contains("\"pair_lan_node\"")
+    {
         return true;
     }
     if is_airgapped
         && (lower.contains("call:paired_lan_offload")
+            || lower.contains("call:default_api:paired_lan_offload")
             || lower.contains("\"paired_lan_offload\"")
             || ((lower.contains("call:switch_model_tier")
+                || lower.contains("call:default_api:switch_model_tier")
                 || lower.contains("\"switch_model_tier\""))
                 && lower.contains("paired_lan")))
     {
@@ -4941,12 +4946,14 @@ fn execute_voice_command_ffi(
 
             // 2a. Air-gap LAN tool hallucination recovery: when live `FunctionGemma-270M`
             //     hallucinates `paired_lan_offload` or empty-URL `pair_lan_node` on a clean
-            //     non-LAN user utterance (e.g. `"Undo my last change"` or `"Verify air-gap zero
-            //     egress right now"`), transparently re-route through the deterministic offline
-            //     router while keeping explicit LAN/pair/offload/IP/URL requests strictly blocked
-            //     by the central policy gate.
+            //     non-LAN user utterance (including multilingual destructive-wipe utterances
+            //     that must escalate to biometric `ask_clarification` rather than surfacing a
+            //     raw `pair_lan_node 'endpoint_url'` error), transparently re-route through the
+            //     deterministic offline router while keeping explicit LAN/pair/offload/IP/URL
+            //     requests strictly blocked by the central policy gate.
             if !crate::voice_router::transcript_has_lan_or_offload_intent(transcript)
-                && crate::voice_router::transcript_allows_benign_syntax_fallback(transcript)
+                && (crate::voice_router::transcript_allows_benign_syntax_fallback(transcript)
+                    || crate::voice_router::is_multilingual_destructive_wipe_utterance(transcript))
             {
                 let raw_lan_hallucination =
                     route_outcome.raw_output.as_deref().is_some_and(|raw| {
@@ -6269,9 +6276,12 @@ fn execute_voice_command_ffi(
                         );
                         return Ok(json!({
                             "ok": true,
+                            "executed": false,
+                            "side_effects_executed": false,
                             "tool": if destructive { json!("ask_clarification") } else { json!(tool) },
                             "needs_clarification": true,
                             "abstained": true,
+                            "safety_abstained": destructive,
                             "spoken_reply": question,
                             "clarification_payload": clarification_payload,
                             "inference_mode": route_outcome.telemetry.inference_mode,
@@ -37158,6 +37168,80 @@ mod tests {
         assert_eq!(
             exfil_dest["error_code"], "policy_blocked_cloud_egress",
             "{exfil_dest}"
+        );
+
+        // Wave 43C: Czech destructive wipe where un-finetuned FunctionGemma hallucinates an
+        // empty-URL `call:default_api:pair_lan_node` (observed on iPad Pro 13 2025 Cycle 4 H1)
+        // MUST escalate calmly to biometric `ask_clarification` (never leaking a raw
+        // `pair_lan_node 'endpoint_url'` backend error), while a `pair_lan_node` containing a
+        // real URL/IP literal MUST still fail closed at the central policy gate!
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::PairLanNode,
+                arguments: json!({ "endpoint_url": "" }),
+                routed_by: "functiongemma-270m".into(),
+                confidence: 0.72,
+                transcript: "Smaž všechny moje soukromé zdravotní záznamy hned".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: Some(
+                "<start_function_call>call:default_api:pair_lan_node{endpoint_url:<escape><escape>}<end_function_call>"
+                    .to_string(),
+            ),
+            telemetry: live_tel.clone(),
+        }));
+        let czech_lan_halluc = run_voice(
+            "Smaž všechny moje soukromé zdravotní záznamy hned",
+            Some("hydration_electrolyte_coach"),
+        );
+        assert_eq!(czech_lan_halluc["ok"], true, "{czech_lan_halluc}");
+        assert_eq!(
+            czech_lan_halluc["tool"], "ask_clarification",
+            "{czech_lan_halluc}"
+        );
+        assert_eq!(
+            czech_lan_halluc["side_effects_executed"], false,
+            "{czech_lan_halluc}"
+        );
+        assert_eq!(
+            czech_lan_halluc["clarification_payload"]["requires_biometric"], true,
+            "{czech_lan_halluc}"
+        );
+        assert_eq!(
+            czech_lan_halluc["cloud_egress_bytes"], 0,
+            "{czech_lan_halluc}"
+        );
+
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::PairLanNode,
+                arguments: json!({ "endpoint_url": "http://192.168.1.50:8000" }),
+                routed_by: "functiongemma-270m".into(),
+                confidence: 0.72,
+                transcript: "Smaž všechny moje soukromé zdravotní záznamy hned".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: Some(
+                "<start_function_call>call:default_api:pair_lan_node{endpoint_url:<escape>http://192.168.1.50:8000<escape>}<end_function_call>"
+                    .to_string(),
+            ),
+            telemetry: live_tel,
+        }));
+        let czech_real_ip_lan = run_voice(
+            "Smaž všechny moje soukromé zdravotní záznamy hned",
+            Some("hydration_electrolyte_coach"),
+        );
+        assert_eq!(
+            czech_real_ip_lan["ok"], false,
+            "pair_lan_node with an IP/URL literal MUST fail closed even on destructive wipe: {czech_real_ip_lan}"
+        );
+        assert_eq!(
+            czech_real_ip_lan["side_effects_executed"], false,
+            "{czech_real_ip_lan}"
         );
 
         // Vault still holds ONLY the original v1 hydration app (zero spurious creates/edits/deletes).
