@@ -125,13 +125,20 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
         };
 
     // Keep `group_guard` ARMED across bounded post-exit stdout/stderr drains (`P1.3`).
+    // Multi-process Chromium/Playwright trees (`Browser` + `chrome_crashpad_handler` +
+    // `GPU` + `NetworkService` + `Renderer` helpers) close inherited Mach/Mojo pipes
+    // asynchronously after the leader exits (`~100-200ms` idle, `>500ms` on loaded VMs);
+    // `collect_drains_until` returns immediately on pipe EOF with zero idle delay while
+    // still failing closed if any leaked daemon holds pipes past `BROWSER_DRAIN_GRACE`.
+    const BROWSER_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+    const BROWSER_JOB_RUNDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
     let mut stdout_slot: Option<crate::tools::process_guard::DrainStats> = None;
     let mut stderr_slot: Option<crate::tools::process_guard::DrainStats> = None;
     {
         let stdout_task = drain_guard.stdout_task.as_mut().expect("stdout_task");
         let stderr_task = drain_guard.stderr_task.as_mut().expect("stderr_task");
         crate::tools::process_guard::collect_drains_until(
-            tokio::time::Instant::now() + crate::tools::process_guard::DRAIN_GRACE,
+            tokio::time::Instant::now() + BROWSER_DRAIN_GRACE,
             (stdout_task, &mut stdout_slot),
             (stderr_task, &mut stderr_slot),
         )
@@ -160,7 +167,7 @@ async fn run_browser_process(cmd: &mut Command) -> std::io::Result<std::process:
         None => child.wait().await?,
     };
 
-    if group_guard.has_active_job_processes_after_grace(std::time::Duration::from_millis(150)) {
+    if group_guard.has_active_job_processes_after_grace(BROWSER_JOB_RUNDOWN_GRACE) {
         let _ = group_guard.kill_and_wait_bounded(std::time::Duration::from_secs(2));
         group_guard.kill();
         if let Some(ref id) = entry {
@@ -420,6 +427,45 @@ const browser = await pw.chromium.launch(launchOptions);
 fn configure_chromium_proxy(cmd: &mut Command, proxy: &GuardedProxy) {
     cmd.arg(format!("--proxy-server={}", proxy.url()))
         .args(CHROMIUM_PROXY_ARGS);
+}
+
+const HEADLESS_CHROMIUM_ISOLATION_ARGS: &[&str] = &[
+    "--headless",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-extensions",
+    "--disable-component-update",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--metrics-recording-only",
+    "--no-service-autorun",
+    "--password-store=basic",
+    "--use-mock-keychain",
+];
+
+/// Attach an isolated ephemeral `--user-data-dir` and headless Crashpad/background
+/// suppression flags so one-shot Chromium CLI launches never touch or contend on the
+/// operator's real profile (`SingletonLock` / `Crashpad` DB) across concurrent runs.
+fn configure_isolated_headless_chrome_cli(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    no_sandbox: bool,
+) -> Result<tempfile::TempDir> {
+    let profile_dir = tempfile::Builder::new()
+        .prefix("selfware-chrome-profile-")
+        .tempdir()
+        .context("Failed to create isolated headless Chrome profile dir")?;
+    cmd.args(HEADLESS_CHROMIUM_ISOLATION_ARGS);
+    cmd.arg(format!("--user-data-dir={}", profile_dir.path().display()));
+    cmd.arg(format!("--timeout={}", timeout_secs.saturating_mul(1000)));
+    if no_sandbox {
+        cmd.arg("--no-sandbox");
+    }
+    Ok(profile_dir)
 }
 
 async fn guarded_proxy_for_target(target: &PinnedTarget) -> Result<GuardedProxy> {
@@ -1108,24 +1154,11 @@ async fn fetch_with_chrome(
     user_agent: Option<&str>,
     proxy: &GuardedProxy,
 ) -> Result<RawFetchResult> {
-    // Create a temporary file for output
-    let temp_dir = std::env::temp_dir();
-    let output_file = temp_dir.join(format!("browser_fetch_{}.html", std::process::id()));
-
     let no_sandbox = std::env::var("SELFWARE_BROWSER_NO_SANDBOX").unwrap_or_default() == "1";
     let mut cmd = Command::new(chrome_path);
     crate::safety::process_env::sanitize_command_env(&mut cmd);
     crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
-    cmd.args([
-        "--headless",
-        "--disable-gpu",
-        "--disable-dev-shm-usage",
-        "--disable-extensions",
-        &format!("--timeout={}", timeout_secs * 1000),
-    ]);
-    if no_sandbox {
-        cmd.arg("--no-sandbox");
-    }
+    let _profile_dir = configure_isolated_headless_chrome_cli(&mut cmd, timeout_secs, no_sandbox)?;
     let observer_proxy = ChromeStatusObserverProxy::start(proxy, &target.url).await?;
     cmd.arg(format!("--proxy-server={}", observer_proxy.url()))
         .args(CHROMIUM_PROXY_ARGS);
@@ -1155,8 +1188,6 @@ async fn fetch_with_chrome(
     let html = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    // Clean up temp file if it exists
-    let _ = tokio::fs::remove_file(&output_file).await;
     let html_total_bytes = html.len() as u64;
     let stderr_total_bytes = stderr.len() as u64;
     let status = observer_proxy.status();
@@ -1591,17 +1622,12 @@ impl Tool for BrowserScreenshot {
                 let mut cmd = Command::new(&chrome_path);
                 crate::safety::process_env::sanitize_command_env(&mut cmd);
                 crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
+                let _profile_dir =
+                    configure_isolated_headless_chrome_cli(&mut cmd, timeout_secs, no_sandbox)?;
                 cmd.args([
-                    "--headless",
-                    "--disable-gpu",
-                    "--disable-dev-shm-usage",
                     &format!("--window-size={},{}", width, height),
                     &format!("--screenshot={}", chrome_output_path.display()),
-                    &format!("--timeout={}", timeout_secs * 1000),
                 ]);
-                if no_sandbox {
-                    cmd.arg("--no-sandbox");
-                }
                 configure_chromium_proxy(&mut cmd, &proxy);
                 if !pinned_target.host_is_ip {
                     cmd.arg(format!(
@@ -1827,16 +1853,9 @@ impl Tool for BrowserPdf {
                 let mut cmd = Command::new(&chrome_path);
                 crate::safety::process_env::sanitize_command_env(&mut cmd);
                 crate::tools::workspace_root::CommandRootExt::in_workspace_root(&mut cmd);
-                cmd.args([
-                    "--headless",
-                    "--disable-gpu",
-                    "--disable-dev-shm-usage",
-                    &format!("--print-to-pdf={}", chrome_output_path.display()),
-                    &format!("--timeout={}", timeout_secs * 1000),
-                ]);
-                if no_sandbox {
-                    cmd.arg("--no-sandbox");
-                }
+                let _profile_dir =
+                    configure_isolated_headless_chrome_cli(&mut cmd, timeout_secs, no_sandbox)?;
+                cmd.arg(format!("--print-to-pdf={}", chrome_output_path.display()));
                 configure_chromium_proxy(&mut cmd, &proxy);
                 if !pinned_target.host_is_ip {
                     cmd.arg(format!(
@@ -2595,6 +2614,76 @@ mod shard_r2_t2_t10_tests {
         );
 
         crate::tools::file::reset_safety_config_for_tests();
+    }
+
+    #[test]
+    fn configure_isolated_headless_chrome_cli_creates_unique_ephemeral_profile_and_disables_crashpad(
+    ) {
+        let mut cmd_a = Command::new("google-chrome");
+        let dir_a = configure_isolated_headless_chrome_cli(&mut cmd_a, 30, true).unwrap();
+        let path_a = dir_a.path().to_path_buf();
+        assert!(path_a.is_dir());
+
+        let mut cmd_b = Command::new("google-chrome");
+        let dir_b = configure_isolated_headless_chrome_cli(&mut cmd_b, 45, false).unwrap();
+        let path_b = dir_b.path().to_path_buf();
+        assert!(path_b.is_dir());
+        assert_ne!(path_a, path_b);
+
+        let args_a: Vec<String> = cmd_a
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for required in [
+            "--headless",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--no-sandbox",
+            "--timeout=30000",
+        ] {
+            assert!(
+                args_a.iter().any(|a| a == required),
+                "missing {required} in {args_a:?}"
+            );
+        }
+        let expected_udd = format!("--user-data-dir={}", path_a.display());
+        assert!(args_a.contains(&expected_udd));
+
+        let args_b: Vec<String> = cmd_b
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_b.iter().any(|a| a == "--no-sandbox"));
+
+        drop(dir_a);
+        drop(dir_b);
+        assert!(!path_a.exists());
+        assert!(!path_b.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_browser_process_allows_sub_second_helper_pipe_teardown() {
+        // Simulate `chrome_crashpad_handler` holding `stderr` open for ~750ms
+        // after the browser leader exits (exceeding the 500ms single-binary
+        // `DRAIN_GRACE` under CI CPU load, while finishing well inside
+        // `BROWSER_DRAIN_GRACE`).
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(sleep 0.75; echo helper-shutdown >&2) & printf 'browser-ok'; exit 0",
+        ]);
+        let output = run_browser_process(&mut cmd)
+            .await
+            .expect("helper closing stderr within BROWSER_DRAIN_GRACE must succeed");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"browser-ok");
+        assert_eq!(output.stderr, b"helper-shutdown\n");
     }
 }
 

@@ -826,7 +826,8 @@ fun PrivacyLedgerScreen(
     client: SelfwareSubstrateClient? = null,
     onLedgerWitnessed: ((PrivacyLedger, Long, Long?) -> Unit)? = null,
     networkController: AirGapNetworkController = AirGapNetworkController.shared,
-    transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global
+    transferPolicyController: AirGapTransferPolicyController = AirGapTransferPolicyController.global,
+    reduceMotion: Boolean = false
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -969,7 +970,8 @@ fun PrivacyLedgerScreen(
                 PhiMascot(
                     mood = PhiMood.GUARD,
                     viseme = viseme,
-                    size = PhiMascotSize.COMPACT
+                    size = PhiMascotSize.COMPACT,
+                    reduceMotion = reduceMotion
                 )
                 Column(
                     modifier = Modifier.weight(1f),

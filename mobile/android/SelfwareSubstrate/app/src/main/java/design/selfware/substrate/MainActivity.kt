@@ -1,6 +1,7 @@
 package design.selfware.substrate
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
@@ -12,9 +13,13 @@ import android.graphics.Color as AndroidColor
 import android.net.TrafficStats
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
+import android.view.FrameMetrics
+import android.view.Window
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -62,8 +67,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GraphicEq
@@ -87,6 +95,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -117,6 +126,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -325,7 +335,102 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlin.math.ceil
 import kotlin.math.max
+
+/**
+ * Bounded-window runtime UI frame budget tracker fed by Android [FrameMetrics.TOTAL_DURATION].
+ *
+ * Catches 6-8 GiB slow-GPU devices (e.g. Helio G80 / Snapdragon 680 / 695 / Exynos) that bypass
+ * static `< 4.5 GiB` RAM low-overhead cutoffs: if `>= 5` frames exceed `20.0ms` OR the 90th
+ * percentile (`p90`) over the initial [WINDOW_FRAMES] warmup window exceeds `24.0ms`, latches
+ * [shouldAutoCalm] to `true` one-way for the rest of the session (never flapping).
+ */
+class AdaptiveMotionBudgetTracker(
+    val windowFrames: Int = WINDOW_FRAMES,
+    val slowFrameThresholdMs: Double = SLOW_FRAME_THRESHOLD_MS,
+    val slowFrameTriggerCount: Int = SLOW_FRAME_TRIGGER_COUNT,
+    val p90TriggerThresholdMs: Double = P90_TRIGGER_THRESHOLD_MS
+) {
+    init {
+        require(windowFrames > 0) { "windowFrames must be > 0" }
+        require(slowFrameThresholdMs.isFinite() && slowFrameThresholdMs > 0.0) {
+            "slowFrameThresholdMs must be finite and > 0.0"
+        }
+        require(slowFrameTriggerCount > 0) { "slowFrameTriggerCount must be > 0" }
+        require(p90TriggerThresholdMs.isFinite() && p90TriggerThresholdMs > 0.0) {
+            "p90TriggerThresholdMs must be finite and > 0.0"
+        }
+    }
+
+    private val frameDurationsMs = DoubleArray(windowFrames)
+    private var sampleCount: Int = 0
+    private var slowFrames: Int = 0
+
+    @Volatile
+    var shouldAutoCalm: Boolean = false
+        private set
+
+    val observedFrameCount: Int
+        @Synchronized get() = sampleCount
+
+    val slowFrameCount: Int
+        @Synchronized get() = slowFrames
+
+    val isWindowComplete: Boolean
+        @Synchronized get() = shouldAutoCalm || sampleCount >= windowFrames
+
+    @Synchronized
+    fun p90DurationMs(): Double? {
+        if (sampleCount == 0) return null
+        val sorted = frameDurationsMs.copyOf(sampleCount)
+        sorted.sort()
+        val rankIndex = (ceil(0.90 * sampleCount).toInt().coerceIn(1, sampleCount)) - 1
+        return sorted[rankIndex]
+    }
+
+    @Synchronized
+    fun recordFrameDurationNanos(durationNanos: Long): Boolean {
+        if (shouldAutoCalm) return true
+        if (durationNanos < 0L) return false
+        return recordFrameDurationMs(durationNanos.toDouble() / NANOS_PER_MS)
+    }
+
+    @Synchronized
+    fun recordFrameDurationMs(durationMs: Double): Boolean {
+        if (shouldAutoCalm) return true
+        if (!durationMs.isFinite() || durationMs < 0.0) return false
+        if (sampleCount >= windowFrames) return false
+
+        frameDurationsMs[sampleCount] = durationMs
+        sampleCount += 1
+        if (durationMs > slowFrameThresholdMs) {
+            slowFrames += 1
+        }
+
+        if (slowFrames >= slowFrameTriggerCount) {
+            shouldAutoCalm = true
+            return true
+        }
+
+        if (sampleCount >= windowFrames) {
+            val p90 = p90DurationMs()
+            if (p90 != null && p90 > p90TriggerThresholdMs) {
+                shouldAutoCalm = true
+                return true
+            }
+        }
+        return false
+    }
+
+    companion object {
+        const val WINDOW_FRAMES: Int = 20
+        const val SLOW_FRAME_THRESHOLD_MS: Double = 20.0
+        const val SLOW_FRAME_TRIGGER_COUNT: Int = 5
+        const val P90_TRIGGER_THRESHOLD_MS: Double = 24.0
+        const val NANOS_PER_MS: Double = 1_000_000.0
+    }
+}
 
 class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
@@ -370,6 +475,36 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var lastOperationCancelled by mutableStateOf(false)
     private var thermalLevel by mutableStateOf(MobileThermalLevel.UNMEASURED)
     private var reduceMotionEnabled by mutableStateOf(false)
+    private var adaptiveLowOverheadMotion by mutableStateOf(false)
+    private val adaptiveMotionBudgetTracker = AdaptiveMotionBudgetTracker()
+    private var frameMetricsHandlerInitialized: Boolean = false
+    private val frameMetricsHandler: Handler by lazy {
+        frameMetricsHandlerInitialized = true
+        Handler(Looper.getMainLooper())
+    }
+    private var frameMetricsListenerRegistered: Boolean = false
+    private val unregisterFrameMetricsRunnable = Runnable { unregisterFrameMetricsListener() }
+    private val frameMetricsListener: Window.OnFrameMetricsAvailableListener? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            Window.OnFrameMetricsAvailableListener { _, frameMetrics, _ ->
+                if (frameMetrics == null) return@OnFrameMetricsAvailableListener
+                if (adaptiveMotionBudgetTracker.isWindowComplete) {
+                    frameMetricsHandler.post(unregisterFrameMetricsRunnable)
+                    return@OnFrameMetricsAvailableListener
+                }
+                val totalDurationNs = frameMetrics.getMetric(FrameMetrics.TOTAL_DURATION)
+                val shouldCalm = adaptiveMotionBudgetTracker.recordFrameDurationNanos(totalDurationNs)
+                if (shouldCalm && !adaptiveLowOverheadMotion) {
+                    adaptiveLowOverheadMotion = true
+                }
+                if (adaptiveMotionBudgetTracker.isWindowComplete) {
+                    frameMetricsHandler.post(unregisterFrameMetricsRunnable)
+                }
+            }
+        } else {
+            null
+        }
+    }
     private var ledger by mutableStateOf(defaultEmptyLedger())
     private var ledgerMeasuredFromCore by mutableStateOf(false)
     private var observedOsUidTxBytes by mutableStateOf(OsSocketWitnessSnapshot.UNSUPPORTED_BYTES)
@@ -457,6 +592,12 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
     private val isThermalThrottled: Boolean
         get() = LiquidSubstrateMotion.isThermalThrottled(thermalLevel)
+
+    private val effectiveLowOverheadMotion: Boolean
+        get() = reduceMotionEnabled || adaptiveLowOverheadMotion
+
+    private val effectiveCalmMode: Boolean
+        get() = effectiveLowOverheadMotion || isThermalThrottled
 
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
         val mapped = mapAndroidThermalStatus(status)
@@ -997,7 +1138,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     if (showLoadingGallerySheet) {
                         SovereignFlowyLoadingGalleryScreen(
                             initialSelectedStyle = previewLoadingCanvasStyle,
-                            reduceMotion = reduceMotionEnabled || isThermalThrottled,
+                            reduceMotion = effectiveCalmMode,
                             zeroEgressVerified = client != null && isMeasuredZeroCloudEgress(
                                 airGapHardLock = airGapHardLock,
                                 ledgerMeasuredFromCore = ledgerMeasuredFromCore,
@@ -1059,7 +1200,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     uidTxBytes = null
                                 )
                             },
-                            reduceMotion = isThermalThrottled,
+                            reduceMotion = effectiveCalmMode,
                             onClose = { showSingularityJourneySheet = false }
                         )
                     }
@@ -1073,7 +1214,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             client = client,
                             modelsDir = modelsDir,
                             airGapHardLock = airGapHardLock,
-                            reduceMotion = isThermalThrottled,
+                            reduceMotion = effectiveCalmMode,
                             onClose = { showModelHealthSheet = false }
                         )
                     }
@@ -1091,7 +1232,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             EndpointEnablementStudioScreen(
                                 airGapHardLock = airGapHardLock,
                                 client = client,
-                                reduceMotion = reduceMotionEnabled || isThermalThrottled,
+                                reduceMotion = effectiveCalmMode,
                                 onClose = { showEndpointEnablementSheet = false }
                             )
                         }
@@ -1126,7 +1267,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         ) {
                             NanoBananaWaitScreenStudioSheet(
                                 initialScene = initialNanoBananaScene,
-                                reduceMotionOverride = if (reduceMotionEnabled) true else null,
+                                reduceMotionOverride = if (effectiveLowOverheadMotion) true else null,
                                 thermalCritical = isThermalThrottled,
                                 onClose = { showNanoBananaWaitSheet = false }
                             )
@@ -1453,6 +1594,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                         sheetWitnessRevision += 1
                                     },
                                     networkController = AirGapNetworkController.shared,
+                                    reduceMotion = effectiveCalmMode,
                                     deviceConditions = deviceConditions,
                                     onRefreshConditions = { deviceConditionBridge.refresh() },
                                     onTriggerBiometric = {
@@ -1718,8 +1860,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     override fun onStart() {
         super.onStart()
         reduceMotionEnabled = readSystemReduceMotion()
+        registerFrameMetricsListener()
         deviceConditionBridge.registerCallbacks()
         client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.FOREGROUND, thermalLevel)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        registerFrameMetricsListener()
     }
 
     override fun onResume() {
@@ -1744,6 +1892,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     override fun onStop() {
+        unregisterFrameMetricsListener()
         super.onStop()
         voiceGuide.cancel()
         offlineSpeechRecognizer.cancel()
@@ -1757,6 +1906,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         }
         client?.onLifecycleEventNonBlocking(MobileLifecycleEvent.BACKGROUND, thermalLevel)
         clearBurnableConfidantUiStateIfActive()
+    }
+
+    override fun onDetachedFromWindow() {
+        unregisterFrameMetricsListener()
+        super.onDetachedFromWindow()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1827,6 +1981,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     }
 
     override fun onDestroy() {
+        unregisterFrameMetricsListener()
         kvReuseRelaxJob?.cancel()
         deviceConditionBridge.unregisterCallbacks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1847,9 +2002,61 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         super.onDestroy()
     }
 
-    private fun readSystemReduceMotion(): Boolean = runCatching {
-        Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
-    }.getOrDefault(false)
+    private fun registerFrameMetricsListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (frameMetricsListenerRegistered || isFinishing || isDestroyed) return
+        if (reduceMotionEnabled || adaptiveLowOverheadMotion || adaptiveMotionBudgetTracker.isWindowComplete) return
+        val activeWindow = window ?: return
+        val decorView = activeWindow.peekDecorView() ?: return
+        if (!decorView.isAttachedToWindow) return
+        val listener = frameMetricsListener ?: return
+        runCatching {
+            activeWindow.addOnFrameMetricsAvailableListener(listener, frameMetricsHandler)
+            frameMetricsListenerRegistered = true
+        }
+    }
+
+    private fun unregisterFrameMetricsListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        if (frameMetricsHandlerInitialized) {
+            frameMetricsHandler.removeCallbacks(unregisterFrameMetricsRunnable)
+        }
+        if (!frameMetricsListenerRegistered) return
+        frameMetricsListenerRegistered = false
+        val listener = frameMetricsListener ?: return
+        val activeWindow = window ?: return
+        runCatching {
+            activeWindow.removeOnFrameMetricsAvailableListener(listener)
+        }
+    }
+
+    private fun readSystemReduceMotion(): Boolean {
+        val animatorOff = runCatching {
+            Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+        val am = runCatching {
+            getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        }.getOrNull()
+        val isLowRam = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
+        val totalRamMb = runCatching {
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            if (info.totalMem > 0L) info.totalMem / (1024L * 1024L) else null
+        }.getOrNull()
+        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching { Build.SOC_MODEL }.getOrDefault("")
+        } else {
+            ""
+        }
+        val hardwareHint = "${Build.HARDWARE} ${Build.BOARD}".trim()
+        return shouldEnableLowOverheadMotion(
+            systemReduceMotion = animatorOff,
+            isLowRamDevice = isLowRam,
+            totalRamMb = totalRamMb,
+            socModel = socModel,
+            hardware = hardwareHint
+        )
+    }
 
     private fun triggerKvReusePulse(reusedTokens: Int) {
         lastReusedPrefixTokens = reusedTokens.coerceAtLeast(0)
@@ -1890,7 +2097,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
         val accentColor = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
         val isListening = voiceState is VoiceGuideState.Listening
-        val calmMode = reduceMotionEnabled || isThermalThrottled
+        val calmMode = effectiveCalmMode
 
         val lifecycleOwner = LocalLifecycleOwner.current
         DisposableEffect(lifecycleOwner, client) {
@@ -2070,6 +2277,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                     AmbientCurveBackdrop(
                         curve = activeApp?.ambientCurve ?: HeroStallGuideLogic.defaultHeroCurve,
                         isDark = SelfwareColors.IsDark,
+                        lowOverdraw = calmMode,
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -2193,7 +2401,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 renderedState = activeRenderedState,
                                 inferenceMode = if (isNeuralLiveActive) InferenceMode.NEURAL_LIVE else InferenceMode.OFFLINE_DETERMINISTIC,
                                 computeBackend = modelsReport?.backend,
-                                reduceMotion = reduceMotionEnabled,
+                                reduceMotion = effectiveLowOverheadMotion,
                                 thermalThrottled = isThermalThrottled,
                                 appState = activeAppState,
                                 onStateChanged = { k, v -> activeAppState = activeAppState + (k to v) },
@@ -2287,6 +2495,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         uidTxBytes = observedOsUidTxBytes,
                         client = client
                     )
+                    val morphPhaseLabel = resolveMorphProgressPhaseLabel(
+                        isMorphing = isMorphing,
+                        streamedTokenCount = streamedTokenCount,
+                        morphStreamPreview = morphStreamPreview
+                    )
                     val activeWaitingContext = SovereignLoadingRouter.resolveActiveContext(
                         isHydratingModels = isHydratingModels,
                         isVoiceCommandRunning = isVoiceCommandRunning,
@@ -2295,7 +2508,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         isVisionOrSensorCapturing = isVisionOrSensorCapturing,
                         isAppBuildingOrMigrating = isAppBuildingOrMigrating,
                         activePrompt = morphPrompt.takeIf { it.isNotBlank() },
-                        detailSubtitle = activeWaitingDetail,
+                        detailSubtitle = activeWaitingDetail ?: morphPhaseLabel,
                         loadedMiB = modelHydrationLoadedMiB,
                         totalMiB = modelHydrationTotalMiB,
                         zeroEgressVerified = measuredZeroEgress,
@@ -2381,9 +2594,19 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                             }
                                         }
                                         LivingTelemetryShimmerRibbon(accentColor = accentColor, calmMode = calmMode)
+                                        if (morphPhaseLabel != null) {
+                                            Text(
+                                                text = morphPhaseLabel,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 11.sp,
+                                                color = panelAltInk,
+                                                modifier = Modifier.testTag("morph_progress_phase_label")
+                                            )
+                                        }
                                         val morphFlowyContext = activeWaitingContext ?: SovereignLoadingRouter.contextFor(
                                             phase = SovereignRuntimeWaitingPhase.VOICE_THINKING_MORPH,
-                                            subtitle = morphPrompt.takeIf { it.isNotBlank() }?.let {
+                                            subtitle = morphPhaseLabel ?: morphPrompt.takeIf { it.isNotBlank() }?.let {
                                                 "Morphing \"$it\" strictly on-device (FunctionGemma + LFM3)."
                                             },
                                             zeroEgressVerified = measuredZeroEgress,
@@ -2449,7 +2672,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         audioLevel = audioLevel,
                         audioBands = audioBands,
                         streamingTokenCount = if (isMorphing) streamedTokenCount else 0,
-                        reduceMotion = reduceMotionEnabled,
+                        reduceMotion = calmMode,
                         thermalThrottled = isThermalThrottled,
                         accentColor = accentColor,
                         apps = apps,
@@ -2632,6 +2855,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     ledgerMeasuredFromCore = true
                                 },
                                 networkController = AirGapNetworkController.shared,
+                                reduceMotion = calmMode,
                                 deviceConditions = deviceConditions,
                                 onRefreshConditions = { deviceConditionBridge.refresh() },
                                 onTriggerBiometric = {
@@ -2914,7 +3138,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             is VoiceGuideState.RoutingIntent ->
                 "Routing \"${voiceState.transcript}\" locally..."
             is VoiceGuideState.BuildingMicroApp ->
-                "Morphing \"${voiceState.instruction}\" on-device..."
+                resolveMorphProgressPhaseLabel(
+                    isMorphing = true,
+                    streamedTokenCount = streamedTokenCount,
+                    morphStreamPreview = voiceState.streamedTokens.ifEmpty { morphStreamPreview }
+                ) ?: "Morphing \"${voiceState.instruction}\" on-device..."
             is VoiceGuideState.Speaking ->
                 voiceState.reply
             is VoiceGuideState.Error ->
@@ -2922,7 +3150,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             is VoiceGuideState.UnavailableOnDevice ->
                 "Tap a starter below or open Morph / Type from the Phi Orb."
             VoiceGuideState.Idle -> if (isMorphing) {
-                "Morphing \"$morphPrompt\" locally..."
+                resolveMorphProgressPhaseLabel(
+                    isMorphing = true,
+                    streamedTokenCount = streamedTokenCount,
+                    morphStreamPreview = morphStreamPreview
+                ) ?: "Morphing \"$morphPrompt\" locally..."
             } else {
                 personaCopy.caption
             }
@@ -2993,11 +3225,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val systemDark = isSystemInDarkTheme()
                         AppearanceModeTogglePill(
                             mode = appearanceMode,
                             onCycleMode = {
                                 onUserInteracted()
-                                updateAppearanceMode(appearanceMode.nextMode())
+                                updateAppearanceMode(appearanceMode.quickToggle(systemDark))
+                            },
+                            onResetToSystem = {
+                                onUserInteracted()
+                                updateAppearanceMode(SubstrateAppearanceMode.SYSTEM)
                             }
                         )
                         PhiStatusPill(
@@ -3023,7 +3260,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         audioLevel = audioLevel,
                         audioBands = audioBands,
                         streamingTokenCount = if (isMorphing) streamedTokenCount else 0,
-                        reduceMotion = reduceMotionEnabled,
+                        reduceMotion = calmMode,
                         thermalThrottled = isThermalThrottled,
                         onClick = {
                             onUserInteracted()
@@ -3076,6 +3313,60 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         }
                     }
                 )
+
+                // Direct 1-tap inline Hero composer for silent / commuter typing parity with iOS
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("hero_inline_composer_row"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = typedInstruction,
+                        onValueChange = {
+                            onUserInteracted()
+                            typedInstruction = it
+                        },
+                        placeholder = { Text("Describe an app or edit…") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                val prompt = typedInstruction.trim()
+                                if (prompt.isNotEmpty() && !isMorphing) {
+                                    onUserInteracted()
+                                    typedInstruction = ""
+                                    handleInstruction(prompt)
+                                }
+                            }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("hero_command_field")
+                    )
+                    IconButton(
+                        onClick = {
+                            val prompt = typedInstruction.trim()
+                            if (prompt.isNotEmpty() && !isMorphing) {
+                                onUserInteracted()
+                                typedInstruction = ""
+                                handleInstruction(prompt)
+                            }
+                        },
+                        enabled = !isMorphing && typedInstruction.isNotBlank(),
+                        modifier = Modifier
+                            .m3TouchTarget()
+                            .testTag("hero_morph_submit_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Send hero morph command",
+                            tint = accentColor
+                        )
+                    }
+                }
 
                 // Compact equal-weight non-clipping 3-persona selector (zero Sable clipping at 320dp)
                 PhiPersonaCaption(
@@ -3897,44 +4188,64 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         )
         when (voiceState) {
             VoiceGuideState.Idle -> {
-                Row(
+                val liveMorphLabel = resolveMorphProgressPhaseLabel(
+                    isMorphing = isMorphing,
+                    streamedTokenCount = streamedTokenCount,
+                    morphStreamPreview = morphStreamPreview
+                )
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        val timingSuffix = lastTimingsMs["total_ms"]?.let {
-                            String.format(Locale.US, " · %.0fms", it)
-                        }.orEmpty()
+                    if (liveMorphLabel != null) {
                         Text(
-                            text = "On-Device · ${thermalLevel.label}$timingSuffix",
+                            text = liveMorphLabel,
                             fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
                             fontSize = 11.sp,
-                            color = SelfwareColors.TextMuted,
-                            modifier = Modifier.align(Alignment.CenterVertically)
+                            color = bannerAccentInk,
+                            modifier = Modifier.testTag("morph_sheet_phase_label")
                         )
-                        if (lastReusedPrefixTokens > 0) {
-                            KvReusePulseBadge(
-                                reusedPrefixTokens = lastReusedPrefixTokens,
-                                pulseActive = kvReusePulseActive
-                            )
-                        }
                     }
-                    TextButton(
-                        onClick = {
-                            val next = if (captureMode == VoiceCaptureMode.PUSH_TO_TALK) {
-                                VoiceCaptureMode.HANDS_FREE
-                            } else {
-                                VoiceCaptureMode.PUSH_TO_TALK
-                            }
-                            voiceGuide.setCaptureMode(next)
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(captureMode.label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = bannerAccentInk)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            val timingSuffix = lastTimingsMs["total_ms"]?.let {
+                                String.format(Locale.US, " · %.0fms", it)
+                            }.orEmpty()
+                            Text(
+                                text = "On-Device · ${thermalLevel.label}$timingSuffix",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                color = SelfwareColors.TextMuted,
+                                modifier = Modifier.align(Alignment.CenterVertically)
+                            )
+                            if (lastReusedPrefixTokens > 0) {
+                                KvReusePulseBadge(
+                                    reusedPrefixTokens = lastReusedPrefixTokens,
+                                    pulseActive = kvReusePulseActive
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                val next = if (captureMode == VoiceCaptureMode.PUSH_TO_TALK) {
+                                    VoiceCaptureMode.HANDS_FREE
+                                } else {
+                                    VoiceCaptureMode.PUSH_TO_TALK
+                                }
+                                voiceGuide.setCaptureMode(next)
+                            }
+                        ) {
+                            Text(captureMode.label, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = bannerAccentInk)
+                        }
                     }
                 }
             }
@@ -3962,16 +4273,30 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 fontSize = 12.sp,
                 color = HonestStatusLevel.INFO.textColor()
             )
-            is VoiceGuideState.BuildingMicroApp -> Text(
-                text = "Morphing ui.json (LFM3-1.7B): ${voiceState.streamedTokens.takeLast(64)}",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                color = accessibleAccentInk(
-                    accent = SelfwareColors.Accent,
-                    background = SelfwareColors.PanelAlt,
-                    isDark = SelfwareColors.IsDark
+            is VoiceGuideState.BuildingMicroApp -> {
+                val liveTokens = voiceState.streamedTokens.ifEmpty { morphStreamPreview }
+                val phaseLabel = resolveMorphProgressPhaseLabel(
+                    isMorphing = true,
+                    streamedTokenCount = streamedTokenCount,
+                    morphStreamPreview = liveTokens
+                ) ?: MORPH_PHASE_PREFILL_LABEL
+                val bannerText = if (liveTokens.isNotEmpty()) {
+                    "$phaseLabel ${liveTokens.takeLast(64)}"
+                } else {
+                    phaseLabel
+                }
+                Text(
+                    text = bannerText,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    color = accessibleAccentInk(
+                        accent = SelfwareColors.Accent,
+                        background = SelfwareColors.PanelAlt,
+                        isDark = SelfwareColors.IsDark
+                    ),
+                    modifier = Modifier.testTag("morph_sheet_phase_label")
                 )
-            )
+            }
             is VoiceGuideState.Speaking -> Text(
                 text = "Speaking offline: ${voiceState.reply}",
                 fontFamily = FontFamily.Monospace,
@@ -7041,6 +7366,65 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
             status == PowerManager.THERMAL_STATUS_MODERATE -> MobileThermalLevel.SERIOUS
             status == PowerManager.THERMAL_STATUS_SEVERE -> MobileThermalLevel.SERIOUS
             else -> MobileThermalLevel.CRITICAL
+        }
+
+        internal const val AUTO_REDUCE_MOTION_RAM_CEILING_MB: Long = 4_500L
+
+        internal const val MORPH_PHASE_PREFILL_LABEL: String =
+            "Reading your request locally (prefill)..."
+        internal const val MORPH_PHASE_STREAMING_LABEL: String =
+            "Streaming local layout..."
+
+        /**
+         * Returns an honest on-device progress phase label while [isMorphing] is active so users
+         * see reassuring prefill feedback during 10-30s prompt ingestion before switching to live
+         * streaming status once tokens arrive.
+         */
+        internal fun resolveMorphProgressPhaseLabel(
+            isMorphing: Boolean,
+            streamedTokenCount: Int,
+            morphStreamPreview: String
+        ): String? {
+            if (!isMorphing) return null
+            val hasLiveChunks = streamedTokenCount > 0 || morphStreamPreview.isNotEmpty()
+            return if (hasLiveChunks) MORPH_PHASE_STREAMING_LABEL else MORPH_PHASE_PREFILL_LABEL
+        }
+
+        /**
+         * Automatically enables calm low-overdraw motion on system Reduce Motion, Android Go
+         * (`isLowRamDevice`), `< 4.5 GiB` budget phones/tablets (e.g. 3.4 GiB Adreno 619
+         * tablets), or `<= 6 GiB` entry-GPU SoCs (e.g. Helio G80 `MT6769`, Snapdragon 680/695
+         * `SM6225`/`SM6375`, Exynos 850/1280) so continuous Hero animations never saturate
+         * main-thread frame budgets even during the first 20 frames before runtime `FrameMetrics`
+         * adaptive calm-mode latches.
+         */
+        internal const val AUTO_REDUCE_MOTION_BUDGET_SOC_RAM_CEILING_MB: Long = 6_144L
+
+        private val ENTRY_SLOW_GPU_SOC_MARKERS: List<String> = listOf(
+            "mt6769", "helio g80", "helio g85", "helio g88", "helio g96", "mt6833",
+            "sm6225", "sd 680", "snapdragon 680", "bengal",
+            "sm6375", "sd 695", "snapdragon 695", "holi",
+            "exynos 850", "s5e3830", "exynos 1280", "s5e8825"
+        )
+
+        internal fun shouldEnableLowOverheadMotion(
+            systemReduceMotion: Boolean,
+            isLowRamDevice: Boolean,
+            totalRamMb: Long?,
+            socModel: String = "",
+            hardware: String = ""
+        ): Boolean {
+            if (systemReduceMotion || isLowRamDevice) return true
+            if (totalRamMb != null && totalRamMb in 1L until AUTO_REDUCE_MOTION_RAM_CEILING_MB) {
+                return true
+            }
+            if (totalRamMb != null && totalRamMb in 1L..AUTO_REDUCE_MOTION_BUDGET_SOC_RAM_CEILING_MB) {
+                val combined = "${socModel.trim()} ${hardware.trim()}".lowercase()
+                if (combined.isNotBlank() && ENTRY_SLOW_GPU_SOC_MARKERS.any { combined.contains(it) }) {
+                    return true
+                }
+            }
+            return false
         }
 
         internal fun resolveSubstrateUnavailableMessage(

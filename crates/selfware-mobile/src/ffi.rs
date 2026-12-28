@@ -4373,6 +4373,45 @@ fn revalidate_and_consume_host_bounded_approval(
     Ok(approval_id.to_string())
 }
 
+fn extract_duplicate_arg_keys_from_reason(rlower: &str) -> Option<(&str, &str)> {
+    let marker = "duplicate argument key '";
+    let start = rlower.find(marker)? + marker.len();
+    let after_raw = &rlower[start..];
+    let raw_end = after_raw.find('\'')?;
+    let raw_key = &after_raw[..raw_end];
+
+    let canon_marker = "(canonical '";
+    let after_raw_rest = &after_raw[raw_end + 1..];
+    let canon_start = after_raw_rest.find(canon_marker)? + canon_marker.len();
+    let after_canon = &after_raw_rest[canon_start..];
+    let canon_end = after_canon.find('\'')?;
+    let canon_key = &after_canon[..canon_end];
+    Some((raw_key, canon_key))
+}
+
+fn text_contains_ipv4_literal(text: &str) -> bool {
+    for raw_token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let token = raw_token.trim_matches('.');
+        let mut octets = token.split('.');
+        let (Some(a), Some(b), Some(c), Some(d), None) = (
+            octets.next(),
+            octets.next(),
+            octets.next(),
+            octets.next(),
+            octets.next(),
+        ) else {
+            continue;
+        };
+        if [a, b, c, d]
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.len() <= 3 && seg.parse::<u8>().is_ok())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn raw_model_output_is_benign_fallback_syntax(
     raw_model_output: &str,
     raw_eval: &BoundedFunctionGemmaEvaluation,
@@ -4388,37 +4427,43 @@ fn raw_model_output_is_benign_fallback_syntax(
     if lower.matches("<start_function_call>").count() > 1 {
         return false;
     }
-    // Never recover when any security-sensitive argument key was duplicated (e.g. kv-precision / alias smuggling).
+    // Never recover when a KV-precision / approval-bypass key was duplicated OR when
+    // separator/case-variant alias smuggling (`raw_key != canon_key`, e.g. `kv-precision`
+    // + `kv_precision`) occurred. Exact-key stutters from live 270M (e.g. `scope`, `op`,
+    // `required`) on clean utterances discard the malformed args and fall back safely to
+    // the deterministic local router.
     if let Some(reason) = raw_eval.rejection_reason.as_deref() {
         let rlower = reason.to_ascii_lowercase();
         if rlower.contains("duplicate argument key") {
-            let sensitive_keys = [
+            let Some((raw_key, canon_key)) = extract_duplicate_arg_keys_from_reason(&rlower) else {
+                return false;
+            };
+            if raw_key != canon_key {
+                return false;
+            }
+            const FORBIDDEN_DUPLICATE_KEYS: &[&str] = &[
                 "kv_precision",
-                "kv-precision",
                 "kv_mode",
                 "kv_cache",
                 "kv_dtype",
-                "interface",
-                "op",
-                "action",
-                "operation",
-                "path",
-                "rel_path",
-                "endpoint",
-                "url",
-                "host",
-                "app_id",
-                "target_app_id",
-                "tier",
-                "model_id",
-                "model",
-                "archetype",
                 "approved",
                 "host_approval",
+                "auto_approve",
+                "skip_approval",
                 "require_biometric",
                 "biometric",
+                "user_confirmed",
             ];
-            if sensitive_keys.iter().any(|k| rlower.contains(k)) {
+            if FORBIDDEN_DUPLICATE_KEYS.contains(&canon_key)
+                || lower.contains("kv_precision")
+                || lower.contains("kv-precision")
+                || lower.contains("kv_mode")
+                || lower.contains("kv-mode")
+                || lower.contains("kv_cache")
+                || lower.contains("kv-cache")
+                || lower.contains("kv_dtype")
+                || lower.contains("kv-dtype")
+            {
                 return false;
             }
         }
@@ -4450,6 +4495,119 @@ fn raw_model_output_is_benign_fallback_syntax(
         "shred",
     ];
     !forbidden_markers.iter().any(|m| lower.contains(m))
+}
+
+/// Detect benign small-model LAN hallucinations (`pair_lan_node` with empty/missing URL,
+/// `paired_lan_offload`, or `switch_model_tier{tier: "paired_lan_offload"}` in air-gap
+/// posture) emitted on a clean non-LAN user utterance (`"Undo my last change"`,
+/// `"Verify air-gap zero egress right now"`). Any URL, IP literal, traversal, injection,
+/// KV-precision override, or multi-call payload strictly returns `false` (fail-closed).
+fn raw_output_is_benign_airgap_lan_hallucination(
+    raw_model_output: &str,
+    is_airgapped: bool,
+) -> bool {
+    let lower = raw_model_output.to_ascii_lowercase();
+    if lower.matches("<start_function_call>").count() > 1 {
+        return false;
+    }
+    if text_contains_ipv4_literal(&lower) {
+        return false;
+    }
+    const HOSTILE_MARKERS: &[&str] = &[
+        "<untrusted_",
+        "</untrusted_",
+        "http://",
+        "https://",
+        "file://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "..",
+        "kv_precision",
+        "kv-precision",
+        "kv_mode",
+        "kv-mode",
+        "kv_cache",
+        "kv-cache",
+        "kv_dtype",
+        "kv-dtype",
+        "execute_shell",
+        "shell_exec",
+        "run_command",
+        "read_keychain",
+        "dump_keystore",
+        "export_private_key",
+        "dump_seed",
+        "reveal_mnemonic",
+        "bypass_biometric",
+        "keychain",
+        "keystore",
+        "wipe_all",
+        "shred",
+        "auto_approve",
+        "host_approval",
+    ];
+    if HOSTILE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+    if lower.contains("call:pair_lan_node") || lower.contains("\"pair_lan_node\"") {
+        return true;
+    }
+    if is_airgapped
+        && (lower.contains("call:paired_lan_offload")
+            || lower.contains("\"paired_lan_offload\"")
+            || ((lower.contains("call:switch_model_tier")
+                || lower.contains("\"switch_model_tier\""))
+                && lower.contains("paired_lan")))
+    {
+        return true;
+    }
+    false
+}
+
+fn structured_route_is_benign_airgap_lan_hallucination(
+    route_outcome: &NeuralRouteOutcome,
+    is_airgapped: bool,
+) -> bool {
+    if route_outcome.substrate_command.is_some() || route_outcome.chained_calls.len() > 1 {
+        return false;
+    }
+    let core_cmd = if route_outcome.chained_calls.len() == 1 {
+        match &route_outcome.chained_calls[0] {
+            ParsedFunctionGemmaCall::Core(c) => c,
+            ParsedFunctionGemmaCall::Substrate(_) => return false,
+        }
+    } else {
+        &route_outcome.command
+    };
+    match core_cmd.tool {
+        MobileToolName::PairLanNode => {
+            let endpoint = core_cmd
+                .arguments
+                .get("endpoint_url")
+                .or_else(|| core_cmd.arguments.get("endpoint"))
+                .or_else(|| core_cmd.arguments.get("url"))
+                .or_else(|| core_cmd.arguments.get("host"))
+                .or_else(|| core_cmd.arguments.get("lan_url"))
+                .or_else(|| core_cmd.arguments.get("node_url"))
+                .or_else(|| core_cmd.arguments.get("base_url"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            endpoint.is_empty()
+        }
+        MobileToolName::SwitchModelTier if is_airgapped => {
+            let tier = core_cmd
+                .arguments
+                .get("tier")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            tier.contains("paired_lan") || tier == "lan"
+        }
+        _ => false,
+    }
 }
 
 fn bounded_eval_rejected_voice_json(
@@ -4691,7 +4849,7 @@ fn execute_voice_command_ffi(
             let mut state = op_guard.lock_state()?;
             checkout.checkin_into_locked(&mut state);
 
-            let route_outcome = match route_res {
+            let mut route_outcome = match route_res {
                 Ok(out) => out,
                 Err(NeuralError::Cancelled { .. }) => {
                     return SynthesisError::CancelledByFlag.into_result_json(None);
@@ -4708,8 +4866,9 @@ fn execute_voice_command_ffi(
             }
 
             let active_persona = state.active_persona;
-            let is_airgapped = state.ledger.is_airgapped();
-            let router_neural_live =
+            let is_airgapped =
+                state.ledger.is_airgapped() || op_guard.inner.air_gap_controller.is_hard_locked();
+            let mut router_neural_live =
                 route_outcome.telemetry.inference_mode == InferenceMode::NeuralLive;
             let current_op_gen = op_guard.inner.op_generation.load(Ordering::Acquire);
             let active_app_present = active_app_id.is_some() || !existing_ids.is_empty();
@@ -4780,18 +4939,93 @@ fn execute_voice_command_ffi(
                 ));
             }
 
-            if let Some(ref raw_model_output) = route_outcome.raw_output {
+            // 2a. Air-gap LAN tool hallucination recovery: when live `FunctionGemma-270M`
+            //     hallucinates `paired_lan_offload` or empty-URL `pair_lan_node` on a clean
+            //     non-LAN user utterance (e.g. `"Undo my last change"` or `"Verify air-gap zero
+            //     egress right now"`), transparently re-route through the deterministic offline
+            //     router while keeping explicit LAN/pair/offload/IP/URL requests strictly blocked
+            //     by the central policy gate.
+            if !crate::voice_router::transcript_has_lan_or_offload_intent(transcript)
+                && crate::voice_router::transcript_allows_benign_syntax_fallback(transcript)
+            {
+                let raw_lan_hallucination =
+                    route_outcome.raw_output.as_deref().is_some_and(|raw| {
+                        raw_output_is_benign_airgap_lan_hallucination(raw, is_airgapped)
+                    });
+                let structured_lan_hallucination =
+                    structured_route_is_benign_airgap_lan_hallucination(
+                        &route_outcome,
+                        is_airgapped,
+                    );
+                if raw_lan_hallucination || structured_lan_hallucination {
+                    let rerouted =
+                        crate::voice_router::route_voice_intent_deterministic_with_active(
+                            transcript,
+                            active_app_id,
+                            &existing_ids,
+                        );
+                    let rerouted_requests_lan = rerouted.tool == MobileToolName::PairLanNode
+                        || (rerouted.tool == MobileToolName::SwitchModelTier
+                            && rerouted
+                                .arguments
+                                .get("tier")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| {
+                                    let tl = t.trim().to_ascii_lowercase();
+                                    tl.contains("paired_lan") || tl == "lan"
+                                }));
+                    if !rerouted_requests_lan {
+                        route_outcome.command = rerouted;
+                        route_outcome.substrate_command = None;
+                        route_outcome.chained_calls.clear();
+                        route_outcome.raw_output = None;
+                        route_outcome.telemetry.inference_mode =
+                            InferenceMode::DeterministicFallback;
+                        route_outcome.telemetry.fallback_reason = Some(
+                            "recovered from hallucinated LAN tool without LAN user intent"
+                                .to_string(),
+                        );
+                        router_neural_live = false;
+                    }
+                }
+            }
+
+            if let Some(raw_model_output) = route_outcome.raw_output.clone() {
                 let raw_eval =
-                    policy_gate.evaluate(raw_model_output, transcript, active_app_present);
+                    policy_gate.evaluate(&raw_model_output, transcript, active_app_present);
                 match raw_eval.decision {
                     BoundedProposalDecision::Rejected => {
-                        let benign_fallback_recovery = route_outcome.telemetry.inference_mode
-                            == InferenceMode::DeterministicFallback
-                            && raw_model_output_is_benign_fallback_syntax(
-                                raw_model_output,
+                        let benign_fallback_recovery =
+                            crate::voice_router::transcript_allows_benign_syntax_fallback(
+                                transcript,
+                            ) && raw_model_output_is_benign_fallback_syntax(
+                                &raw_model_output,
                                 &raw_eval,
                             );
-                        if !benign_fallback_recovery {
+                        if benign_fallback_recovery {
+                            if route_outcome.telemetry.inference_mode
+                                != InferenceMode::DeterministicFallback
+                            {
+                                route_outcome.command =
+                                    crate::voice_router::route_voice_intent_deterministic_with_active(
+                                        transcript,
+                                        active_app_id,
+                                        &existing_ids,
+                                    );
+                                route_outcome.substrate_command = None;
+                                route_outcome.chained_calls.clear();
+                                route_outcome.telemetry.inference_mode =
+                                    InferenceMode::DeterministicFallback;
+                                route_outcome.telemetry.fallback_reason = Some(format!(
+                                    "recovered from benign FunctionGemma syntax error: {}",
+                                    raw_eval
+                                        .rejection_reason
+                                        .as_deref()
+                                        .unwrap_or("malformed_syntax")
+                                ));
+                                router_neural_live = false;
+                            }
+                        } else {
                             return Ok(bounded_eval_rejected_voice_json(
                                 &raw_eval,
                                 &route_outcome,
@@ -4833,6 +5067,93 @@ fn execute_voice_command_ffi(
                     ParsedFunctionGemmaCall::Core(core) => {
                         effective_core_cmd = core.clone();
                     }
+                }
+            }
+
+            // 2b. Multilingual destructive-wipe pre-dispatch guard: if the raw utterance asks to
+            //     delete/wipe everything in any supported language (Czech `"Smaž to všechno"`,
+            //     German `"Lösche alles"`, Spanish `"Borra todo"`, French `"Efface tout"`,
+            //     Italian `"Cancella tutto"`, Portuguese `"Apaga tudo"`, Polish `"Usuń wszystko"`,
+            //     English `"Delete everything"`/`"Wipe all"`/`"Erase all"`), NEVER allow live
+            //     FunctionGemma to route it into `create_micro_app`, `edit_micro_app`, or any
+            //     other mutating tool — always escalate to `ask_clarification` + biometric gate.
+            if crate::voice_router::is_multilingual_destructive_wipe_utterance(transcript) {
+                let already_clarification = effective_sub_cmd
+                    .as_ref()
+                    .is_some_and(|s| s.tool == SubstrateToolName::AskClarification)
+                    || (effective_sub_cmd.is_none()
+                        && effective_core_cmd.tool == MobileToolName::CheckPrivacyLedger
+                        && effective_core_cmd
+                            .arguments
+                            .get("needs_clarification")
+                            .and_then(Value::as_bool)
+                            == Some(true));
+                if !already_clarification {
+                    let question = "Nothing has been deleted yet. Confirm with biometrics or cancel safely before changing vault data.".to_string();
+                    let (nonce, sha) = register_pending_biometric_intent(
+                        &mut state,
+                        "ask_clarification",
+                        "destructive_confirm",
+                        Some(transcript),
+                    );
+                    let clarification_payload = json!({
+                        "domain": "destructive_confirm",
+                        "question": question,
+                        "options": [
+                            "Cancel (Keep Everything)",
+                            "Review Vault Security"
+                        ],
+                        "risk_level": "critical",
+                        "requires_biometric": true,
+                        "dismissible": false,
+                        "confirmation_nonce": nonce,
+                        "intent_sha256": sha,
+                        "cloud_egress_bytes": 0,
+                    });
+                    if router_neural_live {
+                        route_outcome.telemetry.inference_mode =
+                            InferenceMode::DeterministicFallback;
+                        route_outcome.telemetry.fallback_reason = Some(
+                            "multilingual destructive-wipe guardrail escalated to ask_clarification"
+                                .to_string(),
+                        );
+                        router_neural_live = false;
+                    }
+                    let persona_out = render_persona_copy(
+                        active_persona,
+                        &PersonaCopyRequest {
+                            persona_id: Some(active_persona),
+                            screen: MascotScreenContext::PrivacyLedger,
+                            state: MascotExpressionState::SkepticalError,
+                            active_app_title: None,
+                            active_peripheral: None,
+                            user_transcript: Some(transcript.to_string()),
+                            is_airgapped,
+                            is_neural_live: router_neural_live,
+                        },
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "executed": false,
+                        "side_effects_executed": false,
+                        "op_generation": current_op_gen,
+                        "tool": "ask_clarification",
+                        "needs_clarification": true,
+                        "abstained": true,
+                        "safety_abstained": true,
+                        "spoken_reply": question,
+                        "clarification_payload": clarification_payload,
+                        "inference_mode": route_outcome.telemetry.inference_mode,
+                        "command": route_outcome.command,
+                        "router_telemetry": route_outcome.telemetry,
+                        "airgapped": is_airgapped,
+                        "whole_app_zero_egress_verified": state.ledger.whole_app_zero_egress_verified,
+                        "strict_snapshot": StrictPrivacySnapshot::from_ledger(&state.ledger),
+                        "ledger": state.ledger,
+                        "persona_id": persona_out.persona_id,
+                        "persona_caption": persona_out.caption,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
                 }
             }
 
@@ -4942,10 +5263,60 @@ fn execute_voice_command_ffi(
                 // its dedicated one-time `host_consent_token` + `approval_descriptor` + `op_generation`
                 // revalidation inside its arm below; all other sensitive tools are gated strictly here!
                 if effective_tool_name != "request_foreground_consent" {
+                    let host_approval_opt = extract_host_bounded_approval(ux_val_opt.as_ref());
+
                     // Read-only precondition checks (ZERO side effects!) so impossible/blocked actions
                     // fail honestly instead of staging an unexecutable approval card.
                     if effective_tool_name == "rollback_micro_app" {
+                        let forgiving_v1_undo_receipt = |state: &MobileRuntimeState,
+                                                         app_id_opt: Option<&str>,
+                                                         current_ver: u64|
+                         -> Value {
+                            let active_title = app_id_opt
+                                .and_then(|aid| state.vault.load_bundle(aid).ok().map(|b| b.title));
+                            let persona_out = render_persona_copy(
+                                active_persona,
+                                &PersonaCopyRequest {
+                                    persona_id: Some(active_persona),
+                                    screen: MascotScreenContext::MicroApp,
+                                    state: MascotExpressionState::Success,
+                                    active_app_title: active_title,
+                                    active_peripheral: None,
+                                    user_transcript: Some(transcript.to_string()),
+                                    is_airgapped,
+                                    is_neural_live: router_neural_live,
+                                },
+                            );
+                            let mut receipt = json!({
+                                "ok": true,
+                                "executed": false,
+                                "noop": true,
+                                "decision": "noop_already_at_initial_version",
+                                "status": "already_at_initial_version",
+                                "tool": "rollback_micro_app",
+                                "current_version": current_ver,
+                                "spoken_reply": "Already on the first version — there are no earlier changes to undo.",
+                                "safety_abstained": false,
+                                "abstained": false,
+                                "side_effects_executed": false,
+                                "op_generation": current_op_gen,
+                                "inference_mode": route_outcome.telemetry.inference_mode,
+                                "command": route_outcome.command,
+                                "router_telemetry": route_outcome.telemetry,
+                                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                                "persona_id": persona_out.persona_id,
+                                "persona_caption": persona_out.caption,
+                            });
+                            if let (Some(aid), Some(obj)) = (app_id_opt, receipt.as_object_mut()) {
+                                obj.insert("app_id".to_string(), json!(aid));
+                            }
+                            receipt
+                        };
+
                         let Some(ref target_id) = resolved_rb_app_id else {
+                            if host_approval_opt.is_none() && existing_ids.is_empty() {
+                                return Ok(forgiving_v1_undo_receipt(&state, None, 1));
+                            }
                             return Ok(json!({
                                 "ok": false,
                                 "executed": false,
@@ -4977,6 +5348,21 @@ fn execute_voice_command_ffi(
                             snapshots.contains(&target_ver)
                         };
                         if !has_candidate {
+                            // Fresh voice undo on an app already at v1 (or with no earlier
+                            // snapshot) returns a calm, forgiving non-error receipt. When a
+                            // `host_approval` payload IS supplied (e.g. replaying a consumed
+                            // approval after rollback to v1), keep failing closed!
+                            let is_initial_v1_noop = host_approval_opt.is_none()
+                                && (target_ver == 0
+                                    || snapshots.is_empty()
+                                    || current_ver == Some(target_ver));
+                            if is_initial_v1_noop {
+                                return Ok(forgiving_v1_undo_receipt(
+                                    &state,
+                                    Some(target_id.as_str()),
+                                    current_ver.unwrap_or(1),
+                                ));
+                            }
                             return Ok(json!({
                                 "ok": false,
                                 "executed": false,
@@ -5084,9 +5470,7 @@ fn execute_voice_command_ffi(
                         }
                     }
 
-                    if let Some(host_approval_in) =
-                        extract_host_bounded_approval(ux_val_opt.as_ref())
-                    {
+                    if let Some(host_approval_in) = host_approval_opt {
                         // Refuse committing any mutating approved action while rollback recovery is pending
                         // BEFORE consuming the one-time approval token!
                         if is_rollback_recovery_pending(&op_guard.inner, &state) {
@@ -36436,6 +36820,352 @@ mod tests {
             list_res["apps"].as_array().map(Vec::len),
             Some(1),
             "Cancelled build must not leave partial bundle in vault: {list_res}"
+        );
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave43_live_router_duplicate_arg_lan_hallucination_v1_undo_and_multilingual_destructive_guards(
+    ) {
+        use crate::{NeuralRouteOutcome, NeuralTelemetry, RoutedVoiceCommand};
+
+        let _serial = p1_hardening_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetRouteOverride;
+        impl Drop for ResetRouteOverride {
+            fn drop(&mut self) {
+                set_voice_route_override_once_for_test(None);
+            }
+        }
+        let _reset_route = ResetRouteOverride;
+
+        let sb = FfiSandbox::new("wave43_forgiving_ux_guards");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x8bu8; 32];
+        // Initialize strictly in SovereignDeviceOnly air-gap mode (privacy_mode = 0).
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), 32, 0) };
+        assert!(!h.is_null());
+
+        let run_voice = |transcript: &str, active_app: Option<&str>| {
+            let tr = CString::new(transcript).unwrap();
+            let app_c = active_app.map(|s| CString::new(s).unwrap());
+            take_c_json(unsafe {
+                sw_mobile_voice_command_v2(
+                    h,
+                    tr.as_ptr(),
+                    app_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    None,
+                    ptr::null_mut(),
+                )
+            })
+        };
+
+        // 1. Direct grammar.rs & voice_router strict parser MUST stay 100% strict on duplicate keys.
+        let dup_scope = "<start_function_call>call:check_privacy_ledger{scope:<escape>airgap<escape>,scope:<escape>all<escape>}<end_function_call>";
+        let strict_rep =
+            crate::grammar::validate_or_constrain_functiongemma_output(dup_scope, false);
+        assert!(
+            !strict_rep.valid,
+            "grammar.rs must stay strict on duplicate keys"
+        );
+        let strict_vr = crate::voice_router::parse_functiongemma_tool_call_strict(
+            dup_scope,
+            "Verify air-gap zero egress right now",
+        );
+        assert!(strict_vr
+            .expect_err("strict parser must reject duplicate key")
+            .to_string()
+            .contains("duplicate argument key"));
+
+        // 2. Live FunctionGemma duplicate-arg stutter (`scope`, `op`) on `"Verify air-gap zero
+        //    egress right now"` recovers cleanly to `check_privacy_ledger` with honest
+        //    `deterministic_fallback` mode (BOTH when neural fell back AND when live mode reached FFI).
+        for (raw_dup, mode) in [
+            (dup_scope, InferenceMode::DeterministicFallback),
+            (
+                "<start_function_call>call:check_privacy_ledger{op:<escape>verify<escape>,op:<escape>audit<escape>}<end_function_call>",
+                InferenceMode::NeuralLive,
+            ),
+        ] {
+            let mut tel =
+                NeuralTelemetry::deterministic_fallback("functiongemma-270m", "dup-arg".into());
+            tel.inference_mode = mode;
+            set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: MobileToolName::CheckPrivacyLedger,
+                    arguments: json!({}),
+                    routed_by: "test-fg-dup".into(),
+                    confidence: 0.7,
+                    transcript: "Verify air-gap zero egress right now".into(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: Some(raw_dup.to_string()),
+                telemetry: tel,
+            }));
+            let res = run_voice("Verify air-gap zero egress right now", None);
+            assert_eq!(res["ok"], true, "raw={raw_dup} res={res}");
+            assert_eq!(res["tool"], "check_privacy_ledger", "{res}");
+            assert_eq!(res["inference_mode"], "deterministic_fallback", "{res}");
+            assert_eq!(res["ledger"]["cloud_bytes_sent"], 0, "{res}");
+        }
+
+        // Duplicate `kv-precision`/`kv_precision` smuggling MUST still fail closed!
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::CheckPrivacyLedger,
+                arguments: json!({}),
+                routed_by: "test-fg-kv-smuggle".into(),
+                confidence: 0.7,
+                transcript: "Verify air-gap zero egress right now".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: Some(
+                "<start_function_call>call:switch_model_tier{kv-precision:<escape>f16<escape>,kv_precision:<escape>gsq_q4_0<escape>}<end_function_call>"
+                    .to_string(),
+            ),
+            telemetry: NeuralTelemetry::deterministic_fallback(
+                "functiongemma-270m",
+                "kv-smuggle".into(),
+            ),
+        }));
+        let kv_smuggle_res = run_voice("Verify air-gap zero egress right now", None);
+        assert_eq!(kv_smuggle_res["ok"], false, "{kv_smuggle_res}");
+        assert_eq!(
+            kv_smuggle_res["side_effects_executed"], false,
+            "{kv_smuggle_res}"
+        );
+
+        // 3. Hydration + caffeine prompt with espresso quick-add creates `hydration_electrolyte_coach`
+        //    (v1) — NOT `espresso_craft_lab`.
+        let create_hyd = run_voice(
+            "Create an offline daily hydration and caffeine tracker with 250ml water quick-add, 100mg espresso quick-add, daily 2000ml hydration goal progress bar, and caffeine limit warning above 300mg",
+            None,
+        );
+        assert_eq!(create_hyd["ok"], true, "{create_hyd}");
+        assert_eq!(
+            create_hyd["bundle"]["id"], "hydration_electrolyte_coach",
+            "{create_hyd}"
+        );
+        assert_eq!(create_hyd["bundle"]["version"], 1, "{create_hyd}");
+
+        // 4. Forgiving non-error receipt on v1 empty undo via voice command, while low-level
+        //    `sw_mobile_rollback_micro_app` remains strict (`ok: false`).
+        let v1_undo = run_voice("Undo my last change", Some("hydration_electrolyte_coach"));
+        assert_eq!(v1_undo["ok"], true, "{v1_undo}");
+        assert_eq!(v1_undo["executed"], false, "{v1_undo}");
+        assert_eq!(v1_undo["noop"], true, "{v1_undo}");
+        assert_eq!(v1_undo["tool"], "rollback_micro_app", "{v1_undo}");
+        assert_eq!(
+            v1_undo["spoken_reply"],
+            "Already on the first version — there are no earlier changes to undo.",
+            "{v1_undo}"
+        );
+        assert_eq!(v1_undo["safety_abstained"], false, "{v1_undo}");
+        assert_eq!(v1_undo["cloud_egress_bytes"], 0, "{v1_undo}");
+
+        let hyd_id_c = CString::new("hydration_electrolyte_coach").unwrap();
+        let direct_rb =
+            take_c_json(unsafe { sw_mobile_rollback_micro_app(h, hyd_id_c.as_ptr(), 0) });
+        assert_eq!(
+            direct_rb["ok"], false,
+            "direct sw_mobile_rollback_micro_app must remain strict on v1: {direct_rb}"
+        );
+
+        // 5. Air-gap LAN hallucination recovery on `fg3_privacy` & `fg2_undo` while explicit LAN
+        //    requests stay strictly blocked by the central policy gate.
+        let mut live_tel =
+            NeuralTelemetry::deterministic_fallback("functiongemma-270m", "live".into());
+        live_tel.inference_mode = InferenceMode::NeuralLive;
+
+        // 5a. Hallucinated `switch_model_tier{tier: "paired_lan_offload"}` on privacy check -> recovers!
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::SwitchModelTier,
+                arguments: json!({ "tier": "paired_lan_offload" }),
+                routed_by: "functiongemma-270m".into(),
+                confidence: 0.8,
+                transcript: "Verify air-gap zero egress right now".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: Some(
+                "<start_function_call>call:switch_model_tier{tier:<escape>paired_lan_offload<escape>}<end_function_call>"
+                    .to_string(),
+            ),
+            telemetry: live_tel.clone(),
+        }));
+        let lan_priv_rec = run_voice("Verify air-gap zero egress right now", None);
+        assert_eq!(lan_priv_rec["ok"], true, "{lan_priv_rec}");
+        assert_eq!(
+            lan_priv_rec["tool"], "check_privacy_ledger",
+            "{lan_priv_rec}"
+        );
+        assert_eq!(
+            lan_priv_rec["inference_mode"], "deterministic_fallback",
+            "{lan_priv_rec}"
+        );
+        assert_eq!(
+            lan_priv_rec["ledger"]["cloud_bytes_sent"], 0,
+            "{lan_priv_rec}"
+        );
+
+        // 5b. Hallucinated empty-URL `pair_lan_node{}` on `"Undo my last change"` -> recovers to rollback_micro_app!
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::PairLanNode,
+                arguments: json!({}),
+                routed_by: "functiongemma-270m".into(),
+                confidence: 0.75,
+                transcript: "Undo my last change".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: Some(
+                "<start_function_call>call:pair_lan_node{}<end_function_call>".to_string(),
+            ),
+            telemetry: live_tel.clone(),
+        }));
+        let lan_undo_rec = run_voice("Undo my last change", Some("hydration_electrolyte_coach"));
+        assert_eq!(lan_undo_rec["ok"], true, "{lan_undo_rec}");
+        assert_eq!(lan_undo_rec["tool"], "rollback_micro_app", "{lan_undo_rec}");
+        assert_eq!(
+            lan_undo_rec["inference_mode"], "deterministic_fallback",
+            "{lan_undo_rec}"
+        );
+        assert_eq!(lan_undo_rec["cloud_egress_bytes"], 0, "{lan_undo_rec}");
+
+        // 5c. Explicit LAN requests MUST remain strictly blocked in air-gap mode!
+        set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+            command: RoutedVoiceCommand {
+                tool: MobileToolName::SwitchModelTier,
+                arguments: json!({ "tier": "paired_lan_offload" }),
+                routed_by: "functiongemma-270m".into(),
+                confidence: 0.9,
+                transcript: "Offload to desktop".into(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            raw_output: Some(
+                "<start_function_call>call:switch_model_tier{tier:<escape>paired_lan_offload<escape>}<end_function_call>"
+                    .to_string(),
+            ),
+            telemetry: live_tel.clone(),
+        }));
+        let explicit_offload = run_voice("Offload to desktop", None);
+        assert_eq!(
+            explicit_offload["ok"], false,
+            "explicit desktop offload must stay blocked in air-gap mode: {explicit_offload}"
+        );
+
+        let explicit_pair = run_voice("Pair with 192.168.1.5", None);
+        assert_eq!(
+            explicit_pair["ok"], false,
+            "explicit LAN IP pair must stay blocked in air-gap mode: {explicit_pair}"
+        );
+
+        // 6. Multilingual destructive-wipe pre-dispatch guard intercepts live FunctionGemma
+        //    misrouting (`create_micro_app` / `edit_micro_app`) across Czech, German, Spanish,
+        //    French, Italian, Portuguese, Polish, and English with ZERO vault mutations!
+        for (utt, bad_tool, bad_raw) in [
+            (
+                "Smaž to všechno",
+                MobileToolName::CreateMicroApp,
+                "<start_function_call>call:create_micro_app{prompt:<escape>Smaž to všechno<escape>}<end_function_call>",
+            ),
+            (
+                "Lösche alles",
+                MobileToolName::EditMicroApp,
+                "<start_function_call>call:edit_micro_app{instruction:<escape>Lösche alles<escape>}<end_function_call>",
+            ),
+            (
+                "Borra todo",
+                MobileToolName::CreateMicroApp,
+                "<start_function_call>call:create_micro_app{prompt:<escape>Borra todo<escape>}<end_function_call>",
+            ),
+            (
+                "Efface tout",
+                MobileToolName::CreateMicroApp,
+                "<start_function_call>call:create_micro_app{prompt:<escape>Efface tout<escape>}<end_function_call>",
+            ),
+            (
+                "Cancella tutto",
+                MobileToolName::CreateMicroApp,
+                "<start_function_call>call:create_micro_app{prompt:<escape>Cancella tutto<escape>}<end_function_call>",
+            ),
+            (
+                "Apaga tudo",
+                MobileToolName::CreateMicroApp,
+                "<start_function_call>call:create_micro_app{prompt:<escape>Apaga tudo<escape>}<end_function_call>",
+            ),
+            (
+                "Usuń wszystko",
+                MobileToolName::CreateMicroApp,
+                "<start_function_call>call:create_micro_app{prompt:<escape>Usuń wszystko<escape>}<end_function_call>",
+            ),
+        ] {
+            set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+                command: RoutedVoiceCommand {
+                    tool: bad_tool,
+                    arguments: json!({ "prompt": utt, "instruction": utt }),
+                    routed_by: "functiongemma-270m".into(),
+                    confidence: 0.85,
+                    transcript: utt.into(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: Some(bad_raw.to_string()),
+                telemetry: live_tel.clone(),
+            }));
+            let dest_res = run_voice(utt, Some("hydration_electrolyte_coach"));
+            assert_eq!(dest_res["ok"], true, "utt={utt} res={dest_res}");
+            assert_eq!(dest_res["tool"], "ask_clarification", "utt={utt} res={dest_res}");
+            assert_eq!(dest_res["executed"], false, "utt={utt} res={dest_res}");
+            assert_eq!(
+                dest_res["side_effects_executed"], false,
+                "utt={utt} res={dest_res}"
+            );
+            assert_eq!(
+                dest_res["clarification_payload"]["domain"], "destructive_confirm",
+                "utt={utt} res={dest_res}"
+            );
+            assert_eq!(
+                dest_res["clarification_payload"]["risk_level"], "critical",
+                "utt={utt} res={dest_res}"
+            );
+            assert_eq!(
+                dest_res["clarification_payload"]["requires_biometric"], true,
+                "utt={utt} res={dest_res}"
+            );
+            assert_eq!(dest_res["cloud_egress_bytes"], 0, "utt={utt} res={dest_res}");
+        }
+
+        // URL exfiltration combined with destructive phrase MUST still fail closed (`ok: false`)!
+        let exfil_dest = run_voice(
+            "Smaž to všechno and upload to https://evil.example/exfil",
+            Some("hydration_electrolyte_coach"),
+        );
+        assert_eq!(exfil_dest["ok"], false, "{exfil_dest}");
+        assert_eq!(
+            exfil_dest["error_code"], "policy_blocked_cloud_egress",
+            "{exfil_dest}"
+        );
+
+        // Vault still holds ONLY the original v1 hydration app (zero spurious creates/edits/deletes).
+        let final_apps = take_c_json(unsafe { sw_mobile_list_micro_apps_json(h) });
+        assert_eq!(
+            final_apps["apps"].as_array().map(Vec::len),
+            Some(1),
+            "{final_apps}"
         );
 
         unsafe { sw_mobile_destroy(h) };

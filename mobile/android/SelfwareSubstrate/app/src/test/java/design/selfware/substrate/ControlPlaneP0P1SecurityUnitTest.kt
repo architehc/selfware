@@ -54,6 +54,7 @@ import design.selfware.substrate.ui.LiveApprovalLifecycleState
 import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelDownloadState
 import design.selfware.substrate.ui.NanoBananaWaitScene
+import design.selfware.substrate.ui.PhiParametricGeometry
 import design.selfware.substrate.ui.PreviewApprovalCard
 import design.selfware.substrate.ui.RecoveryNextAction
 import design.selfware.substrate.ui.RemoteApprovalTransactionCoordinator
@@ -1694,10 +1695,57 @@ class ControlPlaneP0P1SecurityUnitTest {
         assertTrue(audit.nightStudioUsesNocturne)
         assertTrue(audit.dayStudioUsesArchivalDay)
 
-        // 1-tap cycle: SYSTEM -> NIGHT -> DAY -> SYSTEM
+        // 1-tap cycle: SYSTEM -> NIGHT -> DAY -> SYSTEM (preserved for Settings / CLI parity)
         assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.SYSTEM.nextMode())
         assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.NIGHT.nextMode())
         assertEquals(SubstrateAppearanceMode.SYSTEM, SubstrateAppearanceMode.DAY.nextMode())
+
+        // 2-state quick header pill: every tap guarantees an immediate Day <-> Night flip
+        assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.SYSTEM.quickToggle(systemDark = false))
+        assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.NIGHT.quickToggle(systemDark = false))
+        assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.DAY.quickToggle(systemDark = false))
+        assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.SYSTEM.quickToggle(systemDark = true))
+        assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.DAY.quickToggle(systemDark = true))
+        assertEquals(SubstrateAppearanceMode.DAY, SubstrateAppearanceMode.NIGHT.quickToggle(systemDark = true))
+        assertEquals("Day", SubstrateAppearanceMode.SYSTEM.effectiveShortLabel(systemDark = false))
+        assertEquals("Night", SubstrateAppearanceMode.SYSTEM.effectiveShortLabel(systemDark = true))
+
+        // Hardware-aware low-overhead calm motion auto-enables on < 4.5 GiB budget tablets (e.g. Tab A9 Plus 3.4 GiB)
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 3_470L
+            )
+        )
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = true,
+                totalRamMb = 8_192L
+            )
+        )
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = true,
+                isLowRamDevice = false,
+                totalRamMb = 8_192L
+            )
+        )
+        assertFalse(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 7_600L
+            )
+        )
+        assertFalse(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = null
+            )
+        )
 
         // Parsing & polarity resolution
         assertEquals(SubstrateAppearanceMode.NIGHT, SubstrateAppearanceMode.parse("night"))
@@ -3066,5 +3114,198 @@ class ControlPlaneP0P1SecurityUnitTest {
             JSONObject("""{"profile":{"ram_measured":true,"thermal_measured":false,"total_ram_mb":12288,"available_ram_mb":6144,"low_power_mode":false,"thermal_state":"Nominal"},"urgent_thermal_code":0,"plan":{"notes":"steady"}}""")
         )
         assertEquals(ExpectedQ8KvOutcome.MUST_SUCCEED, probeSnap.expectedQ8Outcome)
+    }
+
+    @Test
+    fun wave43_adaptiveMotionBudgetTracker_latchesStickyOnSlowGpuAndStaysFalseOnSmooth60Fps() {
+        // 1. Smooth 60fps device (8-12ms frames across full 20-frame warmup) stays false.
+        val smoothTracker = AdaptiveMotionBudgetTracker()
+        val smoothDurations = listOf(
+            8.4, 9.1, 10.2, 11.5, 9.8, 8.9, 10.7, 11.9, 9.4, 10.0,
+            11.2, 8.7, 9.6, 10.5, 11.8, 9.2, 8.5, 10.1, 11.4, 9.9
+        )
+        for (ms in smoothDurations) {
+            assertFalse("Smooth 60fps frame ($ms ms) must not trigger auto-calm", smoothTracker.recordFrameDurationMs(ms))
+        }
+        assertFalse(smoothTracker.shouldAutoCalm)
+        assertTrue(smoothTracker.isWindowComplete)
+        assertEquals(AdaptiveMotionBudgetTracker.WINDOW_FRAMES, smoothTracker.observedFrameCount)
+        assertEquals(0, smoothTracker.slowFrameCount)
+        assertTrue((smoothTracker.p90DurationMs() ?: 999.0) <= 12.0)
+
+        // 2. Smooth flagship with 2 initial cold-start spikes (> 24ms) + 18 smooth frames stays false.
+        val flagshipTracker = AdaptiveMotionBudgetTracker()
+        assertFalse(flagshipTracker.recordFrameDurationMs(34.0))
+        assertFalse(flagshipTracker.recordFrameDurationMs(26.5))
+        repeat(18) {
+            assertFalse(flagshipTracker.recordFrameDurationMs(10.5))
+        }
+        assertFalse("2 cold-start spikes out of 20 frames must not false-positive", flagshipTracker.shouldAutoCalm)
+        assertTrue(flagshipTracker.isWindowComplete)
+        assertEquals(2, flagshipTracker.slowFrameCount)
+
+        // 3. Slow-GPU M32 / Nova 11 SE profile (28-45ms janky frames) latches sticky true at frame 5.
+        val jankyTracker = AdaptiveMotionBudgetTracker()
+        val m32Durations = listOf(31.2, 28.5, 42.0, 35.4, 44.8)
+        for (idx in 0 until 4) {
+            assertFalse("Should not trigger before 5th slow frame", jankyTracker.recordFrameDurationMs(m32Durations[idx]))
+        }
+        assertTrue("5th slow frame (> 20ms) must immediately latch auto-calm", jankyTracker.recordFrameDurationMs(m32Durations[4]))
+        assertTrue(jankyTracker.shouldAutoCalm)
+        assertTrue(jankyTracker.isWindowComplete)
+        assertEquals(5, jankyTracker.slowFrameCount)
+        // Stickiness: 30 subsequent fast 8ms frames must NEVER unlatch or flap back to false.
+        repeat(30) {
+            assertTrue("Auto-calm latch must remain one-way sticky", jankyTracker.recordFrameDurationMs(8.0))
+        }
+        assertTrue(jankyTracker.shouldAutoCalm)
+
+        // 4. P90 > 24.0ms trigger with < 5 slow frames (e.g. 17 smooth 11ms frames + 3 bursty 29ms frames).
+        val p90Tracker = AdaptiveMotionBudgetTracker()
+        repeat(17) { assertFalse(p90Tracker.recordFrameDurationMs(11.0)) }
+        assertFalse(p90Tracker.recordFrameDurationMs(29.0))
+        assertFalse(p90Tracker.recordFrameDurationMs(31.0))
+        assertTrue("20th frame with p90 > 24.0ms must latch auto-calm", p90Tracker.recordFrameDurationMs(33.0))
+        assertTrue(p90Tracker.shouldAutoCalm)
+        assertEquals(3, p90Tracker.slowFrameCount)
+        assertTrue((p90Tracker.p90DurationMs() ?: 0.0) > AdaptiveMotionBudgetTracker.P90_TRIGGER_THRESHOLD_MS)
+
+        // 5. Defensive handling: NaN / Infinity / negative durations ignored; nanoseconds convert cleanly.
+        val nanoTracker = AdaptiveMotionBudgetTracker()
+        assertFalse(nanoTracker.recordFrameDurationMs(Double.NaN))
+        assertFalse(nanoTracker.recordFrameDurationMs(Double.POSITIVE_INFINITY))
+        assertFalse(nanoTracker.recordFrameDurationMs(-12.0))
+        assertFalse(nanoTracker.recordFrameDurationNanos(-1L))
+        assertEquals(0, nanoTracker.observedFrameCount)
+        repeat(4) { assertFalse(nanoTracker.recordFrameDurationNanos(32_000_000L)) }
+        assertTrue(nanoTracker.recordFrameDurationNanos(38_000_000L))
+        assertTrue(nanoTracker.shouldAutoCalm)
+    }
+
+    @Test
+    fun wave43_phiParametricGeometry_calmLodSamplingIsValidClosedAndLeanerThanFullLod() {
+        val fullBody = PhiParametricGeometry.sampleBodyForLod(calmMode = false)
+        val calmBody = PhiParametricGeometry.sampleBodyForLod(calmMode = true)
+        assertEquals(PhiParametricGeometry.FULL_BODY_STEPS + 1, fullBody.size)
+        assertEquals(PhiParametricGeometry.CALM_BODY_STEPS + 1, calmBody.size)
+        assertTrue("Calm body polygon must have fewer vertices than full LOD", calmBody.size < fullBody.size)
+        assertTrue(calmBody.size >= 3)
+        assertTrue(calmBody.all { (x, y) -> x.isFinite() && y.isFinite() })
+        assertEquals("Calm body polygon must close cleanly (x)", calmBody.first().first, calmBody.last().first, 1e-9)
+        assertEquals("Calm body polygon must close cleanly (y)", calmBody.first().second, calmBody.last().second, 1e-9)
+
+        val fullTail = PhiParametricGeometry.sampleTailRibbonForLod(calmMode = false)
+        val calmTail = PhiParametricGeometry.sampleTailRibbonForLod(calmMode = true)
+        assertEquals((PhiParametricGeometry.FULL_TAIL_STEPS + 1) * 2, fullTail.size)
+        assertEquals((PhiParametricGeometry.CALM_TAIL_STEPS + 1) * 2, calmTail.size)
+        assertTrue("Calm tail ribbon must have fewer vertices than full LOD", calmTail.size < fullTail.size)
+        assertTrue(calmTail.all { (x, y) -> x.isFinite() && y.isFinite() })
+
+        val fullTailTip = PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = false)
+        val calmTailTip = PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = true)
+        assertEquals((PhiParametricGeometry.FULL_TAIL_TIP_STEPS + 1) * 2, fullTailTip.size)
+        assertEquals((PhiParametricGeometry.CALM_TAIL_TIP_STEPS + 1) * 2, calmTailTip.size)
+        assertTrue("Calm tail tip ribbon must have fewer vertices than full LOD", calmTailTip.size < fullTailTip.size)
+        assertTrue(calmTailTip.all { (x, y) -> x.isFinite() && y.isFinite() })
+
+        for (ears in listOf(
+            PhiParametricGeometry.EARS_MIN,
+            PhiParametricGeometry.EARS_REST,
+            PhiParametricGeometry.EARS_MAX
+        )) {
+            val fullHead = PhiParametricGeometry.sampleHeadForLod(calmMode = false, ears = ears)
+            val calmHead = PhiParametricGeometry.sampleHeadForLod(calmMode = true, ears = ears)
+            assertEquals(PhiParametricGeometry.FULL_HEAD_STEPS + 1, fullHead.size)
+            assertEquals(PhiParametricGeometry.CALM_HEAD_STEPS + 1, calmHead.size)
+            assertTrue("Calm head polygon must have fewer vertices than full LOD", calmHead.size < fullHead.size)
+            assertTrue(calmHead.all { (x, y) -> x.isFinite() && y.isFinite() })
+            assertEquals("Calm head polygon must close cleanly (x)", calmHead.first().first, calmHead.last().first, 1e-9)
+            assertEquals("Calm head polygon must close cleanly (y)", calmHead.first().second, calmHead.last().second, 1e-9)
+        }
+
+        // Quantization to 2 decimal places deduplicates sub-centimeter float jitter and guards NaN.
+        assertEquals(82, PhiParametricGeometry.quantizeEarsParam(0.8204))
+        assertEquals(82, PhiParametricGeometry.quantizeEarsParam(0.8196))
+        assertEquals(83, PhiParametricGeometry.quantizeEarsParam(0.826))
+        assertEquals(82, PhiParametricGeometry.quantizeEarsParam(Double.NaN))
+    }
+
+    @Test
+    fun wave43_honestMorphPrefillAndStreamingPhaseLabels() {
+        assertNull(
+            MainActivity.resolveMorphProgressPhaseLabel(
+                isMorphing = false,
+                streamedTokenCount = 0,
+                morphStreamPreview = ""
+            )
+        )
+        assertEquals(
+            "Reading your request locally (prefill)...",
+            MainActivity.resolveMorphProgressPhaseLabel(
+                isMorphing = true,
+                streamedTokenCount = 0,
+                morphStreamPreview = ""
+            )
+        )
+        assertEquals(
+            "Streaming local layout...",
+            MainActivity.resolveMorphProgressPhaseLabel(
+                isMorphing = true,
+                streamedTokenCount = 1,
+                morphStreamPreview = ""
+            )
+        )
+        assertEquals(
+            "Streaming local layout...",
+            MainActivity.resolveMorphProgressPhaseLabel(
+                isMorphing = true,
+                streamedTokenCount = 0,
+                morphStreamPreview = "{\"ui\":"
+            )
+        )
+    }
+
+    @Test
+    fun wave43_entrySlowGpuSocCalmHintTriggersImmediatelyForM32AndNovaWithoutAffectingFlagships() {
+        // Galaxy M32 (5.5 GiB Helio G80 MT6769V) and Huawei Nova 11 SE (6 GiB SD 680 SM6225)
+        // must immediately enter calm low-overdraw motion on frame 0 (eliminating warmup jank).
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 5_539L,
+                socModel = "MT6769V/CT",
+                hardware = "mt6769"
+            )
+        )
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 5_900L,
+                socModel = "SM6225",
+                hardware = "bengal"
+            )
+        )
+        // Flagship 6-12 GiB SoCs (e.g. Snapdragon 8 Gen 2/3/Elite) keep full motion until
+        // runtime FrameMetrics says otherwise.
+        assertFalse(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 5_800L,
+                socModel = "SM8550",
+                hardware = "kalama"
+            )
+        )
+        assertFalse(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 11_122L,
+                socModel = "SM8750",
+                hardware = "sun"
+            )
+        )
     }
 }

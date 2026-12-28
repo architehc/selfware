@@ -84,12 +84,26 @@ targets:
         SUPPORTS_MACCATALYST: false
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
-        CODE_SIGN_ENTITLEMENTS: Resources/SelfwareSubstrate.release.entitlements
+        # Debug uses `SelfwareSubstrate.entitlements` (increased-memory-limit without CoreNFC so
+        # iPad/dev profiles stay minimal); Release uses `SelfwareSubstrate.release.entitlements`
+        # (increased-memory-limit + CoreNFC NDEF/TAG).
+        # Honest signing note (AGENTS.md Rule 3):
+        # - Paid Apple Developer signed Debug/Release builds embed & enforce `increased-memory-limit`.
+        # - Unsigned CI builds (`CODE_SIGNING_ALLOWED=NO`) compile cleanly without code signing.
+        # - BrowserStack real-device runs re-sign IPAs with BrowserStack's wildcard provisioning
+        #   profile, which does NOT carry `increased-memory-limit`; runtime preflight always uses
+        #   live `os_proc_available_memory()` rather than assuming the entitlement was granted.
+        CODE_SIGN_ENTITLEMENTS: Resources/SelfwareSubstrate.entitlements
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SELFWARE_IOS_APP_ENTRY"
         ENABLE_USER_SCRIPT_SANDBOXING: false
         ENABLE_DEBUG_DYLIB: false
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
         OTHER_LDFLAGS: "$(inherited) -ObjC -Wl,-export_dynamic -Wl,-u,_sw_mobile_cancel_active -Wl,-u,_sw_mobile_notify_lifecycle_urgent -Wl,-u,_sw_mobile_voice_command_v2 -Wl,-u,_sw_mobile_voice_command_with_context_v2 -Wl,-u,_sw_mobile_build_or_edit_micro_app_v2 -Wl,-u,_sw_mobile_cancel_operation -Wl,-u,_sw_mobile_sign_mesh_poll_headers -Wl,-u,_sw_mobile_record_network_outcome -Wl,-u,_sw_mobile_build_widget_action_json"
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: Resources/SelfwareSubstrate.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: Resources/SelfwareSubstrate.release.entitlements
     dependencies:
       - package: SelfwareSubstrate
         product: SelfwareCoreBridge

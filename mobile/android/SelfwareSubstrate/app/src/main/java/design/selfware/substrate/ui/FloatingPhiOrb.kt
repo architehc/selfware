@@ -85,9 +85,14 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -1252,10 +1257,31 @@ fun FloatingPhiOrbOverlay(
                 )
                 .clearAndSetSemantics {
                     testTag = "floating_phi_orb"
+                    role = Role.Button
                     contentDescription = if (isListening) {
                         "Floating Phi Orb, listening"
                     } else {
                         "Floating Phi Orb"
+                    }
+                    stateDescription = when (controller.activityState) {
+                        OrbActivityState.RING_OPEN -> "Radial command ring open"
+                        OrbActivityState.AUTO_DIMMED -> "Dimmed"
+                        OrbActivityState.EDGE_TUCKED -> "Tucked at edge"
+                        OrbActivityState.ACTIVE -> "Ready"
+                    }
+                    onClick(
+                        label = if (isRingOpen) {
+                            "Close Phi radial actions"
+                        } else {
+                            "Open Phi radial actions"
+                        }
+                    ) {
+                        controller.onTapOrb()
+                        true
+                    }
+                    onLongClick(label = "Toggle Phi radial actions") {
+                        controller.onTapOrb()
+                        true
                     }
                 }
                 .pointerInput(controller) {
@@ -1440,7 +1466,7 @@ private fun RadialRingActionNode(
                 .size(target.diameterDp.dp)
                 .testTag("radial_action_${action.wireId}")
                 .semantics { contentDescription = action.label }
-                .clickable(onClick = onClick)
+                .clickable(role = Role.Button, onClick = onClick)
         ) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                 Icon(
@@ -1730,6 +1756,7 @@ fun MorphTypeSheetContent(
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(composerFocusRequester)
+                    .testTag("morph_sheet_command_field")
             )
             IconButton(
                 onClick = {

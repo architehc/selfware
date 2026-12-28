@@ -353,9 +353,43 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
         else {
             return
         }
-        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try? SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: dirURL)
         guard !Self.isSymbolicLink(at: dirURL) else { return }
         try? data.write(to: fileURL, options: .atomic)
+        try? Self.ensureBackupExcludedModelFile(at: fileURL)
+    }
+
+    /// Marks an existing regular model file (`.gguf`, `.part`, `.resumedata`) as excluded from iCloud/Finder backup.
+    public nonisolated static func ensureBackupExcludedModelFile(at url: URL) throws {
+        guard !isSymbolicLink(at: url) else {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteInvalidFileNameError,
+                userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link while setting backup exclusion on \(url.lastPathComponent)"]
+            )
+        }
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try mutableURL.setResourceValues(values)
+    }
+
+    /// Reads the live on-disk `isExcludedFromBackup` resource flag after clearing cached URL values.
+    public nonisolated static func isExcludedFromBackup(at url: URL) -> Bool {
+        var probe = url
+        probe.removeAllCachedResourceValues()
+        return (try? probe.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true
+    }
+
+    private nonisolated static func excludeExistingModelsDirectoryFromBackup(at directoryURL: URL) {
+        var st = Darwin.stat()
+        guard !isSymbolicLink(at: directoryURL),
+              Darwin.lstat(directoryURL.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR
+        else {
+            return
+        }
+        try? SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: directoryURL)
     }
 
     private func loadAndConsumePersistedResumeData(forModelId modelId: String) -> Data? {
@@ -390,6 +424,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 self?.handleAirGapHardLockEngaged()
             }
         }
+        Self.excludeExistingModelsDirectoryFromBackup(at: modelsDirectory)
         scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
     }
 
@@ -407,6 +442,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 self?.handleAirGapHardLockEngaged()
             }
         }
+        Self.excludeExistingModelsDirectoryFromBackup(at: modelsDirectory)
         scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
     }
 
@@ -427,6 +463,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                 }
             }
         }
+        Self.excludeExistingModelsDirectoryFromBackup(at: modelsDirectory)
         scanInstalledModels(catalog: MobileModelCatalogItem.defaultCohort)
     }
 
@@ -480,13 +517,15 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     }
 
     public func scanInstalledModels(catalog: [MobileModelCatalogItem]) {
+        Self.excludeExistingModelsDirectoryFromBackup(at: modelsDirectory)
         let fm = FileManager.default
         for item in catalog {
             let destination = modelsDirectory.appendingPathComponent(item.filename)
             if fm.fileExists(atPath: destination.path) {
                 Task { [weak self] in
                     let digest = await Task.detached(priority: .utility) {
-                        Self.computeSha256Hex(forFileAt: destination)
+                        try? Self.ensureBackupExcludedModelFile(at: destination)
+                        return Self.computeSha256Hex(forFileAt: destination)
                     }.value
                     guard let self else { return }
                     if let digest {
@@ -796,7 +835,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
             let stagingURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("sw-import-\(modelId)-\(UUID().uuidString).gguf.part")
             do {
-                try Self.stageIncomingDownload(from: sourceURL, to: stagingURL)
+                try Self.stageIncomingDownload(from: sourceURL, to: stagingURL, consumeSourceViaAtomicMove: false)
                 return .success(stagingURL)
             } catch {
                 Self.deleteRegularFileNoFollow(at: stagingURL)
@@ -1317,10 +1356,7 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     hadDurableBackup = false
                 }
 
-                var excluded = destURL
-                var values = URLResourceValues()
-                values.isExcludedFromBackup = true
-                try? excluded.setResourceValues(values)
+                try Self.ensureBackupExcludedModelFile(at: destURL)
                 return .installed(sha256Hex: installedDigest, matchesExpected: true)
             } catch {
                 Self.deleteRegularFileNoFollow(at: stagedURL)
@@ -1365,15 +1401,20 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     }
 
     /// Stages a finished `URLSession` download onto a unique durable sibling before atomically replacing `partURL`,
-    /// ensuring a failed copy never destroys a previously staged `.part` file.
+    /// ensuring a failed move/copy never destroys a previously staged `.part` file.
+    /// When `consumeSourceViaAtomicMove == true` (the default for OS-managed `URLSessionDownloadTask` temp files),
+    /// uses zero-copy same-volume `Darwin.rename(2)` + `fsync` + `isExcludedFromBackup = true` so multi-gigabyte
+    /// `.gguf` weights are not double-written against iOS's 1 GiB / 24h `EXC_RESOURCE` disk-writes watchdog.
     public nonisolated static func stageIncomingDownload(
         from location: URL,
-        to partURL: URL
+        to partURL: URL,
+        consumeSourceViaAtomicMove: Bool = true
     ) throws {
         try ModelWriterLockTable.withExclusivePathLock(for: partURL) {
             if location.standardizedFileURL == partURL.standardizedFileURL {
                 try fsyncRegularFile(at: partURL)
                 try fsyncDirectory(at: partURL.deletingLastPathComponent())
+                try? ensureBackupExcludedModelFile(at: partURL)
                 return
             }
             let fm = FileManager.default
@@ -1392,10 +1433,18 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                     userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link while staging incoming download"]
                 )
             }
+            var srcStat = Darwin.stat()
+            guard Darwin.lstat(location.path, &srcStat) == 0, (srcStat.st_mode & S_IFMT) == S_IFREG else {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadNoSuchFileError,
+                    userInfo: [NSLocalizedDescriptionKey: "Incoming download file is missing or not a regular file: \(location.lastPathComponent)"]
+                )
+            }
             var hadBackup = false
             var renameAttempted = false
             do {
-                try fm.createDirectory(at: partDir, withIntermediateDirectories: true)
+                try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: partDir)
                 guard !isSymbolicLink(at: partDir) else {
                     throw NSError(
                         domain: NSCocoaErrorDomain,
@@ -1403,13 +1452,29 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
                         userInfo: [NSLocalizedDescriptionKey: "Refusing symbolic link staging directory"]
                     )
                 }
-                try fm.copyItem(at: location, to: incomingURL)
+                if consumeSourceViaAtomicMove {
+                    if Darwin.rename(location.path, incomingURL.path) != 0 {
+                        let renameErr = errno
+                        if renameErr == EXDEV || renameErr == EPERM || renameErr == EACCES {
+                            try fm.copyItem(at: location, to: incomingURL)
+                        } else {
+                            throw NSError(
+                                domain: NSPOSIXErrorDomain,
+                                code: Int(renameErr),
+                                userInfo: [NSLocalizedDescriptionKey: "Atomic move failed while staging incoming download: errno \(renameErr)"]
+                            )
+                        }
+                    }
+                } else {
+                    try fm.copyItem(at: location, to: incomingURL)
+                }
                 try fsyncRegularFile(at: incomingURL)
                 hadBackup = try stageDurableBackupCopy(of: partURL, to: backupPartURL, in: partDir)
                 renameAttempted = true
                 try atomicRenameRegularFile(from: incomingURL, to: partURL)
                 try fsyncRegularFile(at: partURL)
                 try fsyncDirectory(at: partDir)
+                try? ensureBackupExcludedModelFile(at: partURL)
                 if hadBackup {
                     deleteRegularFileNoFollow(at: backupPartURL)
                     try? fsyncDirectory(at: partDir)

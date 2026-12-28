@@ -147,6 +147,72 @@ impl HardwareProfile {
     }
 }
 
+/// Minimum measured post-load OS/Jetsam RAM headroom (MiB) required before
+/// already-resident non-mmap GGUF weights may be credited back during KV-cache
+/// fit verification (`AGENTS.md` Rules 3 & 4).
+///
+/// Below `384 MiB` remaining headroom after weights are already in RAM, resident
+/// weights are NEVER credited so genuinely OOM / low-RAM devices fail closed.
+pub const RESIDENT_POST_LOAD_MIN_HEADROOM_MB: u64 = 384;
+
+thread_local! {
+    static RESIDENT_WEIGHTS_CREDIT_MB: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Compute effective pre-weight available RAM (MiB) when `resident_weight_mb` of
+/// immutable non-mmap GGUF weights are ALREADY resident in process RAM and therefore
+/// already deducted from `measured_post_load_avail_mb` (`os_proc_available_memory()`
+/// on iOS / `MemAvailable` on Android/Linux).
+///
+/// Returns `measured_post_load_avail_mb` unchanged (fail-closed, zero credit) when
+/// `resident_weight_mb == 0` or `measured_post_load_avail_mb < RESIDENT_POST_LOAD_MIN_HEADROOM_MB`.
+/// Otherwise credits `resident_weight_mb` back (clamped to `ram_total_mb` when non-zero)
+/// so downstream KV-cache fit verification does not double-subtract already-resident weights.
+pub const fn apply_resident_weights_credit_mb(
+    measured_post_load_avail_mb: u64,
+    ram_total_mb: u64,
+    resident_weight_mb: u64,
+) -> u64 {
+    if resident_weight_mb == 0 || measured_post_load_avail_mb < RESIDENT_POST_LOAD_MIN_HEADROOM_MB {
+        return measured_post_load_avail_mb;
+    }
+    let credited = measured_post_load_avail_mb.saturating_add(resident_weight_mb);
+    if ram_total_mb > 0 && credited > ram_total_mb {
+        ram_total_mb
+    } else {
+        credited
+    }
+}
+
+/// Scoped RAII guard crediting already-resident non-mmap GGUF weights on the current
+/// thread while native engine constructors call [`probe_hardware`] for KV-cache fit checks.
+pub struct ResidentWeightsCreditGuard {
+    prev_mb: u64,
+}
+
+impl ResidentWeightsCreditGuard {
+    /// Activate resident-weight credit for `weight_bytes` when `!is_mmap`.
+    pub fn enter(weight_bytes: u64, is_mmap: bool) -> Self {
+        let credit_mb = if is_mmap || weight_bytes == 0 {
+            0
+        } else {
+            weight_bytes.div_ceil(1024 * 1024)
+        };
+        let prev_mb = RESIDENT_WEIGHTS_CREDIT_MB.with(|cell| {
+            let prev = cell.get();
+            cell.set(credit_mb);
+            prev
+        });
+        Self { prev_mb }
+    }
+}
+
+impl Drop for ResidentWeightsCreditGuard {
+    fn drop(&mut self) {
+        RESIDENT_WEIGHTS_CREDIT_MB.with(|cell| cell.set(self.prev_mb));
+    }
+}
+
 /// Query live iOS Jetsam per-process available memory headroom in MiB via
 /// Apple's `<os/proc.h>` `os_proc_available_memory()` (iOS 13+).
 ///
@@ -212,6 +278,13 @@ pub fn probe_hardware() -> HardwareProfile {
         } else {
             (0, false, "unmeasured".to_string())
         };
+
+    let resident_credit_mb = RESIDENT_WEIGHTS_CREDIT_MB.with(std::cell::Cell::get);
+    let ram_available_mb = if ram_available_measured {
+        apply_resident_weights_credit_mb(ram_available_mb, ram_total_mb, resident_credit_mb)
+    } else {
+        ram_available_mb
+    };
 
     let mut gpus = Vec::new();
     let mut metal_working_set_mb = None;
@@ -1254,5 +1327,41 @@ mod tests {
             assert!(measured.supported);
             assert!(measured.recommended_context > 0);
         }
+    }
+
+    #[test]
+    fn resident_weights_credit_avoids_double_charge_and_fails_closed_below_floor() {
+        // iOS 26/27 iPhone 18 Pro (12 GB, 1,114 MiB remaining after 955 MiB weights loaded):
+        // credits 955 MiB back -> 2,069 MiB so KV fit does not double-subtract weights.
+        assert_eq!(apply_resident_weights_credit_mb(1_114, 12_288, 955), 2_069);
+
+        // Exact safety boundary (384 MiB remaining): credit still applies cleanly.
+        assert_eq!(
+            apply_resident_weights_credit_mb(RESIDENT_POST_LOAD_MIN_HEADROOM_MB, 8_192, 955),
+            RESIDENT_POST_LOAD_MIN_HEADROOM_MB + 955
+        );
+
+        // Dangerously low remaining headroom (< 384 MiB): MUST fail closed with ZERO credit.
+        assert_eq!(apply_resident_weights_credit_mb(383, 8_192, 955), 383);
+        assert_eq!(apply_resident_weights_credit_mb(256, 4_096, 955), 256);
+        assert_eq!(apply_resident_weights_credit_mb(0, 4_096, 955), 0);
+
+        // Clamped to total RAM when non-zero.
+        assert_eq!(apply_resident_weights_credit_mb(3_500, 4_096, 955), 4_096);
+
+        // Zero credit is a no-op; RAII guard sets & restores cleanly.
+        assert_eq!(apply_resident_weights_credit_mb(1_114, 12_288, 0), 1_114);
+        assert_eq!(RESIDENT_WEIGHTS_CREDIT_MB.with(std::cell::Cell::get), 0);
+        {
+            let _g1 = ResidentWeightsCreditGuard::enter(954 * 1024 * 1024, false);
+            assert_eq!(RESIDENT_WEIGHTS_CREDIT_MB.with(std::cell::Cell::get), 954);
+            {
+                // Mmap weights receive zero credit (not pre-allocated as dirty heap).
+                let _g2 = ResidentWeightsCreditGuard::enter(954 * 1024 * 1024, true);
+                assert_eq!(RESIDENT_WEIGHTS_CREDIT_MB.with(std::cell::Cell::get), 0);
+            }
+            assert_eq!(RESIDENT_WEIGHTS_CREDIT_MB.with(std::cell::Cell::get), 954);
+        }
+        assert_eq!(RESIDENT_WEIGHTS_CREDIT_MB.with(std::cell::Cell::get), 0);
     }
 }

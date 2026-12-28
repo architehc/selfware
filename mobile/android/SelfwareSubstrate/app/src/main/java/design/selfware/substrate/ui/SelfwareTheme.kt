@@ -7,9 +7,11 @@ import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -292,6 +294,20 @@ enum class SubstrateAppearanceMode(
         DAY -> SYSTEM
     }
 
+    /**
+     * Immediate 2-state Day ↔ Night toggle for the quick header pill so every single tap
+     * produces a visible polarity switch (never two consecutive identical bright/dark frames).
+     * `"Follow System"` remains available via Settings, long-press, or [nextMode].
+     */
+    fun quickToggle(systemDark: Boolean): SubstrateAppearanceMode =
+        if (resolveDarkTheme(systemDark)) DAY else NIGHT
+
+    fun effectiveShortLabel(systemDark: Boolean): String =
+        if (resolveDarkTheme(systemDark)) NIGHT.shortLabel else DAY.shortLabel
+
+    fun effectiveDisplayName(systemDark: Boolean): String =
+        if (resolveDarkTheme(systemDark)) NIGHT.displayName else DAY.displayName
+
     fun resolveDarkTheme(systemDark: Boolean): Boolean = when (this) {
         SYSTEM -> systemDark
         NIGHT -> true
@@ -355,19 +371,30 @@ data class DayNightAntiGlareAudit(
 )
 
 /**
- * 1-tap Material 3 (`>= 48dp`) Auto / Night / Day appearance toggle pill with WCAG AA contrast.
+ * 1-tap Material 3 (`>= 48dp`) immediate Day ↔ Night appearance toggle pill with WCAG AA contrast.
+ * Long-pressing (when [onResetToSystem] is wired) resets back to Follow System (`Auto`).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AppearanceModeTogglePill(
     mode: SubstrateAppearanceMode,
     onCycleMode: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onResetToSystem: (() -> Unit)? = null
 ) {
     val palette = LocalSelfwarePalette.current
-    val icon = when (mode) {
-        SubstrateAppearanceMode.SYSTEM -> Icons.Default.BrightnessAuto
-        SubstrateAppearanceMode.NIGHT -> Icons.Default.DarkMode
-        SubstrateAppearanceMode.DAY -> Icons.Default.LightMode
+    val effectiveDark = palette.isDark
+    val nextTarget = mode.quickToggle(systemDark = effectiveDark)
+    val icon = if (effectiveDark) Icons.Default.DarkMode else Icons.Default.LightMode
+    val effectiveLabel = if (effectiveDark) {
+        SubstrateAppearanceMode.NIGHT.shortLabel
+    } else {
+        SubstrateAppearanceMode.DAY.shortLabel
+    }
+    val effectiveName = if (effectiveDark) {
+        SubstrateAppearanceMode.NIGHT.displayName
+    } else {
+        SubstrateAppearanceMode.DAY.displayName
     }
     val tint = accessibleAccentInk(palette.accent, palette.panelAlt, palette.isDark)
     val shape = RoundedCornerShape(24.dp)
@@ -379,11 +406,17 @@ fun AppearanceModeTogglePill(
             .clip(shape)
             .background(palette.panelAlt)
             .border(BorderStroke(1.dp, palette.hairline), shape)
-            .clickable(role = Role.Button, onClick = onCycleMode)
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onCycleMode,
+                onLongClick = onResetToSystem,
+                onLongClickLabel = if (onResetToSystem != null) "Follow system appearance" else null
+            )
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .semantics {
+                val autoSuffix = if (mode == SubstrateAppearanceMode.SYSTEM) " (Auto)" else ""
                 contentDescription =
-                    "Appearance mode: ${mode.displayName}. Tap to switch to ${mode.nextMode().displayName}."
+                    "Appearance mode: $effectiveName$autoSuffix. Tap to switch to ${nextTarget.displayName}."
             }
             .testTag("substrate_appearance_toggle_btn")
     ) {
@@ -394,7 +427,7 @@ fun AppearanceModeTogglePill(
             modifier = Modifier.size(16.dp)
         )
         Text(
-            text = mode.shortLabel,
+            text = effectiveLabel,
             style = SelfwareTypography.MonoBadge,
             color = palette.textPrimary,
             maxLines = 1,

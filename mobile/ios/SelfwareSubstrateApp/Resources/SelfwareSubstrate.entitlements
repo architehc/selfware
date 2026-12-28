@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Debug / Development entitlements for SelfwareSubstrate (`project.yml` Debug config).
+      Signing & Runtime Honesty (`AGENTS.md` Rule 3):
+      - Signed Paid Apple Developer builds (Debug / TestFlight / App Store) embed
+        `com.apple.developer.kernel.increased-memory-limit` via the provisioning profile so iOS
+        raises the Jetsam ceiling above ~3.36 GiB on 6-12 GiB iPhones/iPads for local GGUF models.
+      - Unsigned CI / ad-hoc builds (`CODE_SIGNING_ALLOWED=NO`) compile cleanly with this file
+        referenced, without embedding a code signature or provisioning profile.
+      - BrowserStack real-device runs re-sign uploaded IPAs with BrowserStack's wildcard profile,
+        which strips restricted capabilities like `increased-memory-limit`; runtime preflight
+        therefore ALWAYS measures live `os_proc_available_memory()` rather than assuming this
+        entitlement is active.
+      - Free Personal-Team local deploys strip paid-only keys via `deploy_iphone_x.sh --personal-team`.
+    -->
+    <key>com.apple.developer.kernel.increased-memory-limit</key>
+    <true/>
+</dict>
+</plist>

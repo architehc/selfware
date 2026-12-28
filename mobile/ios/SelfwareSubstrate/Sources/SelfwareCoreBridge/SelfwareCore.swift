@@ -18018,6 +18018,9 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         var deliveredFile = false
         var isResumedTask = false
         var stagedViaDownloadTask = false
+        var usedBackgroundSession = false
+        var didRetryOnEphemeral = false
+        var originalRequest: URLRequest?
         var userPaused = false
         var producedResumeData: Data?
 
@@ -18032,6 +18035,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             fileDescriptor: Int32,
             initialTxBytes: UInt64,
             isResumedTask: Bool = false,
+            usedBackgroundSession: Bool = false,
+            originalRequest: URLRequest? = nil,
             callbacks: DownloadCallbacks
         ) {
             self.trackingId = trackingId
@@ -18044,6 +18049,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             self.fileDescriptor = fileDescriptor
             self.txBytes = initialTxBytes
             self.isResumedTask = isResumedTask
+            self.usedBackgroundSession = usedBackgroundSession
+            self.originalRequest = originalRequest
             self.callbacks = callbacks
         }
 
@@ -18146,13 +18153,68 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Threshold (`500 MiB`) above which production GGUF model downloads prefer an out-of-process
+    /// `URLSessionConfiguration.background(withIdentifier:)` session so `nsurlsessiond` handles
+    /// network-to-disk writes instead of hitting iOS's 1 GiB / 24h foreground `EXC_RESOURCE`
+    /// disk-writes watchdog (`1,073,741,824` bytes / 86400 s).
+    public static let largeModelBackgroundDownloadThresholdBytes: UInt64 = 500 * 1024 * 1024
+
+    public static func shouldPreferBackgroundDownloadSession(
+        expectedSizeBytes: UInt64?,
+        preferBackgroundForLargeModels: Bool = true
+    ) -> Bool {
+        guard preferBackgroundForLargeModels, let expected = expectedSizeBytes else {
+            return false
+        }
+        return expected >= largeModelBackgroundDownloadThresholdBytes
+    }
+
+    /// Builds a hardened `URLSessionConfiguration` for verified Hugging Face GGUF downloads.
+    /// Returns `URLSessionConfiguration.background(withIdentifier:)` when `expectedSizeBytes >= 500 MiB`
+    /// (and `preferBackgroundForLargeModels == true`) to stay under iOS's 1 GiB / 24h foreground
+    /// disk-write limit, and `URLSessionConfiguration.ephemeral` otherwise.
+    public static func makeModelDownloadSessionConfiguration(
+        expectedSizeBytes: UInt64?,
+        backgroundSessionIdentifier: String = "design.selfware.substrate.model-download.\(UUID().uuidString)",
+        preferBackgroundForLargeModels: Bool = true
+    ) -> URLSessionConfiguration {
+        if shouldPreferBackgroundDownloadSession(
+            expectedSizeBytes: expectedSizeBytes,
+            preferBackgroundForLargeModels: preferBackgroundForLargeModels
+        ) {
+            let bg = URLSessionConfiguration.background(withIdentifier: backgroundSessionIdentifier)
+            bg.isDiscretionary = false
+            bg.sessionSendsLaunchEvents = true
+            bg.waitsForConnectivity = false
+            bg.timeoutIntervalForRequest = 60
+            bg.timeoutIntervalForResource = 1800
+            bg.httpShouldSetCookies = false
+            bg.urlCache = nil
+            bg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            return bg
+        }
+        let ephemeral = URLSessionConfiguration.ephemeral
+        ephemeral.waitsForConnectivity = false
+        ephemeral.timeoutIntervalForRequest = 30
+        ephemeral.timeoutIntervalForResource = 600
+        ephemeral.httpShouldSetCookies = false
+        ephemeral.urlCache = nil
+        ephemeral.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        return ephemeral
+    }
+
+    private struct SessionTaskKey: Hashable {
+        let sessionId: ObjectIdentifier
+        let taskId: Int
+    }
+
     private let stateLock = NSLock()
     private var hardLocked: Bool
     private var lanControlAllowed: Bool
     private var nextTrackingId: UInt64 = 1
     private var activeTasks: [UInt64: URLSessionTask] = [:]
-    private var meshContextsByTaskId: [Int: MeshDataTaskContext] = [:]
-    private var downloadContextsByTaskId: [Int: DownloadTaskContext] = [:]
+    private var meshContextsByTaskId: [SessionTaskKey: MeshDataTaskContext] = [:]
+    private var downloadContextsByTaskId: [SessionTaskKey: DownloadTaskContext] = [:]
     private var quiescenceWaiters: [CheckedContinuation<Void, Never>] = []
 
     private var lanTxBytes: UInt64 = 0
@@ -18169,7 +18231,10 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
     public private(set) var hfRedirectValidator: HuggingFaceRedirectValidator!
     private var nativeClientBox: (any SelfwareSubstrateManaging)?
     private var outcomeSink: OutcomeSink?
+    private let hasCustomSessionConfiguration: Bool
+    public let preferBackgroundSessionForLargeModels: Bool
     private var session: URLSession!
+    private var backgroundDownloadSession: URLSession?
 
     public init(
         initiallyHardLocked: Bool = true,
@@ -18177,7 +18242,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         dnsResolver: DnsResolver? = nil,
         nativeClient: (any SelfwareSubstrateManaging)? = nil,
         pinnedTlsCertSha256Hex: String? = nil,
-        outcomeSink: OutcomeSink? = nil
+        outcomeSink: OutcomeSink? = nil,
+        preferBackgroundSessionForLargeModels: Bool = true
     ) {
         let resolvedDns: DnsResolver = dnsResolver ?? { host in try Self.resolveHostWithGetAddrInfo(host) }
         self.hardLocked = initiallyHardLocked
@@ -18186,6 +18252,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         self.nativeClientBox = nativeClient
         self.pinnedLanTlsCertSha256Hex = pinnedTlsCertSha256Hex?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.outcomeSink = outcomeSink
+        self.hasCustomSessionConfiguration = (configuration != nil)
+        self.preferBackgroundSessionForLargeModels = preferBackgroundSessionForLargeModels
         super.init()
 
         self.hfRedirectValidator = HuggingFaceRedirectValidator(
@@ -18207,6 +18275,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
 
     deinit {
         session.invalidateAndCancel()
+        backgroundDownloadSession?.invalidateAndCancel()
     }
 
     public func bindNativeClient(
@@ -18355,6 +18424,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         var tasksToCancel: [URLSessionTask] = []
         var downloadsToAbort: [DownloadTaskContext] = []
         var clientToCancel: (any SelfwareSubstrateManaging)?
+        var bgSessionToInvalidate: URLSession?
 
         stateLock.lock()
         hardLocked = locked
@@ -18362,6 +18432,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             lanControlAllowed = false
             clientToCancel = nativeClientBox
             tasksToCancel = Array(activeTasks.values)
+            bgSessionToInvalidate = backgroundDownloadSession
+            backgroundDownloadSession = nil
             for (_, ctx) in meshContextsByTaskId {
                 ctx.cancelledByHardLock = true
             }
@@ -18381,6 +18453,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             for task in tasksToCancel {
                 task.cancel()
             }
+            bgSessionToInvalidate?.invalidateAndCancel()
             emitOutcome(
                 NetworkSocketOutcome(
                     purpose: "air_gap_hard_lock",
@@ -18894,7 +18967,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
                 recordOutcomeOnCompletion: recordOutcomeOnCompletion,
                 continuation: cont
             )
-            meshContextsByTaskId[task.taskIdentifier] = ctx
+            meshContextsByTaskId[SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: task.taskIdentifier)] = ctx
             stateLock.unlock()
 
             task.resume()
@@ -19008,13 +19081,78 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         return hasResumeMarker
     }
 
-    private static func stageCompletedDownloadFileNoFollow(from sourceURL: URL, to partURL: URL) throws -> UInt64 {
+    /// Atomically claims a completed `URLSessionDownloadTask` temporary file onto `partURL` via
+    /// same-volume `Darwin.rename(2)` + `fsync` + `isExcludedFromBackup = true` so multi-gigabyte
+    /// `.gguf` payloads are NEVER double-written through app-memory buffers (preventing iOS 26/27
+    /// `EXC_RESOURCE` 1 GiB / 24h foreground disk-write watchdog kills). Falls back to `O_NOFOLLOW`
+    /// streaming copy strictly when `rename(2)` fails with `EXDEV`/`EPERM`/`EACCES`.
+    public static func moveCompletedDownloadAtomicallyNoFollow(from sourceURL: URL, to partURL: URL) throws -> UInt64 {
         var srcSt = Darwin.stat()
         guard sourceURL.path.withCString({ Darwin.lstat($0, &srcSt) }) == 0,
               (srcSt.st_mode & S_IFMT) == S_IFREG
         else {
             throw AirGapNetworkError.transportFailed("Completed download temp file is missing or not a regular file.")
         }
+
+        let parentDir = partURL.deletingLastPathComponent()
+        try SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: parentDir)
+        var parentSt = Darwin.stat()
+        guard parentDir.path.withCString({ Darwin.lstat($0, &parentSt) }) == 0,
+              (parentSt.st_mode & S_IFMT) == S_IFDIR
+        else {
+            throw AirGapNetworkError.transportFailed("Refusing model download into symlinked or missing directory.")
+        }
+
+        var existingSt = Darwin.stat()
+        if partURL.path.withCString({ Darwin.lstat($0, &existingSt) }) == 0 {
+            guard (existingSt.st_mode & S_IFMT) == S_IFREG else {
+                throw AirGapNetworkError.transportFailed("Refusing symlink or non-regular .part path (\(partURL.lastPathComponent)).")
+            }
+        }
+
+        let renameRc = sourceURL.path.withCString { srcPath in
+            partURL.path.withCString { dstPath in
+                Darwin.rename(srcPath, dstPath)
+            }
+        }
+        if renameRc == 0 {
+            var fd = partURL.path.withCString { Darwin.open($0, O_RDWR | O_NOFOLLOW | O_CLOEXEC) }
+            if fd < 0 && (Darwin.errno == EACCES || Darwin.errno == EROFS) {
+                fd = partURL.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+            }
+            guard fd >= 0 else {
+                DownloadTaskContext.unlinkRegularOrPartNoFollow(at: partURL)
+                throw AirGapNetworkError.transportFailed("Unable to fsync atomically moved download .part file.")
+            }
+            defer { _ = Darwin.close(fd) }
+            var movedSt = Darwin.stat()
+            guard Darwin.fstat(fd, &movedSt) == 0, (movedSt.st_mode & S_IFMT) == S_IFREG else {
+                DownloadTaskContext.unlinkRegularOrPartNoFollow(at: partURL)
+                throw AirGapNetworkError.transportFailed("Atomically moved download .part path is not a regular file.")
+            }
+            _ = Darwin.fchmod(fd, mode_t(0o600))
+            _ = Darwin.fcntl(fd, F_FULLFSYNC)
+            _ = Darwin.fsync(fd)
+
+            let dirFd = parentDir.path.withCString { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) }
+            if dirFd >= 0 {
+                _ = Darwin.fcntl(dirFd, F_FULLFSYNC)
+                _ = Darwin.fsync(dirFd)
+                _ = Darwin.close(dirFd)
+            }
+            var excludedPart = partURL
+            var partValues = URLResourceValues()
+            partValues.isExcludedFromBackup = true
+            try? excludedPart.setResourceValues(partValues)
+            return UInt64(max(0, movedSt.st_size))
+        }
+
+        let renameErr = Darwin.errno
+        guard renameErr == EXDEV || renameErr == EPERM || renameErr == EACCES else {
+            let reason = String(cString: Darwin.strerror(renameErr))
+            throw AirGapNetworkError.transportFailed("Atomic move of completed download failed: \(reason)")
+        }
+
         let srcFd = sourceURL.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
         guard srcFd >= 0 else {
             throw AirGapNetworkError.transportFailed("Unable to open completed URLSessionDownloadTask temp file.")
@@ -19064,13 +19202,68 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             totalCopied += UInt64(readCount)
         }
 
+        _ = Darwin.fcntl(dstFd, F_FULLFSYNC)
         _ = Darwin.fsync(dstFd)
         closedDst = true
         if Darwin.close(dstFd) != 0 {
             DownloadTaskContext.unlinkRegularOrPartNoFollow(at: partURL)
             throw AirGapNetworkError.transportFailed("Closing staged download .part file failed.")
         }
+        var excludedPart = partURL
+        var partValues = URLResourceValues()
+        partValues.isExcludedFromBackup = true
+        try? excludedPart.setResourceValues(partValues)
         return totalCopied
+    }
+
+    private static func stageCompletedDownloadFileNoFollow(from sourceURL: URL, to partURL: URL) throws -> UInt64 {
+        try moveCompletedDownloadAtomicallyNoFollow(from: sourceURL, to: partURL)
+    }
+
+    private func resolveModelDownloadSession(expectedSizeBytes: UInt64?) -> URLSession {
+        guard !hasCustomSessionConfiguration,
+              Self.shouldPreferBackgroundDownloadSession(
+                  expectedSizeBytes: expectedSizeBytes,
+                  preferBackgroundForLargeModels: preferBackgroundSessionForLargeModels
+              )
+        else {
+            return session
+        }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if hardLocked {
+            return session
+        }
+        if let existing = backgroundDownloadSession {
+            return existing
+        }
+        let bgCfg = Self.makeModelDownloadSessionConfiguration(
+            expectedSizeBytes: expectedSizeBytes,
+            preferBackgroundForLargeModels: true
+        )
+        let created = URLSession(configuration: bgCfg, delegate: self, delegateQueue: nil)
+        backgroundDownloadSession = created
+        return created
+    }
+
+    /// Returns `true` when an `nsurlsessiond` background download failed due to a sandbox
+    /// temporary file creation/open/write error (observed on iPadOS sandbox hosts), where a
+    /// single automatic retry on the ephemeral download session recovers cleanly while keeping
+    /// air-gap hard-lock, HTTPS allowlisting, and zero-copy `O_NOFOLLOW` staging intact.
+    public static func shouldRetryBackgroundDownloadWithEphemeralSession(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain {
+            if nsErr.code == NSURLErrorCannotCreateFile
+                || nsErr.code == NSURLErrorCannotOpenFile
+                || nsErr.code == NSURLErrorCannotWriteToFile
+            {
+                return true
+            }
+        }
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("cannot create file")
+            || lower.contains("cannot open file")
+            || lower.contains("cannot write to file")
     }
 
     @discardableResult
@@ -19140,14 +19333,16 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         request.httpShouldHandleCookies = false
         let initialTxBytes = Self.estimateHttpRequestTxBytes(for: request)
 
+        let downloadSession = resolveModelDownloadSession(expectedSizeBytes: expectedSizeBytes)
+        let usedBackground = (downloadSession !== session)
         let isResumed: Bool
         let task: URLSessionDownloadTask
         if let resumeData {
             isResumed = true
-            task = session.downloadTask(withResumeData: resumeData)
+            task = downloadSession.downloadTask(withResumeData: resumeData)
         } else {
             isResumed = false
-            task = session.downloadTask(with: request)
+            task = downloadSession.downloadTask(with: request)
         }
         task.taskDescription = modelId
 
@@ -19163,7 +19358,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         let trackingId = nextTrackingId
         nextTrackingId += 1
         activeTasks[trackingId] = task
-        downloadContextsByTaskId[task.taskIdentifier] = DownloadTaskContext(
+        downloadContextsByTaskId[SessionTaskKey(sessionId: ObjectIdentifier(downloadSession), taskId: task.taskIdentifier)] = DownloadTaskContext(
             trackingId: trackingId,
             modelId: modelId,
             url: url.absoluteString,
@@ -19174,6 +19369,8 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
             fileDescriptor: -1,
             initialTxBytes: initialTxBytes,
             isResumedTask: isResumed,
+            usedBackgroundSession: usedBackground,
+            originalRequest: request,
             callbacks: callbacks
         )
         stateLock.unlock()
@@ -19182,12 +19379,15 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
         return task
     }
 
-    private func markDownloadContextPaused(forTaskId taskId: Int) -> DownloadTaskContext? {
+    private func markDownloadContextPaused(forTask task: URLSessionTask) -> DownloadTaskContext? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        let dlCtx = downloadContextsByTaskId[taskId]
-        dlCtx?.userPaused = true
-        return dlCtx
+        let matched = downloadContextsByTaskId.first { key, ctx in
+            key.taskId == task.taskIdentifier
+                && (task.taskDescription == nil || ctx.modelId == task.taskDescription)
+        }?.value
+        matched?.userPaused = true
+        return matched
     }
 
     private func storeValidatedResumeData(_ data: Data?, on dlCtx: DownloadTaskContext?) {
@@ -19199,7 +19399,7 @@ public final class AirGapNetworkController: NSObject, @unchecked Sendable {
     /// Pauses an active `URLSessionDownloadTask` via `cancel(byProducingResumeData:)` (`§4.2`),
     /// returning Apple's validated resume data blob when supported by the server/transport.
     public func pauseModelDownload(_ task: URLSessionTask) async -> Data? {
-        let dlCtx = markDownloadContextPaused(forTaskId: task.taskIdentifier)
+        let dlCtx = markDownloadContextPaused(forTask: task)
 
         guard let dlTask = task as? URLSessionDownloadTask else {
             task.cancel()
@@ -19411,8 +19611,9 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         totalBytesExpectedToWrite: Int64
     ) {
         _ = bytesWritten
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: downloadTask.taskIdentifier)
         stateLock.lock()
-        let dlCtx = downloadContextsByTaskId[downloadTask.taskIdentifier]
+        let dlCtx = downloadContextsByTaskId[taskKey]
         let locked = hardLocked
         stateLock.unlock()
 
@@ -19428,6 +19629,17 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         }
         if let http = downloadTask.response as? HTTPURLResponse {
             dl.httpResponse = http
+            if let finalUrl = http.url,
+               (finalUrl.scheme?.lowercased() != "https"
+                || !HuggingFaceRedirectValidator.isAllowedHuggingFaceHost(finalUrl.host?.lowercased() ?? ""))
+            {
+                stateLock.lock()
+                blockedRequests += 1
+                stateLock.unlock()
+                dl.abortAndUnlinkPartFile(error: .unpinnedDownloadUrl(finalUrl.absoluteString))
+                downloadTask.cancel()
+                return
+            }
             if (300..<400).contains(http.statusCode) {
                 let err = dl.failureOverride ?? .redirectBlocked(statusCode: http.statusCode)
                 dl.redirectBlockedCode = http.statusCode
@@ -19489,8 +19701,9 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: downloadTask.taskIdentifier)
         stateLock.lock()
-        let dlCtx = downloadContextsByTaskId[downloadTask.taskIdentifier]
+        let dlCtx = downloadContextsByTaskId[taskKey]
         let locked = hardLocked
         stateLock.unlock()
 
@@ -19505,6 +19718,16 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         }
         if let http = (downloadTask.response as? HTTPURLResponse) ?? dl.httpResponse {
             dl.httpResponse = http
+            if let finalUrl = http.url,
+               (finalUrl.scheme?.lowercased() != "https"
+                || !HuggingFaceRedirectValidator.isAllowedHuggingFaceHost(finalUrl.host?.lowercased() ?? ""))
+            {
+                stateLock.lock()
+                blockedRequests += 1
+                stateLock.unlock()
+                dl.abortAndUnlinkPartFile(error: .unpinnedDownloadUrl(finalUrl.absoluteString))
+                return
+            }
             if (300..<400).contains(http.statusCode) {
                 dl.redirectBlockedCode = http.statusCode
                 dl.abortAndUnlinkPartFile(error: .redirectBlocked(statusCode: http.statusCode))
@@ -19578,11 +19801,12 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
             return
         }
 
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: task.taskIdentifier)
         stateLock.lock()
-        let meshCtx = meshContextsByTaskId[task.taskIdentifier]
+        let meshCtx = meshContextsByTaskId[taskKey]
         let meshExpectedHost = meshCtx?.expectedTlsHost
         let meshPinnedTlsHex = meshCtx?.pinnedTlsCertSha256Hex ?? pinnedLanTlsCertSha256Hex
-        let dlExpectedHost = downloadContextsByTaskId[task.taskIdentifier]?.currentHost
+        let dlExpectedHost = downloadContextsByTaskId[taskKey]?.currentHost
         let locked = hardLocked
         stateLock.unlock()
 
@@ -19633,9 +19857,10 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: task.taskIdentifier)
         stateLock.lock()
-        let meshCtx = meshContextsByTaskId[task.taskIdentifier]
-        let dlCtx = downloadContextsByTaskId[task.taskIdentifier]
+        let meshCtx = meshContextsByTaskId[taskKey]
+        let dlCtx = downloadContextsByTaskId[taskKey]
         stateLock.unlock()
 
         // `/api/mesh/*` LAN requests: strictly ZERO redirects permitted (`P0 #3` & `P0 #4`)!
@@ -19709,9 +19934,10 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: dataTask.taskIdentifier)
         stateLock.lock()
-        let meshCtx = meshContextsByTaskId[dataTask.taskIdentifier]
-        let dlCtx = downloadContextsByTaskId[dataTask.taskIdentifier]
+        let meshCtx = meshContextsByTaskId[taskKey]
+        let dlCtx = downloadContextsByTaskId[taskKey]
         let locked = hardLocked
         stateLock.unlock()
 
@@ -19790,9 +20016,10 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: dataTask.taskIdentifier)
         stateLock.lock()
-        let meshCtx = meshContextsByTaskId[dataTask.taskIdentifier]
-        let dlCtx = downloadContextsByTaskId[dataTask.taskIdentifier]
+        let meshCtx = meshContextsByTaskId[taskKey]
+        let dlCtx = downloadContextsByTaskId[taskKey]
         let locked = hardLocked
         stateLock.unlock()
 
@@ -19848,13 +20075,14 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
         var waiters: [CheckedContinuation<Void, Never>] = []
         var lockedNow = false
 
+        let taskKey = SessionTaskKey(sessionId: ObjectIdentifier(session), taskId: task.taskIdentifier)
         stateLock.lock()
         lockedNow = hardLocked
-        if let m = meshContextsByTaskId.removeValue(forKey: task.taskIdentifier) {
+        if let m = meshContextsByTaskId.removeValue(forKey: taskKey) {
             meshCtx = m
             activeTasks.removeValue(forKey: m.trackingId)
         }
-        if let d = downloadContextsByTaskId.removeValue(forKey: task.taskIdentifier) {
+        if let d = downloadContextsByTaskId.removeValue(forKey: taskKey) {
             dlCtx = d
             activeTasks.removeValue(forKey: d.trackingId)
         }
@@ -20085,6 +20313,36 @@ extension AirGapNetworkController: URLSessionDataDelegate, URLSessionDownloadDel
             }
 
             if let error {
+                if d.usedBackgroundSession,
+                   !d.didRetryOnEphemeral,
+                   !d.userPaused,
+                   !lockedNow,
+                   let retryReq = d.originalRequest,
+                   Self.shouldRetryBackgroundDownloadWithEphemeralSession(error)
+                {
+                    d.didRetryOnEphemeral = true
+                    d.usedBackgroundSession = false
+                    d.isResumedTask = false
+                    d.stagedViaDownloadTask = false
+                    d.rxBytes = 0
+                    d.httpResponse = nil
+                    d.abortAndUnlinkPartFile()
+                    let fallbackTask = self.session.downloadTask(with: retryReq)
+                    fallbackTask.taskDescription = d.modelId
+                    stateLock.lock()
+                    if hardLocked {
+                        blockedRequests += 1
+                        stateLock.unlock()
+                        fallbackTask.cancel()
+                        d.callbacks.onCompleteError(AirGapNetworkError.cancelledByHardLock, nil, true)
+                        return
+                    }
+                    activeTasks[d.trackingId] = fallbackTask
+                    downloadContextsByTaskId[SessionTaskKey(sessionId: ObjectIdentifier(self.session), taskId: fallbackTask.taskIdentifier)] = d
+                    stateLock.unlock()
+                    fallbackTask.resume()
+                    return
+                }
                 d.abortAndUnlinkPartFile()
                 let nsErr = error as NSError
                 let rawResume = d.producedResumeData ?? (nsErr.userInfo[NSURLSessionDownloadTaskResumeData] as? Data)

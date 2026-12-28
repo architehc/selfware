@@ -101,13 +101,14 @@ pub use gpu_vulkan::{
     VulkanSingleCbPool, VulkanVendorFamily, VulkanWeightRegion,
 };
 pub use hardware_probe::{
-    assess_medgemma_e4b_capability_with_thermal_provenance, ios_available_memory_mb,
-    medgemma_e4b_fits_budget, mobile_recommended_context_and_kv, probe_hardware,
-    probe_medgemma_e4b_capability, GpuDevice, GpuVendor, HardwareProfile, MedGemmaE4bCapability,
-    MedGemmaE4bResidencyTier, MobileThermalLevel, MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB,
+    apply_resident_weights_credit_mb, assess_medgemma_e4b_capability_with_thermal_provenance,
+    ios_available_memory_mb, medgemma_e4b_fits_budget, mobile_recommended_context_and_kv,
+    probe_hardware, probe_medgemma_e4b_capability, GpuDevice, GpuVendor, HardwareProfile,
+    MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MobileThermalLevel,
+    ResidentWeightsCreditGuard, MEDGEMMA_E4B_FULL_MIN_AVAILABLE_RAM_MB,
     MEDGEMMA_E4B_FULL_MIN_TOTAL_RAM_MB, MEDGEMMA_E4B_MIN_AVAILABLE_RAM_MB,
     MEDGEMMA_E4B_MIN_TOTAL_RAM_MB, MEDGEMMA_E4B_REJECT_TOTAL_RAM_CEILING_MB,
-    MEDGEMMA_E4B_SAFETY_RESERVE_BYTES,
+    MEDGEMMA_E4B_SAFETY_RESERVE_BYTES, RESIDENT_POST_LOAD_MIN_HEADROOM_MB,
 };
 pub use k_quants::{verify_sme2_hardware_parity, Sme2HardwareSelftest};
 pub use kv_cache::{KvCacheStats, KvPrecision};

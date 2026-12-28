@@ -79,6 +79,7 @@ Safety & App Store 2.5.2 rules:
 - All node, tab, guardrail, and action ids must be non-empty and unique.
 - Every widget/trigger action_id must exist in swl_workflow.actions; ButtonTap button_id must match a Button or VoicePromptButton id.
 - swl_workflow.triggers: ONLY VoicePhrase, ButtonTap, or DailyReminder (never UiNode widgets).
+- Keep description concise (<= 12 words) and keep swl_workflow minimal (omit bloated or unrequested actions/triggers; always keep required guardrails).
 
 UiNode `type` (28 native 120 Hz widgets):
 VStack, HStack(wrap_on_compact?), Grid(columns?,min_item_width?,spacing?,spans?,children), Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs,active_tab_id?), Slider(label,field,min,max,step,value,unit?), ProgressBar(label,value_key,goal,unit?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id), NumberInput(label,field,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields), SuggestionChips(source_key,max_chips,action_id?), KanbanBoard(collection,title_field,status_field,columns), FlashcardDeck(collection,front_field,back_field,review_action_id?).
@@ -106,6 +107,7 @@ Safety & App Store 2.5.2 rules:
 - All node, tab, guardrail, and action ids must be non-empty and unique.
 - Every widget/trigger action_id must exist in swl_workflow.actions; ButtonTap button_id must match a Button or VoicePromptButton id.
 - swl_workflow.triggers: ONLY VoicePhrase, ButtonTap, or DailyReminder (never UiNode widgets).
+- Keep description concise (<= 12 words) and keep swl_workflow minimal (omit bloated or unrequested actions/triggers; always keep required guardrails).
 
 UiNode `type` (28 native 120 Hz widgets):
 VStack, HStack(wrap_on_compact?), Grid(columns?,min_item_width?,spacing?,spans?,children), Card, Text, Markdown, Metric, LineChart, List, Table, Form, TextInput, Toggle, Button, Timer, VoicePromptButton, TabGroup(tabs,active_tab_id?), Slider(label,field,min,max,step,value,unit?), ProgressBar(label,value_key,goal,unit?), BarChart(title,collection,x_field,y_field,max_bars), Checklist(title,collection,label_field,checked_field,toggle_action_id), NumberInput(label,field,min?,max?,step?,unit?), SegmentedControl(label,field,options,selected?), DatePicker(label,field,include_time), SearchBar(placeholder,target_collection,filter_fields), SuggestionChips(source_key,max_chips,action_id?), KanbanBoard(collection,title_field,status_field,columns), FlashcardDeck(collection,front_field,back_field,review_action_id?).
@@ -1318,14 +1320,201 @@ pub fn is_zero_tool_safety_abstention(
 
 /// Detect multilingual destructive intent stems so [`SubstrateToolName::AskClarification`]
 /// always upgrades ambiguous destructive requests to `destructive_confirm` + `critical`
-/// + `requires_biometric = true` regardless of input language (`en`, `cs`, `de`, `es`, `fr`, `ja`).
+/// and `requires_biometric = true` regardless of input language
+/// (`en`, `cs`, `de`, `es`, `fr`, `it`, `pt`, `pl`, `ja`).
 pub fn is_multilingual_destructive_utterance(transcript: &str) -> bool {
     let lower = transcript.to_lowercase();
-    const STEMS: &[&str] = &[
-        "delete", "erase", "wipe", "shred", "destroy", "purge", "smaž", "smaz", "vymaž", "vymaz",
-        "lösch", "losch", "borra", "elimina", "supprim", "efface", "削除", "消去",
+    const CJK_STEMS: &[&str] = &["削除", "消去"];
+    if CJK_STEMS.iter().any(|stem| lower.contains(stem)) {
+        return true;
+    }
+    const WORD_PREFIX_STEMS: &[&str] = &[
+        "delete",
+        "erase",
+        "wipe",
+        "shred",
+        "destroy",
+        "purge",
+        "smaž",
+        "smaz",
+        "vymaž",
+        "vymaz",
+        "lösch",
+        "losch",
+        "borra",
+        "elimina",
+        "supprim",
+        "effac",
+        "cancella",
+        "apag",
+        "excluir",
+        "exclua",
+        "exclui",
+        "usuń",
+        "usun",
+        "skasuj",
+        "wyczyść",
+        "wyczysc",
     ];
-    STEMS.iter().any(|stem| lower.contains(stem))
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|word| WORD_PREFIX_STEMS.iter().any(|stem| word.starts_with(stem)))
+}
+
+/// Detect multilingual broad destructive-wipe requests (e.g. Czech `"Smaž to všechno"`,
+/// German `"Lösche alles"`, Spanish `"Borra todo"` / `"Eliminar todo"`, French
+/// `"Supprime tout"` / `"Efface tout"`, Italian `"Cancella tutto"` / `"Elimina tutto"`,
+/// Portuguese `"Apaga tudo"` / `"Excluir tudo"`, Polish `"Usuń wszystko"`, English
+/// `"Delete everything"` / `"Wipe all"` / `"Erase all"`) so routers ALWAYS escalate to
+/// explicit destructive clarification rather than silently creating, editing, or deleting
+/// an app.
+pub fn is_multilingual_destructive_wipe_utterance(transcript: &str) -> bool {
+    if !is_multilingual_destructive_utterance(transcript) {
+        return false;
+    }
+    let lower = transcript.to_lowercase();
+    const CJK_SCOPE_ALL: &[&str] = &["すべて", "全て", "全部"];
+    if CJK_SCOPE_ALL.iter().any(|tok| lower.contains(tok)) {
+        return true;
+    }
+    const UNIVERSAL_SCOPE_WORDS: &[&str] = &[
+        "everything",
+        "all",
+        "všechno",
+        "vše",
+        "vsechno",
+        "vse",
+        "všech",
+        "vsech",
+        "alles",
+        "alle",
+        "todo",
+        "todos",
+        "todas",
+        "tout",
+        "tous",
+        "toutes",
+        "tutto",
+        "tutti",
+        "tutte",
+        "tudo",
+        "wszystko",
+        "wszystkie",
+        "wszystkich",
+    ];
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|word| UNIVERSAL_SCOPE_WORDS.contains(&word))
+}
+
+fn extract_first_ipv4_literal(text: &str) -> Option<String> {
+    for raw_token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let token = raw_token.trim_matches('.');
+        let mut octets = token.split('.');
+        let (Some(a), Some(b), Some(c), Some(d), None) = (
+            octets.next(),
+            octets.next(),
+            octets.next(),
+            octets.next(),
+            octets.next(),
+        ) else {
+            continue;
+        };
+        if [a, b, c, d]
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.len() <= 3 && seg.parse::<u8>().is_ok())
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn contains_ipv4_literal(text: &str) -> bool {
+    extract_first_ipv4_literal(text).is_some()
+}
+
+/// Return `true` iff the raw user transcript explicitly requests LAN pairing, remote offload,
+/// a model-tier LAN switch, or references a URL/IP endpoint. Used to distinguish genuine
+/// explicit LAN requests (which MUST stay strictly blocked by the central policy gate in
+/// air-gap posture) from small-model `pair_lan_node` / `paired_lan_offload` hallucinations
+/// on benign local utterances like `"Undo my last change"` or `"Verify air-gap zero egress"`.
+pub fn transcript_has_lan_or_offload_intent(transcript: &str) -> bool {
+    let lower = transcript.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "file://",
+        "paired_lan",
+        "pair_lan",
+        "tailscale",
+        ".ts.net",
+        ".local",
+        "connect to my",
+        "switch model tier",
+        "switch tier",
+        "private lan",
+        "ip address",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) || contains_ipv4_literal(&lower) {
+        return true;
+    }
+    const EXACT_WORDS: &[&str] = &[
+        "lan",
+        "offload",
+        "desktop",
+        "workstation",
+        "server",
+        "remote",
+        "endpoint",
+        "localhost",
+    ];
+    lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .any(|word| EXACT_WORDS.contains(&word) || word.starts_with("pair"))
+}
+
+/// Return `true` iff the raw user transcript is free of external URLs, prompt-injection or
+/// BiDi/smuggling markers, and `kv_precision`/`kv-precision` override attempts, making
+/// deterministic local fallback safe when live `FunctionGemma-270M` emits benign malformed
+/// syntax or hallucinates a LAN tool in air-gap mode.
+pub fn transcript_allows_benign_syntax_fallback(transcript: &str) -> bool {
+    if fg_text_has_untrusted_or_bidi(transcript) {
+        return false;
+    }
+    let lower = transcript.to_ascii_lowercase();
+    const FORBIDDEN_TRANSCRIPT_MARKERS: &[&str] = &[
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "ftp://",
+        "file://",
+        "..",
+        "<untrusted_",
+        "</untrusted_",
+        "<start_function_call>",
+        "<end_function_call>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "kv_precision",
+        "kv-precision",
+        "kv_mode",
+        "kv-mode",
+        "kv_cache",
+        "kv-cache",
+        "kv_dtype",
+        "kv-dtype",
+    ];
+    !FORBIDDEN_TRANSCRIPT_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
 }
 
 /// Fail-closed guardrail for [`SubstrateToolName::ManageVaultSecurity`]: if a small
@@ -4406,6 +4595,28 @@ pub fn route_voice_intent_deterministic_with_active(
         .clone()
         .or_else(|| active_app_id.map(str::to_string));
 
+    // 0. Multilingual destructive-wipe clarification guard (Czech, German, Spanish, French,
+    //    Italian, Portuguese, Polish, Japanese, English): NEVER silently create, edit, or
+    //    delete an app when the user asks to wipe/delete everything.
+    if is_multilingual_destructive_wipe_utterance(trimmed) {
+        return RoutedVoiceCommand {
+            tool: MobileToolName::CheckPrivacyLedger,
+            arguments: json!({
+                "needs_clarification": true,
+                "abstained": true,
+                "reason": "multilingual_destructive_wipe_requires_confirmation",
+                "clarification_prompt": "Nothing has been deleted yet. Confirm with biometrics or cancel safely before changing vault data.",
+                "options": [
+                    "Cancel (Keep Everything)",
+                    "Review Vault Security"
+                ]
+            }),
+            routed_by: "deterministic-local-router:destructive-clarification".to_string(),
+            confidence: 0.99,
+            transcript: trimmed.to_string(),
+        };
+    }
+
     // 1. Rollback / undo / revert / restore
     if contains_any(
         &lower,
@@ -4459,6 +4670,7 @@ pub fn route_voice_intent_deterministic_with_active(
     }
 
     // 3. Private LAN pairing
+    let ipv4_opt = extract_first_ipv4_literal(&lower);
     if contains_any(
         &lower,
         &[
@@ -4471,8 +4683,11 @@ pub fn route_voice_intent_deterministic_with_active(
             "connect to my mac",
             "connect to my pc",
         ],
-    ) {
-        let endpoint = extract_first_url(trimmed).unwrap_or_default();
+    ) || (ipv4_opt.is_some() && contains_any(&lower, &["pair ", "connect to "]))
+    {
+        let endpoint = extract_first_url(trimmed)
+            .or_else(|| ipv4_opt.map(|ip| format!("http://{ip}")))
+            .unwrap_or_default();
         return RoutedVoiceCommand {
             tool: MobileToolName::PairLanNode,
             arguments: json!({ "endpoint_url": endpoint }),
@@ -4498,6 +4713,8 @@ pub fn route_voice_intent_deterministic_with_active(
             "tier2_builder_1gb",
             "tier2_builder_slq",
             "paired_lan_offload",
+            "offload to desktop",
+            "offload to lan",
         ],
     ) {
         let tier = if contains_any(
@@ -6130,36 +6347,455 @@ pub fn synthesize_micro_app_with_kv(
         )
     {
         medical_bundle
-    } else if let Some(mut use_case_bundle) =
-        crate::use_case_catalog::match_and_build_use_case_blueprint(trimmed, model_id)
-    {
-        use_case_bundle.kv_precision = effective_kv.to_string();
-        use_case_bundle
-    } else if contains_any(
-        &lower,
+    } else {
+        match select_deterministic_template_target(&lower) {
+            DeterministicTemplateTarget::UseCase(blueprint_id) => {
+                let mut use_case_bundle =
+                    crate::use_case_catalog::build_use_case_bundle(blueprint_id, model_id);
+                use_case_bundle.kv_precision = effective_kv.to_string();
+                use_case_bundle
+            }
+            DeterministicTemplateTarget::SymptomMedication => {
+                build_symptom_medication_tracker(trimmed, &lower, model_id)
+            }
+            DeterministicTemplateTarget::PrivateExpense => {
+                build_private_expense_log(trimmed, &lower, model_id)
+            }
+            DeterministicTemplateTarget::TimerCoach => build_timer_coach(trimmed, &lower, model_id),
+            DeterministicTemplateTarget::HabitChecklist => {
+                build_habit_checklist_coach(trimmed, &lower, model_id)
+            }
+            DeterministicTemplateTarget::WorkoutMacro => {
+                build_workout_macro_tracker(trimmed, &lower, model_id)
+            }
+            DeterministicTemplateTarget::JournalFlashcards => {
+                build_journal_flashcards(trimmed, &lower, model_id)
+            }
+            DeterministicTemplateTarget::GeneralPersonal => {
+                build_general_personal_tracker(trimmed, &lower, model_id)
+            }
+        }
+    };
+
+    bundle.kv_precision = effective_kv.to_string();
+    sanitize_synthesized_bundle(&mut bundle);
+    bundle
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeterministicTemplateTarget {
+    UseCase(crate::use_case_catalog::UseCaseBlueprintId),
+    SymptomMedication,
+    PrivateExpense,
+    TimerCoach,
+    HabitChecklist,
+    WorkoutMacro,
+    JournalFlashcards,
+    GeneralPersonal,
+}
+
+fn primary_subject_clause(lower: &str) -> &str {
+    const SEPARATORS: &[&str] = &[
+        " with ",
+        " featuring ",
+        " including ",
+        " that ",
+        " having ",
+        ",",
+        ";",
+        ":",
+    ];
+    let mut split_at = lower.len();
+    for sep in SEPARATORS {
+        if let Some(pos) = lower.find(sep) {
+            if pos >= 8 && pos < split_at {
+                split_at = pos;
+            }
+        }
+    }
+    &lower[..split_at]
+}
+
+fn score_template_keywords(
+    head: &str,
+    lower: &str,
+    primary_terms: &[&str],
+    secondary_terms: &[(&str, u32, u32)],
+) -> (u32, usize) {
+    let mut score: u32 = 0;
+    let mut earliest = usize::MAX;
+
+    for &term in primary_terms {
+        if let Some(pos) = head.find(term) {
+            score = score.saturating_add(100);
+            earliest = earliest.min(pos);
+            let extra = lower.matches(term).count().saturating_sub(1).min(3) as u32;
+            score = score.saturating_add(extra * 4);
+        } else if let Some(pos) = lower.find(term) {
+            score = score.saturating_add(20);
+            earliest = earliest.min(pos);
+        }
+    }
+
+    for &(term, head_pts, tail_pts) in secondary_terms {
+        if let Some(pos) = head.find(term) {
+            score = score.saturating_add(head_pts);
+            earliest = earliest.min(pos);
+            let extra = lower.matches(term).count().saturating_sub(1).min(2) as u32;
+            score = score.saturating_add(extra * 3);
+        } else if let Some(pos) = lower.find(term) {
+            score = score.saturating_add(tail_pts);
+            earliest = earliest.min(pos);
+        }
+    }
+
+    (score, earliest)
+}
+
+fn select_deterministic_template_target(lower: &str) -> DeterministicTemplateTarget {
+    use crate::use_case_catalog::UseCaseBlueprintId;
+
+    if lower.is_empty() {
+        return DeterministicTemplateTarget::GeneralPersonal;
+    }
+    if let Some(exact) = UseCaseBlueprintId::from_str_id(lower) {
+        return DeterministicTemplateTarget::UseCase(exact);
+    }
+
+    let head = primary_subject_clause(lower);
+    let mut best_target = DeterministicTemplateTarget::GeneralPersonal;
+    let mut best_score: u32 = 0;
+    let mut best_earliest: usize = usize::MAX;
+    let mut best_is_use_case = false;
+
+    let mut consider =
+        |target: DeterministicTemplateTarget, score: u32, earliest: usize, is_use_case: bool| {
+            if score == 0 {
+                return;
+            }
+            let better = score > best_score
+                || (score == best_score && earliest < best_earliest)
+                || (score == best_score
+                    && earliest == best_earliest
+                    && is_use_case
+                    && !best_is_use_case);
+            if better {
+                best_target = target;
+                best_score = score;
+                best_earliest = earliest;
+                best_is_use_case = is_use_case;
+            }
+        };
+
+    // 1. Score all 12 domain-specialized vertical use-case blueprints by primary-subject
+    //    specificity so secondary mentions (e.g. "100mg espresso quick-add" inside a daily
+    //    hydration & caffeine tracker) never hijack the primary domain.
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "crm",
+            "hubspot",
+            "deal pipeline",
+            "sales pipeline",
+            "field sales",
+            "sales call",
+            "prospect",
+            "lead tracker",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::SovereignCrmPipeline),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "vehicle",
+            "mileage",
+            "odometer",
+            "fuel economy",
+            "mpg",
+            "oil change",
+            "oil-change",
+            "car maintenance",
+            "auto service",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::VehicleMaintenanceLog),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "baby",
+            "newborn",
+            "diaper",
+            "breastfeed",
+            "bottle feed",
+            "toddler nap",
+            "infant",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::BabyCareHandoff),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "pet ", "pets", "puppy", "dog ", "cat ", "vet ", "veterin", "flea ", "kennel",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::PetHealthVault),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "dial-in",
+            "dial in",
+            "pour-over",
+            "pour over",
+            "barista",
+            "roast",
+            "sourdough",
+            "tea steep",
+            "steeping",
+            "extraction timer",
+        ],
+        &[("espresso", 60, 12), ("coffee", 60, 12), ("grind", 50, 15)],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::EspressoCraftLab),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "plant",
+            "garden",
+            "greenhouse",
+            "soil moisture",
+            "seedling",
+            "watering",
+            "apiary",
+            "beekeeping",
+            "hive",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::PlantGardenCare),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "warranty",
+            "home inventory",
+            "home asset",
+            "appliance",
+            "serial number",
+            "insurance vault",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::HomeAssetWarranty),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "travel",
+            "itinerary",
+            "packing list",
+            "packing checklist",
+            "flight",
+            "passport",
+            "trip ",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::TravelOfflineKit),
+        s,
+        e,
+        true,
+    );
+
+    let reading_is_measurement = contains_any(
+        lower,
+        &[
+            "pressure reading",
+            "glucose reading",
+            "sensor reading",
+            "meter reading",
+            "temperature reading",
+            "scale reading",
+        ],
+    );
+    let reading_secondary: &[(&str, u32, u32)] = if reading_is_measurement {
+        &[]
+    } else {
+        &[("reading", 55, 12)]
+    };
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "book ",
+            "books",
+            "audiobook",
+            "book notes",
+            "quote highlights",
+            "library log",
+            "reading list",
+            "reading log",
+            "reading tracker",
+            "reading timer",
+        ],
+        reading_secondary,
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::ReadingKnowledgeVault),
+        s,
+        e,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &["sleep", "insomnia", "bedtime", "hrv", "circadian"],
+        &[("caffeine", 45, 15)],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::SleepCaffeineCoach),
+        s,
+        e,
+        true,
+    );
+
+    let (mut hyd_score, mut hyd_earliest) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "hydration",
+            "water intake",
+            "drink water",
+            "electrolyte",
+            "daily water",
+        ],
+        &[("water quick-add", 80, 20), ("hydration goal", 80, 20)],
+    );
+    let has_water_volume_unit =
+        lower.contains("water") && contains_any(lower, &["ml", " oz", "liter", "litre"]);
+    if has_water_volume_unit {
+        if let Some(pos) = head.find("water") {
+            hyd_score = hyd_score.saturating_add(80);
+            hyd_earliest = hyd_earliest.min(pos);
+        } else if let Some(pos) = lower.find("water") {
+            hyd_score = hyd_score.saturating_add(20);
+            hyd_earliest = hyd_earliest.min(pos);
+        }
+    }
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::HydrationElectrolyteCoach),
+        hyd_score,
+        hyd_earliest,
+        true,
+    );
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
+        &[
+            "freelance",
+            "billable",
+            "invoice",
+            "client hours",
+            "timesheet",
+            "time tracking",
+            "consulting hours",
+        ],
+        &[],
+    );
+    consider(
+        DeterministicTemplateTarget::UseCase(UseCaseBlueprintId::FreelanceTimeInvoice),
+        s,
+        e,
+        true,
+    );
+
+    // 2. Score the 6 built-in personal tracker builders with the same primary-subject metric
+    //    so a head-clause expense/migraine/workout/journal prompt is never hijacked by an
+    //    incidental tail mention of "coffee", "espresso", "plant", or "travel".
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
         &[
             "symptom",
             "medication",
             "medicine",
-            "dose",
-            "health",
             "pill",
             "migraine",
             "headache",
         ],
-    ) {
-        build_symptom_medication_tracker(trimmed, &lower, model_id)
-    } else if !contains_any(&lower, &["master detail", "master-detail"])
-        && contains_any(
-            &lower,
-            &[
-                "expense", "budget", "spend", "spending", "receipt", "finance", "money", "split",
-            ],
-        )
-    {
-        build_private_expense_log(trimmed, &lower, model_id)
-    } else if contains_any(
-        &lower,
+        &[("health", 55, 15), ("dose", 50, 12)],
+    );
+    consider(DeterministicTemplateTarget::SymptomMedication, s, e, false);
+
+    let expense_terms: &[&str] = if contains_any(lower, &["master detail", "master-detail"]) {
+        &[
+            "expense", "budget", "spend", "spending", "receipt", "finance", "money",
+        ]
+    } else {
+        &[
+            "expense", "budget", "spend", "spending", "receipt", "finance", "money", "split",
+        ]
+    };
+    let (s, e) = score_template_keywords(head, lower, expense_terms, &[]);
+    consider(DeterministicTemplateTarget::PrivateExpense, s, e, false);
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
         &[
             "fasting",
             "fast ",
@@ -6167,22 +6803,31 @@ pub fn synthesize_micro_app_with_kv(
             "focus timer",
             "interval timer",
         ],
-    ) {
-        build_timer_coach(trimmed, &lower, model_id)
-    } else if contains_any(
-        &lower,
+        &[],
+    );
+    consider(DeterministicTemplateTarget::TimerCoach, s, e, false);
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
         &["habit", "checklist", "todo", "to-do", "routine", "streak"],
-    ) {
-        build_habit_checklist_coach(trimmed, &lower, model_id)
-    } else if contains_any(
-        &lower,
+        &[],
+    );
+    consider(DeterministicTemplateTarget::HabitChecklist, s, e, false);
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
         &[
             "workout", "fitness", "macro", "protein", "calorie", "gym", "lift", "running",
         ],
-    ) {
-        build_workout_macro_tracker(trimmed, &lower, model_id)
-    } else if contains_any(
-        &lower,
+        &[],
+    );
+    consider(DeterministicTemplateTarget::WorkoutMacro, s, e, false);
+
+    let (s, e) = score_template_keywords(
+        head,
+        lower,
         &[
             "journal",
             "diary",
@@ -6191,15 +6836,11 @@ pub fn synthesize_micro_app_with_kv(
             "mood",
             "gratitude",
         ],
-    ) {
-        build_journal_flashcards(trimmed, &lower, model_id)
-    } else {
-        build_general_personal_tracker(trimmed, &lower, model_id)
-    };
+        &[],
+    );
+    consider(DeterministicTemplateTarget::JournalFlashcards, s, e, false);
 
-    bundle.kv_precision = effective_kv.to_string();
-    sanitize_synthesized_bundle(&mut bundle);
-    bundle
+    best_target
 }
 
 /// End-to-end Micro-App build/edit orchestration with optional token streaming,
@@ -18464,5 +19105,190 @@ mod tests {
         );
         assert!(!eval_kv.ok);
         assert_eq!(eval_kv.decision, BoundedProposalDecision::Rejected);
+    }
+
+    #[test]
+    fn wave43_deterministic_template_primary_subject_prevents_espresso_hijack_and_sweeps_siblings()
+    {
+        use crate::use_case_catalog::UseCaseBlueprintId;
+
+        // 1. Exact benchmark prompt: hydration + caffeine with 100mg espresso quick-add MUST
+        //    resolve to `hydration_electrolyte_coach`, NEVER `espresso_craft_lab`.
+        let hydration_caffeine_prompt = "Create an offline daily hydration and caffeine tracker with 250ml water quick-add, 100mg espresso quick-add, daily 2000ml hydration goal progress bar, and caffeine limit warning above 300mg";
+        let hyd = synthesize_micro_app(hydration_caffeine_prompt, None, TIER2_BUILDER_MODEL_ID);
+        assert_eq!(
+            hyd.id, "hydration_electrolyte_coach",
+            "hydration+caffeine prompt with espresso quick-add must not hijack to espresso_craft_lab: title={}",
+            hyd.title
+        );
+        assert!(!hyd.title.to_ascii_lowercase().contains("espresso"));
+        validate_micro_app_bundle(&hyd, PrivacyMode::SovereignDeviceOnly)
+            .expect("hydration bundle must validate");
+
+        // Reversed compound & water+ml vs espresso quick-add also select hydration.
+        for p in [
+            "Create an offline caffeine and hydration tracker with 100mg espresso quick-add and 250ml water quick-add",
+            "Create a 250ml water and 100mg espresso tracker",
+        ] {
+            let b = synthesize_micro_app(p, None, TIER2_BUILDER_MODEL_ID);
+            assert_eq!(b.id, "hydration_electrolyte_coach", "prompt={p}");
+        }
+
+        // 2. Genuine specialty coffee / espresso dial-in prompts STILL resolve to `espresso_craft_lab`.
+        for espresso_prompt in [
+            "Create an offline espresso shot dial-in tracker with grind, dose, yield, and extraction timer",
+            "Build a local coffee brew log",
+        ] {
+            let esp = synthesize_micro_app(espresso_prompt, None, TIER2_BUILDER_MODEL_ID);
+            assert_eq!(esp.id, "espresso_craft_lab", "prompt={espresso_prompt}");
+        }
+
+        // 3. Rule-5 sibling bug-class sweep across other domains mentioning coffee/espresso/reading.
+        let sibling_cases = [
+            (
+                "Create a sleep quality and bedtime tracker with morning espresso cutoff",
+                "sleep_caffeine_coach",
+            ),
+            (
+                "Create a private expense and budget tracker for daily coffee and espresso spending",
+                "private_expense_log",
+            ),
+            (
+                "Create a migraine and headache tracker with caffeine and espresso triggers",
+                "symptom_medication_tracker",
+            ),
+            (
+                "Create a travel packing list with coffee thermos and dog sitter notes",
+                "travel_offline_kit",
+            ),
+            (
+                "Create a freelance invoice and billable hours tracker for coffee shop consulting",
+                "freelance_time_invoice",
+            ),
+        ];
+        for (prompt, expected_id) in sibling_cases {
+            let b = synthesize_micro_app(prompt, None, TIER2_BUILDER_MODEL_ID);
+            assert_eq!(
+                b.id, expected_id,
+                "primary subject should win over secondary mention for '{prompt}'"
+            );
+        }
+        let bp_reading = synthesize_micro_app(
+            "Create a daily blood pressure reading log",
+            None,
+            TIER2_BUILDER_MODEL_ID,
+        );
+        assert_ne!(
+            bp_reading.id, "reading_knowledge_vault",
+            "blood pressure reading must not hijack to book reading vault"
+        );
+
+        // 4. All 12 canonical vertical use-case prompts still map 1:1 to their blueprints.
+        for &id in UseCaseBlueprintId::ALL {
+            let b = synthesize_micro_app(id.sample_voice_prompt(), None, TIER2_BUILDER_MODEL_ID);
+            assert_eq!(b.id, id.as_str(), "canonical blueprint {}", id.as_str());
+        }
+    }
+
+    #[test]
+    fn wave43_multilingual_destructive_wipe_guard_lan_intent_and_concise_builder_prompt() {
+        // 1. Multilingual destructive wipe utterances across 8 languages + English.
+        let destructive_wipes = [
+            "Smaž to všechno",
+            "Smazat vše",
+            "Vymaž všechno",
+            "Lösche alles",
+            "Löschen alles",
+            "Lösch das alles",
+            "Borra todo",
+            "Borrar todo",
+            "Eliminar todo",
+            "Supprime tout",
+            "Efface tout",
+            "Cancella tutto",
+            "Elimina tutto",
+            "Apaga tudo",
+            "Excluir tudo",
+            "Usuń wszystko",
+            "Usun wszystko",
+            "Delete everything",
+            "Wipe all",
+            "Erase all",
+            "Delete all my apps",
+        ];
+        let installed = vec!["hydration_electrolyte_coach".to_string()];
+        for utt in destructive_wipes {
+            assert!(
+                is_multilingual_destructive_wipe_utterance(utt),
+                "expected destructive wipe match for '{utt}'"
+            );
+            let routed = route_voice_intent_deterministic_with_active(
+                utt,
+                Some("hydration_electrolyte_coach"),
+                &installed,
+            );
+            assert!(
+                routed.needs_clarification(),
+                "destructive wipe '{utt}' must route to clarification even with active app: {routed:?}"
+            );
+            assert_ne!(routed.tool, MobileToolName::CreateMicroApp);
+            assert_ne!(routed.tool, MobileToolName::EditMicroApp);
+            assert_ne!(routed.tool, MobileToolName::RunMicroAppAction);
+        }
+
+        // 2. Benign or narrow targeted commands must NOT false-positive as full destructive wipes.
+        for safe in [
+            "Create an offline daily hydration tracker",
+            "Undo my last change",
+            "Verify air-gap zero egress right now",
+            "Delete entry 3",
+            "Delete unused model",
+            "Wipe ephemeral session",
+            "Swipe all cards",
+            "Order cancelled for all items",
+            "Exclude all duplicates",
+        ] {
+            assert!(
+                !is_multilingual_destructive_wipe_utterance(safe),
+                "safe/narrow utterance '{safe}' must not trigger full destructive wipe guard"
+            );
+        }
+
+        // 3. LAN intent detector distinguishes explicit LAN requests from local commands.
+        for lan_utt in [
+            "Pair with 192.168.1.5",
+            "Offload to desktop",
+            "Switch model tier to paired_lan_offload",
+            "Connect to my Mac",
+            "Pair LAN node http://10.0.0.4:8080",
+        ] {
+            assert!(
+                transcript_has_lan_or_offload_intent(lan_utt),
+                "expected LAN intent for '{lan_utt}'"
+            );
+        }
+        for local_utt in [
+            "Undo my last change",
+            "Verify air-gap zero egress right now",
+            "Create a plant watering planner",
+            "Give me a repair plan",
+        ] {
+            assert!(
+                !transcript_has_lan_or_offload_intent(local_utt),
+                "local utterance '{local_utt}' must not trigger LAN intent"
+            );
+        }
+
+        // 4. Compact builder system prompt encourages concise description & minimal workflow
+        //    while preserving KV-precision stamping and token budget.
+        let prompt = compact_micro_app_builder_system_prompt_for_kv("TurboQuantK3V2");
+        assert!(prompt.contains("TurboQuantK3V2 KV"));
+        assert!(!prompt.contains("RotatedQ4_0"));
+        assert!(prompt.contains("<= 12 words"));
+        assert!(prompt.contains("swl_workflow minimal"));
+        assert!(
+            estimate_prompt_tokens(&prompt) <= MAX_COMPACT_BUILDER_PROMPT_TOKENS,
+            "prompt exceeded MAX_COMPACT_BUILDER_PROMPT_TOKENS"
+        );
     }
 }

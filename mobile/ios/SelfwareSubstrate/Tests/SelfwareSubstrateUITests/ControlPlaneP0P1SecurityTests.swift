@@ -4361,7 +4361,7 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             .night
         )
 
-        // 3. Coordinator 1-tap cycle: system -> night -> day -> system.
+        // 3. Coordinator 1-tap cycle: system -> night -> day -> system (preserved for Settings).
         let coord = SubstrateAppCoordinator()
         coord.setAppearanceMode(.system, defaults: isolatedDefaults)
         XCTAssertEqual(coord.appearanceMode, .system)
@@ -4371,6 +4371,44 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertEqual(coord.appearanceMode, .day)
         coord.cycleAppearanceMode(defaults: isolatedDefaults)
         XCTAssertEqual(coord.appearanceMode, .system)
+
+        // 4. Quick header pill 2-state Day <-> Night toggle guarantees an immediate visible polarity flip on every tap.
+        coord.setAppearanceMode(.system, defaults: isolatedDefaults)
+        coord.toggleDayNight(systemColorScheme: .light, defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .night)
+        coord.toggleDayNight(systemColorScheme: .light, defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .day)
+        coord.toggleDayNight(systemColorScheme: .light, defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .night)
+
+        coord.setAppearanceMode(.system, defaults: isolatedDefaults)
+        coord.toggleDayNight(systemColorScheme: .dark, defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .day)
+        coord.toggleDayNight(systemColorScheme: .dark, defaults: isolatedDefaults)
+        XCTAssertEqual(coord.appearanceMode, .night)
+
+        // 5. Hardware-aware low-overhead motion budget auto-enables on < 4.5 GiB RAM or Low Power Mode.
+        XCTAssertTrue(
+            SubstrateMotionBudget.shouldEnableLowOverheadMotion(
+                systemReduceMotion: false,
+                isLowPowerMode: false,
+                totalRamMb: 3_470
+            )
+        )
+        XCTAssertTrue(
+            SubstrateMotionBudget.shouldEnableLowOverheadMotion(
+                systemReduceMotion: false,
+                isLowPowerMode: true,
+                totalRamMb: 8_192
+            )
+        )
+        XCTAssertFalse(
+            SubstrateMotionBudget.shouldEnableLowOverheadMotion(
+                systemReduceMotion: false,
+                isLowPowerMode: false,
+                totalRamMb: 8_192
+            )
+        )
     }
 
     func testWave34_PostWalRollbackRecoveryPendingBlocksMutationsAndAdvancesOpGenerationInSwift() throws {
@@ -5935,6 +5973,252 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
             XCTAssertEqual(provider.generateKeyCount, 1, "Retry after network-loss repair MUST reuse stagedKeyId without minting a duplicate key")
             XCTAssertEqual(provider.attestKeyCount, 1)
         }
+    }
+
+    // MARK: - Wave 43: iOS 26/27 EXC_RESOURCE 1 GiB/24h I/O Hygiene, Backup Exclusion, Entitlements & Prefill Cue
+
+    @MainActor
+    func testWave43_IosModelDownloadIoHygieneBackupExclusionAtomicMoveAndBackgroundSessionPolicy() throws {
+        // 1. Background URLSession selection policy (>500 MiB production GGUF fetches vs <500 MiB)
+        XCTAssertEqual(AirGapNetworkController.largeModelBackgroundDownloadThresholdBytes, 500 * 1024 * 1024)
+        XCTAssertFalse(
+            AirGapNetworkController.shouldPreferBackgroundDownloadSession(expectedSizeBytes: 286_162_144),
+            "273 MiB router GGUF stays on ephemeral foreground downloadTask"
+        )
+        XCTAssertTrue(
+            AirGapNetworkController.shouldPreferBackgroundDownloadSession(expectedSizeBytes: 999_984_736),
+            "1 GiB LFM3 GGUF MUST prefer background URLSessionConfiguration to avoid iOS 1 GiB/24h foreground EXC_RESOURCE limit"
+        )
+        XCTAssertTrue(
+            AirGapNetworkController.shouldPreferBackgroundDownloadSession(expectedSizeBytes: 1_587_721_664)
+        )
+        XCTAssertFalse(
+            AirGapNetworkController.shouldPreferBackgroundDownloadSession(
+                expectedSizeBytes: 999_984_736,
+                preferBackgroundForLargeModels: false
+            )
+        )
+
+        let bgCfg = AirGapNetworkController.makeModelDownloadSessionConfiguration(
+            expectedSizeBytes: 999_984_736,
+            backgroundSessionIdentifier: "design.selfware.substrate.test.bg.\(UUID().uuidString)",
+            preferBackgroundForLargeModels: true
+        )
+        XCTAssertNotNil(bgCfg.identifier, "Large >=500 MiB GGUF config MUST be URLSessionConfiguration.background")
+        XCTAssertFalse(bgCfg.isDiscretionary)
+        XCTAssertTrue(bgCfg.sessionSendsLaunchEvents)
+        XCTAssertFalse(bgCfg.waitsForConnectivity)
+        XCTAssertFalse(bgCfg.httpShouldSetCookies)
+        XCTAssertNil(bgCfg.urlCache)
+
+        let smallCfg = AirGapNetworkController.makeModelDownloadSessionConfiguration(
+            expectedSizeBytes: 286_162_144,
+            preferBackgroundForLargeModels: true
+        )
+        XCTAssertNil(smallCfg.identifier, "Sub-500 MiB model config MUST remain ephemeral")
+        XCTAssertFalse(smallCfg.waitsForConnectivity)
+        XCTAssertFalse(smallCfg.httpShouldSetCookies)
+        XCTAssertNil(smallCfg.urlCache)
+
+        // 2. Zero impact on 0 B Air-Gap Hard Lock enforcement even for >=500 MiB downloads
+        let lockedNet = AirGapNetworkController(initiallyHardLocked: true)
+        let lfmUrl = URL(string: "https://huggingface.co/kaitchup/LFM3-1.7B-GSQ-GGUF/resolve/main/LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf")!
+        XCTAssertThrowsError(
+            try lockedNet.startModelDownload(
+                modelId: "lfm3-1.7b-gsq-1gb",
+                url: lfmUrl,
+                expectedSizeBytes: 999_984_736,
+                callbacks: .init(onProgress: { _, _ in }, onFinishedFile: { _, _ in }, onCompleteError: { _, _, _ in })
+            )
+        ) { err in
+            if case .hardLockEngaged = (err as? AirGapNetworkError) {
+                // expected fail-closed
+            } else {
+                XCTFail("Expected AirGapNetworkError.hardLockEngaged, got \(err)")
+            }
+        }
+        XCTAssertEqual(lockedNet.activeTaskCount, 0)
+        XCTAssertEqual(lockedNet.telemetrySnapshot.modelDownloadTxBytes, 0)
+        XCTAssertEqual(lockedNet.telemetrySnapshot.modelDownloadRxBytes, 0)
+
+        // 3. Zero-copy atomic rename (inode preserved, zero double-write) + isExcludedFromBackup on .part & installed .gguf
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("sw-w43-io-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let tempDl = root.appendingPathComponent("CFNetworkDownload_test.tmp")
+        var payload = Data([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00])
+        payload.append(Data(repeating: 0x5A, count: 4088))
+        try payload.write(to: tempDl)
+        var origSt = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(tempDl.path, &origSt), 0)
+
+        let stagedPart1 = root.appendingPathComponent("staging/sw-stream-lfm3.gguf.part")
+        let movedBytes = try AirGapNetworkController.moveCompletedDownloadAtomicallyNoFollow(from: tempDl, to: stagedPart1)
+        XCTAssertEqual(movedBytes, UInt64(payload.count))
+        XCTAssertFalse(fm.fileExists(atPath: tempDl.path), "Atomic rename must move temp file without leaving duplicate")
+        var part1St = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(stagedPart1.path, &part1St), 0)
+        XCTAssertEqual(part1St.st_ino, origSt.st_ino, "Same-volume move MUST preserve inode (zero extra data-block writes)")
+        XCTAssertTrue(LocalModelInstaller.isExcludedFromBackup(at: stagedPart1))
+
+        let stagedPart2 = root.appendingPathComponent("staging/lfm3.gguf.part")
+        try LocalModelInstaller.stageIncomingDownload(from: stagedPart1, to: stagedPart2)
+        var part2St = Darwin.stat()
+        XCTAssertEqual(Darwin.lstat(stagedPart2.path, &part2St), 0)
+        XCTAssertEqual(part2St.st_ino, origSt.st_ino, "stageIncomingDownload MUST atomically move downloaded temp file without double-writing")
+        XCTAssertTrue(LocalModelInstaller.isExcludedFromBackup(at: stagedPart2))
+
+        // Local user document import (`consumeSourceViaAtomicMove: false`) must NOT delete user's original file
+        let userDoc = root.appendingPathComponent("user-import.gguf")
+        try payload.write(to: userDoc)
+        let importPart = root.appendingPathComponent("staging/import.gguf.part")
+        try LocalModelInstaller.stageIncomingDownload(from: userDoc, to: importPart, consumeSourceViaAtomicMove: false)
+        XCTAssertTrue(fm.fileExists(atPath: userDoc.path), "User Files import must preserve original source file")
+        XCTAssertTrue(LocalModelInstaller.isExcludedFromBackup(at: importPart))
+
+        // Verified install marks BOTH `modelsDirectory` and installed `.gguf` file with `isExcludedFromBackup == true`
+        let modelsDir = root.appendingPathComponent("models", isDirectory: true)
+        let expectedSha = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let item = MobileModelCatalogItem(
+            id: "w43-io-test",
+            displayName: "Wave43 Test GGUF",
+            filename: "w43-io-test.gguf",
+            role: "Builder",
+            quantization: "IQ4_XS",
+            approximateBytes: UInt64(payload.count),
+            expectedSizeBytes: UInt64(payload.count),
+            minRamGiB: 6,
+            expectedSha256: expectedSha,
+            downloadURL: lfmUrl
+        )
+        let outcome = LocalModelInstaller.verifyAndInstallDownloadedFileAtomically(
+            modelsDirectory: modelsDir,
+            for: item,
+            tempLocation: stagedPart2
+        )
+        if case .installed(let actualSha, true) = outcome {
+            XCTAssertEqual(actualSha.lowercased(), expectedSha.lowercased())
+        } else {
+            XCTFail("Expected verified .installed outcome, got \(outcome)")
+        }
+        let installedGguf = modelsDir.appendingPathComponent(item.filename)
+        XCTAssertTrue(LocalModelInstaller.isExcludedFromBackup(at: modelsDir), "modelsDirectory MUST set isExcludedFromBackup = true")
+        XCTAssertTrue(LocalModelInstaller.isExcludedFromBackup(at: installedGguf), "Installed .gguf file MUST set isExcludedFromBackup = true")
+
+        // 4. Verify both Debug & Release entitlements declare `com.apple.developer.kernel.increased-memory-limit`
+        let iosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SelfwareSubstrateUITests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // SelfwareSubstrate
+            .deletingLastPathComponent() // mobile/ios
+        let debugEntitlements = iosRoot.appendingPathComponent("SelfwareSubstrateApp/Resources/SelfwareSubstrate.entitlements")
+        let releaseEntitlements = iosRoot.appendingPathComponent("SelfwareSubstrateApp/Resources/SelfwareSubstrate.release.entitlements")
+        let projectYml = iosRoot.appendingPathComponent("SelfwareSubstrateApp/project.yml")
+        if fm.fileExists(atPath: projectYml.path) {
+            let debugPlist = try XCTUnwrap(NSDictionary(contentsOf: debugEntitlements))
+            let releasePlist = try XCTUnwrap(NSDictionary(contentsOf: releaseEntitlements))
+            XCTAssertEqual(debugPlist["com.apple.developer.kernel.increased-memory-limit"] as? Bool, true)
+            XCTAssertEqual(releasePlist["com.apple.developer.kernel.increased-memory-limit"] as? Bool, true)
+            let ymlText = try String(contentsOf: projectYml, encoding: .utf8)
+            XCTAssertTrue(ymlText.contains("Resources/SelfwareSubstrate.entitlements"))
+            XCTAssertTrue(ymlText.contains("Resources/SelfwareSubstrate.release.entitlements"))
+        }
+    }
+
+    @MainActor
+    func testWave43_PrefillProgressCueShownWhileMorphingBeforeFirstLiveChunk() {
+        XCTAssertEqual(
+            SubstrateAppCoordinator.localPrefillProgressCue,
+            "Reading your request locally (prefill)..."
+        )
+        XCTAssertNil(
+            SubstrateAppCoordinator.resolveMorphProgressMessage(
+                isMorphing: false,
+                morphStreamPreview: "",
+                streamedTokenCount: 0
+            )
+        )
+        XCTAssertEqual(
+            SubstrateAppCoordinator.resolveMorphProgressMessage(
+                isMorphing: true,
+                morphStreamPreview: "",
+                streamedTokenCount: 0
+            ),
+            "Reading your request locally (prefill)..."
+        )
+        XCTAssertEqual(
+            SubstrateAppCoordinator.resolveMorphProgressMessage(
+                isMorphing: true,
+                morphStreamPreview: "   \n  ",
+                streamedTokenCount: 0
+            ),
+            "Reading your request locally (prefill)..."
+        )
+        XCTAssertEqual(
+            SubstrateAppCoordinator.resolveMorphProgressMessage(
+                isMorphing: true,
+                morphStreamPreview: "{\"app_id\":\"hydration\",\"title\":\"Water\"}",
+                streamedTokenCount: 7
+            ),
+            "{\"app_id\":\"hydration\",\"title\":\"Water\"}"
+        )
+
+        let prefillTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sw-w43-prefill-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: prefillTmp) }
+        let coordinator = SubstrateAppCoordinator(
+            modelsDirectory: prefillTmp.appendingPathComponent("models", isDirectory: true),
+            vaultDirectory: prefillTmp.appendingPathComponent("vault", isDirectory: true),
+            airGapController: AirGapNetworkController(initiallyHardLocked: true),
+            clientFactory: { _ in .failure(SelfwareCoreError.backendError("prefill cue unit test")) }
+        )
+        XCTAssertFalse(coordinator.isAwaitingFirstMorphChunk)
+        XCTAssertNil(coordinator.currentMorphProgressMessage)
+
+        coordinator.isMorphing = true
+        coordinator.morphPrompt = "Create an offline daily hydration tracker"
+        coordinator.morphStreamPreview = ""
+        coordinator.streamedTokenCount = 0
+        XCTAssertTrue(coordinator.isAwaitingFirstMorphChunk)
+        XCTAssertEqual(
+            coordinator.currentMorphProgressMessage,
+            "Reading your request locally (prefill)..."
+        )
+
+        coordinator.morphStreamPreview = "{\"app_id\":\"hydration\"}"
+        coordinator.streamedTokenCount = 4
+        XCTAssertFalse(coordinator.isAwaitingFirstMorphChunk)
+        XCTAssertEqual(coordinator.currentMorphProgressMessage, "{\"app_id\":\"hydration\"}")
+
+        coordinator.isMorphing = false
+        XCTAssertFalse(coordinator.isAwaitingFirstMorphChunk)
+        XCTAssertNil(coordinator.currentMorphProgressMessage)
+    }
+
+    func testWave43_BackgroundDownloadSandboxFileErrorTriggersEphemeralRetryPredicate() {
+        let createFileErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCannotCreateFile,
+            userInfo: [NSLocalizedDescriptionKey: "Cannot create file"]
+        )
+        XCTAssertTrue(AirGapNetworkController.shouldRetryBackgroundDownloadWithEphemeralSession(createFileErr))
+
+        let writeFileErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCannotWriteToFile,
+            userInfo: [NSLocalizedDescriptionKey: "Cannot write to file"]
+        )
+        XCTAssertTrue(AirGapNetworkController.shouldRetryBackgroundDownloadWithEphemeralSession(writeFileErr))
+
+        let offlineErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet,
+            userInfo: [NSLocalizedDescriptionKey: "The Internet connection appears to be offline."]
+        )
+        XCTAssertFalse(AirGapNetworkController.shouldRetryBackgroundDownloadWithEphemeralSession(offlineErr))
+        XCTAssertFalse(AirGapNetworkController.shouldRetryBackgroundDownloadWithEphemeralSession(AirGapNetworkError.hardLockEngaged))
     }
 }
 

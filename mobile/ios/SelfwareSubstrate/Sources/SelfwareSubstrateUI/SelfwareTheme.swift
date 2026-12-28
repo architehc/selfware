@@ -876,6 +876,25 @@ public enum SubstrateAppearanceMode: String, CaseIterable, Codable, Identifiable
         }
     }
 
+    /// Immediate 2-state Day ↔ Night toggle for the quick appearance pill so every single tap
+    /// delivers an unmistakable polarity flip (never two consecutive identical bright/dark frames).
+    /// `"Follow System"` remains available via Settings, context menu, or `nextMode`.
+    public func quickToggled(systemColorScheme: ColorScheme) -> SubstrateAppearanceMode {
+        effectiveIsDark(systemColorScheme: systemColorScheme) ? .day : .night
+    }
+
+    public func effectiveShortLabel(systemColorScheme: ColorScheme) -> String {
+        effectiveIsDark(systemColorScheme: systemColorScheme) ? Self.night.shortLabel : Self.day.shortLabel
+    }
+
+    public func effectiveDisplayName(systemColorScheme: ColorScheme) -> String {
+        effectiveIsDark(systemColorScheme: systemColorScheme) ? Self.night.displayName : Self.day.displayName
+    }
+
+    public func effectiveSfSymbol(systemColorScheme: ColorScheme) -> String {
+        effectiveIsDark(systemColorScheme: systemColorScheme) ? Self.night.sfSymbol : Self.day.sfSymbol
+    }
+
     /// SwiftUI `.preferredColorScheme(_:)` override (`nil` follows the OS system setting).
     public var preferredColorScheme: ColorScheme? {
         switch self {
@@ -959,6 +978,24 @@ public enum SubstrateAppearanceMode: String, CaseIterable, Codable, Identifiable
             }
         }
         return loadPersisted(defaults: defaults)
+    }
+}
+
+/// Shared hardware-aware motion budget policy matching Android (`MainActivity.shouldEnableLowOverheadMotion`).
+/// Auto-enables low-overhead calm motion on system Reduce Motion, Low Power Mode, or `< 4.5 GiB` RAM devices.
+public enum SubstrateMotionBudget {
+    public static let autoReduceMotionRamCeilingMb: UInt64 = 4_500
+
+    public static func shouldEnableLowOverheadMotion(
+        systemReduceMotion: Bool,
+        isLowPowerMode: Bool,
+        totalRamMb: UInt64?
+    ) -> Bool {
+        if systemReduceMotion || isLowPowerMode { return true }
+        if let ram = totalRamMb, ram > 0, ram < autoReduceMotionRamCeilingMb {
+            return true
+        }
+        return false
     }
 }
 

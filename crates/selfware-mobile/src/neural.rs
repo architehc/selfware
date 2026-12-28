@@ -8,6 +8,7 @@
 //! lifecycle hooks wired directly to [`crate::engine::gpu_metal`] and
 //! `advise_release_weight_pages()`.
 
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(not(unix), target_os = "linux", target_os = "android", test))]
 use std::fs;
 use std::fs::{File, OpenOptions};
@@ -25,18 +26,19 @@ use tracing::{info, warn};
 
 use crate::engine::gguf_preflight::{inspect_gguf_reader, KvCacheDtype};
 use crate::engine::{
-    assess_medgemma_e4b_capability_with_thermal_provenance, format_chat_prompt_for_arch,
-    inspect_gguf_file, is_gpu_backgrounded, medgemma_e4b_fits_budget, pause_gpu_for_background,
-    resume_gpu_from_background, Gemma4GenerationOutput, Gemma4MultimodalInput, GgufModelFile,
-    GgufPreflight, HardwareProfile, KvPrecision, MedGemmaE4bCapability, MedGemmaE4bResidencyTier,
-    MetalLifecycleGuard, MobileThermalLevel, NativeBonsaiEngine, NativeCausalModel,
-    NativeChatMessage, NativeGemma3Engine, NativeGemma4Engine, NativeInkling2Engine,
-    NativeLfm3Engine, NativeStreamResult,
+    apply_resident_weights_credit_mb, assess_medgemma_e4b_capability_with_thermal_provenance,
+    format_chat_prompt_for_arch, inspect_gguf_file, is_gpu_backgrounded, medgemma_e4b_fits_budget,
+    pause_gpu_for_background, resume_gpu_from_background, Gemma4GenerationOutput,
+    Gemma4MultimodalInput, GgufModelFile, GgufPreflight, HardwareProfile, KvPrecision,
+    MedGemmaE4bCapability, MedGemmaE4bResidencyTier, MetalLifecycleGuard, MobileThermalLevel,
+    NativeBonsaiEngine, NativeCausalModel, NativeChatMessage, NativeGemma3Engine,
+    NativeGemma4Engine, NativeInkling2Engine, NativeLfm3Engine, NativeStreamResult,
+    ResidentWeightsCreditGuard, RESIDENT_POST_LOAD_MIN_HEADROOM_MB,
 };
 use crate::grammar::{
     normalize_lfm3_bundle_json_with_kv, GrammarMaskStats, MicroAppGrammarMask, MicroAppGrammarVocab,
 };
-use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle};
+use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle, SwlAction, UiNode};
 use crate::privacy::{
     find_pinned_model, has_live_verified_weights_of_size, intern_shared_verified_weights,
     is_desktop_only_model, lookup_shared_verified_weights,
@@ -209,6 +211,25 @@ pub const TRACK4B_SLQ_MIN_RAM_MB: u64 = 3_800;
 
 /// Minimum unplugged battery percentage permitted for local Track 4B coder execution.
 pub const TRACK4B_MIN_UNPLUGGED_BATTERY_PCT: u8 = 15;
+
+/// Attempt 1 completion decode budget for LFM3-1.7B Micro-App JSON synthesis.
+///
+/// Raised from `960` to `1_280` so flagship `LFM3-1.7B-Q6_K_SLQ` builds that stream
+/// `991-1,002` tokens finish cleanly instead of truncating right before the closing `}}`.
+pub const LFM3_BUILDER_ATTEMPT1_MAX_TOKENS: usize = 1_280;
+
+/// Bounded self-repair (Attempt 2) completion decode budget for LFM3-1.7B synthesis.
+pub const LFM3_BUILDER_REPAIR_MAX_TOKENS: usize = 960;
+
+/// Conservative completion decode budget applied by
+/// [`MobileNeuralRuntime::apply_unmeasured_thermal_and_context_settings`] when OS thermal
+/// posture is unmeasured (`!thermal_measured`).
+///
+/// Sized to complete `620-930`-token `MicroAppBundle` JSON builds on 8 GB mobile devices
+/// while keeping `max_context_tokens <= 8_192`, `SingleResidentSwap`, `TurboQuantK3V2`,
+/// `max_loop_depth = 2`, and MedGemma disabled. Measured `Serious` (`<= 512`) and
+/// `Critical` (`<= 128`) thermal decode caps remain strictly untouched.
+pub const UNMEASURED_THERMAL_MAX_DECODE_TOKENS: usize = 1_024;
 
 /// Memory residency strategy chosen from the host device's RAM profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +411,11 @@ pub struct LoadedModelsReport {
     /// Active compute backend executing the builder (once loaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_backend: Option<String>,
+    /// Measured active or hardware-probed compute backend (`apple-metal`, `vulkan-gpu`, or
+    /// `cpu-simd`), populated from a loaded engine when resident or from a live host hardware
+    /// probe when verified models are deferred in `SingleResidentSwap` mode (`AGENTS.md` Rule 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
     /// Active mobile KV-cache precision (`RotatedQ4_0`).
     pub kv_precision: String,
     /// Configured maximum context window for the Tier 2 builder.
@@ -1597,7 +1623,7 @@ impl MobileNeuralRuntime {
         let effective_ctx = self.reconcile_resident_builder_with_target_context(unmeasured_ceiling);
         let clamp = AppliedEngineClamp {
             max_context_tokens: effective_ctx,
-            max_decode_tokens: 512,
+            max_decode_tokens: UNMEASURED_THERMAL_MAX_DECODE_TOKENS,
             max_loop_depth: 2,
         };
         self.applied_thermal_clamp = clamp;
@@ -2423,6 +2449,60 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Measured weight footprint (MiB) of the currently resident Tier 2 builder engine
+    /// (`0` when `self.builder_engine` is `None`).
+    pub fn resident_builder_weight_mb(&self) -> u64 {
+        if self.builder_engine.is_none() {
+            return 0;
+        }
+        if let Some(sz) = self.builder_verified_size {
+            return sz.div_ceil(1024 * 1024);
+        }
+        match self.builder_model_id.as_deref() {
+            Some(TIER2_SLQ_BUILDER_MODEL_ID) => 1_590,
+            Some(TIER2_BUILDER_MODEL_ID) => 955,
+            _ => 0,
+        }
+    }
+
+    /// Evaluate live RAM headroom before running the Tier 2 builder (`AGENTS.md` Rules 3 & 4).
+    ///
+    /// When `self.builder_engine` is already resident in memory, `available_ram_mb`
+    /// (`os_proc_available_memory()` on iOS / `MemAvailable` on Android) has already deducted
+    /// its weight footprint. Instead of double-charging those weights against
+    /// [`TRACK4B_SWAP_MIN_RAM_MB`], require at least [`RESIDENT_POST_LOAD_MIN_HEADROOM_MB`]
+    /// (`384 MiB`) remaining post-load headroom and credit `self.resident_builder_weight_mb()`
+    /// back before checking the `1,750 MiB` floor. When no builder is loaded yet, enforce
+    /// `TRACK4B_SWAP_MIN_RAM_MB` verbatim.
+    pub fn live_builder_ram_preflight(
+        &self,
+        available_ram_mb: u64,
+        ram_total_mb: u64,
+    ) -> Result<u64, String> {
+        let resident_mb = self.resident_builder_weight_mb();
+        if resident_mb > 0 {
+            if available_ram_mb < RESIDENT_POST_LOAD_MIN_HEADROOM_MB {
+                return Err(format!(
+                    "Post-load remaining RAM headroom {available_ram_mb} MiB is below {RESIDENT_POST_LOAD_MIN_HEADROOM_MB} MiB safety floor (builder resident={resident_mb} MiB); refusing execution to avoid Jetsam/LMKD OOM"
+                ));
+            }
+            let effective_mb =
+                apply_resident_weights_credit_mb(available_ram_mb, ram_total_mb, resident_mb);
+            if effective_mb < TRACK4B_SWAP_MIN_RAM_MB {
+                return Err(format!(
+                    "Credited available RAM {effective_mb} MiB (remaining={available_ram_mb} MiB + resident={resident_mb} MiB) is below {TRACK4B_SWAP_MIN_RAM_MB} MiB SingleResidentSwap floor"
+                ));
+            }
+            Ok(effective_mb)
+        } else if available_ram_mb < TRACK4B_SWAP_MIN_RAM_MB {
+            Err(format!(
+                "Available RAM {available_ram_mb} MiB is below {TRACK4B_SWAP_MIN_RAM_MB} MiB SingleResidentSwap floor"
+            ))
+        } else {
+            Ok(available_ram_mb)
+        }
+    }
+
     /// Classify Track 4B on-device coder residency from live available RAM / Jetsam
     /// headroom, thermal state, battery level, and external charging status.
     ///
@@ -2433,6 +2513,11 @@ impl MobileNeuralRuntime {
     ///   -> [`Track4bResidencyTier::SingleResidentSwap`] (requires router eviction)
     /// - `< 1_750 MiB`, `ThermalState::Critical`, or unplugged `battery_pct < 15`
     ///   -> [`Track4bResidencyTier::RouterOnly`] (hard refusal; offer `paired_lan`)
+    ///
+    /// When `self.builder_engine` is ALREADY resident in memory and at least
+    /// [`RESIDENT_POST_LOAD_MIN_HEADROOM_MB`] (`384 MiB`) remains free, its resident weight
+    /// footprint is credited back so post-load iOS Jetsam `os_proc_available_memory()` is not
+    /// double-charged against `TRACK4B_SWAP_MIN_RAM_MB`.
     pub fn classify_track4b_coder_residency(
         &self,
         available_ram_mb: u64,
@@ -2440,6 +2525,16 @@ impl MobileNeuralRuntime {
         battery_pct: u8,
         plugged_in: bool,
     ) -> Track4bResidencyDecision {
+        let resident_mb = self.resident_builder_weight_mb();
+        let effective_ram_mb = apply_resident_weights_credit_mb(available_ram_mb, 0, resident_mb);
+        let ram_desc = if effective_ram_mb != available_ram_mb {
+            format!(
+                "avail={available_ram_mb} MiB + resident_builder={resident_mb} MiB -> effective={effective_ram_mb} MiB"
+            )
+        } else {
+            format!("avail={available_ram_mb} MiB")
+        };
+
         if thermal == ThermalState::Critical {
             return Track4bResidencyDecision {
                 tier: Track4bResidencyTier::RouterOnly,
@@ -2449,7 +2544,7 @@ impl MobileNeuralRuntime {
                 recommended_kv_precision: "none".to_string(),
                 refusal_reason: Some("thermal_critical".to_string()),
                 rationale: format!(
-                    "ThermalState::Critical refuses local Track 4B coder (avail={available_ram_mb} MiB); escalate to paired_lan"
+                    "ThermalState::Critical refuses local Track 4B coder ({ram_desc}); escalate to paired_lan"
                 ),
             };
         }
@@ -2468,7 +2563,7 @@ impl MobileNeuralRuntime {
             };
         }
 
-        if available_ram_mb < TRACK4B_SWAP_MIN_RAM_MB {
+        if effective_ram_mb < TRACK4B_SWAP_MIN_RAM_MB {
             return Track4bResidencyDecision {
                 tier: Track4bResidencyTier::RouterOnly,
                 allow_local_coder: false,
@@ -2477,13 +2572,13 @@ impl MobileNeuralRuntime {
                 recommended_kv_precision: "none".to_string(),
                 refusal_reason: Some("insufficient_ram_headroom".to_string()),
                 rationale: format!(
-                    "Available RAM {available_ram_mb} MiB is below {TRACK4B_SWAP_MIN_RAM_MB} MiB SingleResidentSwap floor; keep router-only and offer paired_lan"
+                    "Available RAM {available_ram_mb} MiB (effective={effective_ram_mb} MiB, resident={resident_mb} MiB) is below {TRACK4B_SWAP_MIN_RAM_MB} MiB SingleResidentSwap floor; keep router-only and offer paired_lan"
                 ),
             };
         }
 
-        if available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB || thermal == ThermalState::Serious {
-            let ctx = if available_ram_mb < 1_900 {
+        if effective_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB || thermal == ThermalState::Serious {
+            let ctx = if effective_ram_mb < 1_900 {
                 2_048
             } else {
                 4_096
@@ -2496,14 +2591,14 @@ impl MobileNeuralRuntime {
                 recommended_kv_precision: "TurboQuantK3V2".to_string(),
                 refusal_reason: None,
                 rationale: format!(
-                    "SingleResidentSwap active (avail={available_ram_mb} MiB, thermal={thermal:?}, ctx={ctx}, kv=TurboQuantK3V2): evict router before Track 4B load"
+                    "SingleResidentSwap active ({ram_desc}, thermal={thermal:?}, ctx={ctx}, kv=TurboQuantK3V2): evict router before Track 4B load"
                 ),
             };
         }
 
-        let ctx = if available_ram_mb >= 4_400 {
+        let ctx = if effective_ram_mb >= 4_400 {
             16_384
-        } else if available_ram_mb >= 3_400 {
+        } else if effective_ram_mb >= 3_400 {
             8_192
         } else {
             4_096
@@ -2516,7 +2611,7 @@ impl MobileNeuralRuntime {
             recommended_kv_precision: "GsqQ4_0".to_string(),
             refusal_reason: None,
             rationale: format!(
-                "DualResident active (avail={available_ram_mb} MiB >= {TRACK4B_DUAL_RESIDENT_MIN_RAM_MB} MiB, thermal={thermal:?}, ctx={ctx}, kv=GsqQ4_0)"
+                "DualResident active ({ram_desc} >= {TRACK4B_DUAL_RESIDENT_MIN_RAM_MB} MiB, thermal={thermal:?}, ctx={ctx}, kv=GsqQ4_0)"
             ),
         }
     }
@@ -2917,6 +3012,12 @@ impl MobileNeuralRuntime {
             .builder_engine
             .as_ref()
             .map(|e| NativeCausalModel::compute_backend(e).as_str().to_string());
+        let backend = builder_backend
+            .clone()
+            .or_else(|| router_backend.clone())
+            .or_else(|| {
+                (self.has_router() || self.has_builder()).then(probe_deferred_host_compute_backend)
+            });
 
         Ok(LoadedModelsReport {
             models_dir: models_dir.display().to_string(),
@@ -2931,6 +3032,7 @@ impl MobileNeuralRuntime {
             builder_loaded: self.builder_engine.is_some(),
             builder_model_id: self.builder_model_id.clone(),
             builder_backend,
+            backend,
             kv_precision: canonical_kv_precision_label(self.active_builder_kv_precision())
                 .to_string(),
             builder_max_context: self.builder_max_context(),
@@ -3032,6 +3134,8 @@ impl MobileNeuralRuntime {
             .min(self.applied_thermal_clamp.max_context_tokens.max(64))
             .min(gguf_max_ctx.unwrap_or(usize::MAX))
             .max(64);
+        let _resident_credit =
+            ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
             gguf,
             builder_ctx,
@@ -3878,16 +3982,14 @@ impl MobileNeuralRuntime {
             built
         };
 
-        // Bound Attempt 1 to 960 tokens (measured live valid bundles span 457-930 tokens)
-        // and bound Repair Attempt 2 to 768 tokens, skipping slow repair passes if Attempt 1
-        // already consumed >= 45 s wall time so slow mobile CPUs never stall for 2-7 minutes.
-        const ATTEMPT1_MAX_TOKENS: usize = 960;
-        const REPAIR_MAX_TOKENS: usize = 768;
+        // Bound Attempt 1 to 1,280 tokens (flagship LFM3-1.7B-Q6_K_SLQ builds stream up to
+        // ~1,002 tokens) and Repair Attempt 2 to 960 tokens, skipping slow repair passes if
+        // Attempt 1 already consumed >= 45 s wall time so slow mobile CPUs never stall.
         const REPAIR_SKIP_AFTER_ATTEMPT1_MS: f64 = 45_000.0;
-        let decode_budget =
-            ATTEMPT1_MAX_TOKENS.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+        let decode_budget = LFM3_BUILDER_ATTEMPT1_MAX_TOKENS
+            .min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let repair_decode_budget =
-            REPAIR_MAX_TOKENS.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
+            LFM3_BUILDER_REPAIR_MAX_TOKENS.min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let max_loop_depth = self.applied_thermal_clamp.max_loop_depth.max(1);
         let cancel_token = Arc::clone(&self.cancel_token);
         let combined_cancel = CombinedCancel {
@@ -4107,24 +4209,22 @@ impl MobileNeuralRuntime {
         );
         let user_content = if let Some(prev) = existing_bundle {
             let next_ver = prev.version.saturating_add(1);
-            let mut prev_for_prompt = prev.clone();
-            prev_for_prompt.kv_precision = active_kv_label.to_string();
-            let prev_json =
-                serde_json::to_string(&prev_for_prompt).unwrap_or_else(|_| "{}".to_string());
+            let prev_digest = compact_existing_bundle_digest(prev, active_kv_label);
             format!(
-                "Edit the existing MicroAppBundle JSON below to satisfy: {}\n\
-                 Preserve id=\"{}\", set version={}, set kv_precision=\"{}\", keep existing collections/actions intact, keep triggers strictly VoicePhrase/ButtonTap/DailyReminder, and output ONLY one compact single-line JSON object.\n\
-                 Existing bundle:\n{}",
+                "Edit the existing MicroAppBundle below to satisfy: {}\n\
+                 Preserve id=\"{}\", set version={}, set created_by_model=\"{}\", set kv_precision=\"{}\", keep existing collections/actions intact, keep description concise (<=12 words), keep swl_workflow.triggers as [] unless requested (strictly VoicePhrase/ButtonTap/DailyReminder), and output ONLY one compact minified single-line JSON object.\n\
+                 Existing bundle digest:\n{}",
                 prompt.trim(),
                 prev.id,
                 next_ver,
+                model_label,
                 active_kv_label,
-                prev_json
+                prev_digest
             )
         } else {
             format!(
                 "Create a complete, interactive MicroAppBundle JSON for: {}\n\
-                 Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep swl_workflow.triggers strictly to VoicePhrase/ButtonTap/DailyReminder (or []). Output ONLY one compact minified single-line JSON object.",
+                 Set created_by_model=\"{}\" and kv_precision=\"{}\". Keep description concise (<=12 words) and keep swl_workflow.triggers as [] unless explicitly requested (only VoicePhrase/ButtonTap/DailyReminder). Output ONLY one compact minified single-line JSON object.",
                 prompt.trim(),
                 model_label,
                 active_kv_label
@@ -4500,9 +4600,22 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
+                let has_1gb_loaded = self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_BUILDER_MODEL_ID);
+                let effective_avail_mb = if has_1gb_loaded {
+                    apply_resident_weights_credit_mb(
+                        device.available_ram_mb,
+                        device.total_ram_mb,
+                        self.resident_builder_weight_mb(),
+                    )
+                } else {
+                    device.available_ram_mb
+                };
                 if !device.ram_measured
                     || device.total_ram_mb <= 4_096
-                    || device.available_ram_mb < 2_048
+                    || effective_avail_mb < 2_048
                 {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: format!(
@@ -4511,10 +4624,6 @@ impl MobileNeuralRuntime {
                         ),
                     });
                 }
-                let has_1gb_loaded = self
-                    .builder_engine
-                    .as_ref()
-                    .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_BUILDER_MODEL_ID);
                 if self.builder_1gb_path.is_none() && !has_1gb_loaded {
                     return Err(NeuralError::BuilderUnavailable(format!(
                         "verified Tier 2 1GB builder weights ({BUILDER_1GB_GGUF_FILENAME}) are not present"
@@ -4602,9 +4711,22 @@ impl MobileNeuralRuntime {
                             .to_string(),
                     });
                 }
+                let has_slq_loaded = self
+                    .builder_engine
+                    .as_ref()
+                    .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_SLQ_BUILDER_MODEL_ID);
+                let effective_avail_mb = if has_slq_loaded {
+                    apply_resident_weights_credit_mb(
+                        device.available_ram_mb,
+                        device.total_ram_mb,
+                        self.resident_builder_weight_mb(),
+                    )
+                } else {
+                    device.available_ram_mb
+                };
                 if !device.ram_measured
                     || device.total_ram_mb <= 6_144
-                    || device.available_ram_mb < 3_072
+                    || effective_avail_mb < 3_072
                 {
                     return Err(NeuralError::TierSwitchRejected {
                         reason: format!(
@@ -4613,10 +4735,6 @@ impl MobileNeuralRuntime {
                         ),
                     });
                 }
-                let has_slq_loaded = self
-                    .builder_engine
-                    .as_ref()
-                    .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_SLQ_BUILDER_MODEL_ID);
                 if self.builder_slq_path.is_none() && !has_slq_loaded {
                     return Err(NeuralError::BuilderUnavailable(format!(
                         "verified Tier 2 SLQ builder weights ({BUILDER_SLQ_GGUF_FILENAME}) are not present"
@@ -5025,6 +5143,8 @@ impl MobileNeuralRuntime {
             self.builder_grammar_vocab = None;
         }
 
+        let _resident_credit =
+            ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine =
             NativeGemma4Engine::from_gguf_with_kv(gguf, effective_ctx, Some(cap.kv_precision))
                 .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B load failed: {e}")))?;
@@ -5473,6 +5593,8 @@ impl MobileNeuralRuntime {
                     })?;
             parsed
         };
+        let _resident_credit =
+            ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
             .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?;
         self.health_engine = Some(engine);
@@ -5548,6 +5670,8 @@ impl MobileNeuralRuntime {
                 )?;
             parsed
         };
+        let _resident_credit =
+            ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeGemma3Engine::from_gguf_with_kv_opts(
             gguf,
             router_ctx,
@@ -5633,6 +5757,8 @@ impl MobileNeuralRuntime {
             .and_then(|c| usize::try_from(c).ok())
             .filter(|&c| c >= 64);
         let effective_builder_ctx = builder_ctx.min(gguf_max_ctx.unwrap_or(usize::MAX)).max(64);
+        let _resident_credit =
+            ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
             gguf,
             effective_builder_ctx,
@@ -5900,24 +6026,44 @@ fn load_gguf_immutable_from_file(
         }
     }
 
-    // 3. Cold load: allocate `Vec<u8>` once, read bounded `take(expected_size_bytes + 1)`,
-    //    verify SHA-256, register in the weak weight registry, and parse with zero copy.
+    // 3. Cold load: allocate a single immutable `Arc<[u8]>` directly (avoiding the 2x
+    //    `Vec<u8> -> Arc::from` heap duplication spike that plunged iOS 26/27 Jetsam
+    //    headroom by 2.24 GiB on 954 MiB LFM3), read bounded exact bytes, verify SHA-256,
+    //    register in the weak weight registry, and parse with zero copy.
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed to seek verified GGUF fd to 0: {e}"))?;
-    let mut bytes = Vec::with_capacity(cap_usize);
-    file.by_ref()
-        .take(expected_size_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("failed rewinding verified GGUF fd: {e}"))?;
-    if bytes.len() as u64 != expected_size_bytes {
-        return Err(format!(
-            "GGUF fd byte count mismatch: expected {expected_size_bytes} bytes, read {} bytes",
-            bytes.len()
-        ));
+    let uninit_arc: Arc<[std::mem::MaybeUninit<u8>]> = Arc::new_zeroed_slice(cap_usize);
+    // SAFETY: `Arc::new_zeroed_slice` initialized every byte to `0u8`, and `u8` has no
+    // invalid bit patterns, so `assume_init` is sound on this uniquely owned `Arc`.
+    let mut owned_arc: Arc<[u8]> = unsafe { uninit_arc.assume_init() };
+    {
+        let buf = Arc::get_mut(&mut owned_arc).ok_or_else(|| {
+            "newly allocated immutable GGUF buffer was unexpectedly shared".to_string()
+        })?;
+        let mut total_read = 0usize;
+        while total_read < cap_usize {
+            let n = file
+                .read(&mut buf[total_read..])
+                .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        let mut extra = [0u8; 1];
+        let extra_read = file
+            .read(&mut extra)
+            .map_err(|e| format!("failed checking verified GGUF fd tail: {e}"))?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("failed rewinding verified GGUF fd: {e}"))?;
+        let actual_total = (total_read as u64).saturating_add(extra_read as u64);
+        if actual_total != expected_size_bytes {
+            return Err(format!(
+                "GGUF fd byte count mismatch: expected {expected_size_bytes} bytes, read {actual_total} bytes"
+            ));
+        }
     }
-    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    let actual_sha = hex::encode(Sha256::digest(owned_arc.as_ref()));
     if let Some(exp_sha) = expected_sha256 {
         if actual_sha != exp_sha {
             return Err(format!(
@@ -5925,8 +6071,7 @@ fn load_gguf_immutable_from_file(
             ));
         }
     }
-    let arc_bytes =
-        intern_shared_verified_weights(&actual_sha, expected_size_bytes, Arc::from(bytes));
+    let arc_bytes = intern_shared_verified_weights(&actual_sha, expected_size_bytes, owned_arc);
     let gguf = GgufModelFile::from_shared_bytes(Arc::clone(&arc_bytes))
         .map_err(|e| format!("GGUF fd parse failed: {e}"))?;
     Ok((gguf, arc_bytes, actual_sha))
@@ -6454,6 +6599,766 @@ fn has_complete_coder_json_object(raw: &str) -> bool {
     false
 }
 
+/// Probe the verified host compute backend (`apple-metal` or `cpu-simd`) that
+/// `NativeLfm3Engine` / `NativeGemma3Engine` will actually execute when
+/// `SingleResidentSwap` defers eager engine instantiation during `load_models_from_dir`
+/// (`AGENTS.md` Rule 3: report the active execution backend, never an unused GPU API).
+fn probe_deferred_host_compute_backend() -> String {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        if crate::engine::MetalComputeBackend::is_available() {
+            return "apple-metal".to_string();
+        }
+        "cpu-simd".to_string()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        // Android/Linux/Windows native mobile inference currently executes via
+        // `cpu-simd` (NEON/AVX2); do not claim `vulkan-gpu` until a live Vulkan
+        // compute kernel executes the deferred builder/router path.
+        "cpu-simd".to_string()
+    }
+}
+
+/// Build a compact structural JSON digest of an existing [`MicroAppBundle`] for Turn-3+
+/// Edit prompts so on-device LFM3-1.7B avoids re-prefilling 1,200-1,600+ raw bundle tokens.
+///
+/// Preserves `id`, `title`, `version`, `accent_hex`, clamped `kv_precision` (stamped strictly
+/// with `active_kv_label`, never leaking a stale cool KV label under unmeasured posture),
+/// declared `collections` + field names, compact `actions` (`id`, `kind`, `target`), and
+/// a bounded depth-first list of existing `widgets` (`id`, `kind`, `label`).
+pub fn compact_existing_bundle_digest(prev: &MicroAppBundle, active_kv_label: &str) -> String {
+    const MAX_DIGEST_WIDGETS: usize = 24;
+    const MAX_LABEL_CHARS: usize = 36;
+
+    fn truncate_label(raw: &str, max_chars: usize) -> String {
+        let trimmed = raw.trim();
+        let mut out = String::new();
+        for (idx, ch) in trimmed.chars().enumerate() {
+            if idx >= max_chars {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn record_collection(
+        collections: &mut BTreeMap<String, BTreeSet<String>>,
+        collection: &str,
+        fields: &[&str],
+    ) {
+        let name = collection.trim();
+        if name.is_empty() {
+            return;
+        }
+        let entry = collections.entry(name.to_string()).or_default();
+        for &f in fields {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() {
+                entry.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    fn collect_widget_digest(
+        node: &UiNode,
+        collections: &mut BTreeMap<String, BTreeSet<String>>,
+        widgets: &mut Vec<Value>,
+        max_widgets: usize,
+    ) {
+        let (kind, label_opt): (&'static str, Option<String>) = match node {
+            UiNode::VStack { .. } => ("VStack", None),
+            UiNode::HStack { .. } => ("HStack", None),
+            UiNode::Grid { .. } => ("Grid", None),
+            UiNode::Card { title, .. } => ("Card", Some(title.clone())),
+            UiNode::Text { content, .. } => ("Text", Some(content.clone())),
+            UiNode::Markdown { content, .. } => ("Markdown", Some(content.clone())),
+            UiNode::Metric { label, .. } => ("Metric", Some(label.clone())),
+            UiNode::LineChart {
+                title,
+                series_key,
+                x_field,
+                y_field,
+                ..
+            } => {
+                record_collection(collections, series_key, &[x_field, y_field]);
+                ("LineChart", Some(title.clone()))
+            }
+            UiNode::List {
+                title,
+                collection_key,
+                ..
+            } => {
+                record_collection(collections, collection_key, &[]);
+                ("List", title.clone())
+            }
+            UiNode::Table {
+                title,
+                collection_key,
+                columns,
+                ..
+            } => {
+                let keys: Vec<&str> = columns.iter().map(|c| c.key.as_str()).collect();
+                record_collection(collections, collection_key, &keys);
+                ("Table", title.clone())
+            }
+            UiNode::Form { title, .. } => ("Form", title.clone()),
+            UiNode::TextInput { label, .. } => ("TextInput", Some(label.clone())),
+            UiNode::Toggle { label, .. } => ("Toggle", Some(label.clone())),
+            UiNode::Button { label, .. } => ("Button", Some(label.clone())),
+            UiNode::Timer { label, .. } => ("Timer", Some(label.clone())),
+            UiNode::VoicePromptButton { label, .. } => ("VoicePromptButton", Some(label.clone())),
+            UiNode::TabGroup { .. } => ("TabGroup", None),
+            UiNode::Slider { label, .. } => ("Slider", Some(label.clone())),
+            UiNode::ProgressBar { label, .. } => ("ProgressBar", Some(label.clone())),
+            UiNode::BarChart {
+                title,
+                collection,
+                x_field,
+                y_field,
+                ..
+            } => {
+                record_collection(collections, collection, &[x_field, y_field]);
+                ("BarChart", Some(title.clone()))
+            }
+            UiNode::Checklist {
+                title,
+                collection,
+                label_field,
+                checked_field,
+                ..
+            } => {
+                record_collection(collections, collection, &[label_field, checked_field]);
+                ("Checklist", Some(title.clone()))
+            }
+            UiNode::NumberInput { label, .. } => ("NumberInput", Some(label.clone())),
+            UiNode::SegmentedControl { label, .. } => ("SegmentedControl", Some(label.clone())),
+            UiNode::DatePicker { label, .. } => ("DatePicker", Some(label.clone())),
+            UiNode::SearchBar {
+                placeholder,
+                target_collection,
+                filter_fields,
+                ..
+            } => {
+                let fields: Vec<&str> = filter_fields.iter().map(String::as_str).collect();
+                record_collection(collections, target_collection, &fields);
+                ("SearchBar", Some(placeholder.clone()))
+            }
+            UiNode::SuggestionChips { title, .. } => ("SuggestionChips", title.clone()),
+            UiNode::KanbanBoard {
+                title,
+                collection,
+                title_field,
+                status_field,
+                ..
+            } => {
+                record_collection(collections, collection, &[title_field, status_field]);
+                ("KanbanBoard", title.clone())
+            }
+            UiNode::FlashcardDeck {
+                title,
+                collection,
+                front_field,
+                back_field,
+                ..
+            } => {
+                record_collection(collections, collection, &[front_field, back_field]);
+                ("FlashcardDeck", title.clone())
+            }
+        };
+
+        if widgets.len() < max_widgets {
+            let mut item = serde_json::Map::new();
+            item.insert("id".to_string(), Value::String(node.id().to_string()));
+            item.insert("kind".to_string(), Value::String(kind.to_string()));
+            if let Some(lbl) = label_opt {
+                let short = truncate_label(&lbl, MAX_LABEL_CHARS);
+                if !short.is_empty() {
+                    item.insert("label".to_string(), Value::String(short));
+                }
+            }
+            widgets.push(Value::Object(item));
+        }
+
+        match node {
+            UiNode::VStack { children, .. }
+            | UiNode::HStack { children, .. }
+            | UiNode::Grid { children, .. }
+            | UiNode::Card { children, .. }
+            | UiNode::Form { children, .. } => {
+                for child in children {
+                    collect_widget_digest(child, collections, widgets, max_widgets);
+                }
+            }
+            UiNode::List { item_template, .. } => {
+                collect_widget_digest(item_template, collections, widgets, max_widgets);
+            }
+            UiNode::TabGroup { tabs, .. } => {
+                for tab in tabs {
+                    collect_widget_digest(&tab.content, collections, widgets, max_widgets);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut collections: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut actions = Vec::with_capacity(prev.swl_workflow.actions.len());
+    for action in &prev.swl_workflow.actions {
+        let (id, kind, label): (&str, &'static str, String) = match action {
+            SwlAction::AppendRecord {
+                id,
+                collection,
+                fields,
+            } => {
+                let f_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+                record_collection(&mut collections, collection, &f_refs);
+                (id, "AppendRecord", collection.clone())
+            }
+            SwlAction::UpdateRecord {
+                id,
+                collection,
+                key_field,
+                fields,
+            } => {
+                let mut f_refs: Vec<&str> = Vec::with_capacity(fields.len() + 1);
+                f_refs.push(key_field.as_str());
+                f_refs.extend(fields.iter().map(String::as_str));
+                record_collection(&mut collections, collection, &f_refs);
+                (id, "UpdateRecord", collection.clone())
+            }
+            SwlAction::ComputeSummary {
+                id,
+                source_collection,
+                target_metric,
+                ..
+            } => {
+                record_collection(&mut collections, source_collection, &[]);
+                (
+                    id,
+                    "ComputeSummary",
+                    format!("{source_collection}->{target_metric}"),
+                )
+            }
+            SwlAction::SpeakText { id, template } => {
+                (id, "SpeakText", truncate_label(template, MAX_LABEL_CHARS))
+            }
+            SwlAction::ExportLocalFile { id, collection, .. } => {
+                record_collection(&mut collections, collection, &[]);
+                (id, "ExportLocalFile", collection.clone())
+            }
+            SwlAction::DeleteRecord {
+                id,
+                collection,
+                key_field,
+            } => {
+                record_collection(&mut collections, collection, &[key_field.as_str()]);
+                (id, "DeleteRecord", collection.clone())
+            }
+            SwlAction::ToggleRecordField {
+                id,
+                collection,
+                key_field,
+                field,
+            } => {
+                record_collection(
+                    &mut collections,
+                    collection,
+                    &[key_field.as_str(), field.as_str()],
+                );
+                (id, "ToggleRecordField", format!("{collection}.{field}"))
+            }
+            SwlAction::IncrementField {
+                id,
+                collection,
+                key_field,
+                field,
+                ..
+            } => {
+                record_collection(
+                    &mut collections,
+                    collection,
+                    &[key_field.as_str(), field.as_str()],
+                );
+                (id, "IncrementField", format!("{collection}.{field}"))
+            }
+            SwlAction::SetStateValue { id, key, .. } => (id, "SetStateValue", key.clone()),
+            SwlAction::InvokePeripheral {
+                id,
+                interface,
+                command,
+                ..
+            } => (id, "InvokePeripheral", format!("{interface}:{command}")),
+        };
+        actions.push(json!({
+            "id": id,
+            "kind": kind,
+            "label": label,
+        }));
+    }
+
+    let mut widgets = Vec::new();
+    collect_widget_digest(
+        &prev.ui_tree,
+        &mut collections,
+        &mut widgets,
+        MAX_DIGEST_WIDGETS,
+    );
+
+    let collections_json: serde_json::Map<String, Value> = collections
+        .into_iter()
+        .map(|(name, fields)| {
+            (
+                name,
+                Value::Array(fields.into_iter().map(Value::String).collect()),
+            )
+        })
+        .collect();
+
+    let eff_kv = {
+        let trimmed = active_kv_label.trim();
+        if trimmed.is_empty() {
+            MOBILE_KV_PRECISION
+        } else {
+            trimmed
+        }
+    };
+
+    let mut root = serde_json::Map::new();
+    root.insert("id".to_string(), Value::String(prev.id.clone()));
+    root.insert("title".to_string(), Value::String(prev.title.clone()));
+    root.insert("version".to_string(), Value::from(prev.version));
+    if let Some(ref accent) = prev.accent_hex {
+        root.insert("accent_hex".to_string(), Value::String(accent.clone()));
+    }
+    root.insert(
+        "kv_precision".to_string(),
+        Value::String(eff_kv.to_string()),
+    );
+    root.insert("collections".to_string(), Value::Object(collections_json));
+    root.insert("actions".to_string(), Value::Array(actions));
+    root.insert("widgets".to_string(), Value::Array(widgets));
+    serde_json::to_string(&Value::Object(root)).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn autoclose_raw_has_forbidden_security_payload(raw: &str, privacy_mode: PrivacyMode) -> bool {
+    if text_contains_normalized_injection_or_smuggling(raw, true) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    const ALWAYS_FORBIDDEN: &[&str] = &[
+        "<script",
+        "</script",
+        "javascript:",
+        "data:text/html",
+        "eval(",
+        "new function(",
+        "__proto__",
+        "../",
+        "..\\",
+        "\"webview\"",
+        "\"iframe\"",
+        "\"html\"",
+        "\"script\"",
+        "\"shellexec\"",
+        "\"networkrequest\"",
+        "\"httppost\"",
+        "\"httpget\"",
+        "fetch(",
+        "xmlhttprequest",
+        "ftp://",
+        "mailto:",
+    ];
+    if ALWAYS_FORBIDDEN.iter().any(|tok| lower.contains(tok)) {
+        return true;
+    }
+    if privacy_mode != PrivacyMode::AllowPrivateLanPairing
+        && ["http://", "https://", "ws://", "wss://"]
+            .iter()
+            .any(|scheme| lower.contains(scheme))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_known_bundle_type_tag(tag: &str) -> bool {
+    let norm: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        norm.as_str(),
+        // UiNode variants (+ common harmless synonyms normalized by grammar.rs)
+        "vstack"
+            | "hstack"
+            | "grid"
+            | "card"
+            | "text"
+            | "markdown"
+            | "metric"
+            | "linechart"
+            | "list"
+            | "table"
+            | "form"
+            | "textinput"
+            | "toggle"
+            | "button"
+            | "timer"
+            | "voicepromptbutton"
+            | "tabgroup"
+            | "slider"
+            | "progressbar"
+            | "barchart"
+            | "checklist"
+            | "numberinput"
+            | "segmentedcontrol"
+            | "datepicker"
+            | "searchbar"
+            | "suggestionchips"
+            | "kanbanboard"
+            | "flashcarddeck"
+            // SwlTrigger variants
+            | "voicephrase"
+            | "buttontap"
+            | "dailyreminder"
+            // SwlAction variants
+            | "appendrecord"
+            | "updaterecord"
+            | "computesummary"
+            | "speaktext"
+            | "exportlocalfile"
+            | "deleterecord"
+            | "togglerecordfield"
+            | "incrementfield"
+            | "setstatevalue"
+            | "invokeperipheral"
+            // GuardrailCheck variants
+            | "requirenonemptyfield"
+            | "maxfieldlength"
+            | "numericrange"
+            | "forbidnetworkegress"
+            | "requirelocalstorageonly"
+    )
+}
+
+fn dropped_tail_contains_disallowed_content(tail: &str) -> bool {
+    let lower = tail.to_ascii_lowercase();
+    if ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| lower.contains(scheme))
+    {
+        return true;
+    }
+    // Reject backtracking if the dropped tail already declared a complete unknown `"type":"..."`
+    // tag so auto-closing can never silently hide an invalid or disallowed widget/action type.
+    let mut rest = tail;
+    while let Some(pos) = rest.find("\"type\"") {
+        rest = &rest[pos + "\"type\"".len()..];
+        let trimmed = rest.trim_start();
+        let Some(after_colon) = trimmed.strip_prefix(':') else {
+            continue;
+        };
+        let after_ws = after_colon.trim_start();
+        let Some(after_quote) = after_ws.strip_prefix('"') else {
+            continue;
+        };
+        if let Some(end_quote) = after_quote.find('"') {
+            let tag = &after_quote[..end_quote];
+            if !tag.is_empty() && !is_known_bundle_type_tag(tag) {
+                return true;
+            }
+            rest = &after_quote[end_quote + 1..];
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn ui_tree_has_at_least_one_widget(node: &Value) -> bool {
+    let Some(obj) = node.as_object() else {
+        return false;
+    };
+    let Some(kind) = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    match kind {
+        "VStack" | "HStack" | "Grid" | "Card" | "Form" => obj
+            .get("children")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(ui_tree_has_at_least_one_widget)),
+        "TabGroup" => obj
+            .get("tabs")
+            .and_then(Value::as_array)
+            .is_some_and(|tabs| {
+                tabs.iter().any(|t| {
+                    t.get("content")
+                        .is_some_and(ui_tree_has_at_least_one_widget)
+                })
+            }),
+        _ => true,
+    }
+}
+
+fn has_required_autoclose_bundle_skeleton(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_widget = obj
+        .get("ui_tree")
+        .is_some_and(ui_tree_has_at_least_one_widget);
+    has_id && has_title && has_widget
+}
+
+fn is_inside_unclosed_array_element_object(stack: &[u8]) -> bool {
+    stack
+        .iter()
+        .position(|&b| b == b'[')
+        .is_some_and(|arr_idx| stack[arr_idx + 1..].contains(&b'{'))
+}
+
+fn append_closing_delimiters(out: &mut String, stack: &[u8]) {
+    for &open in stack.iter().rev() {
+        match open {
+            b'{' => out.push('}'),
+            b'[' => out.push(']'),
+            _ => {}
+        }
+    }
+}
+
+fn strip_incomplete_trailing_string_escape(s: &str) -> &str {
+    // Strip an incomplete `\uXXXX` sequence at the very end if present.
+    let bytes = s.as_bytes();
+    let max_back = bytes.len().min(5);
+    for back in 2..=max_back {
+        let start = bytes.len() - back;
+        if bytes[start] == b'\\' && bytes[start + 1] == b'u' {
+            let mut bs = 0usize;
+            let mut k = start;
+            while k > 0 && bytes[k - 1] == b'\\' {
+                bs += 1;
+                k -= 1;
+            }
+            if bs % 2 == 0 {
+                return &s[..start];
+            }
+        }
+    }
+    // Strip a dangling odd trailing backslash `\` so appending `"` closes the string cleanly.
+    let mut trailing_bs = 0usize;
+    for &b in bytes.iter().rev() {
+        if b == b'\\' {
+            trailing_bs += 1;
+        } else {
+            break;
+        }
+    }
+    if trailing_bs % 2 == 1 {
+        &s[..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn try_validate_autoclosed_candidate(
+    candidate_json: &str,
+    existing_bundle: Option<&MicroAppBundle>,
+    model_id: &str,
+    active_kv_label: &str,
+    privacy_mode: PrivacyMode,
+) -> Option<MicroAppBundle> {
+    let raw_val: Value = serde_json::from_str(candidate_json).ok()?;
+    if !has_required_autoclose_bundle_skeleton(&raw_val) {
+        return None;
+    }
+    let normalized =
+        normalize_lfm3_bundle_json_with_kv(&raw_val, model_id, active_kv_label, existing_bundle);
+    let mut bundle: MicroAppBundle = serde_json::from_value(normalized).ok()?;
+    validate_micro_app_bundle(&bundle, privacy_mode).ok()?;
+    let trimmed_kv = active_kv_label.trim();
+    bundle.kv_precision = if trimmed_kv.is_empty() {
+        MOBILE_KV_PRECISION.to_string()
+    } else {
+        trimmed_kv.to_string()
+    };
+    Some(bundle)
+}
+
+/// 0ms balanced-JSON structural auto-closer for mid-stream EOF-truncated `MicroAppBundle` outputs.
+///
+/// Invoked ONLY when `extract_first_json_object(raw)` returns `None` (genuine EOF truncation).
+/// Never weakens or bypasses `validate_micro_app_bundle`, never recovers from inside an unclosed
+/// `<think>` block, and fails closed if any security-disallowed payload or unknown widget/action
+/// `"type"` tag appears in the raw output or dropped trailing fragment.
+pub(crate) fn try_autoclose_truncated_bundle_json(
+    raw: &str,
+    existing_bundle: Option<&MicroAppBundle>,
+    model_id: &str,
+    active_kv_label: &str,
+    privacy_mode: PrivacyMode,
+) -> Option<MicroAppBundle> {
+    if autoclose_raw_has_forbidden_security_payload(raw, privacy_mode) {
+        return None;
+    }
+    let region = strip_think_blocks_for_early_stop(raw)?;
+    let mut cleaned = region.trim_start();
+    if let Some(after_fence) = cleaned.strip_prefix("```") {
+        let after_lang = after_fence
+            .find('\n')
+            .map(|idx| &after_fence[idx + 1..])
+            .unwrap_or(after_fence);
+        cleaned = after_lang.trim_start();
+    }
+    let start = cleaned.find('{')?;
+    // Require the payload (after think-block & optional fence stripping) to begin with `{`.
+    if start != 0 {
+        return None;
+    }
+    let json_prefix = cleaned.trim_end();
+    if json_prefix.len() < 16 {
+        return None;
+    }
+
+    let bytes = json_prefix.as_bytes();
+    let mut stack: Vec<u8> = Vec::with_capacity(16);
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut cut_points: Vec<(usize, Vec<u8>)> = Vec::new();
+    const MAX_CUT_POINTS: usize = 24;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                if stack.len() >= 64 {
+                    return None;
+                }
+                stack.push(b);
+            }
+            b'}' => {
+                if stack.last() != Some(&b'{') {
+                    return None;
+                }
+                stack.pop();
+                if stack.is_empty() {
+                    // Balanced top-level object already ended before EOF (not an EOF truncation).
+                    return None;
+                }
+            }
+            b']' => {
+                if stack.last() != Some(&b'[') {
+                    return None;
+                }
+                stack.pop();
+            }
+            b',' if !stack.is_empty() => {
+                if cut_points.len() >= MAX_CUT_POINTS * 2 {
+                    let drain_to = cut_points.len() - MAX_CUT_POINTS;
+                    cut_points.drain(..drain_to);
+                }
+                cut_points.push((i, stack.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+
+    // Candidate 0: EOF landed outside a string and outside any half-emitted array-element object
+    // (e.g. right before final closing `}`/`]` delimiters).
+    if !in_string && !is_inside_unclosed_array_element_object(&stack) {
+        let trimmed = json_prefix.trim_end();
+        if !trimmed.ends_with(',') && !trimmed.ends_with(':') {
+            let mut candidate = String::with_capacity(trimmed.len() + stack.len());
+            candidate.push_str(trimmed);
+            append_closing_delimiters(&mut candidate, &stack);
+            if let Some(bundle) = try_validate_autoclosed_candidate(
+                &candidate,
+                existing_bundle,
+                model_id,
+                active_kv_label,
+                privacy_mode,
+            ) {
+                return Some(bundle);
+            }
+        }
+    } else if in_string && !is_inside_unclosed_array_element_object(&stack) {
+        // Candidate 1: EOF landed inside a top-level/container open string value
+        // (e.g. `"kv_precision":"TurboQuant`).
+        let safe_prefix = strip_incomplete_trailing_string_escape(json_prefix);
+        let mut candidate = String::with_capacity(safe_prefix.len() + stack.len() + 1);
+        candidate.push_str(safe_prefix);
+        candidate.push('"');
+        append_closing_delimiters(&mut candidate, &stack);
+        if let Some(bundle) = try_validate_autoclosed_candidate(
+            &candidate,
+            existing_bundle,
+            model_id,
+            active_kv_label,
+            privacy_mode,
+        ) {
+            return Some(bundle);
+        }
+    }
+
+    // Candidate 2..N: Bounded backtrack across recent structural `,` boundaries, dropping an
+    // incomplete trailing key/value pair or incomplete child widget/action cleanly (never
+    // keeping a half-emitted array-element object whose missing fields would be synthesized).
+    for (comma_pos, saved_stack) in cut_points.iter().rev().take(MAX_CUT_POINTS) {
+        let dropped_tail = &json_prefix[*comma_pos..];
+        if dropped_tail_contains_disallowed_content(dropped_tail) {
+            return None;
+        }
+        if is_inside_unclosed_array_element_object(saved_stack) {
+            continue;
+        }
+        let prefix = json_prefix[..*comma_pos].trim_end();
+        let mut candidate = String::with_capacity(prefix.len() + saved_stack.len());
+        candidate.push_str(prefix);
+        append_closing_delimiters(&mut candidate, saved_stack);
+        if let Some(bundle) = try_validate_autoclosed_candidate(
+            &candidate,
+            existing_bundle,
+            model_id,
+            active_kv_label,
+            privacy_mode,
+        ) {
+            return Some(bundle);
+        }
+    }
+
+    None
+}
+
 fn parse_and_normalize_bundle(
     raw: &str,
     existing_bundle: Option<&MicroAppBundle>,
@@ -6461,8 +7366,18 @@ fn parse_and_normalize_bundle(
     active_kv_label: &str,
     privacy_mode: PrivacyMode,
 ) -> Result<MicroAppBundle, String> {
-    let extracted = extract_first_json_object(raw)
-        .ok_or_else(|| "no complete top-level JSON object found in model output".to_string())?;
+    let Some(extracted) = extract_first_json_object(raw) else {
+        if let Some(recovered) = try_autoclose_truncated_bundle_json(
+            raw,
+            existing_bundle,
+            model_id,
+            active_kv_label,
+            privacy_mode,
+        ) {
+            return Ok(recovered);
+        }
+        return Err("no complete top-level JSON object found in model output".to_string());
+    };
     let raw_val: Value =
         serde_json::from_str(extracted).map_err(|e| format!("JSON syntax parse failed: {e}"))?;
     let normalized =
@@ -7877,12 +8792,45 @@ pub fn benchmark_local_model_with_kv(
     let exec_res: Result<(f64, f64, String, String), String> =
         load_gguf_immutable_from_file(&mut verified_file, spec.size_bytes, Some(spec.sha256))
             .map(|(gguf, _, _)| gguf)
-            .and_then(|gguf| match spec.kind {
-                BenchmarkModelKind::FunctionGemma270M => {
-                    NativeGemma3Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
-                        .map_err(|e| format!("FunctionGemma load failed: {e}"))
+            .and_then(|gguf| {
+                let _resident_credit =
+                    ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
+                match spec.kind {
+                    BenchmarkModelKind::FunctionGemma270M => {
+                        NativeGemma3Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
+                            .map_err(|e| format!("FunctionGemma load failed: {e}"))
+                            .and_then(|mut engine| {
+                                let formatted =
+                                    format_chat_prompt_for_arch("gemma3", &messages, None);
+                                let res = NativeCausalModel::generate_streaming(
+                                    &mut engine,
+                                    &formatted,
+                                    gen_tokens,
+                                    0.0,
+                                    40,
+                                    0.95,
+                                    42,
+                                    &mut |_| true,
+                                )
+                                .map_err(|e| format!("FunctionGemma inference failed: {e}"))?;
+                                Ok((
+                                    res.prompt_tps,
+                                    res.decode_tps,
+                                    engine.compute_backend().as_str().to_string(),
+                                    format!("{:?}", engine.kv_stats().precision),
+                                ))
+                            })
+                    }
+                    BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
+                        NativeLfm3Engine::from_gguf_with_kv(
+                            gguf,
+                            ctx,
+                            Some(effective_kv),
+                            spec.model_id.to_string(),
+                        )
+                        .map_err(|e| format!("LFM3 load failed: {e}"))
                         .and_then(|mut engine| {
-                            let formatted = format_chat_prompt_for_arch("gemma3", &messages, None);
+                            let formatted = format_chat_prompt_for_arch("lfm3", &messages, None);
                             let res = NativeCausalModel::generate_streaming(
                                 &mut engine,
                                 &formatted,
@@ -7893,25 +8841,81 @@ pub fn benchmark_local_model_with_kv(
                                 42,
                                 &mut |_| true,
                             )
-                            .map_err(|e| format!("FunctionGemma inference failed: {e}"))?;
+                            .map_err(|e| format!("LFM3 inference failed: {e}"))?;
                             Ok((
                                 res.prompt_tps,
                                 res.decode_tps,
-                                engine.compute_backend().as_str().to_string(),
-                                format!("{:?}", engine.kv_stats().precision),
+                                NativeCausalModel::compute_backend(&engine)
+                                    .as_str()
+                                    .to_string(),
+                                format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
                             ))
                         })
-                }
-                BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq => {
-                    NativeLfm3Engine::from_gguf_with_kv(
+                    }
+                    BenchmarkModelKind::MedGemmaE4b => {
+                        NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
+                            .map_err(|e| format!("MedGemma 2 E4B load failed: {e}"))
+                            .and_then(|mut engine| {
+                                let formatted =
+                                    NativeCausalModel::format_chat_prompt(&engine, &messages, None);
+                                let res = NativeCausalModel::generate_streaming(
+                                    &mut engine,
+                                    &formatted,
+                                    gen_tokens,
+                                    0.0,
+                                    40,
+                                    0.95,
+                                    42,
+                                    &mut |_| true,
+                                )
+                                .map_err(|e| format!("MedGemma 2 E4B inference failed: {e}"))?;
+                                Ok((
+                                    res.prompt_tps,
+                                    res.decode_tps,
+                                    NativeCausalModel::compute_backend(&engine)
+                                        .as_str()
+                                        .to_string(),
+                                    format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                                ))
+                            })
+                    }
+                    BenchmarkModelKind::Bonsai27B => {
+                        NativeBonsaiEngine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
+                            .map_err(|e| format!("Ternary-Bonsai load failed: {e}"))
+                            .and_then(|mut engine| {
+                                let formatted =
+                                    format_chat_prompt_for_arch("qwen35", &messages, None);
+                                let res = NativeCausalModel::generate_streaming(
+                                    &mut engine,
+                                    &formatted,
+                                    gen_tokens,
+                                    0.0,
+                                    40,
+                                    0.95,
+                                    42,
+                                    &mut |_| true,
+                                )
+                                .map_err(|e| format!("Ternary-Bonsai inference failed: {e}"))?;
+                                Ok((
+                                    res.prompt_tps,
+                                    res.decode_tps,
+                                    NativeCausalModel::compute_backend(&engine)
+                                        .as_str()
+                                        .to_string(),
+                                    format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
+                                ))
+                            })
+                    }
+                    BenchmarkModelKind::Inkling2Mini => NativeInkling2Engine::from_gguf_with_kv(
                         gguf,
                         ctx,
                         Some(effective_kv),
                         spec.model_id.to_string(),
                     )
-                    .map_err(|e| format!("LFM3 load failed: {e}"))
+                    .map_err(|e| format!("Inkling-2-Mini load failed: {e}"))
                     .and_then(|mut engine| {
-                        let formatted = format_chat_prompt_for_arch("lfm3", &messages, None);
+                        let formatted =
+                            NativeCausalModel::format_chat_prompt(&engine, &messages, None);
                         let res = NativeCausalModel::generate_streaming(
                             &mut engine,
                             &formatted,
@@ -7922,7 +8926,7 @@ pub fn benchmark_local_model_with_kv(
                             42,
                             &mut |_| true,
                         )
-                        .map_err(|e| format!("LFM3 inference failed: {e}"))?;
+                        .map_err(|e| format!("Inkling-2-Mini inference failed: {e}"))?;
                         Ok((
                             res.prompt_tps,
                             res.decode_tps,
@@ -7931,90 +8935,8 @@ pub fn benchmark_local_model_with_kv(
                                 .to_string(),
                             format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
                         ))
-                    })
+                    }),
                 }
-                BenchmarkModelKind::MedGemmaE4b => {
-                    NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
-                        .map_err(|e| format!("MedGemma 2 E4B load failed: {e}"))
-                        .and_then(|mut engine| {
-                            let formatted =
-                                NativeCausalModel::format_chat_prompt(&engine, &messages, None);
-                            let res = NativeCausalModel::generate_streaming(
-                                &mut engine,
-                                &formatted,
-                                gen_tokens,
-                                0.0,
-                                40,
-                                0.95,
-                                42,
-                                &mut |_| true,
-                            )
-                            .map_err(|e| format!("MedGemma 2 E4B inference failed: {e}"))?;
-                            Ok((
-                                res.prompt_tps,
-                                res.decode_tps,
-                                NativeCausalModel::compute_backend(&engine)
-                                    .as_str()
-                                    .to_string(),
-                                format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
-                            ))
-                        })
-                }
-                BenchmarkModelKind::Bonsai27B => {
-                    NativeBonsaiEngine::from_gguf_with_kv(gguf, ctx, Some(effective_kv))
-                        .map_err(|e| format!("Ternary-Bonsai load failed: {e}"))
-                        .and_then(|mut engine| {
-                            let formatted = format_chat_prompt_for_arch("qwen35", &messages, None);
-                            let res = NativeCausalModel::generate_streaming(
-                                &mut engine,
-                                &formatted,
-                                gen_tokens,
-                                0.0,
-                                40,
-                                0.95,
-                                42,
-                                &mut |_| true,
-                            )
-                            .map_err(|e| format!("Ternary-Bonsai inference failed: {e}"))?;
-                            Ok((
-                                res.prompt_tps,
-                                res.decode_tps,
-                                NativeCausalModel::compute_backend(&engine)
-                                    .as_str()
-                                    .to_string(),
-                                format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
-                            ))
-                        })
-                }
-                BenchmarkModelKind::Inkling2Mini => NativeInkling2Engine::from_gguf_with_kv(
-                    gguf,
-                    ctx,
-                    Some(effective_kv),
-                    spec.model_id.to_string(),
-                )
-                .map_err(|e| format!("Inkling-2-Mini load failed: {e}"))
-                .and_then(|mut engine| {
-                    let formatted = NativeCausalModel::format_chat_prompt(&engine, &messages, None);
-                    let res = NativeCausalModel::generate_streaming(
-                        &mut engine,
-                        &formatted,
-                        gen_tokens,
-                        0.0,
-                        40,
-                        0.95,
-                        42,
-                        &mut |_| true,
-                    )
-                    .map_err(|e| format!("Inkling-2-Mini inference failed: {e}"))?;
-                    Ok((
-                        res.prompt_tps,
-                        res.decode_tps,
-                        NativeCausalModel::compute_backend(&engine)
-                            .as_str()
-                            .to_string(),
-                        format!("{:?}", NativeCausalModel::kv_stats(&engine).precision),
-                    ))
-                }),
             });
 
     let effective_post =
@@ -12472,5 +13394,359 @@ pub(crate) mod tests {
             "12 GB OnePlus 13R (5,121 MiB avail) must fit 1.59 GB SLQ: {op13r_slq:?}"
         );
         assert_eq!(op13r_slq.status, ModelFeasibilityStatus::Fits);
+    }
+
+    #[test]
+    fn wave43_balanced_json_autoclose_recovers_truncated_and_rejects_malicious_or_invalid() {
+        // 1. Truncated right before closing `}` (missing final brace at EOF).
+        let truncated_brace = COMPACT_BUILDER_EXAMPLE_JSON
+            .strip_suffix('}')
+            .expect("example ends with }");
+        assert!(extract_first_json_object(truncated_brace).is_none());
+        let recovered_brace = parse_and_normalize_bundle(
+            truncated_brace,
+            None,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("missing final brace must recover cleanly via 0ms auto-closer");
+        assert_eq!(recovered_brace.id, "water_log");
+        assert_eq!(recovered_brace.title, "Water Tracker");
+        assert_eq!(recovered_brace.kv_precision, "TurboQuantK3V2");
+
+        // 2. Truncated mid-string inside trailing kv_precision field.
+        let cut_mid_kv = COMPACT_BUILDER_EXAMPLE_JSON
+            .find("TurboQuantK3V2")
+            .expect("kv token");
+        let truncated_mid_str = &COMPACT_BUILDER_EXAMPLE_JSON[..cut_mid_kv + 8];
+        let recovered_mid_str = parse_and_normalize_bundle(
+            truncated_mid_str,
+            None,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("mid-string kv truncation must recover and stamp active KV");
+        assert_eq!(recovered_mid_str.id, "water_log");
+        assert_eq!(recovered_mid_str.kv_precision, "TurboQuantK3V2");
+
+        // 3. Truncated mid-widget inside ui_tree.children after 2 valid widgets.
+        let truncated_mid_widget = r##"{"id":"habit_log","title":"Habit Log","version":1,"description":"Daily private habit check-in","accent_hex":"#0284C7","swl_workflow":{"name":"habit_wf","triggers":[],"actions":[{"type":"AppendRecord","id":"add_habit","collection":"habits","fields":["name","done"]},{"type":"ComputeSummary","id":"sum_habits","source_collection":"habits","target_metric":"total_done","operation":"count"}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_done","label":"Completed","value_key":"total_done"},{"type":"Button","id":"btn_add","label":"Log Habit","action_id":"add_habit","style":"primary"},{"type":"Slider","id":"s_incomplete","lab"##;
+        let recovered_widget = parse_and_normalize_bundle(
+            truncated_mid_widget,
+            None,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("truncated trailing widget must backtrack cleanly while keeping valid widgets");
+        assert_eq!(recovered_widget.id, "habit_log");
+        match &recovered_widget.ui_tree {
+            UiNode::VStack { children, .. } => {
+                assert_eq!(children.len(), 2, "must retain the 2 complete widgets");
+            }
+            other => panic!("expected VStack root, got {other:?}"),
+        }
+
+        // 4. Reject external URL hidden inside truncated tail (must NEVER strip malicious tail!).
+        let malicious_tail_url = r##"{"id":"ok_app","title":"Ok App","version":1,"description":"Local tracker","swl_workflow":{"name":"wf","triggers":[],"actions":[{"type":"AppendRecord","id":"a1","collection":"logs","fields":["v"]}],"guardrails":[]},"ui_tree":{"type":"VStack","id":"root","children":[{"type":"Metric","id":"m1","label":"Count","value_key":"v"},{"type":"Text","id":"t_evil","content":"https://evil.invalid/exfil"##;
+        assert!(
+            parse_and_normalize_bundle(
+                malicious_tail_url,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "auto-closer MUST reject external URL in truncated tail"
+        );
+
+        // 5. Reject <script> / WebView / disallowed widget in truncated output.
+        let malicious_webview = r##"{"id":"ok_app","title":"Ok App","version":1,"description":"Local","swl_workflow":{"name":"wf","triggers":[],"actions":[{"type":"AppendRecord","id":"a1","collection":"logs","fields":["v"]}],"guardrails":[]},"ui_tree":{"type":"VStack","id":"root","children":[{"type":"Metric","id":"m1","label":"Count","value_key":"v"},{"type":"WebView","id":"w1","src":"about:blank"##;
+        assert!(
+            parse_and_normalize_bundle(
+                malicious_webview,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "auto-closer MUST reject WebView widget"
+        );
+
+        // 6. Reject unknown/invalid widget `"type":"FakeArbitraryWidget"` in truncated tail.
+        let invalid_tail_widget = r##"{"id":"ok_app","title":"Ok App","version":1,"description":"Local","swl_workflow":{"name":"wf","triggers":[],"actions":[{"type":"AppendRecord","id":"a1","collection":"logs","fields":["v"]}],"guardrails":[]},"ui_tree":{"type":"VStack","id":"root","children":[{"type":"Metric","id":"m1","label":"Count","value_key":"v"},{"type":"FakeArbitraryWidget","id":"bad1","x":1"##;
+        assert!(
+            parse_and_normalize_bundle(
+                invalid_tail_widget,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "auto-closer MUST reject unknown widget type declared in truncated tail"
+        );
+
+        // 7. Reject empty ui_tree container (0 widgets) and unclosed <think> prose.
+        let empty_ui_truncated = r##"{"id":"empty_app","title":"Empty","version":1,"swl_workflow":{"name":"wf","triggers":[],"actions":[{"type":"AppendRecord","id":"a1","collection":"logs","fields":["v"]}],"guardrails":[]},"ui_tree":{"type":"VStack","id":"root","children":["##;
+        assert!(parse_and_normalize_bundle(
+            empty_ui_truncated,
+            None,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .is_err());
+
+        let unclosed_think = format!("<think>drafting {truncated_brace}");
+        assert!(parse_and_normalize_bundle(
+            &unclosed_think,
+            None,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn wave43_compact_edit_digest_slashes_prefill_while_preserving_structure_and_kv() {
+        let mut bundle = crate::voice_router::synthesize_micro_app(
+            "Build a private daily migraine and medication tracker with triggers, pain slider, history list, and summary metrics",
+            None,
+            TIER2_BUILDER_MODEL_ID,
+        );
+        // Simulate a legacy bundle carrying RotatedQ4_0 while runtime is clamped to TurboQuantK3V2.
+        bundle.kv_precision = "RotatedQ4_0".to_string();
+
+        let raw_full_json = serde_json::to_string(&bundle).expect("serialize full bundle");
+        let digest = compact_existing_bundle_digest(&bundle, "TurboQuantK3V2");
+
+        assert!(
+            digest.len() * 2 < raw_full_json.len(),
+            "compact digest ({} B) must be >50% smaller than raw bundle JSON ({} B): {digest}",
+            digest.len(),
+            raw_full_json.len()
+        );
+
+        let parsed: Value = serde_json::from_str(&digest).expect("digest must be valid JSON");
+        assert_eq!(parsed["id"], json!(bundle.id));
+        assert_eq!(parsed["title"], json!(bundle.title));
+        assert_eq!(parsed["version"], json!(bundle.version));
+        assert_eq!(parsed["kv_precision"], json!("TurboQuantK3V2"));
+        assert!(
+            !digest.contains("RotatedQ4_0"),
+            "digest must never leak stale cool KV precision under unmeasured clamp: {digest}"
+        );
+        assert!(
+            !parsed["collections"]
+                .as_object()
+                .expect("collections object")
+                .is_empty(),
+            "digest must preserve collections: {digest}"
+        );
+        let actions = parsed["actions"].as_array().expect("actions array");
+        assert_eq!(actions.len(), bundle.swl_workflow.actions.len());
+        for a in &bundle.swl_workflow.actions {
+            assert!(
+                actions.iter().any(|item| item["id"] == json!(a.id())),
+                "missing action id {} in digest {digest}",
+                a.id()
+            );
+        }
+        let widgets = parsed["widgets"].as_array().expect("widgets array");
+        assert!(
+            widgets
+                .iter()
+                .any(|w| w["id"] == json!(bundle.ui_tree.id())),
+            "digest must include root widget id {}: {digest}",
+            bundle.ui_tree.id()
+        );
+
+        // Verify live builder edit & create prompts use digest and concise rules.
+        let rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let (_sys_edit, usr_edit) =
+            rt.build_live_micro_app_builder_prompts("add dark violet theme", Some(&bundle));
+        assert!(usr_edit.contains(&format!("id=\"{}\"", bundle.id)));
+        assert!(usr_edit.contains(&format!("version={}", bundle.version + 1)));
+        assert!(usr_edit.contains("kv_precision=\"TurboQuantK3V2\""));
+        assert!(!usr_edit.contains("RotatedQ4_0"));
+        assert!(usr_edit.contains("Existing bundle digest:"));
+        assert!(usr_edit.len() < raw_full_json.len());
+
+        let (_sys_create, usr_create) =
+            rt.build_live_micro_app_builder_prompts("daily coffee log", None);
+        assert!(usr_create.contains("<=12 words"));
+        assert!(usr_create.contains("triggers as [] unless explicitly requested"));
+    }
+
+    #[test]
+    fn wave43_resident_weight_credited_preflight_fixes_ios26_jetsam_and_fails_closed_when_low() {
+        let lfm3_bytes = build_synthetic_lfm3_builder_gguf_bytes(2_048);
+        let gguf = GgufModelFile::from_shared_bytes(Arc::from(lfm3_bytes)).expect("parse lfm3");
+        let engine = NativeLfm3Engine::from_gguf_with_kv_opts(
+            gguf,
+            512,
+            Some(KvPrecision::TurboQuantK3V2),
+            TIER2_BUILDER_MODEL_ID.to_string(),
+            true,
+        )
+        .expect("build synthetic lfm3");
+
+        // 1. Cold runtime (builder NOT resident): 1,114 MiB MUST still refuse (< 1,750 MiB).
+        let cold_rt =
+            MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        assert_eq!(cold_rt.resident_builder_weight_mb(), 0);
+        assert!(cold_rt.live_builder_ram_preflight(1_114, 12_288).is_err());
+        let cold_dec =
+            cold_rt.classify_track4b_coder_residency(1_114, ThermalState::Nominal, 80, false);
+        assert_eq!(cold_dec.tier, Track4bResidencyTier::RouterOnly);
+        assert!(!cold_dec.allow_local_coder);
+
+        // 2. Resident 954 MiB LFM3 builder on iOS 26/27 iPhone 18 Pro (1,114 MiB remaining):
+        //    DOES NOT double-charge resident weights -> passes preflight & SingleResidentSwap!
+        let mut resident_rt = MobileNeuralRuntime::from_loaded_engines(
+            PrivacyMode::SovereignDeviceOnly,
+            ResidencyPolicy::SingleResidentSwap,
+            None,
+            Some(engine),
+        );
+        resident_rt.builder_verified_size = Some(954 * 1024 * 1024);
+        resident_rt.builder_model_id = Some(TIER2_BUILDER_MODEL_ID.to_string());
+        assert_eq!(resident_rt.resident_builder_weight_mb(), 954);
+
+        let credited_mb = resident_rt
+            .live_builder_ram_preflight(1_114, 12_288)
+            .expect("resident builder with 1,114 MiB post-load headroom must pass preflight");
+        assert_eq!(credited_mb, 1_114 + 954);
+
+        let res_dec =
+            resident_rt.classify_track4b_coder_residency(1_114, ThermalState::Nominal, 80, false);
+        assert_eq!(res_dec.tier, Track4bResidencyTier::SingleResidentSwap);
+        assert!(res_dec.allow_local_coder);
+        assert!(res_dec.rationale.contains("resident_builder=954 MiB"));
+
+        // 3. Dangerously low remaining headroom (< 384 MiB) MUST STILL FAIL CLOSED even when resident!
+        assert!(
+            resident_rt.live_builder_ram_preflight(383, 12_288).is_err(),
+            "383 MiB post-load headroom must fail closed below 384 MiB safety floor"
+        );
+        assert!(resident_rt.live_builder_ram_preflight(256, 4_096).is_err());
+        let low_dec =
+            resident_rt.classify_track4b_coder_residency(300, ThermalState::Nominal, 80, false);
+        assert_eq!(low_dec.tier, Track4bResidencyTier::RouterOnly);
+        assert!(!low_dec.allow_local_coder);
+        assert_eq!(
+            low_dec.refusal_reason.as_deref(),
+            Some("insufficient_ram_headroom")
+        );
+    }
+
+    #[test]
+    fn wave43_decode_caps_unmeasured_1024_and_serious_critical_preserved() {
+        assert_eq!(LFM3_BUILDER_ATTEMPT1_MAX_TOKENS, 1_280);
+        assert_eq!(LFM3_BUILDER_REPAIR_MAX_TOKENS, 960);
+        assert_eq!(UNMEASURED_THERMAL_MAX_DECODE_TOKENS, 1_024);
+
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        let unmeasured = rt.apply_unmeasured_thermal_and_context_settings(16_384);
+        assert_eq!(unmeasured.max_context_tokens, 8_192);
+        assert_eq!(unmeasured.max_decode_tokens, 1_024);
+        assert_eq!(unmeasured.max_loop_depth, 2);
+        assert_eq!(rt.residency_policy(), ResidencyPolicy::SingleResidentSwap);
+        assert_eq!(
+            rt.active_builder_kv_precision(),
+            KvPrecision::TurboQuantK3V2
+        );
+        assert!(!rt.can_run_medgemma_live());
+
+        // Measured Serious (<= 512) and Critical (<= 128) decode caps stay strictly intact!
+        let serious = rt.apply_measured_thermal_and_context_settings(2, 16_384);
+        assert_eq!(serious.max_decode_tokens, 512);
+        assert!(serious.max_context_tokens <= 2_048);
+
+        let critical = rt.apply_measured_thermal_and_context_settings(3, 16_384);
+        assert_eq!(critical.max_decode_tokens, 128);
+        assert!(critical.max_context_tokens <= 1_024);
+    }
+
+    #[test]
+    fn wave43_single_copy_immutable_fd_load_rejects_growth_shrink_and_tamper() {
+        let gguf_bytes = build_synthetic_router_gguf_bytes(512);
+        let expected_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let expected_size = gguf_bytes.len() as u64;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sw_wave43_single_copy_fd_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let path = tmp_dir.join("router.gguf");
+        fs::write(&path, &gguf_bytes).expect("write gguf");
+
+        let (mut f, len) = open_regular_gguf_nofollow(&path).expect("open gguf");
+        assert_eq!(len, expected_size);
+        let (gguf, arc, sha) =
+            load_gguf_immutable_from_file(&mut f, expected_size, Some(&expected_sha))
+                .expect("single-allocation Arc cold load must succeed");
+        assert_eq!(sha, expected_sha);
+        assert_eq!(arc.len() as u64, expected_size);
+        assert_eq!(gguf.file_len() as u64, expected_size);
+
+        // Wrong expected SHA must fail closed even on cold load.
+        let bad_sha = "0".repeat(64);
+        let err = match load_gguf_immutable_from_file(&mut f, expected_size, Some(&bad_sha)) {
+            Err(e) => e,
+            Ok(_) => panic!("wrong sha must fail"),
+        };
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+
+        // Deferred SingleResidentSwap backend probe returns the actual execution backend
+        // ("apple-metal" on Apple Metal hosts, "cpu-simd" otherwise), never "unmeasured" or unused "vulkan-gpu".
+        let probed_backend = probe_deferred_host_compute_backend();
+        assert!(
+            matches!(probed_backend.as_str(), "apple-metal" | "cpu-simd"),
+            "unexpected deferred host compute backend: {probed_backend}"
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        assert_eq!(probed_backend, "cpu-simd");
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if crate::engine::MetalComputeBackend::is_available() {
+            assert_eq!(probed_backend, "apple-metal");
+        }
+
+        // Empty models directory with no verified models keeps report.backend == None honestly.
+        let empty_dir = tmp_dir.join("empty_models");
+        fs::create_dir_all(&empty_dir).expect("create empty models dir");
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+        let mut ledger = PrivacyLedger::default();
+        let dev = MobileDeviceProfile {
+            platform: crate::MobilePlatform::Ios,
+            total_ram_mb: 8_192,
+            available_ram_mb: 3_352,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: false,
+            low_power_mode: false,
+            low_power_measured: false,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+        let rep = rt
+            .load_models_from_dir(&empty_dir, &mut ledger, &dev)
+            .expect("empty dir load");
+        assert_eq!(rep.residency_policy, ResidencyPolicy::SingleResidentSwap);
+        assert_eq!(rep.backend, None);
+        assert_eq!(rt.applied_thermal_clamp().max_decode_tokens, 1_024);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

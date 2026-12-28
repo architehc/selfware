@@ -2,7 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <!-- Unlocks higher iOS Jetsam ceiling (>3.36 GB default) on 8-12 GB iPhones for 4B local models (MedGemma 2 E4B). -->
+    <!--
+      Release / App Store / TestFlight entitlements (`project.yml` Release config).
+      Unlocks higher iOS Jetsam ceiling (>3.36 GB default) on 8-12 GB iPhones for 4B local models (MedGemma 2 E4B).
+      Note: Active only when signed with a Paid Apple Developer provisioning profile carrying this
+      capability; unsigned CI (`CODE_SIGNING_ALLOWED=NO`) and BrowserStack wildcard re-signed IPAs
+      do NOT receive this kernel grant and rely on live `os_proc_available_memory()` preflight.
+    -->
     <key>com.apple.developer.kernel.increased-memory-limit</key>
     <true/>
     <!-- Enables foreground CoreNFC NDEF tag reading/writing on signed App Store / TestFlight iPhone builds. -->

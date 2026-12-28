@@ -545,7 +545,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
         guard fm.fileExists(atPath: bundledDir.path, isDirectory: &isDir), isDir.boolValue else {
             return
         }
-        try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        try? SelfwareKeychainVaultKey.ensureBackupExcludedDirectory(at: modelsDir)
         let allowedNames: Set<String> = [
             "functiongemma-270m-it-bundled.gguf",
             "functiongemma-270m-it-UD-Q6_K_XL.gguf",
@@ -562,6 +562,7 @@ public final class SubstrateAppCoordinator: ObservableObject {
             let srcSize = (try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
             let dstSize = (try? dst.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -2
             if fm.fileExists(atPath: dst.path) && srcSize > 0 && srcSize == dstSize {
+                try? LocalModelInstaller.ensureBackupExcludedModelFile(at: dst)
                 continue
             }
             let tmpDst = modelsDir.appendingPathComponent(".\(src.lastPathComponent).stage.tmp")
@@ -572,10 +573,49 @@ public final class SubstrateAppCoordinator: ObservableObject {
                     try fm.removeItem(at: dst)
                 }
                 try fm.moveItem(at: tmpDst, to: dst)
+                try? LocalModelInstaller.ensureBackupExcludedModelFile(at: dst)
             } catch {
                 try? fm.removeItem(at: tmpDst)
             }
         }
+    }
+
+    /// Honest progress cue displayed while `isMorphing == true` before the first live streamed
+    /// decode chunk arrives (local prompt prefill stage).
+    public static let localPrefillProgressCue = "Reading your request locally (prefill)..."
+
+    /// True while on-device synthesis is in progress (`isMorphing == true`) and awaiting the first
+    /// live streamed token chunk from the local model.
+    public var isAwaitingFirstMorphChunk: Bool {
+        isMorphing
+            && morphStreamPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && streamedTokenCount <= 0
+    }
+
+    /// Resolves the honest status line shown in the streaming morph banner and voice dock while
+    /// `isMorphing == true`, transitioning cleanly from `localPrefillProgressCue` to live streamed text.
+    public static func resolveMorphProgressMessage(
+        isMorphing: Bool,
+        morphStreamPreview: String,
+        streamedTokenCount: Int
+    ) -> String? {
+        guard isMorphing else { return nil }
+        let trimmed = morphStreamPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty && streamedTokenCount <= 0 {
+            return localPrefillProgressCue
+        }
+        if !trimmed.isEmpty {
+            return String(morphStreamPreview.suffix(96))
+        }
+        return "Generating locally (\(streamedTokenCount) tok)..."
+    }
+
+    public var currentMorphProgressMessage: String? {
+        Self.resolveMorphProgressMessage(
+            isMorphing: isMorphing,
+            morphStreamPreview: morphStreamPreview,
+            streamedTokenCount: streamedTokenCount
+        )
     }
 
     public var activeApp: MicroAppBundle? {
@@ -1358,6 +1398,11 @@ public final class SubstrateAppCoordinator: ObservableObject {
 
     public func cycleAppearanceMode(defaults: UserDefaults = .standard) {
         setAppearanceMode(appearanceMode.nextMode, defaults: defaults)
+    }
+
+    /// Immediate 2-state Day ↔ Night toggle for the quick appearance pill so every tap visibly flips polarity.
+    public func toggleDayNight(systemColorScheme: ColorScheme, defaults: UserDefaults = .standard) {
+        setAppearanceMode(appearanceMode.quickToggled(systemColorScheme: systemColorScheme), defaults: defaults)
     }
 
     public func setPersona(_ personaId: PersonaId) {
@@ -4128,8 +4173,10 @@ public struct SubstrateThumbStudioCapsule: View {
     public let calmMode: Bool
     public let appearanceMode: SubstrateAppearanceMode
     public let onCycleAppearanceMode: (() -> Void)?
+    public let onResetAppearanceToSystem: (() -> Void)?
     public let onOpenStudio: (SubstrateModalSheet) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var pulseExpanded: Bool = false
 
@@ -4139,6 +4186,7 @@ public struct SubstrateThumbStudioCapsule: View {
         calmMode: Bool = false,
         appearanceMode: SubstrateAppearanceMode = .system,
         onCycleAppearanceMode: (() -> Void)? = nil,
+        onResetAppearanceToSystem: (() -> Void)? = nil,
         onOpenStudio: @escaping (SubstrateModalSheet) -> Void
     ) {
         self._isExpanded = isExpanded
@@ -4146,6 +4194,7 @@ public struct SubstrateThumbStudioCapsule: View {
         self.calmMode = calmMode
         self.appearanceMode = appearanceMode
         self.onCycleAppearanceMode = onCycleAppearanceMode
+        self.onResetAppearanceToSystem = onResetAppearanceToSystem
         self.onOpenStudio = onOpenStudio
     }
 
@@ -4250,17 +4299,21 @@ public struct SubstrateThumbStudioCapsule: View {
     }
 
     private func appearanceModeToggleButton(compact: Bool) -> some View {
-        Button {
+        let effectiveDark = appearanceMode.effectiveIsDark(systemColorScheme: colorScheme)
+        let nextTarget = appearanceMode.quickToggled(systemColorScheme: colorScheme)
+        let autoSuffix = appearanceMode == .system ? " (Auto)" : ""
+        let effectiveName = appearanceMode.effectiveDisplayName(systemColorScheme: colorScheme)
+        return Button {
             SelfwareHaptics.selection()
             onCycleAppearanceMode?()
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: appearanceMode.sfSymbol)
+                Image(systemName: appearanceMode.effectiveSfSymbol(systemColorScheme: colorScheme))
                     .font(.caption.weight(.bold))
                     .foregroundStyle(SelfwarePalette.chromeAccentInk)
                     .accessibilityHidden(true)
                 if !compact {
-                    Text(appearanceMode.shortLabel)
+                    Text(appearanceMode.effectiveShortLabel(systemColorScheme: colorScheme))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .lineLimit(1)
@@ -4272,10 +4325,19 @@ public struct SubstrateThumbStudioCapsule: View {
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if let onResetAppearanceToSystem {
+                Button {
+                    onResetAppearanceToSystem()
+                } label: {
+                    Label("Follow System (Auto)", systemImage: "circle.lefthalf.filled")
+                }
+            }
+        }
         .reportHigTouchTarget(id: "substrate_appearance_toggle_btn")
         .accessibilityIdentifier("substrate_appearance_toggle_btn")
-        .accessibilityLabel("Appearance mode: \(appearanceMode.displayName). Tap to switch to \(appearanceMode.nextMode.displayName).")
-        .accessibilityValue(appearanceMode.wireId)
+        .accessibilityLabel("Appearance mode: \(effectiveName)\(autoSuffix). Tap to switch to \(nextTarget.displayName).")
+        .accessibilityValue(effectiveDark ? "night" : "day")
     }
 
     private func compactStudioButton(_ studio: SubstrateModalSheet) -> some View {
@@ -4465,6 +4527,7 @@ public struct SubstrateRootView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.self) private var environment
     @FocusState private var isCommandFieldFocused: Bool
+    @FocusState private var isHeroCommandFieldFocused: Bool
     @State private var activeSheet: SubstrateModalSheet?
     @State private var selectedTab: SubstrateTab = .canvas
     @State private var isThumbCapsuleExpanded: Bool = true
@@ -4507,7 +4570,13 @@ public struct SubstrateRootView: View {
         #if DEBUG
         if coordinator.debugForceCalmMode { return true }
         #endif
-        return reduceMotion || coordinator.isThermalThrottled
+        let totalRamMb = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        return SubstrateMotionBudget.shouldEnableLowOverheadMotion(
+            systemReduceMotion: reduceMotion,
+            isLowPowerMode: lowPower,
+            totalRamMb: totalRamMb
+        ) || coordinator.isThermalThrottled
     }
 
     private var phiMood: PhiMood {
@@ -4523,10 +4592,10 @@ public struct SubstrateRootView: View {
 
     private var phiSpeechBubbleText: String {
         if coordinator.isMorphing {
-            if !coordinator.morphStreamPreview.isEmpty {
+            if !coordinator.morphStreamPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return "Morphing \"\(coordinator.morphPrompt)\" · \(String(coordinator.morphStreamPreview.suffix(64)))"
             }
-            return "Morphing \"\(coordinator.morphPrompt)\" strictly on-device..."
+            return SubstrateAppCoordinator.localPrefillProgressCue
         }
         switch voiceEngine.state {
         case .listening(_, let partial):
@@ -4737,7 +4806,11 @@ public struct SubstrateRootView: View {
                         appearanceMode: coordinator.appearanceMode,
                         onCycleAppearanceMode: {
                             markHeroInteracted()
-                            coordinator.cycleAppearanceMode()
+                            coordinator.toggleDayNight(systemColorScheme: colorScheme)
+                        },
+                        onResetAppearanceToSystem: {
+                            markHeroInteracted()
+                            coordinator.setAppearanceMode(.system)
                         },
                         onOpenStudio: { studio in
                             markHeroInteracted()
@@ -5371,6 +5444,7 @@ public struct SubstrateRootView: View {
                         submitTypedInstructionAndDismiss()
                     }
                     .accessibilityLabel("Morph instruction")
+                    .accessibilityIdentifier("sw.commandField")
 
                 Button {
                     submitTypedInstructionAndDismiss()
@@ -5392,6 +5466,7 @@ public struct SubstrateRootView: View {
                         || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 )
                 .accessibilityLabel("Run Local Voice Morph Command")
+                .accessibilityIdentifier("sw.morphSubmitButton")
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -5945,6 +6020,16 @@ public struct SubstrateRootView: View {
                             .padding(.vertical, 2)
                             .background(SelfwarePalette.chromeAccent.opacity(0.14))
                             .clipShape(Capsule())
+                    } else if coordinator.isAwaitingFirstMorphChunk {
+                        Text("PREFILL")
+                            .font(.caption2.monospaced().weight(.semibold))
+                            .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(SelfwarePalette.chromeAccent.opacity(0.14))
+                            .clipShape(Capsule())
                     }
                 }
 
@@ -5965,7 +6050,7 @@ public struct SubstrateRootView: View {
                             .minimumScaleFactor(0.75)
                         Spacer(minLength: 0)
                     }
-                    if coordinator.lastReusedPrefixTokens > 0 || coordinator.streamedTokenCount > 0 {
+                    if coordinator.lastReusedPrefixTokens > 0 || coordinator.streamedTokenCount > 0 || coordinator.isAwaitingFirstMorphChunk {
                         HStack(spacing: 6) {
                             if coordinator.lastReusedPrefixTokens > 0 {
                                 KvReusePulseBadge(
@@ -5985,6 +6070,16 @@ public struct SubstrateRootView: View {
                                     .padding(.vertical, 2)
                                     .background(SelfwarePalette.chromeAccent.opacity(0.14))
                                     .clipShape(Capsule())
+                            } else if coordinator.isAwaitingFirstMorphChunk {
+                                Text("PREFILL")
+                                    .font(.caption2.monospaced().weight(.semibold))
+                                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(SelfwarePalette.chromeAccent.opacity(0.14))
+                                    .clipShape(Capsule())
                             }
                             Spacer(minLength: 0)
                         }
@@ -5996,7 +6091,9 @@ public struct SubstrateRootView: View {
                 SovereignFlowyLoadingView(
                     context: coordinator.activeWaitingContext ?? SovereignLoadingRouter.context(
                         for: .voiceThinkingMorph,
-                        subtitle: coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3).",
+                        subtitle: coordinator.isAwaitingFirstMorphChunk
+                            ? SubstrateAppCoordinator.localPrefillProgressCue
+                            : (coordinator.morphPrompt.isEmpty ? nil : "Morphing \"\(coordinator.morphPrompt)\" strictly on-device (FunctionGemma + LFM3)."),
                         zeroEgressVerified: coordinator.isMeasuredZeroEgressActive,
                         osSocketPosture: coordinator.ledger.osSocketPosture,
                         txAccountingBasis: coordinator.ledger.txAccountingBasis,
@@ -6015,11 +6112,23 @@ public struct SubstrateRootView: View {
                 .font(.caption)
                 .foregroundStyle(SelfwarePalette.textPrimary)
                 .lineLimit(2)
-            if !coordinator.morphStreamPreview.isEmpty {
-                Text(String(coordinator.morphStreamPreview.suffix(96)))
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
-                    .lineLimit(2)
+            if let liveProgress = coordinator.currentMorphProgressMessage {
+                HStack(spacing: 6) {
+                    if coordinator.isAwaitingFirstMorphChunk {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(coordinator.dynamicAccentColor)
+                    }
+                    Text(liveProgress)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(
+                            coordinator.isAwaitingFirstMorphChunk
+                                ? SelfwarePalette.textSecondary
+                                : SelfwarePalette.chromeAccentInk
+                        )
+                        .lineLimit(2)
+                        .accessibilityIdentifier("streaming_morph_progress_cue")
+                }
             }
         }
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -6122,6 +6231,64 @@ public struct SubstrateRootView: View {
                             toggleVoiceCapture()
                         }
                     )
+
+                    // Direct 1-tap inline Hero typing composer so silent / commuter users never hunt for a text field
+                    HStack(spacing: 10) {
+                        TextField("Describe an app or edit…", text: $coordinator.typedInstruction)
+                            .font(SelfwareTypography.body)
+                            .foregroundStyle(SelfwarePalette.textPrimary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget, alignment: .leading)
+                            .contentShape(Rectangle())
+                            .background(SelfwarePalette.panelAlt)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        isHeroCommandFieldFocused ? coordinator.dynamicAccentColor : SelfwarePalette.hairline,
+                                        lineWidth: isHeroCommandFieldFocused ? 1.5 : 1
+                                    )
+                                    .allowsHitTesting(false)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .focused($isHeroCommandFieldFocused)
+                            .onTapGesture {
+                                isHeroCommandFieldFocused = true
+                            }
+                            .submitLabel(.send)
+                            .onSubmit {
+                                markHeroInteracted()
+                                submitTypedInstruction()
+                            }
+                            .accessibilityLabel("Describe an app or edit")
+                            .accessibilityIdentifier(activeSheet == nil ? "sw.commandField" : "hero.commandField")
+
+                        Button {
+                            SelfwareHaptics.tap()
+                            markHeroInteracted()
+                            submitTypedInstruction()
+                        } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.title2)
+                                .higTouchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(
+                            coordinator.isMorphing
+                                || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                        .foregroundStyle(
+                            (coordinator.isMorphing
+                                || coordinator.typedInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                ? SelfwarePalette.textMuted
+                                : SelfwarePalette.chromeAccentInk
+                        )
+                        .reportHigTouchTarget(id: "sw.morphSubmitButton")
+                        .accessibilityLabel("Run Local Voice Morph Command")
+                        .accessibilityIdentifier(activeSheet == nil ? "sw.morphSubmitButton" : "hero.morphSubmitButton")
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("sw.hero.inlineComposer")
 
                     // Compact 3-persona selector
                     PhiPersonaPickerView(
@@ -6604,68 +6771,87 @@ public struct SubstrateRootView: View {
 
     @ViewBuilder
     private var voiceStateBanner: some View {
-        switch coordinator.voiceEngine.state {
-        case .idle:
+        if coordinator.isAwaitingFirstMorphChunk {
             HStack(spacing: 6) {
-                Text("On-Device · \(coordinator.thermalLevel.label)")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(SelfwarePalette.textMuted)
-                if let totalMs = coordinator.lastTimingsMs["total_ms"] {
-                    Text(String(format: "· %.0fms", totalMs))
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(coordinator.dynamicAccentColor)
+                Text(SubstrateAppCoordinator.localPrefillProgressCue)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.textSecondary)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("voice_state_prefill_cue")
+            }
+        } else {
+            switch coordinator.voiceEngine.state {
+            case .idle:
+                HStack(spacing: 6) {
+                    Text("On-Device · \(coordinator.thermalLevel.label)")
                         .font(.caption2.monospaced())
-                        .foregroundStyle(SelfwarePalette.textSecondary)
+                        .foregroundStyle(SelfwarePalette.textMuted)
+                    if let totalMs = coordinator.lastTimingsMs["total_ms"] {
+                        Text(String(format: "· %.0fms", totalMs))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(SelfwarePalette.textSecondary)
+                    }
+                    if coordinator.lastReusedPrefixTokens > 0 {
+                        KvReusePulseBadge(
+                            reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
+                            pulseActive: coordinator.kvReusePulseActive,
+                            calmMode: calmMode
+                        )
+                    }
+                    Spacer()
+                    Button(coordinator.voiceEngine.captureMode.rawValue) {
+                        let next: VoiceCaptureMode = coordinator.voiceEngine.captureMode == .pushToTalk ? .handsFree : .pushToTalk
+                        coordinator.voiceEngine.setCaptureMode(next)
+                    }
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
                 }
-                if coordinator.lastReusedPrefixTokens > 0 {
-                    KvReusePulseBadge(
-                        reusedPrefixTokens: coordinator.lastReusedPrefixTokens,
-                        pulseActive: coordinator.kvReusePulseActive,
-                        calmMode: calmMode
+            case .requestingPermission:
+                Text("Requesting local microphone authorization...")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            case .listening(_, let partial):
+                HStack(spacing: 8) {
+                    MiniSpectrumBarStrip(bands: voiceEngine.audioBands, calmMode: calmMode)
+                    Text(
+                        voiceEngine.isLocalPcmOnly
+                            ? (voiceEngine.localPcmStatusHint ?? "Mic live (16 kHz PCM) · Pick a voice chip or type below")
+                            : (partial.isEmpty ? "Listening strictly on-device..." : partial)
                     )
+                    .font(.caption.monospaced())
+                    .foregroundStyle(voiceEngine.isLocalPcmOnly ? SelfwarePalette.statusVerifiedInk : coordinator.dynamicAccentInkColor(for: colorScheme))
+                    .lineLimit(2)
                 }
-                Spacer()
-                Button(coordinator.voiceEngine.captureMode.rawValue) {
-                    let next: VoiceCaptureMode = coordinator.voiceEngine.captureMode == .pushToTalk ? .handsFree : .pushToTalk
-                    coordinator.voiceEngine.setCaptureMode(next)
+            case .routingIntent(let transcript):
+                Text("Routing intent locally (FunctionGemma 270M): \"\(transcript)\"")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            case .buildingMicroApp(_, let streamed):
+                if streamed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(SubstrateAppCoordinator.localPrefillProgressCue)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.textSecondary)
+                } else {
+                    Text("Morphing declarative ui.json (LFM3-1.7B): \(streamed.suffix(64))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(SelfwarePalette.chromeAccentInk)
                 }
-                .font(.caption2.monospaced().weight(.semibold))
-                .foregroundStyle(SelfwarePalette.chromeAccentInk)
+            case .speaking(let reply):
+                Text("Speaking locally: \(reply)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(SelfwarePalette.statusVerifiedInk)
+            case .unavailableOnDevice(let reason):
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
+            case .error(let message):
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(SelfwarePalette.statusBlockedInk)
             }
-        case .requestingPermission:
-            Text("Requesting local microphone authorization...")
-                .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.chromeAccentInk)
-        case .listening(_, let partial):
-            HStack(spacing: 8) {
-                MiniSpectrumBarStrip(bands: voiceEngine.audioBands, calmMode: calmMode)
-                Text(
-                    voiceEngine.isLocalPcmOnly
-                        ? (voiceEngine.localPcmStatusHint ?? "Mic live (16 kHz PCM) · Pick a voice chip or type below")
-                        : (partial.isEmpty ? "Listening strictly on-device..." : partial)
-                )
-                .font(.caption.monospaced())
-                .foregroundStyle(voiceEngine.isLocalPcmOnly ? SelfwarePalette.statusVerifiedInk : coordinator.dynamicAccentInkColor(for: colorScheme))
-                .lineLimit(2)
-            }
-        case .routingIntent(let transcript):
-            Text("Routing intent locally (FunctionGemma 270M): \"\(transcript)\"")
-                .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.chromeAccentInk)
-        case .buildingMicroApp(_, let streamed):
-            Text("Morphing declarative ui.json (LFM3-1.7B): \(streamed.suffix(64))")
-                .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.chromeAccentInk)
-        case .speaking(let reply):
-            Text("Speaking locally: \(reply)")
-                .font(.caption.monospaced())
-                .foregroundStyle(SelfwarePalette.statusVerifiedInk)
-        case .unavailableOnDevice(let reason):
-            Text(reason)
-                .font(.caption)
-                .foregroundStyle(SelfwarePalette.statusBlockedInk)
-        case .error(let message):
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(SelfwarePalette.statusBlockedInk)
         }
     }
 

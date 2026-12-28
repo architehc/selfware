@@ -1532,7 +1532,8 @@ fun LiveUiSculptorStudioScreen(
     initialChromeCollapsed: Boolean = false,
     onClose: (() -> Unit)? = null,
     stateOverride: LiveUiSculptorState? = null,
-    onStateChange: ((LiveUiSculptorState) -> Unit)? = null
+    onStateChange: ((LiveUiSculptorState) -> Unit)? = null,
+    reduceMotion: Boolean = false
 ) {
     var internalState by remember(initialState.current.archetypeId, initialState.hardwareProfile) {
         mutableStateOf(initialState)
@@ -1732,6 +1733,7 @@ fun LiveUiSculptorStudioScreen(
                     badgePalette = badgePalette,
                     isChromeCollapsed = isChromeCollapsed,
                     pixelBudget = pixelBudget,
+                    reduceMotion = reduceMotion,
                     onToggleChrome = { isChromeCollapsed = !isChromeCollapsed },
                     onClose = onClose
                 )
@@ -1747,20 +1749,26 @@ private fun StudioThumbCapsuleBar(
     badgePalette: SelfwarePalette,
     isChromeCollapsed: Boolean,
     pixelBudget: StudioPixelBudget,
+    reduceMotion: Boolean = false,
     onToggleChrome: () -> Unit,
     onClose: (() -> Unit)?
 ) {
     val isLargeFont = LocalDensity.current.fontScale >= FullPixelSpatialLayout.LARGE_FONT_STACK_THRESHOLD
-    val pulseTransition = rememberInfiniteTransition(label = "quiet_pulse_dot")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.52f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "quiet_pulse_alpha"
-    )
+    val pulseAlpha: Float = if (reduceMotion) {
+        0.85f
+    } else {
+        val pulseTransition = rememberInfiniteTransition(label = "quiet_pulse_dot")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 0.52f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1800),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "quiet_pulse_alpha"
+        )
+        animated
+    }
     val canvasPct = (pixelBudget.canvasHeightRatio * 100f).toInt().coerceIn(0, 100)
 
     Row(

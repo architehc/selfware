@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -125,7 +126,8 @@ object HeroStallGuideLogic {
 fun AmbientCurveBackdrop(
     curve: AmbientCurveBackdropModel?,
     isDark: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    lowOverdraw: Boolean = false
 ) {
     val active = curve ?: return
     val pts = active.normalizedPoints
@@ -140,72 +142,83 @@ fun AmbientCurveBackdrop(
     val washAlpha = active.clampedIntensity * (if (isDark) 1.0f else 0.82f)
     val strokeAlpha = (washAlpha * 2.1f).coerceAtMost(0.34f)
 
-    Canvas(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .testTag("ambient_curve_backdrop")
             .clearAndSetSemantics {}
-    ) {
-        val w = size.width
-        val h = size.height
-        if (w <= 1f || h <= 1f) return@Canvas
+            .drawWithCache {
+                val w = size.width
+                val h = size.height
+                if (w <= 1f || h <= 1f) {
+                    onDrawBehind {}
+                } else {
+                    // Place the smooth trajectory band gently through the lower-mid field (30%..72% height)
+                    val bandTop = h * 0.28f
+                    val bandSpan = h * 0.42f
+                    val stepX = w / (pts.size - 1).coerceAtLeast(1)
+                    val coords = pts.mapIndexed { idx, norm ->
+                        val clamped = norm.coerceIn(0f, 1f)
+                        Offset(
+                            x = idx * stepX,
+                            y = bandTop + (1f - clamped) * bandSpan
+                        )
+                    }
 
-        // Place the smooth trajectory band gently through the lower-mid field (30%..72% height)
-        val bandTop = h * 0.28f
-        val bandSpan = h * 0.42f
-        val stepX = w / (pts.size - 1).coerceAtLeast(1)
-        val coords = pts.mapIndexed { idx, norm ->
-            val clamped = norm.coerceIn(0f, 1f)
-            Offset(
-                x = idx * stepX,
-                y = bandTop + (1f - clamped) * bandSpan
-            )
-        }
+                    val linePath = Path().apply {
+                        moveTo(coords.first().x, coords.first().y)
+                        for (i in 0 until coords.lastIndex) {
+                            val p0 = coords[maxOf(0, i - 1)]
+                            val p1 = coords[i]
+                            val p2 = coords[i + 1]
+                            val p3 = coords[minOf(coords.lastIndex, i + 2)]
+                            val c1x = p1.x + (p2.x - p0.x) / 6f
+                            val c1y = p1.y + (p2.y - p0.y) / 6f
+                            val c2x = p2.x - (p3.x - p1.x) / 6f
+                            val c2y = p2.y - (p3.y - p1.y) / 6f
+                            cubicTo(c1x, c1y, c2x, c2y, p2.x, p2.y)
+                        }
+                    }
 
-        val linePath = Path().apply {
-            moveTo(coords.first().x, coords.first().y)
-            for (i in 0 until coords.lastIndex) {
-                val p0 = coords[maxOf(0, i - 1)]
-                val p1 = coords[i]
-                val p2 = coords[i + 1]
-                val p3 = coords[minOf(coords.lastIndex, i + 2)]
-                val c1x = p1.x + (p2.x - p0.x) / 6f
-                val c1y = p1.y + (p2.y - p0.y) / 6f
-                val c2x = p2.x - (p3.x - p1.x) / 6f
-                val c2y = p2.y - (p3.y - p1.y) / 6f
-                cubicTo(c1x, c1y, c2x, c2y, p2.x, p2.y)
+                    val fillPath = if (lowOverdraw) {
+                        null
+                    } else {
+                        Path().apply {
+                            addPath(linePath)
+                            lineTo(w, h)
+                            lineTo(0f, h)
+                            close()
+                        }
+                    }
+                    val fillBrush = if (lowOverdraw) {
+                        null
+                    } else {
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                strokeColor.copy(alpha = washAlpha),
+                                strokeColor.copy(alpha = washAlpha * 0.35f),
+                                Color.Transparent
+                            ),
+                            startY = bandTop,
+                            endY = h
+                        )
+                    }
+                    val strokeStyle = Stroke(
+                        width = (if (lowOverdraw) 2.0.dp else 2.5.dp).toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                    val lineTint = strokeColor.copy(alpha = strokeAlpha)
+
+                    onDrawBehind {
+                        if (fillPath != null && fillBrush != null) {
+                            drawPath(path = fillPath, brush = fillBrush)
+                        }
+                        drawPath(path = linePath, color = lineTint, style = strokeStyle)
+                    }
+                }
             }
-        }
-
-        val fillPath = Path().apply {
-            addPath(linePath)
-            lineTo(w, h)
-            lineTo(0f, h)
-            close()
-        }
-
-        drawPath(
-            path = fillPath,
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    strokeColor.copy(alpha = washAlpha),
-                    strokeColor.copy(alpha = washAlpha * 0.35f),
-                    Color.Transparent
-                ),
-                startY = bandTop,
-                endY = h
-            )
-        )
-        drawPath(
-            path = linePath,
-            color = strokeColor.copy(alpha = strokeAlpha),
-            style = Stroke(
-                width = 2.5.dp.toPx(),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round
-            )
-        )
-    }
+    )
 }
 
 /**
@@ -237,34 +250,48 @@ fun ShiningPrimarySpeakButton(
     }
     val isGuiding = stallStage != HeroStallGuideStage.ACTIVE && !isListening
 
-    val infinite = rememberInfiniteTransition(label = "primary_cta_shine_and_guide")
-    val shinePhase by infinite.animateFloat(
-        initialValue = -0.55f,
-        targetValue = 1.65f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2_600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "cta_shine_sweep"
-    )
-    val guidePulse by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "cta_guide_ripple"
-    )
-    val hintBounce by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "cta_hint_bounce"
-    )
+    // Gate infinite VSYNC transitions cleanly behind calmMode so budget / reduced-motion devices
+    // incur zero idle recomposition overhead on the Hero canvas.
+    val shinePhase: Float
+    val guidePulse: Float
+    val hintBounce: Float
+    if (calmMode) {
+        shinePhase = 0f
+        guidePulse = 0f
+        hintBounce = 0f
+    } else {
+        val infinite = rememberInfiniteTransition(label = "primary_cta_shine_and_guide")
+        val rawShinePhase by infinite.animateFloat(
+            initialValue = -0.55f,
+            targetValue = 1.65f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2_600, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "cta_shine_sweep"
+        )
+        val rawGuidePulse by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1_500, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "cta_guide_ripple"
+        )
+        val rawHintBounce by infinite.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "cta_hint_bounce"
+        )
+        shinePhase = rawShinePhase
+        guidePulse = rawGuidePulse
+        hintBounce = rawHintBounce
+    }
 
     val primaryLabel = when {
         isListening && isLocalPcmOnly -> "Mic Live · Tap to Stop"

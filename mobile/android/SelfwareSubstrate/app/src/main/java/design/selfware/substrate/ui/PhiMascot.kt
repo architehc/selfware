@@ -62,6 +62,7 @@ import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sign
 import kotlin.math.sin
@@ -1003,11 +1004,39 @@ object PhiParametricGeometry {
     /** Anchor Y of the inner-ear patch so it tracks the Gaussian ear peak as `ears` animates. */
     fun innerEarPeakY(ears: Double = EARS_REST): Double = headPoint(acos(0.68), ears).second
 
+    const val FULL_BODY_STEPS: Int = 110
+    const val FULL_TAIL_STEPS: Int = 90
+    const val FULL_TAIL_TIP_STEPS: Int = 42
+    const val FULL_HEAD_STEPS: Int = 150
+
+    const val CALM_BODY_STEPS: Int = 44
+    const val CALM_TAIL_STEPS: Int = 36
+    const val CALM_TAIL_TIP_STEPS: Int = 18
+    const val CALM_HEAD_STEPS: Int = 56
+
+    fun bodySteps(calmMode: Boolean): Int = if (calmMode) CALM_BODY_STEPS else FULL_BODY_STEPS
+
+    fun tailSteps(calmMode: Boolean): Int = if (calmMode) CALM_TAIL_STEPS else FULL_TAIL_STEPS
+
+    fun tailTipSteps(calmMode: Boolean): Int = if (calmMode) CALM_TAIL_TIP_STEPS else FULL_TAIL_TIP_STEPS
+
+    fun headSteps(calmMode: Boolean): Int = if (calmMode) CALM_HEAD_STEPS else FULL_HEAD_STEPS
+
+    /** Quantizes `ears` to 2 decimal places (`0.01` increments) for cached head-path keys. */
+    fun quantizeEarsParam(ears: Double): Int =
+        if (ears.isFinite()) (ears * 100.0).roundToInt() else (EARS_REST * 100.0).roundToInt()
+
     fun sampleBody(softness: Double = SOFTNESS_REST, steps: Int = 120): List<Pair<Double, Double>> =
         List(steps + 1) { i -> bodyPoint((2.0 * PI * i) / steps, softness) }
 
+    fun sampleBodyForLod(calmMode: Boolean, softness: Double = SOFTNESS_REST): List<Pair<Double, Double>> =
+        sampleBody(softness = softness, steps = bodySteps(calmMode))
+
     fun sampleHead(ears: Double = EARS_REST, steps: Int = 200): List<Pair<Double, Double>> =
         List(steps + 1) { i -> headPoint((2.0 * PI * i) / steps, ears) }
+
+    fun sampleHeadForLod(calmMode: Boolean, ears: Double = EARS_REST): List<Pair<Double, Double>> =
+        sampleHead(ears = ears, steps = headSteps(calmMode))
 
     fun sampleTailRibbon(
         curl: Double = CURL_REST,
@@ -1022,6 +1051,92 @@ object PhiParametricGeometry {
         val outer = samples.map { p -> (p.x + p.nx * p.width) to (p.y + p.ny * p.width) }
         val inner = samples.asReversed().map { p -> (p.x - p.nx * p.width) to (p.y - p.ny * p.width) }
         return outer + inner
+    }
+
+    fun sampleTailRibbonForLod(calmMode: Boolean, curl: Double = CURL_REST): List<Pair<Double, Double>> =
+        sampleTailRibbon(curl = curl, start = 0.0, end = 1.0, steps = tailSteps(calmMode))
+
+    fun sampleTailTipRibbonForLod(calmMode: Boolean, curl: Double = CURL_REST): List<Pair<Double, Double>> =
+        sampleTailRibbon(curl = curl, start = 0.70, end = 1.0, steps = tailTipSteps(calmMode))
+}
+
+/**
+ * Shared read-only path cache for [PhiMascot] so Hero, Compact Orb, and Privacy Ledger instances
+ * reuse lazy-built normal/calm LOD superellipse body, golden-spiral tail, static facial paths,
+ * and quantized ear-alertness head polygons without first-frame or idle-frame trigonometry spikes.
+ */
+internal object PhiCachedGeometry {
+    private const val MAX_HEAD_CACHE_ENTRIES: Int = 128
+
+    private data class HeadCacheKey(
+        val calmMode: Boolean,
+        val quantizedEars: Int
+    )
+
+    internal data class CachedHeadPaths(
+        val headPath: Path,
+        val leftInnerEarPath: Path,
+        val rightInnerEarPath: Path,
+        val leftEarCavityPath: Path,
+        val rightEarCavityPath: Path
+    )
+
+    private val normalBodyPath: Path by lazy {
+        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleBodyForLod(calmMode = false)) }
+    }
+    private val calmBodyPath: Path by lazy {
+        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleBodyForLod(calmMode = true)) }
+    }
+    private val normalTailRibbonPath: Path by lazy {
+        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailRibbonForLod(calmMode = false)) }
+    }
+    private val calmTailRibbonPath: Path by lazy {
+        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailRibbonForLod(calmMode = true)) }
+    }
+    private val normalTailTipPath: Path by lazy {
+        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = false)) }
+    }
+    private val calmTailTipPath: Path by lazy {
+        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = true)) }
+    }
+
+    val chestPath: Path by lazy { buildChestPath() }
+    val muzzlePath: Path by lazy { buildMuzzlePath() }
+    val nosePath: Path by lazy { buildNosePath() }
+    val haunchPath: Path by lazy { buildHaunchPath() }
+    val toesPath: Path by lazy { buildToesPath() }
+
+    private val headCacheLock = Any()
+    private val headPathsCache = object : LinkedHashMap<HeadCacheKey, CachedHeadPaths>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<HeadCacheKey, CachedHeadPaths>?): Boolean =
+            size > MAX_HEAD_CACHE_ENTRIES
+    }
+
+    fun bodyPath(calmMode: Boolean): Path = if (calmMode) calmBodyPath else normalBodyPath
+
+    fun tailRibbonPath(calmMode: Boolean): Path = if (calmMode) calmTailRibbonPath else normalTailRibbonPath
+
+    fun tailTipPath(calmMode: Boolean): Path = if (calmMode) calmTailTipPath else normalTailTipPath
+
+    fun headPaths(calmMode: Boolean, earsParam: Double): CachedHeadPaths {
+        val quantized = PhiParametricGeometry.quantizeEarsParam(earsParam)
+        val key = HeadCacheKey(calmMode = calmMode, quantizedEars = quantized)
+        synchronized(headCacheLock) {
+            headPathsCache[key]?.let { return it }
+            val snappedEars = quantized / 100.0
+            val earPeakY = PhiParametricGeometry.innerEarPeakY(snappedEars)
+            val built = CachedHeadPaths(
+                headPath = Path().apply {
+                    writeMascotPolygon(PhiParametricGeometry.sampleHeadForLod(calmMode = calmMode, ears = snappedEars))
+                },
+                leftInnerEarPath = Path().also { populateInnerEarPath(it, earPeakY, mirrorX = true) },
+                rightInnerEarPath = Path().also { populateInnerEarPath(it, earPeakY, mirrorX = false) },
+                leftEarCavityPath = Path().also { populateInnerEarCavityPath(it, earPeakY, mirrorX = true) },
+                rightEarCavityPath = Path().also { populateInnerEarCavityPath(it, earPeakY, mirrorX = false) }
+            )
+            headPathsCache[key] = built
+            return built
+        }
     }
 }
 
@@ -1350,82 +1465,84 @@ fun PhiMascot(
         label = "phi_mouth_tongue_w"
     )
 
-    // Continuous 120 Hz secondary animation oscillators (paused cleanly when calmMode is true).
-    val infiniteTransition = rememberInfiniteTransition(label = "phi_rig_loop")
-    val rawBreathPhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4050, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phi_breath_phase"
-    )
-    val rawTailCycle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2100, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phi_tail_cycle"
-    )
-    val rawBlinkClock by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 6.4f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 6400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phi_blink_clock"
-    )
-    val rawPulse by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "phi_aura_pulse"
-    )
-    val rawOrbitAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "phi_routing_orbit"
-    )
-
-    val breathPhase = if (calmMode) 0f else rawBreathPhase
-    val tailCycle = if (calmMode) 0f else rawTailCycle
-    val blinkClock = if (calmMode) 0f else rawBlinkClock
-    val pulse = if (calmMode) 0f else rawPulse
-    val orbitAngle = if (calmMode) 0f else rawOrbitAngle
-
-    // Pre-built static mascot paths (superellipse body, chest, muzzle, nose, haunch, toes, tail ribbon).
-    val bodyPath = remember {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleBody(steps = 110)) }
+    // Continuous 120 Hz secondary animation oscillators — unmounted cleanly when calmMode is true
+    // so reduced-motion, budget-RAM, and thermally-throttled devices do zero idle VSYNC recomposition.
+    val breathPhase: Float
+    val tailCycle: Float
+    val blinkClock: Float
+    val pulse: Float
+    val orbitAngle: Float
+    if (calmMode) {
+        breathPhase = 0f
+        tailCycle = 0f
+        blinkClock = 0f
+        pulse = 0f
+        orbitAngle = 0f
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "phi_rig_loop")
+        val rawBreathPhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 4050, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "phi_breath_phase"
+        )
+        val rawTailCycle by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2100, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "phi_tail_cycle"
+        )
+        val rawBlinkClock by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 6.4f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 6400, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "phi_blink_clock"
+        )
+        val rawPulse by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "phi_aura_pulse"
+        )
+        val rawOrbitAngle by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 4200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "phi_routing_orbit"
+        )
+        breathPhase = rawBreathPhase
+        tailCycle = rawTailCycle
+        blinkClock = rawBlinkClock
+        pulse = rawPulse
+        orbitAngle = rawOrbitAngle
     }
-    val tailRibbonPath = remember {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailRibbon(steps = 90)) }
-    }
-    val tailTipPath = remember {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailRibbon(start = 0.70, end = 1.0, steps = 42)) }
-    }
-    val chestPath = remember { buildChestPath() }
-    val muzzlePath = remember { buildMuzzlePath() }
-    val nosePath = remember { buildNosePath() }
-    val haunchPath = remember { buildHaunchPath() }
-    val toesPath = remember { buildToesPath() }
 
-    // Reusable mutable paths for dynamic ear alertness, eyes, brows, and mouth lip-sync.
-    val headPath = remember { Path() }
-    val leftInnerEarPath = remember { Path() }
-    val rightInnerEarPath = remember { Path() }
-    val leftEarCavityPath = remember { Path() }
-    val rightEarCavityPath = remember { Path() }
+    // Shared lazy read-only mascot paths (superellipse body, golden-spiral tail, chest, muzzle, nose, haunch, toes).
+    val bodyPath = PhiCachedGeometry.bodyPath(calmMode)
+    val tailRibbonPath = PhiCachedGeometry.tailRibbonPath(calmMode)
+    val tailTipPath = PhiCachedGeometry.tailTipPath(calmMode)
+    val chestPath = PhiCachedGeometry.chestPath
+    val muzzlePath = PhiCachedGeometry.muzzlePath
+    val nosePath = PhiCachedGeometry.nosePath
+    val haunchPath = PhiCachedGeometry.haunchPath
+    val toesPath = PhiCachedGeometry.toesPath
+
+    // Reusable mutable paths for dynamic eyes, brows, mouth lip-sync, and accessories.
     val eyeAlmondPath = remember { Path() }
     val eyeLidPath = remember { Path() }
     val eyeLashPath = remember { Path() }
@@ -1553,14 +1670,12 @@ fun PhiMascot(
         val isCompactLod = lodSpec.lod == PhiMascotLod.COMPACT
 
         val earsParam = PhiParametricGeometry.earAlertnessFromTilt(animEarTilt)
-        headPath.reset()
-        headPath.writeMascotPolygon(PhiParametricGeometry.sampleHead(ears = earsParam, steps = 150))
-
-        val earPeakY = PhiParametricGeometry.innerEarPeakY(earsParam)
-        populateInnerEarPath(rightInnerEarPath, earPeakY, mirrorX = false)
-        populateInnerEarPath(leftInnerEarPath, earPeakY, mirrorX = true)
-        populateInnerEarCavityPath(rightEarCavityPath, earPeakY, mirrorX = false)
-        populateInnerEarCavityPath(leftEarCavityPath, earPeakY, mirrorX = true)
+        val cachedHead = PhiCachedGeometry.headPaths(calmMode = calmMode, earsParam = earsParam)
+        val headPath = cachedHead.headPath
+        val leftInnerEarPath = cachedHead.leftInnerEarPath
+        val rightInnerEarPath = cachedHead.rightInnerEarPath
+        val leftEarCavityPath = cachedHead.leftEarCavityPath
+        val rightEarCavityPath = cachedHead.rightEarCavityPath
 
         val breathY = if (calmMode) 0f else (if (isCompactLod) 0.9f else 1.6f) * sin(breathPhase)
         val breathScaleX = if (calmMode) 1f else 1f + 0.010f * cos(breathPhase)
