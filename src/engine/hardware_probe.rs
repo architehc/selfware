@@ -4948,6 +4948,12 @@ mod tests {
     #[test]
     fn w39_4_per_plane_eligibility_coexists_with_cuda_failure_override_zero_working_set_and_honest_receipt(
     ) {
+        let _state_guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BACKEND",
+            "SELFWARE_COMPUTE_DEVICE",
+            "SELFWARE_ENGINE_DEVICE",
+        ]);
+        clear_cuda_plane_failure();
         let tmp = tempfile::tempdir().unwrap();
         let sha = "e".repeat(64);
         struct Cleanup(String);
@@ -5136,6 +5142,11 @@ mod tests {
 
     #[test]
     fn w42_3_per_plane_eligibility_aligns_with_cuda_vulkan_parity_and_preserves_cuda_ordinals() {
+        let _state_guard = crate::test_support::EnvGuard::capture(&[
+            "SELFWARE_BACKEND",
+            "SELFWARE_COMPUTE_DEVICE",
+            "SELFWARE_ENGINE_DEVICE",
+        ]);
         clear_cuda_plane_failure();
         let dual_gpu_hw = HardwareProfile {
             os: "linux".into(),

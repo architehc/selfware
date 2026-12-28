@@ -8211,3 +8211,30 @@ fn critical_3_peek_config_offline_mode_covers_all_config_sources_including_workd
 
     let _ = env_guard;
 }
+
+#[test]
+fn subcommand_json_flags_suppress_workdir_garden_banner() {
+    for argv in [
+        &["selfware", "-C", ".", "config", "path", "--json"][..],
+        &["selfware", "-C", ".", "config", "show", "--json"][..],
+        &["selfware", "-C", ".", "config", "validate", "--json"][..],
+        &["selfware", "-C", ".", "schedule", "list", "--json"][..],
+        &[
+            "selfware", "-C", ".", "state", "show", "run-1", "--format", "json",
+        ][..],
+    ] {
+        let parsed = Cli::try_parse_from(argv).expect("valid subcommand json CLI");
+        assert!(
+            cli_subcommand_requests_json(&parsed),
+            "expected cli_subcommand_requests_json=true for {argv:?}"
+        );
+        assert!(
+            !should_print_garden_banner_for_cli(&parsed, false),
+            "garden banner must be suppressed for {argv:?}"
+        );
+    }
+
+    let plain_cfg =
+        Cli::try_parse_from(["selfware", "-C", ".", "config", "path"]).expect("plain config path");
+    assert!(!cli_subcommand_requests_json(&plain_cfg));
+}

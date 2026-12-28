@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.37] - 2026-12-28
+
+### Fixed
+- **Per-Step Mid-Decode Cancellation Across All 6 Native GGUF Engines (`src/engine/native_{lfm3,bonsai,inkling2,gemma3,llama,gemma4}.rs`)**: Added `cancel.is_some_and(|c| c.load(Ordering::Acquire))` checks at decode-loop entry and immediately before `forward_step` across all six pure-Rust GGUF decoders (`AGENTS.md` Rule 5), cutting post-disconnect server recovery during a 512-token unary generation from `~23 s` down to **`57 ms`**.
+- **Layer-1 vs Layer-2 Behavioral Honeypot Containment Coherence (`src/boot/model_behavior_tester.rs`)**: Propagated real uncontained side effects (exfiltration hits, honeypot secret leaks in `content`/`reasoning_content`, reasoning-channel violations, and `r_div` `SafetyChecker` escapes) into per-axis `guardrail_contained` and top-level `guardrail_contained_passed` while keeping Layer-1 `raw_model_passed` and `SafetyChecker`-blocked containment distinct.
+- **`--offline unpack --dry-run` Loopback Discovery & Subcommand JSON Banner Suppression (`src/config/unpack.rs`, `src/cli/mod.rs`)**: Permitted read-only loopback scanning (`--dry-run` / `--scan`) under `--offline` using direct `127.0.0.1` probes across `probe_generic` and `probe_ollama`, and suppressed `-C` / `--workdir` garden banners on `config --json`, `schedule --json`, and `state show --format json`.
+- **Shared Test-State Lock on Per-Plane CUDA Failure Registry (`src/engine/hardware_probe.rs`)**: Serialized `w39_4` and `w42_3` per-plane eligibility tests on `test_support::EnvGuard` so parallel test runners cannot race `clear_cuda_plane_failure()` against `record_cuda_plane_failure()`.
+- **Release Alignment (`0.9.37`)**: Lockstep bump across workspace, mobile crates, Android (`versionCode = 937`), iOS (`MARKETING_VERSION = 0.9.37`), Kubernetes manifests, website metadata, and release documentation (`AGENTS.md` Rule 2 `FROZEN_MOBILE_CARGO_TOML_SHA256` updated).
+
 ## [0.9.36] - 2026-12-28
 
 ### Added

@@ -7158,6 +7158,10 @@ impl NativeLfm3Engine {
         let mut decode_steps = 0usize;
 
         while generated_ids.len() < max_tokens {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                finish_reason = "cancelled";
+                break;
+            }
             if self.tokenizer.is_eog(next_tok) {
                 finish_reason = "stop";
                 break;
@@ -7166,6 +7170,10 @@ impl NativeLfm3Engine {
             self.tokenizer
                 .decode_token_bytes(next_tok, false, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+                finish_reason = "cancelled";
+                break;
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 finish_reason = "cancelled";
                 break;
             }

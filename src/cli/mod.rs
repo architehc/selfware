@@ -2120,6 +2120,31 @@ fn cli_subcommand_requests_json(cli: &Cli) -> bool {
                         | args::PhiProjectCommands::Tick { json: true, .. },
                 },
         }) => true,
+        Some(Commands::Config {
+            command:
+                args::ConfigCommands::Show { json: true }
+                | args::ConfigCommands::Validate { json: true }
+                | args::ConfigCommands::Path { json: true },
+        }) => true,
+        Some(Commands::Schedule {
+            command:
+                args::ScheduleCommands::List { json: true, .. }
+                | args::ScheduleCommands::Check { json: true, .. }
+                | args::ScheduleCommands::Add { json: true, .. }
+                | args::ScheduleCommands::Update { json: true, .. }
+                | args::ScheduleCommands::Enable { json: true, .. }
+                | args::ScheduleCommands::Disable { json: true, .. }
+                | args::ScheduleCommands::Remove { json: true, .. }
+                | args::ScheduleCommands::RunDue { json: true, .. }
+                | args::ScheduleCommands::Daemon { json: true, .. },
+        }) => true,
+        Some(Commands::State {
+            command:
+                args::StateCommands::Show {
+                    format: args::StateOutputFormat::Json,
+                    ..
+                },
+        }) => true,
         _ => false,
     }
 }

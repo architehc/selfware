@@ -3444,6 +3444,10 @@ impl NativeInkling2Engine {
         let mut decode_steps = 0usize;
 
         while generated_ids.len() < opts.max_tokens {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                callback_stopped = true;
+                break;
+            }
             if is_stop_token(next_tok, &self.tokenizer, &opts.stop_token_ids) {
                 hit_eog = true;
                 break;
@@ -3454,6 +3458,10 @@ impl NativeInkling2Engine {
             self.tokenizer
                 .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+                callback_stopped = true;
+                break;
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 callback_stopped = true;
                 break;
             }

@@ -3184,6 +3184,10 @@ impl NativeLlamaEngine {
         let mut decode_steps = 0usize;
 
         while generated_ids.len() < opts.max_tokens {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                callback_stopped = true;
+                break;
+            }
             if self.is_stop_token(next_tok, &opts.stop_token_ids) {
                 hit_stop_token = true;
                 break;
@@ -3195,6 +3199,10 @@ impl NativeLlamaEngine {
                 &mut decoded_bytes,
             );
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, &mut on_token) {
+                callback_stopped = true;
+                break;
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 callback_stopped = true;
                 break;
             }

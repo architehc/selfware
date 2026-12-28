@@ -4898,6 +4898,10 @@ impl NativeGemma4Engine {
                 callback_stopped = true;
                 break;
             }
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                callback_stopped = true;
+                break;
+            }
             if generated_ids.len() >= max_tokens || pos >= self.config.max_context {
                 break;
             }

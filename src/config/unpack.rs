@@ -223,7 +223,11 @@ async fn probe_ollama() -> Option<DiscoveredEndpoint> {
 
     let model = select_ollama_chat_model_from_tags(&body)?;
 
-    let endpoint = "http://localhost:11434/v1".to_string();
+    let endpoint = if crate::boot::offline_fallback::is_process_offline_mode() {
+        "http://127.0.0.1:11434/v1".to_string()
+    } else {
+        "http://localhost:11434/v1".to_string()
+    };
     let context_length = infer_context_length(&model) as usize;
     let multimodal = is_multimodal_by_name(&model);
 
@@ -237,22 +241,30 @@ async fn probe_ollama() -> Option<DiscoveredEndpoint> {
 }
 
 async fn probe_generic(port: u16) -> Option<DiscoveredEndpoint> {
-    let endpoint = format!("http://localhost:{}/v1", port);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .ok()?;
 
-    let resp = client
-        .get(format!("{}/models", endpoint))
-        .send()
-        .await
-        .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
+    let candidates: Vec<String> = if crate::boot::offline_fallback::is_process_offline_mode() {
+        vec![format!("http://127.0.0.1:{port}/v1")]
+    } else {
+        vec![
+            format!("http://localhost:{port}/v1"),
+            format!("http://127.0.0.1:{port}/v1"),
+        ]
+    };
+    let mut found = None;
+    for candidate in candidates {
+        if let Ok(r) = client.get(format!("{candidate}/models")).send().await {
+            if r.status().is_success() {
+                found = Some((candidate, r));
+                break;
+            }
+        }
     }
+    let (endpoint, resp) = found?;
 
     let body = resp.json::<serde_json::Value>().await.ok()?;
     if crate::boot::model::is_stub_json_value(&body) {
@@ -1319,9 +1331,11 @@ where
     let model_user_set =
         provenance_is_user_set(config, "model") || config.model != super::default_model();
 
-    // Skip calibration if the user explicitly configured things or offline mode is forced
+    // Skip calibration if the user explicitly configured things, or if offline mode
+    // is forced for a mutating/autostart run (`scan_only` loopback discovery performs
+    // zero remote egress, zero process spawns, and zero file writes).
     if (endpoint_user_set && model_user_set)
-        || crate::boot::offline_fallback::is_offline_forced(config)
+        || (!scan_only && crate::boot::offline_fallback::is_offline_forced(config))
     {
         return Ok(false);
     }
@@ -2308,5 +2322,111 @@ mod consent_and_json_purity_tests {
             !work_dir.join("selfware.toml.prev.bak").exists(),
             "failed trust registration must remove newly created .prev.bak"
         );
+    }
+
+    #[tokio::test]
+    async fn offline_mode_permits_scan_only_loopback_discovery_and_skips_mutating_calibration() {
+        let _offline = crate::boot::offline_fallback::ScopedProcessOfflineMode::enter(true);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let srv_thread = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let mut content_len = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        if content_len > 0 {
+                            let mut body = vec![0u8; content_len];
+                            let _ = reader.read_exact(&mut body);
+                        }
+                        let body = if req_line.contains("/models") {
+                            r#"{"object":"list","data":[{"id":"local-fg","owned_by":"selfware-rust-native","max_model_len":16384}]}"#.to_string()
+                        } else {
+                            r#"{"id":"cmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"HELLO_SELFWARE"},"finish_reason":"stop"}]}"#.to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let mut s = reader.into_inner();
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let discovered = probe_generic(port)
+            .await
+            .expect("probe_generic must discover 127.0.0.1 loopback server under --offline");
+        assert_eq!(discovered.endpoint, format!("http://127.0.0.1:{port}/v1"));
+
+        // 1. Mutating `scan_only == false` still skips immediately under `--offline`.
+        let mut cfg_mut = Config::default();
+        let ep_mut = discovered.clone();
+        let did_mut = auto_calibrate_with_probes(
+            &mut cfg_mut,
+            false,
+            move || {
+                let v = vec![ep_mut.clone()];
+                async move { v }
+            },
+            || false,
+            |_req, _exp| async { anyhow::bail!("unused") },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !did_mut,
+            "mutating auto_calibrate must skip under --offline"
+        );
+
+        // 2. Read-only `scan_only == true` (`--offline unpack --dry-run` / `--scan`) discovers loopback server.
+        let mut cfg_scan = Config::default();
+        let did_scan = auto_calibrate_with_probes(
+            &mut cfg_scan,
+            true,
+            move || {
+                let v = vec![discovered.clone()];
+                async move { v }
+            },
+            || false,
+            |_req, _exp| async { anyhow::bail!("unused") },
+        )
+        .await
+        .unwrap();
+        assert!(
+            did_scan,
+            "scan_only unpack must discover loopback server under --offline"
+        );
+        assert_eq!(cfg_scan.endpoint, format!("http://127.0.0.1:{port}/v1"));
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv_thread.join();
     }
 }
