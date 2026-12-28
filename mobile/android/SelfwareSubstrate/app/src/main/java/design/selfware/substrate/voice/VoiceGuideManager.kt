@@ -10,6 +10,8 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -322,13 +324,15 @@ class VoiceGuideManager private constructor(
     private val context: Context?,
     private val locale: Locale,
     private val onTranscriptFinalized: (String) -> Unit,
-    @Suppress("UNUSED_PARAMETER") headless: Boolean
+    @Suppress("UNUSED_PARAMETER") headless: Boolean,
+    internal val deferInitializationMs: Long = 0L
 ) {
     constructor(
         context: Context,
         locale: Locale = Locale.getDefault(),
+        deferInitializationMs: Long = 0L,
         onTranscriptFinalized: (String) -> Unit
-    ) : this(context as Context?, locale, onTranscriptFinalized, false)
+    ) : this(context as Context?, locale, onTranscriptFinalized, false, deferInitializationMs.coerceAtLeast(0L))
 
     private val _state = MutableStateFlow<VoiceGuideState>(VoiceGuideState.Idle)
     val state: StateFlow<VoiceGuideState> = _state.asStateFlow()
@@ -392,8 +396,13 @@ class VoiceGuideManager private constructor(
     private val capturedPcmChunks = ArrayDeque<Short>()
     private var rmsContourPhase: Float = 0f
 
+    private val ttsLock = Any()
+    private val isShutDown = AtomicBoolean(false)
+    private val ttsInitStarted = AtomicBoolean(false)
     private var recognizer: SpeechRecognizer? = null
+    @Volatile
     private var tts: TextToSpeech? = null
+    @Volatile
     private var ttsReady: Boolean = false
     private var latestPartial: String = ""
 
@@ -411,17 +420,32 @@ class VoiceGuideManager private constructor(
         }
 
     init {
-        refreshDiagnostics()
-        if (context != null) {
-            updateDiagnostics {
-                it.copy(ttsStatus = "initializing")
+        if (context == null) {
+            refreshDiagnostics()
+        } else {
+            // Offload Binder/audio diagnostics and TextToSpeech service binding from MainActivity.onCreate
+            // so frame-0 cold startup on entry SoCs never stalls on TtsEngines / PackageManager / AudioRecord IPC.
+            val appCtx = context
+            scope.launch(Dispatchers.IO) {
+                if (deferInitializationMs > 0L) {
+                    delay(deferInitializationMs)
+                }
+                if (isShutDown.get()) return@launch
+                refreshDiagnostics()
+                ensureOfflineTtsInitStarted(appCtx)
             }
-            initOfflineTts(context)
         }
     }
 
     /** Refreshes and returns measured STT/TTS capability diagnostics without cloud egress. */
     fun verifyVoiceCapabilities(): VoiceCapabilityDiagnostics {
+        context?.let { ctx ->
+            if (!ttsInitStarted.get() && !isShutDown.get()) {
+                scope.launch(Dispatchers.IO) {
+                    ensureOfflineTtsInitStarted(ctx)
+                }
+            }
+        }
         refreshDiagnostics()
         return _capabilityDiagnostics.value
     }
@@ -725,6 +749,9 @@ class VoiceGuideManager private constructor(
         timeoutMs: Long = 5_000L
     ): Boolean {
         val engine = tts
+        if (context != null && engine == null && !ttsInitStarted.get() && !isShutDown.get()) {
+            scope.launch(Dispatchers.IO) { ensureOfflineTtsInitStarted(context) }
+        }
         if (context == null || engine == null || !ttsReady) {
             return false
         }
@@ -761,6 +788,9 @@ class VoiceGuideManager private constructor(
 
     private fun speakClausesOffline(text: String, updateStateToSpeaking: Boolean) {
         val engine = tts
+        if (context != null && engine == null && !ttsInitStarted.get() && !isShutDown.get()) {
+            scope.launch(Dispatchers.IO) { ensureOfflineTtsInitStarted(context) }
+        }
         if (engine == null || !ttsReady) {
             if (updateStateToSpeaking) {
                 advanceTtsUtteranceGeneration()
@@ -929,15 +959,20 @@ class VoiceGuideManager private constructor(
     }
 
     fun shutdown() {
+        isShutDown.set(true)
         advanceTtsUtteranceGeneration()
         stopCaptureInternal()
         clearCapturedPcmBuffer()
         stopVisemeClock()
         scope.cancel()
-        tts?.stop()
-        tts?.shutdown()
-        tts = null
-        ttsReady = false
+        val toShutdown = synchronized(ttsLock) {
+            val prev = tts
+            tts = null
+            ttsReady = false
+            prev
+        }
+        runCatching { toShutdown?.stop() }
+        runCatching { toShutdown?.shutdown() }
     }
 
     @SuppressLint("MissingPermission")
@@ -1112,8 +1147,54 @@ class VoiceGuideManager private constructor(
         _currentViseme.value = PhiViseme.REST
     }
 
+    private fun ensureOfflineTtsInitStarted(ctx: Context) {
+        if (isShutDown.get() || !ttsInitStarted.compareAndSet(false, true)) return
+        initOfflineTts(ctx)
+    }
+
     private fun initOfflineTts(ctx: Context) {
-        tts = TextToSpeech(ctx.applicationContext) { status ->
+        if (isShutDown.get()) return
+        val appContext = ctx.applicationContext ?: ctx
+        val createAndRegister = {
+            if (!isShutDown.get()) {
+                val created = TextToSpeech(appContext) { status ->
+                    handleTtsInitStatusAsync(status)
+                }
+                val closedEarly = synchronized(ttsLock) {
+                    if (isShutDown.get()) {
+                        true
+                    } else {
+                        tts = created
+                        false
+                    }
+                }
+                if (closedEarly) {
+                    runCatching { created.shutdown() }
+                }
+            }
+        }
+        try {
+            createAndRegister()
+        } catch (_: RuntimeException) {
+            // OEM TTS forks that expect a Looper on construction fall back to a posted main-looper task
+            // after frame-0 without blocking onCreate.
+            runCatching {
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { createAndRegister() }.onFailure {
+                        ttsReady = false
+                        updateDiagnostics { d -> d.copy(ttsStatus = "init_failed") }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleTtsInitStatusAsync(status: Int) {
+        if (isShutDown.get()) return
+        // Offload engine.voices / engine.voice / engine.defaultEngine Binder IPC off the Main Thread
+        // (ServiceConnection.onServiceConnected invokes OnInitListener on the main looper).
+        scope.launch(Dispatchers.IO) {
+            if (isShutDown.get()) return@launch
             if (status != TextToSpeech.SUCCESS) {
                 ttsReady = false
                 updateDiagnostics {
@@ -1122,9 +1203,9 @@ class VoiceGuideManager private constructor(
                         ttsInitStatusCode = status
                     )
                 }
-                return@TextToSpeech
+                return@launch
             }
-            val engine = tts ?: return@TextToSpeech
+            val engine = synchronized(ttsLock) { tts } ?: return@launch
             val installedLocalVoices = runCatching {
                 engine.voices
                     ?.filter { voice ->
@@ -1133,6 +1214,7 @@ class VoiceGuideManager private constructor(
                     }
                     .orEmpty()
             }.getOrDefault(emptyList())
+            if (isShutDown.get()) return@launch
             val candidates = installedLocalVoices.map { voice ->
                 OfflineVoiceCandidate(
                     name = voice.name,
@@ -1150,8 +1232,8 @@ class VoiceGuideManager private constructor(
             }
 
             if (offlineVoice != null) {
-                engine.voice = offlineVoice
-                ttsReady = true
+                runCatching { engine.voice = offlineVoice }
+                ttsReady = !isShutDown.get()
             } else {
                 // Fail closed if only network or excluded novelty voices exist.
                 ttsReady = false
@@ -1168,28 +1250,30 @@ class VoiceGuideManager private constructor(
                 )
             }
 
-            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {
-                    handleUtteranceStart(utteranceId)
-                }
+            runCatching {
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        handleUtteranceStart(utteranceId)
+                    }
 
-                override fun onDone(utteranceId: String?) {
-                    handleUtteranceDone(utteranceId)
-                }
+                    override fun onDone(utteranceId: String?) {
+                        handleUtteranceDone(utteranceId)
+                    }
 
-                @Deprecated("Deprecated in Android API")
-                override fun onError(utteranceId: String?) {
-                    handleUtteranceError(utteranceId, errorCode = null)
-                }
+                    @Deprecated("Deprecated in Android API")
+                    override fun onError(utteranceId: String?) {
+                        handleUtteranceError(utteranceId, errorCode = null)
+                    }
 
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    handleUtteranceError(utteranceId, errorCode = errorCode)
-                }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        handleUtteranceError(utteranceId, errorCode = errorCode)
+                    }
 
-                override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                    handleUtteranceStop(utteranceId, interrupted = interrupted)
-                }
-            })
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        handleUtteranceStop(utteranceId, interrupted = interrupted)
+                    }
+                })
+            }
         }
     }
 
@@ -2814,12 +2898,14 @@ class VoiceGuideManager private constructor(
         /** Creates a headless instance for deterministic JVM unit tests (no Android framework calls). */
         fun createForTesting(
             locale: Locale = Locale.US,
+            deferInitializationMs: Long = 0L,
             onTranscriptFinalized: (String) -> Unit = {}
         ): VoiceGuideManager = VoiceGuideManager(
             context = null,
             locale = locale,
             onTranscriptFinalized = onTranscriptFinalized,
-            headless = true
+            headless = true,
+            deferInitializationMs = deferInitializationMs.coerceAtLeast(0L)
         )
     }
 }

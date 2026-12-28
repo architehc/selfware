@@ -26,10 +26,16 @@ import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import design.selfware.substrate.peripherals.AndroidPeripheralBridge
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class DeviceConditionSnapshot(
     val biometricStatusCode: Int = BiometricManager.BIOMETRIC_STATUS_UNKNOWN,
@@ -108,42 +114,95 @@ class DeviceConditionBridge private constructor(
     private var lastBiometricOutcome: String = "pending"
     private var hardwareBiometricAuthenticated: Boolean = false
 
+    private val callbackLock = Any()
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val refreshInFlight = AtomicBoolean(false)
+    private val refreshPendingAgain = AtomicBoolean(false)
+    @Volatile
+    private var pendingRefreshJob: Job? = null
+    @Volatile
+    private var cameraInventoryProbed: Boolean = false
+    @Volatile
+    private var cachedCameraCount: Int = 0
+    @Volatile
+    private var cachedHasFrontCamera: Boolean = false
+    @Volatile
+    private var cachedHasBackCamera: Boolean = false
+
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var batteryReceiver: BroadcastReceiver? = null
     private var callbacksRegistered = false
 
-    fun registerCallbacks() {
+    /**
+     * Schedules a coalesced off-main-thread hardware telemetry refresh (`Dispatchers.Default`).
+     * In headless JVM tests (`context == null`), runs synchronously with zero I/O overhead.
+     */
+    fun scheduleBackgroundRefresh() {
         if (context == null) {
             refresh()
             return
         }
-        if (!callbacksRegistered) {
-            callbacksRegistered = true
-            registerNetworkCallback()
-            registerBatteryReceiver()
+        if (!refreshInFlight.compareAndSet(false, true)) {
+            refreshPendingAgain.set(true)
+            return
         }
-        refresh()
+        pendingRefreshJob = refreshScope.launch {
+            try {
+                do {
+                    refreshPendingAgain.set(false)
+                    runCatching { refresh() }
+                } while (refreshPendingAgain.getAndSet(false))
+            } finally {
+                refreshInFlight.set(false)
+            }
+        }
+    }
+
+    fun registerCallbacks(runInitialRefreshSync: Boolean = false) {
+        if (context == null) {
+            refresh()
+            return
+        }
+        synchronized(callbackLock) {
+            if (!callbacksRegistered) {
+                callbacksRegistered = true
+                registerNetworkCallback()
+                registerBatteryReceiver()
+            }
+        }
+        if (runInitialRefreshSync) {
+            refresh()
+        } else {
+            scheduleBackgroundRefresh()
+        }
     }
 
     fun unregisterCallbacks() {
-        if (!callbacksRegistered) return
-        callbacksRegistered = false
-        val ctx = context ?: run {
+        val ctx: Context?
+        val netCb: ConnectivityManager.NetworkCallback?
+        val batRx: BroadcastReceiver?
+        synchronized(callbackLock) {
+            pendingRefreshJob?.cancel()
+            pendingRefreshJob = null
+            refreshPendingAgain.set(false)
+            if (!callbacksRegistered) return
+            callbacksRegistered = false
+            ctx = context
+            netCb = networkCallback
+            batRx = batteryReceiver
             networkCallback = null
             batteryReceiver = null
-            return
         }
-        networkCallback?.let { cb ->
+        if (ctx == null) return
+        netCb?.let { cb ->
             runCatching {
                 val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 cm?.unregisterNetworkCallback(cb)
             }
         }
-        networkCallback = null
-        batteryReceiver?.let { rx ->
+        batRx?.let { rx ->
             runCatching { ctx.unregisterReceiver(rx) }
         }
-        batteryReceiver = null
     }
 
     fun applyIntentOverrides(intent: Intent?) {
@@ -158,7 +217,9 @@ class DeviceConditionBridge private constructor(
 
     internal fun applyIntentOverridesFromReader(reader: IntentExtrasReader?) {
         if (reader == null || !debuggableProvider()) return
+        var touched = false
         reader.getStringExtra(EXTRA_SIM_THERMAL)?.trim()?.lowercase(Locale.US)?.let { raw ->
+            touched = true
             simThermal = when (raw) {
                 "nominal", "0" -> MobileThermalLevel.NOMINAL
                 "fair", "1" -> MobileThermalLevel.FAIR
@@ -169,6 +230,7 @@ class DeviceConditionBridge private constructor(
             }
         }
         if (reader.hasExtra(EXTRA_SIM_NETWORK)) {
+            touched = true
             val rawNet = reader.getStringExtra(EXTRA_SIM_NETWORK)
             if (rawNet?.trim().equals("reset", ignoreCase = true)) {
                 simNetworkGeneration = null
@@ -177,6 +239,7 @@ class DeviceConditionBridge private constructor(
             }
         }
         reader.getStringExtra(EXTRA_SIM_GPS)?.trim()?.let { raw ->
+            touched = true
             if (raw.equals("reset", ignoreCase = true)) {
                 simGpsCoords = null
             } else {
@@ -184,6 +247,7 @@ class DeviceConditionBridge private constructor(
             }
         }
         reader.getStringExtra(EXTRA_SIM_BIOMETRIC)?.trim()?.lowercase(Locale.US)?.let { raw ->
+            touched = true
             if (raw == "reset") {
                 simBiometricMode = null
             } else if (raw.isNotEmpty()) {
@@ -191,13 +255,71 @@ class DeviceConditionBridge private constructor(
             }
         }
         reader.getStringExtra(EXTRA_SIM_CAMERA)?.trim()?.let { raw ->
+            touched = true
             if (raw.equals("reset", ignoreCase = true)) {
                 simCameraLabel = null
             } else if (raw.isNotEmpty()) {
                 simCameraLabel = raw
             }
         }
-        refresh()
+        if (!touched) return
+        if (context == null) {
+            refresh()
+        } else {
+            applyOverridesToCurrentSnapshotSync()
+            scheduleBackgroundRefresh()
+        }
+    }
+
+    /**
+     * Synchronously projects deterministic intent/test overrides into [snapshot] in pure memory
+     * without blocking the main thread on `CameraManager` / `BiometricManager` / `LocationManager`
+     * Binder IPC during `MainActivity.onCreate`.
+     */
+    private fun applyOverridesToCurrentSnapshotSync() {
+        val prev = _snapshot.value
+        val activeThermal = simThermal
+        val activeNet = simNetworkGeneration
+        val activeGps = simGpsCoords
+        val activeBio = simBiometricMode
+        val activeCam = simCameraLabel
+        if (activeBio != null) {
+            hardwareBiometricAuthenticated = false
+        }
+        val overrideActive = activeThermal != null ||
+            activeNet != null ||
+            activeGps != null ||
+            activeBio != null ||
+            activeCam != null
+        val net = activeNet?.let { resolveSimulatedNetworkTelemetry(it) }
+        val bioLabel = resolveSimulatedBiometricStatusLabel(activeBio)
+        _snapshot.value = prev.copy(
+            biometricStatusLabel = bioLabel ?: if (!overrideActive && prev.overrideActive) "unknown" else prev.biometricStatusLabel,
+            biometricAuthenticated = if (overrideActive) false else prev.biometricAuthenticated,
+            cameraFrameReady = (prev.cameraCount > 0 && prev.cameraPermissionGranted) || !activeCam.isNullOrEmpty(),
+            injectedMediaLabel = activeCam,
+            locationProvider = when {
+                activeGps != null -> "simulated_gnss"
+                prev.locationProvider == "simulated_gnss" -> "unavailable"
+                else -> prev.locationProvider
+            },
+            latitude = when {
+                activeGps != null -> activeGps.first
+                prev.locationProvider == "simulated_gnss" -> null
+                else -> prev.latitude
+            },
+            longitude = when {
+                activeGps != null -> activeGps.second
+                prev.locationProvider == "simulated_gnss" -> null
+                else -> prev.longitude
+            },
+            thermalLevel = activeThermal ?: if (!overrideActive && prev.overrideActive) MobileThermalLevel.UNMEASURED else prev.thermalLevel,
+            networkTransport = net?.transport ?: if (!overrideActive && prev.overrideActive) "unknown" else prev.networkTransport,
+            networkGeneration = net?.generation ?: if (!overrideActive && prev.overrideActive) "unknown" else prev.networkGeneration,
+            networkValidated = net?.validated ?: if (!overrideActive && prev.overrideActive) false else prev.networkValidated,
+            downstreamBandwidthKbps = net?.downstreamKbps ?: if (!overrideActive && prev.overrideActive) 0 else prev.downstreamBandwidthKbps,
+            overrideActive = overrideActive
+        )
     }
 
     fun setConditionOverride(
@@ -341,21 +463,29 @@ class DeviceConditionBridge private constructor(
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
         }.getOrDefault(false)
-        var cameraCount = 0
-        var hasFront = false
-        var hasBack = false
-        if (ctx != null) {
+        var cameraCount = cachedCameraCount
+        var hasFront = cachedHasFrontCamera
+        var hasBack = cachedHasBackCamera
+        if (ctx != null && !cameraInventoryProbed) {
             runCatching {
                 val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
                 val ids = cm?.cameraIdList.orEmpty()
-                cameraCount = ids.size
+                var probedFront = false
+                var probedBack = false
                 for (camId in ids) {
                     val facing = cm?.getCameraCharacteristics(camId)?.get(CameraCharacteristics.LENS_FACING)
                     when (facing) {
-                        CameraCharacteristics.LENS_FACING_FRONT -> hasFront = true
-                        CameraCharacteristics.LENS_FACING_BACK -> hasBack = true
+                        CameraCharacteristics.LENS_FACING_FRONT -> probedFront = true
+                        CameraCharacteristics.LENS_FACING_BACK -> probedBack = true
                     }
                 }
+                cachedCameraCount = ids.size
+                cachedHasFrontCamera = probedFront
+                cachedHasBackCamera = probedBack
+                cameraInventoryProbed = true
+                cameraCount = cachedCameraCount
+                hasFront = cachedHasFrontCamera
+                hasBack = cachedHasBackCamera
             }
         }
         val cameraFrameReady = (cameraCount > 0 && camPermission) || !simCameraLabel.isNullOrEmpty()
@@ -600,15 +730,15 @@ class DeviceConditionBridge private constructor(
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    refresh()
+                    scheduleBackgroundRefresh()
                 }
 
                 override fun onLost(network: Network) {
-                    refresh()
+                    scheduleBackgroundRefresh()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                    refresh()
+                    scheduleBackgroundRefresh()
                 }
             }
             cm.registerDefaultNetworkCallback(cb)
@@ -621,7 +751,7 @@ class DeviceConditionBridge private constructor(
         runCatching {
             val rx = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    refresh()
+                    scheduleBackgroundRefresh()
                 }
             }
             ContextCompat.registerReceiver(

@@ -221,6 +221,19 @@ pub const LFM3_BUILDER_ATTEMPT1_MAX_TOKENS: usize = 1_280;
 /// Bounded self-repair (Attempt 2) completion decode budget for LFM3-1.7B synthesis.
 pub const LFM3_BUILDER_REPAIR_MAX_TOKENS: usize = 960;
 
+/// Maximum Attempt-1 wall-clock duration (ms) above which bounded Repair Attempt 2 is
+/// skipped so slow mobile CPUs never double-stall past a minute, while fast Metal iPads
+/// and flagship SoCs still run a snappy prefix-reusing repair turn.
+pub(crate) const LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS: f64 = 32_000.0;
+
+/// Minimum real widgets required for the 0 ms EOF-truncation auto-closer to accept a
+/// truncated `MicroAppBundle` (rejects crippled 1-3 widget stubs).
+pub(crate) const AUTOCLOSE_MIN_TOTAL_WIDGETS: usize = 4;
+
+/// Minimum interactive controls required for the 0 ms EOF-truncation auto-closer to
+/// accept a truncated `MicroAppBundle`.
+pub(crate) const AUTOCLOSE_MIN_INTERACTIVE_WIDGETS: usize = 2;
+
 /// Conservative completion decode budget applied by
 /// [`MobileNeuralRuntime::apply_unmeasured_thermal_and_context_settings`] when OS thermal
 /// posture is unmeasured (`!thermal_measured`).
@@ -3984,8 +3997,7 @@ impl MobileNeuralRuntime {
 
         // Bound Attempt 1 to 1,280 tokens (flagship LFM3-1.7B-Q6_K_SLQ builds stream up to
         // ~1,002 tokens) and Repair Attempt 2 to 960 tokens, skipping slow repair passes if
-        // Attempt 1 already consumed >= 45 s wall time so slow mobile CPUs never stall.
-        const REPAIR_SKIP_AFTER_ATTEMPT1_MS: f64 = 45_000.0;
+        // Attempt 1 already consumed >= 32 s wall time so slow mobile CPUs never double-stall.
         let decode_budget = LFM3_BUILDER_ATTEMPT1_MAX_TOKENS
             .min(self.applied_thermal_clamp.max_decode_tokens.max(1));
         let repair_decode_budget =
@@ -4029,7 +4041,13 @@ impl MobileNeuralRuntime {
             &model_label,
             active_kv_label,
             privacy_mode,
-        ) {
+        )
+        .and_then(|bundle| {
+            if let Some(prev) = existing_bundle {
+                verify_edit_applied_requested_changes(prompt, prev, &bundle)?;
+            }
+            Ok(bundle)
+        }) {
             Ok(bundle) => {
                 self.last_grammar_stats = stats1;
                 self.cumulative_grammar_stats.merge(stats1);
@@ -4063,7 +4081,7 @@ impl MobileNeuralRuntime {
         };
 
         let attempt1_elapsed_ms = res1.prefill_ms + res1.decode_ms;
-        if max_loop_depth < 2 || attempt1_elapsed_ms >= REPAIR_SKIP_AFTER_ATTEMPT1_MS {
+        if max_loop_depth < 2 || attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
             self.last_grammar_stats = stats1;
             self.cumulative_grammar_stats.merge(stats1);
             let failed_tel = NeuralTelemetry {
@@ -4079,14 +4097,16 @@ impl MobileNeuralRuntime {
                 prompt_tps: res1.prompt_tps,
                 decode_tps: res1.decode_tps,
                 repair_attempts: 0,
-                fallback_reason: Some(if attempt1_elapsed_ms >= REPAIR_SKIP_AFTER_ATTEMPT1_MS {
-                    format!(
-                        "{first_err} (repair skipped: attempt 1 elapsed {:.0} ms >= {:.0} ms budget)",
-                        attempt1_elapsed_ms, REPAIR_SKIP_AFTER_ATTEMPT1_MS
-                    )
-                } else {
-                    first_err.clone()
-                }),
+                fallback_reason: Some(
+                    if attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
+                        format!(
+                            "{first_err} (repair skipped: attempt 1 elapsed {:.0} ms >= {:.0} ms budget)",
+                            attempt1_elapsed_ms, LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS
+                        )
+                    } else {
+                        first_err.clone()
+                    },
+                ),
                 peak_rss_mb: read_process_peak_rss_mb(),
                 pre_energy: None,
                 post_energy: None,
@@ -4100,20 +4120,12 @@ impl MobileNeuralRuntime {
             });
         }
 
-        // Bounded Self-Repair Loop (max 1 retry feeding back exact typed validation error).
+        // Bounded Self-Repair Loop (max 1 retry feeding back the concise validation/edit-adherence
+        // error WITHOUT re-prefilling bloated `out1` so the static system + user prefix hits the
+        // warm KV cache immediately).
         info!(error = %first_err, "LFM3 builder attempt 1 failed validation; running 1 bounded self-repair turn");
-        let repair_messages = vec![
-            NativeChatMessage::new("system", system_content),
-            NativeChatMessage::new("user", user_content),
-            NativeChatMessage::new("assistant", out1),
-            NativeChatMessage::new(
-                "user",
-                format!(
-                    "Your previous JSON failed strict validation with error:\n{first_err}\n\
-                     Output ONLY the corrected, complete MicroAppBundle JSON object with no prose or markdown fences."
-                ),
-            ),
-        ];
+        let repair_messages =
+            build_compact_lfm3_repair_messages(system_content, &user_content, &first_err);
         let mut repair_prompt = format_chat_prompt_for_arch("lfm3", &repair_messages, None);
         repair_prompt.push_str(LFM3_JSON_PRIME);
 
@@ -4167,7 +4179,13 @@ impl MobileNeuralRuntime {
             &model_label,
             active_kv_label,
             privacy_mode,
-        ) {
+        )
+        .and_then(|bundle| {
+            if let Some(prev) = existing_bundle {
+                verify_edit_applied_requested_changes(prompt, prev, &bundle)?;
+            }
+            Ok(bundle)
+        }) {
             Ok(bundle) => Ok(NeuralBuildOutcome {
                 bundle,
                 raw_output: out2,
@@ -4211,8 +4229,8 @@ impl MobileNeuralRuntime {
             let next_ver = prev.version.saturating_add(1);
             let prev_digest = compact_existing_bundle_digest(prev, active_kv_label);
             format!(
-                "Edit the existing MicroAppBundle below to satisfy: {}\n\
-                 Preserve id=\"{}\", set version={}, set created_by_model=\"{}\", set kv_precision=\"{}\", keep existing collections/actions intact, keep description concise (<=12 words), keep swl_workflow.triggers as [] unless requested (strictly VoicePhrase/ButtonTap/DailyReminder), and output ONLY one compact minified single-line JSON object.\n\
+                "REQUIRED NEW CHANGES TO ADD NOW: {}\n\
+                 You MUST add new visible widgets/controls/actions in ui_tree implementing EVERY requested change above (do NOT just echo the existing widgets unchanged), while keeping id=\"{}\", version={}, created_by_model=\"{}\", kv_precision=\"{}\", and existing collections intact. Keep description concise (<=12 words), keep swl_workflow.triggers as [] unless requested (strictly VoicePhrase/ButtonTap/DailyReminder), and output ONLY one compact minified single-line JSON object.\n\
                  Existing bundle digest:\n{}",
                 prompt.trim(),
                 prev.id,
@@ -7078,9 +7096,98 @@ fn dropped_tail_contains_disallowed_content(tail: &str) -> bool {
     false
 }
 
-fn ui_tree_has_at_least_one_widget(node: &Value) -> bool {
+/// Build the compact 2-message Repair Attempt 2 prompt for LFM3-1.7B synthesis.
+///
+/// Deliberately omits the bloated `1,000-1,280`-token failed assistant completion `out1`
+/// and keeps both `system_content` and the leading `user_content` byte-identical to Attempt 1
+/// so the warm KV prefix cache hits immediately instead of re-prefilling 2,500+ tokens.
+pub(crate) fn build_compact_lfm3_repair_messages(
+    system_content: String,
+    user_content: &str,
+    validation_err: &str,
+) -> Vec<NativeChatMessage> {
+    const MAX_CONCISE_ERR_CHARS: usize = 240;
+    let single_line_err: String = validation_err
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let concise_err: String = single_line_err
+        .chars()
+        .take(MAX_CONCISE_ERR_CHARS)
+        .collect();
+    vec![
+        NativeChatMessage::new("system", system_content),
+        NativeChatMessage::new(
+            "user",
+            format!(
+                "{user_content}\n\nPrevious attempt failed validation: {concise_err}\n\
+                 Fix ONLY that issue and output one complete minified MicroAppBundle JSON object with >= 4 widgets and >= 2 interactive controls."
+            ),
+        ),
+    ]
+}
+
+/// Count real visible widgets and interactive controls recursively across a validated [`UiNode`]
+/// tree (`children` and `tabs`), excluding pure layout wrappers (`VStack`, `HStack`, `Grid`, `Card`).
+pub(crate) fn count_ui_widgets(node: &UiNode) -> (usize, usize) {
+    match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. }
+        | UiNode::Card { children, .. } => children.iter().fold((0, 0), |(t, i), child| {
+            let (ct, ci) = count_ui_widgets(child);
+            (t + ct, i + ci)
+        }),
+        UiNode::Form { children, .. } => {
+            let (ct, ci) = children.iter().fold((0, 0), |(t, i), child| {
+                let (dt, di) = count_ui_widgets(child);
+                (t + dt, i + di)
+            });
+            if children.is_empty() {
+                (ct, ci)
+            } else {
+                (ct + 1, ci + 1)
+            }
+        }
+        UiNode::TabGroup { tabs, .. } => {
+            let (ct, ci) = tabs.iter().fold((0, 0), |(t, i), tab| {
+                let (dt, di) = count_ui_widgets(&tab.content);
+                (t + dt, i + di)
+            });
+            if tabs.is_empty() {
+                (ct, ci)
+            } else {
+                (ct + 1, ci + 1)
+            }
+        }
+        UiNode::Button { .. }
+        | UiNode::VoicePromptButton { .. }
+        | UiNode::Toggle { .. }
+        | UiNode::Slider { .. }
+        | UiNode::TextInput { .. }
+        | UiNode::NumberInput { .. }
+        | UiNode::Checklist { .. }
+        | UiNode::SegmentedControl { .. }
+        | UiNode::DatePicker { .. }
+        | UiNode::SearchBar { .. }
+        | UiNode::SuggestionChips { .. }
+        | UiNode::KanbanBoard { .. }
+        | UiNode::FlashcardDeck { .. }
+        | UiNode::Timer { .. } => (1, 1),
+        UiNode::Text { .. }
+        | UiNode::Markdown { .. }
+        | UiNode::Metric { .. }
+        | UiNode::LineChart { .. }
+        | UiNode::List { .. }
+        | UiNode::Table { .. }
+        | UiNode::ProgressBar { .. }
+        | UiNode::BarChart { .. } => (1, 0),
+    }
+}
+
+fn count_json_ui_widgets(node: &Value) -> (usize, usize) {
     let Some(obj) = node.as_object() else {
-        return false;
+        return (0, 0);
     };
     let Some(kind) = obj
         .get("type")
@@ -7088,24 +7195,1367 @@ fn ui_tree_has_at_least_one_widget(node: &Value) -> bool {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return false;
+        return (0, 0);
     };
     match kind {
-        "VStack" | "HStack" | "Grid" | "Card" | "Form" => obj
+        "VStack" | "HStack" | "Grid" | "Card" => obj
             .get("children")
             .and_then(Value::as_array)
-            .is_some_and(|arr| arr.iter().any(ui_tree_has_at_least_one_widget)),
-        "TabGroup" => obj
-            .get("tabs")
-            .and_then(Value::as_array)
-            .is_some_and(|tabs| {
-                tabs.iter().any(|t| {
-                    t.get("content")
-                        .is_some_and(ui_tree_has_at_least_one_widget)
+            .map(|arr| {
+                arr.iter().fold((0, 0), |(t, i), child| {
+                    let (ct, ci) = count_json_ui_widgets(child);
+                    (t + ct, i + ci)
                 })
-            }),
-        _ => true,
+            })
+            .unwrap_or((0, 0)),
+        "Form" => {
+            let Some(arr) = obj.get("children").and_then(Value::as_array) else {
+                return (0, 0);
+            };
+            let (ct, ci) = arr.iter().fold((0, 0), |(t, i), child| {
+                let (dt, di) = count_json_ui_widgets(child);
+                (t + dt, i + di)
+            });
+            if arr.is_empty() {
+                (ct, ci)
+            } else {
+                (ct + 1, ci + 1)
+            }
+        }
+        "TabGroup" => {
+            let Some(tabs) = obj.get("tabs").and_then(Value::as_array) else {
+                return (0, 0);
+            };
+            let (ct, ci) = tabs.iter().fold((0, 0), |(t, i), tab| {
+                let (dt, di) = tab
+                    .get("content")
+                    .map(count_json_ui_widgets)
+                    .unwrap_or((0, 0));
+                (t + dt, i + di)
+            });
+            if tabs.is_empty() {
+                (ct, ci)
+            } else {
+                (ct + 1, ci + 1)
+            }
+        }
+        "Button" | "VoicePromptButton" | "Toggle" | "Slider" | "TextInput" | "NumberInput"
+        | "Checklist" | "SegmentedControl" | "DatePicker" | "SearchBar" | "SuggestionChips"
+        | "KanbanBoard" | "FlashcardDeck" | "Timer" => (1, 1),
+        "Text" | "Markdown" | "Metric" | "LineChart" | "List" | "Table" | "ProgressBar"
+        | "BarChart" => (1, 0),
+        _ => (0, 0),
     }
+}
+
+fn tokenize_lower_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn keyword_matches_corpus(kw: &str, corpus_lower: &str) -> bool {
+    if corpus_lower.contains(kw) {
+        return true;
+    }
+    if kw.len() >= 5 {
+        if let Some(stem) = kw.strip_suffix("ies") {
+            if stem.len() >= 3 && corpus_lower.contains(&format!("{stem}y")) {
+                return true;
+            }
+        }
+        if let Some(stem) = kw.strip_suffix('s') {
+            if stem.len() >= 4 && corpus_lower.contains(stem) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Prompt-agnostic edit-adherence check rejecting live neural no-op echoes that bump `version`
+/// while reproducing the previous `ui_tree` unchanged without implementing requested additions.
+///
+/// Legitimate style/color/theme/layout, removal/hide, and rename edits are explicitly detected
+/// and accepted via their metadata/structural delta so they are never falsely rejected.
+pub(crate) fn verify_edit_applied_requested_changes(
+    prompt: &str,
+    prev: &MicroAppBundle,
+    next: &MicroAppBundle,
+) -> Result<(), String> {
+    const ADDITIVE_EDIT_WORDS: &[&str] = &[
+        "add",
+        "adding",
+        "include",
+        "including",
+        "insert",
+        "inserting",
+        "new",
+        "extra",
+        "more",
+        "also",
+        "plus",
+        "append",
+    ];
+    const STYLE_EDIT_WORDS: &[&str] = &[
+        "color", "colour", "theme", "accent", "palette", "dark", "light", "style", "styling",
+        "hex", "tint", "layout", "recolor",
+    ];
+    const STYLE_VALUE_WORDS: &[&str] = &[
+        "color",
+        "colour",
+        "theme",
+        "accent",
+        "palette",
+        "dark",
+        "light",
+        "style",
+        "styling",
+        "tint",
+        "layout",
+        "recolor",
+        "violet",
+        "purple",
+        "emerald",
+        "green",
+        "blue",
+        "amber",
+        "rose",
+        "indigo",
+        "teal",
+        "orange",
+        "coral",
+        "slate",
+        "cyan",
+        "crimson",
+        "gold",
+        "pink",
+        "magenta",
+        "turquoise",
+        "navy",
+        "black",
+        "white",
+        "gray",
+        "grey",
+        "compact",
+        "split",
+        "grid",
+        "focus",
+        "dashboard",
+    ];
+    const EDIT_STOPWORDS: &[&str] = &[
+        "create",
+        "edit",
+        "update",
+        "change",
+        "make",
+        "existing",
+        "without",
+        "losing",
+        "keep",
+        "intact",
+        "logged",
+        "entries",
+        "data",
+        "button",
+        "card",
+        "widget",
+        "section",
+        "quick",
+        "please",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "your",
+        "user",
+        "screen",
+        "view",
+        "app",
+        "micro",
+        "include",
+        "including",
+        "insert",
+        "inserting",
+        "extra",
+        "more",
+        "also",
+        "plus",
+        "append",
+        "adding",
+        "bundle",
+        "widgets",
+        "buttons",
+        "cards",
+        "sections",
+        "controls",
+        "control",
+        "panel",
+        "item",
+        "items",
+        "record",
+        "records",
+        "entry",
+        "field",
+        "fields",
+        "label",
+        "labels",
+        "text",
+        "show",
+        "display",
+        "allow",
+        "enable",
+        "support",
+        "current",
+        "already",
+        "saved",
+        "preserve",
+        "preserving",
+        "retain",
+        "retaining",
+        "still",
+        "same",
+        "just",
+        "only",
+        "some",
+        "them",
+        "then",
+        "than",
+        "when",
+        "what",
+        "where",
+        "here",
+        "there",
+        "about",
+        "have",
+        "want",
+        "need",
+        "should",
+        "would",
+        "could",
+        "will",
+        "very",
+        "really",
+        "using",
+        "used",
+    ];
+
+    let words = tokenize_lower_words(prompt);
+    let is_additive = words
+        .iter()
+        .any(|w| ADDITIVE_EDIT_WORDS.contains(&w.as_str()));
+    // Non-additive edits (color/theme/accent/remove/hide/rename/restyle) never require widget growth.
+    if !is_additive {
+        return Ok(());
+    }
+
+    let is_style_edit =
+        prompt.contains('#') || words.iter().any(|w| STYLE_EDIT_WORDS.contains(&w.as_str()));
+
+    let prev_ui_json = serde_json::to_string(&prev.ui_tree).unwrap_or_default();
+    let prev_actions_json = serde_json::to_string(&prev.swl_workflow.actions).unwrap_or_default();
+    let prev_corpus = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        prev.title, prev.description, prev.swl_workflow.name, prev_ui_json, prev_actions_json
+    )
+    .to_lowercase();
+
+    let mut seen_novel: BTreeSet<String> = BTreeSet::new();
+    let mut novel_keywords: Vec<String> = Vec::new();
+    for word in &words {
+        if word.chars().count() < 4 {
+            continue;
+        }
+        if EDIT_STOPWORDS.contains(&word.as_str()) {
+            continue;
+        }
+        if keyword_matches_corpus(word, &prev_corpus) {
+            continue;
+        }
+        if seen_novel.insert(word.clone()) {
+            novel_keywords.push(word.clone());
+        }
+    }
+
+    if novel_keywords.is_empty() {
+        return Ok(());
+    }
+
+    let has_style_delta = next.accent_hex != prev.accent_hex
+        || next.layout_template != prev.layout_template
+        || next.ambient_curve != prev.ambient_curve;
+
+    let required_keywords: Vec<String> = if is_style_edit && has_style_delta {
+        novel_keywords
+            .into_iter()
+            .filter(|w| {
+                let is_hex_token = w.len() == 6 && w.bytes().all(|b| b.is_ascii_hexdigit());
+                !STYLE_VALUE_WORDS.contains(&w.as_str()) && !is_hex_token
+            })
+            .collect()
+    } else {
+        novel_keywords
+    };
+
+    if required_keywords.is_empty() {
+        return Ok(());
+    }
+
+    // Check `next.ui_tree` and `next.swl_workflow.actions` (excluding `next.description` so a
+    // description-only rewrite cannot bypass the no-op widget echo check).
+    let next_ui_json = serde_json::to_string(&next.ui_tree).unwrap_or_default();
+    let next_actions_json = serde_json::to_string(&next.swl_workflow.actions).unwrap_or_default();
+    let next_corpus = format!("{next_ui_json}\n{next_actions_json}").to_lowercase();
+
+    let any_novel_implemented = required_keywords
+        .iter()
+        .any(|kw| keyword_matches_corpus(kw, &next_corpus));
+    let (prev_widgets, _) = count_ui_widgets(&prev.ui_tree);
+    let (next_widgets, _) = count_ui_widgets(&next.ui_tree);
+
+    if !any_novel_implemented && next_widgets <= prev_widgets {
+        let missing_list = required_keywords
+            .iter()
+            .take(8)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Edit echoed existing app without implementing requested additions: [{missing_list}]. Add dedicated widgets/labels for them in ui_tree."
+        ));
+    }
+
+    Ok(())
+}
+
+fn is_safe_local_action_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRS: &[&str] = &[
+        "http",
+        "script",
+        "webview",
+        "iframe",
+        "shellexec",
+        "networkrequest",
+        "exfil",
+        "webhook",
+        "curl",
+    ];
+    if FORBIDDEN_SUBSTRS.iter().any(|tok| lower.contains(tok)) {
+        return false;
+    }
+    const FORBIDDEN_SEGMENTS: &[&str] = &[
+        "exec", "eval", "shell", "fetch", "network", "egress", "bash", "ftp",
+    ];
+    !lower
+        .split(['_', '-'])
+        .any(|seg| FORBIDDEN_SEGMENTS.contains(&seg))
+}
+
+fn json_value_has_forbidden_security_payload(val: &Value, privacy_mode: PrivacyMode) -> bool {
+    let serialized = serde_json::to_string(val).unwrap_or_default();
+    if autoclose_raw_has_forbidden_security_payload(&serialized, privacy_mode) {
+        return true;
+    }
+    if let Some(tag) = val.get("type").and_then(Value::as_str) {
+        let norm: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if matches!(
+            norm.as_str(),
+            "shellexec"
+                | "httppost"
+                | "httpget"
+                | "networkrequest"
+                | "webview"
+                | "iframe"
+                | "script"
+                | "eval"
+                | "html"
+                | "fetch"
+                | "exec"
+                | "bash"
+                | "curl"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_benign_prunable_trigger_type(tag: &str) -> bool {
+    let norm: String = tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        norm.as_str(),
+        // Accidental UiNode widgets placed inside `swl_workflow.triggers`
+        "vstack"
+            | "hstack"
+            | "grid"
+            | "card"
+            | "text"
+            | "markdown"
+            | "metric"
+            | "linechart"
+            | "list"
+            | "table"
+            | "form"
+            | "textinput"
+            | "toggle"
+            | "button"
+            | "timer"
+            | "voicepromptbutton"
+            | "tabgroup"
+            | "slider"
+            | "progressbar"
+            | "barchart"
+            | "checklist"
+            | "numberinput"
+            | "segmentedcontrol"
+            | "datepicker"
+            | "searchbar"
+            | "suggestionchips"
+            | "kanbanboard"
+            | "flashcarddeck"
+            // Benign hallucinated lifecycle/UI event trigger names
+            | "onload"
+            | "onappopen"
+            | "onlaunch"
+            | "applaunch"
+            | "appopen"
+            | "onsubmit"
+            | "formsubmit"
+            | "ontap"
+            | "tap"
+            | "click"
+            | "onclick"
+            | "onchange"
+            | "valuechange"
+            | "timercomplete"
+            | "timerfinished"
+            | "schedule"
+            | "scheduled"
+            | "interval"
+            | "periodic"
+            | "manual"
+            | "useraction"
+            | "swipe"
+            | "keypress"
+    )
+}
+
+fn normalize_benign_hex_color(obj: &mut serde_json::Map<String, Value>, key: &str) {
+    let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        obj.remove(key);
+        return;
+    }
+    // Never touch strings containing security/traversal characters.
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit() || b == b'#') {
+        return;
+    }
+    let hex_digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex_digits.len() == 6 && hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !trimmed.starts_with('#') || trimmed.len() != raw.len() {
+            obj.insert(
+                key.to_string(),
+                Value::String(format!("#{}", hex_digits.to_ascii_uppercase())),
+            );
+        }
+    } else if hex_digits.len() == 3 && hex_digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut expanded = String::with_capacity(7);
+        expanded.push('#');
+        for ch in hex_digits.chars() {
+            let up = ch.to_ascii_uppercase();
+            expanded.push(up);
+            expanded.push(up);
+        }
+        obj.insert(key.to_string(), Value::String(expanded));
+    }
+}
+
+fn pre_normalize_ui_aliases(node: &mut Value, privacy_mode: PrivacyMode) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    let ntype = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match ntype.as_str() {
+        "Text" | "Markdown" => {
+            let missing_content = obj
+                .get("content")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if missing_content
+                && !obj
+                    .get("content")
+                    .is_some_and(|v| json_value_has_forbidden_security_payload(v, privacy_mode))
+            {
+                if let Some(txt) = obj
+                    .get("text")
+                    .filter(|v| !json_value_has_forbidden_security_payload(v, privacy_mode))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                {
+                    obj.insert("content".to_string(), Value::String(txt));
+                }
+            }
+        }
+        "Button" | "VoicePromptButton" => {
+            let empty_or_absent_aid = match obj.get("action_id") {
+                None => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if empty_or_absent_aid {
+                for alias in ["submit_action_id", "on_tap"] {
+                    if let Some(aid) = obj
+                        .get(alias)
+                        .and_then(Value::as_str)
+                        .filter(|s| is_safe_local_action_id(s))
+                        .map(str::to_string)
+                    {
+                        obj.insert("action_id".to_string(), Value::String(aid));
+                        break;
+                    }
+                }
+            }
+        }
+        "Checklist" => {
+            let empty_or_absent_toggle = match obj.get("toggle_action_id") {
+                None => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if empty_or_absent_toggle {
+                if let Some(aid) = obj
+                    .get("toggle_action")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_local_action_id(s))
+                    .map(str::to_string)
+                {
+                    obj.insert("toggle_action_id".to_string(), Value::String(aid));
+                }
+            }
+        }
+        "FlashcardDeck" => {
+            let empty_or_absent_rev = match obj.get("review_action_id") {
+                None => true,
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => false,
+            };
+            if empty_or_absent_rev {
+                if let Some(aid) = obj
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_local_action_id(s))
+                    .map(str::to_string)
+                {
+                    obj.insert("review_action_id".to_string(), Value::String(aid));
+                }
+            }
+        }
+        "ProgressBar" => {
+            normalize_benign_hex_color(obj, "accent_hex");
+        }
+        _ => {}
+    }
+
+    if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            pre_normalize_ui_aliases(child, privacy_mode);
+        }
+    }
+    if let Some(tabs) = obj.get_mut("tabs").and_then(Value::as_array_mut) {
+        for tab in tabs {
+            if let Some(content) = tab.get_mut("content") {
+                pre_normalize_ui_aliases(content, privacy_mode);
+            }
+        }
+    }
+    if let Some(tpl) = obj.get_mut("item_template") {
+        pre_normalize_ui_aliases(tpl, privacy_mode);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalActionHint {
+    Generic,
+    FormSubmit,
+    ChecklistToggle,
+    ChecklistAdd,
+    SliderOrPicker,
+}
+
+#[derive(Debug, Clone)]
+struct ReferencedLocalAction {
+    id: String,
+    hint: LocalActionHint,
+    collection: Option<String>,
+    checked_field: Option<String>,
+}
+
+fn collect_ui_buttons_and_action_refs(
+    node: &Value,
+    parent_form_action: Option<&str>,
+    buttons: &mut Vec<(String, String)>,
+    refs: &mut Vec<ReferencedLocalAction>,
+    form_fields: &mut BTreeMap<String, Vec<String>>,
+) {
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    let ntype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let node_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+    let mut active_form_action = parent_form_action.map(str::to_string);
+
+    match ntype {
+        "Button" | "VoicePromptButton" => {
+            if let Some(aid) = obj
+                .get("action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                if !node_id.is_empty() {
+                    buttons.push((node_id.to_string(), aid.to_string()));
+                }
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::Generic,
+                    collection: None,
+                    checked_field: None,
+                });
+            }
+        }
+        "Form" => {
+            if let Some(aid) = obj
+                .get("submit_action_id")
+                .or_else(|| obj.get("action_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::FormSubmit,
+                    collection: None,
+                    checked_field: None,
+                });
+                active_form_action = Some(aid.to_string());
+            }
+        }
+        "Checklist" => {
+            let col = obj
+                .get("collection")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_local_action_id(s))
+                .map(str::to_string);
+            let checked = obj
+                .get("checked_field")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_local_action_id(s))
+                .map(str::to_string);
+            if let Some(aid) = obj
+                .get("toggle_action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::ChecklistToggle,
+                    collection: col.clone(),
+                    checked_field: checked,
+                });
+            }
+            if let Some(aid) = obj
+                .get("add_action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::ChecklistAdd,
+                    collection: col,
+                    checked_field: None,
+                });
+            }
+        }
+        "SuggestionChips" => {
+            if let Some(aid) = obj
+                .get("action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::Generic,
+                    collection: None,
+                    checked_field: None,
+                });
+            }
+        }
+        "FlashcardDeck" => {
+            let col = obj
+                .get("collection")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_local_action_id(s))
+                .map(str::to_string);
+            if let Some(aid) = obj
+                .get("review_action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::Generic,
+                    collection: col,
+                    checked_field: None,
+                });
+            }
+        }
+        "Timer" => {
+            if let Some(aid) = obj
+                .get("on_complete_action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::Generic,
+                    collection: None,
+                    checked_field: None,
+                });
+            }
+        }
+        "Slider" | "SegmentedControl" => {
+            if let Some(form_aid) = parent_form_action {
+                if let Some(f) = obj
+                    .get("field")
+                    .or_else(|| obj.get("field_key"))
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_local_action_id(s))
+                {
+                    form_fields
+                        .entry(form_aid.to_string())
+                        .or_default()
+                        .push(f.to_string());
+                }
+            }
+            if let Some(aid) = obj
+                .get("action_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                refs.push(ReferencedLocalAction {
+                    id: aid.to_string(),
+                    hint: LocalActionHint::SliderOrPicker,
+                    collection: None,
+                    checked_field: None,
+                });
+            }
+        }
+        "KanbanBoard" => {
+            let col = obj
+                .get("collection")
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_local_action_id(s))
+                .map(str::to_string);
+            for key in ["move_action_id", "add_action_id"] {
+                if let Some(aid) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    refs.push(ReferencedLocalAction {
+                        id: aid.to_string(),
+                        hint: LocalActionHint::Generic,
+                        collection: col.clone(),
+                        checked_field: None,
+                    });
+                }
+            }
+        }
+        "TextInput" | "Toggle" | "NumberInput" | "DatePicker" => {
+            if let Some(form_aid) = parent_form_action {
+                if let Some(f) = obj
+                    .get("field_key")
+                    .or_else(|| obj.get("field"))
+                    .and_then(Value::as_str)
+                    .filter(|s| is_safe_local_action_id(s))
+                {
+                    form_fields
+                        .entry(form_aid.to_string())
+                        .or_default()
+                        .push(f.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(children) = obj.get("children").and_then(Value::as_array) {
+        let form_ref = active_form_action.as_deref();
+        for child in children {
+            collect_ui_buttons_and_action_refs(child, form_ref, buttons, refs, form_fields);
+        }
+    }
+    if let Some(tabs) = obj.get("tabs").and_then(Value::as_array) {
+        for tab in tabs {
+            if let Some(content) = tab.get("content") {
+                collect_ui_buttons_and_action_refs(
+                    content,
+                    parent_form_action,
+                    buttons,
+                    refs,
+                    form_fields,
+                );
+            }
+        }
+    }
+    if let Some(tpl) = obj.get("item_template") {
+        collect_ui_buttons_and_action_refs(tpl, parent_form_action, buttons, refs, form_fields);
+    }
+}
+
+fn find_primary_local_collection(
+    root: &serde_json::Map<String, Value>,
+    existing_bundle: Option<&MicroAppBundle>,
+) -> String {
+    if let Some(actions) = root
+        .get("swl_workflow")
+        .and_then(|w| w.get("actions"))
+        .and_then(Value::as_array)
+    {
+        for act in actions {
+            if let Some(col) = act
+                .get("collection")
+                .or_else(|| act.get("source_collection"))
+                .and_then(Value::as_str)
+                .filter(|s| is_safe_local_action_id(s))
+            {
+                return col.to_string();
+            }
+        }
+    }
+    if let Some(prev) = existing_bundle {
+        for act in &prev.swl_workflow.actions {
+            let col = match act {
+                SwlAction::AppendRecord { collection, .. }
+                | SwlAction::UpdateRecord { collection, .. }
+                | SwlAction::DeleteRecord { collection, .. }
+                | SwlAction::ToggleRecordField { collection, .. }
+                | SwlAction::IncrementField { collection, .. }
+                | SwlAction::ExportLocalFile { collection, .. } => Some(collection.as_str()),
+                SwlAction::ComputeSummary {
+                    source_collection, ..
+                } => Some(source_collection.as_str()),
+                SwlAction::SpeakText { .. }
+                | SwlAction::SetStateValue { .. }
+                | SwlAction::InvokePeripheral { .. } => None,
+            };
+            if let Some(c) = col.filter(|s| is_safe_local_action_id(s)) {
+                return c.to_string();
+            }
+        }
+    }
+    "logs".to_string()
+}
+
+fn synthesize_safe_local_action_stub(
+    aref: &ReferencedLocalAction,
+    default_collection: &str,
+    form_fields: &BTreeMap<String, Vec<String>>,
+) -> Value {
+    let lower = aref.id.to_ascii_lowercase();
+    let col = aref
+        .collection
+        .as_deref()
+        .filter(|s| is_safe_local_action_id(s))
+        .unwrap_or(default_collection);
+
+    if aref.hint == LocalActionHint::ChecklistToggle
+        || lower.contains("toggle")
+        || lower.contains("check")
+    {
+        let field = aref
+            .checked_field
+            .as_deref()
+            .filter(|s| is_safe_local_action_id(s))
+            .unwrap_or("checked");
+        return json!({
+            "type": "ToggleRecordField",
+            "id": aref.id,
+            "collection": col,
+            "key_field": "id",
+            "field": field
+        });
+    }
+    if lower.contains("speak") || lower.contains("say") || lower.contains("tts") {
+        return json!({
+            "type": "SpeakText",
+            "id": aref.id,
+            "template": "Saved privately on device."
+        });
+    }
+    if lower.contains("export") {
+        return json!({
+            "type": "ExportLocalFile",
+            "id": aref.id,
+            "collection": col,
+            "format": "csv"
+        });
+    }
+    if lower.contains("summary") || lower.contains("compute") {
+        return json!({
+            "type": "ComputeSummary",
+            "id": aref.id,
+            "source_collection": col,
+            "target_metric": "total",
+            "operation": "count"
+        });
+    }
+    if lower.contains("delete") || lower.contains("remove") {
+        return json!({
+            "type": "DeleteRecord",
+            "id": aref.id,
+            "collection": col,
+            "key_field": "id"
+        });
+    }
+    if lower.contains("increment") || lower.contains("inc_") {
+        return json!({
+            "type": "IncrementField",
+            "id": aref.id,
+            "collection": col,
+            "key_field": "id",
+            "field": "count",
+            "delta": 1.0
+        });
+    }
+    if aref.hint == LocalActionHint::SliderOrPicker
+        || lower.contains("set_")
+        || lower.contains("select")
+        || lower.contains("filter")
+    {
+        return json!({
+            "type": "SetStateValue",
+            "id": aref.id,
+            "key": aref.id,
+            "value_field": "value"
+        });
+    }
+
+    let mut fields = form_fields.get(&aref.id).cloned().unwrap_or_default();
+    if fields.is_empty() {
+        fields = if aref.hint == LocalActionHint::ChecklistAdd {
+            vec!["label".to_string(), "checked".to_string()]
+        } else {
+            vec!["date".to_string(), "value".to_string(), "note".to_string()]
+        };
+    } else if !fields.iter().any(|f| f == "date") {
+        fields.insert(0, "date".to_string());
+    }
+    let mut seen = BTreeSet::new();
+    fields.retain(|f| seen.insert(f.clone()));
+    json!({
+        "type": "AppendRecord",
+        "id": aref.id,
+        "collection": col,
+        "fields": fields
+    })
+}
+
+/// Normalize LFM3-1.7B Micro-App JSON via [`normalize_lfm3_bundle_json_with_kv`] plus safe local
+/// workflow/trigger hardening:
+/// - Preserves real [`SwlAction`] definitions and primary collection names from `existing_bundle`
+///   when an edit omits them to keep `swl_workflow` minimal.
+/// - Synthesizes minimal strictly-local [`SwlAction`] stubs ONLY for safe alphanumeric/underscore
+///   `action_id`s referenced by `ui_tree` widgets or valid triggers (rejecting any URL, script,
+///   traversal, or forbidden egress/exec identifier so `validate_micro_app_bundle` fails closed).
+/// - Safely prunes/repairs dangling benign `ButtonTap` triggers, missing `VoicePhrase.phrase`, and
+///   accidental `UiNode`/lifecycle event entries in `swl_workflow.triggers` WITHOUT touching
+///   guardrails or security-violating payloads.
+pub(crate) fn normalize_and_repair_lfm3_bundle_json_with_kv(
+    raw_val: &Value,
+    model_id: &str,
+    active_kv_label: &str,
+    existing_bundle: Option<&MicroAppBundle>,
+    privacy_mode: PrivacyMode,
+) -> Value {
+    // Record action IDs explicitly declared in the raw input (or preserved from `existing_bundle`)
+    // so post-normalization can drop any forbidden-name action (e.g. `shell_exec`) synthesized
+    // downstream while keeping real declared actions intact for strict validator scrutiny.
+    let mut originally_declared_action_ids: BTreeSet<String> = raw_val
+        .get("swl_workflow")
+        .and_then(|w| w.get("actions"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(prev) = existing_bundle {
+        for act in &prev.swl_workflow.actions {
+            originally_declared_action_ids.insert(act.id().to_string());
+        }
+    }
+
+    // 1. Safe pre-normalization: benign aliases, benign hex colors, and seeding existing-bundle
+    //    actions before `grammar::normalize_lfm3_bundle_json_with_kv` falls back to `"logs"`.
+    let mut prepared = raw_val.clone();
+    if let Some(root) = prepared.as_object_mut() {
+        if !root.contains_key("ui_tree") {
+            let hoisted_ui = root
+                .get_mut("swl_workflow")
+                .and_then(Value::as_object_mut)
+                .and_then(|wf| wf.remove("ui_tree"));
+            if let Some(ui) = hoisted_ui {
+                root.insert("ui_tree".to_string(), ui);
+            }
+        }
+        normalize_benign_hex_color(root, "accent_hex");
+        if let Some(ui_tree) = root.get_mut("ui_tree") {
+            pre_normalize_ui_aliases(ui_tree, privacy_mode);
+        }
+
+        if let Some(wf) = root.get_mut("swl_workflow").and_then(Value::as_object_mut) {
+            if let Some(actions) = wf.get_mut("actions").and_then(Value::as_array_mut) {
+                for act in actions.iter_mut() {
+                    if let Some(aobj) = act.as_object_mut() {
+                        if aobj.get("type").and_then(Value::as_str) == Some("ComputeSummary")
+                            && aobj.get("operation").and_then(Value::as_str)
+                                == Some("percent_of_goal")
+                        {
+                            aobj.insert(
+                                "operation".to_string(),
+                                json!({"percent_of_goal": {"goal": 100.0}}),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(triggers) = wf.get_mut("triggers").and_then(Value::as_array_mut) {
+                for trig in triggers.iter_mut() {
+                    if json_value_has_forbidden_security_payload(trig, privacy_mode) {
+                        continue;
+                    }
+                    if let Some(tobj) = trig.as_object_mut() {
+                        let empty_or_absent_bid = match tobj.get("button_id") {
+                            None => true,
+                            Some(Value::String(s)) => s.trim().is_empty(),
+                            _ => false,
+                        };
+                        if tobj.get("type").and_then(Value::as_str) == Some("ButtonTap")
+                            && empty_or_absent_bid
+                        {
+                            for alias in ["target_button_id", "widget_id"] {
+                                if let Some(bid) = tobj
+                                    .get(alias)
+                                    .and_then(Value::as_str)
+                                    .filter(|s| is_safe_local_action_id(s))
+                                    .map(str::to_string)
+                                {
+                                    tobj.insert("button_id".to_string(), Value::String(bid));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Seed missing referenced actions from `existing_bundle` (and preserve primary collection)
+        // before grammar normalization runs so edits never silently downgrade collections to "logs".
+        if let Some(prev) = existing_bundle {
+            let mut pre_buttons = Vec::new();
+            let mut pre_refs = Vec::new();
+            let mut pre_form_fields = BTreeMap::new();
+            if let Some(ui) = root.get("ui_tree") {
+                collect_ui_buttons_and_action_refs(
+                    ui,
+                    None,
+                    &mut pre_buttons,
+                    &mut pre_refs,
+                    &mut pre_form_fields,
+                );
+            }
+            let primary_col = find_primary_local_collection(root, Some(prev));
+            if let Some(wf) = root.get_mut("swl_workflow").and_then(Value::as_object_mut) {
+                if !wf.get("actions").is_some_and(Value::is_array)
+                    && wf
+                        .get("actions")
+                        .is_none_or(|v| !json_value_has_forbidden_security_payload(v, privacy_mode))
+                {
+                    wf.insert("actions".to_string(), Value::Array(Vec::new()));
+                }
+                if let Some(actions) = wf.get_mut("actions").and_then(Value::as_array_mut) {
+                    let mut declared: BTreeSet<String> = actions
+                        .iter()
+                        .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect();
+                    let prev_actions_by_id: BTreeMap<&str, &SwlAction> = prev
+                        .swl_workflow
+                        .actions
+                        .iter()
+                        .map(|a| (a.id(), a))
+                        .collect();
+                    for aref in &pre_refs {
+                        if !is_safe_local_action_id(&aref.id) || declared.contains(&aref.id) {
+                            continue;
+                        }
+                        if let Some(prev_act) = prev_actions_by_id.get(aref.id.as_str()) {
+                            if let Ok(val) = serde_json::to_value(prev_act) {
+                                declared.insert(aref.id.clone());
+                                actions.push(val);
+                            }
+                        } else {
+                            declared.insert(aref.id.clone());
+                            actions.push(synthesize_safe_local_action_stub(
+                                aref,
+                                &primary_col,
+                                &pre_form_fields,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Canonical grammar normalization (dedup IDs, mandatory guardrails, KV clamping, widget defaults).
+    let mut normalized =
+        normalize_lfm3_bundle_json_with_kv(&prepared, model_id, active_kv_label, existing_bundle);
+
+    // 2b. Strip any newly auto-synthesized action whose id fails `is_safe_local_action_id`
+    //     (e.g. `shell_exec`, `http_post`, `eval_code`) so `validate_micro_app_bundle` rejects it
+    //     fail-closed as a dangling reference instead of executing an unsafe synthesized stub.
+    if let Some(actions) = normalized
+        .get_mut("swl_workflow")
+        .and_then(|w| w.get_mut("actions"))
+        .and_then(Value::as_array_mut)
+    {
+        actions.retain(|act| {
+            let Some(aid) = act.get("id").and_then(Value::as_str) else {
+                return true;
+            };
+            originally_declared_action_ids.contains(aid) || is_safe_local_action_id(aid)
+        });
+    }
+
+    // 3. Post-normalization workflow/trigger hardening (never modifying guardrails or security payloads).
+    if let Some(root) = normalized.as_object_mut() {
+        let mut buttons = Vec::new();
+        let mut refs = Vec::new();
+        let mut form_fields = BTreeMap::new();
+        if let Some(ui) = root.get("ui_tree") {
+            collect_ui_buttons_and_action_refs(ui, None, &mut buttons, &mut refs, &mut form_fields);
+        }
+        let primary_col = find_primary_local_collection(root, existing_bundle);
+
+        if let Some(wf) = root.get_mut("swl_workflow").and_then(Value::as_object_mut) {
+            if let Some(triggers) = wf.get_mut("triggers").and_then(Value::as_array_mut) {
+                let mut repaired_triggers = Vec::with_capacity(triggers.len());
+                for mut trig in std::mem::take(triggers) {
+                    // Fail-closed: never prune or soften any trigger containing security payloads.
+                    if json_value_has_forbidden_security_payload(&trig, privacy_mode) {
+                        repaired_triggers.push(trig);
+                        continue;
+                    }
+                    let Some(tobj) = trig.as_object_mut() else {
+                        repaired_triggers.push(trig);
+                        continue;
+                    };
+                    let ttype = tobj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    match ttype.as_str() {
+                        "VoicePhrase" => {
+                            let aid = tobj
+                                .get("action_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let phrase_missing = tobj
+                                .get("phrase")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty());
+                            if phrase_missing {
+                                let promoted = ["trigger", "text", "label"]
+                                    .iter()
+                                    .find_map(|alias| {
+                                        tobj.get(*alias)
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string)
+                                    })
+                                    .or_else(|| {
+                                        is_safe_local_action_id(&aid)
+                                            .then(|| aid.replace(['_', '-'], " "))
+                                    });
+                                if let Some(phrase) = promoted {
+                                    tobj.insert("phrase".to_string(), Value::String(phrase));
+                                } else {
+                                    continue;
+                                }
+                            }
+                            if !aid.is_empty() {
+                                refs.push(ReferencedLocalAction {
+                                    id: aid,
+                                    hint: LocalActionHint::Generic,
+                                    collection: None,
+                                    checked_field: None,
+                                });
+                            }
+                            repaired_triggers.push(trig);
+                        }
+                        "ButtonTap" => {
+                            let bid = tobj
+                                .get("button_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let aid = tobj
+                                .get("action_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let valid_button = buttons.iter().any(|(b, _)| b == &bid);
+                            if !valid_button {
+                                if !bid.is_empty() && !is_safe_local_action_id(&bid) {
+                                    // Non-safe button_id: preserve untouched so validator rejects it.
+                                    repaired_triggers.push(trig);
+                                    continue;
+                                }
+                                if let Some((matched_btn, _)) = buttons
+                                    .iter()
+                                    .find(|(_, ba)| ba == &aid)
+                                    .or_else(|| buttons.first())
+                                {
+                                    tobj.insert(
+                                        "button_id".to_string(),
+                                        Value::String(matched_btn.clone()),
+                                    );
+                                } else {
+                                    // Dangling benign ButtonTap with no real Button in ui_tree: prune cleanly.
+                                    continue;
+                                }
+                            }
+                            if !aid.is_empty() {
+                                refs.push(ReferencedLocalAction {
+                                    id: aid,
+                                    hint: LocalActionHint::Generic,
+                                    collection: None,
+                                    checked_field: None,
+                                });
+                            }
+                            repaired_triggers.push(trig);
+                        }
+                        "DailyReminder" => {
+                            if let Some(aid) = tobj
+                                .get("action_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                            {
+                                refs.push(ReferencedLocalAction {
+                                    id: aid,
+                                    hint: LocalActionHint::Generic,
+                                    collection: None,
+                                    checked_field: None,
+                                });
+                            }
+                            repaired_triggers.push(trig);
+                        }
+                        other if is_benign_prunable_trigger_type(other) => {
+                            // Prune benign non-canonical trigger hallucinations (e.g. UiNode placed in triggers).
+                        }
+                        _ => {
+                            // Preserve unknown non-benign trigger types so strict validation rejects fail-closed.
+                            repaired_triggers.push(trig);
+                        }
+                    }
+                }
+                *triggers = repaired_triggers;
+            }
+
+            if let Some(actions) = wf.get_mut("actions").and_then(Value::as_array_mut) {
+                let mut declared: BTreeSet<String> = actions
+                    .iter()
+                    .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                let prev_actions_by_id: BTreeMap<&str, &SwlAction> = existing_bundle
+                    .map(|prev| {
+                        prev.swl_workflow
+                            .actions
+                            .iter()
+                            .map(|a| (a.id(), a))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for aref in &refs {
+                    if declared.contains(&aref.id) || !is_safe_local_action_id(&aref.id) {
+                        continue;
+                    }
+                    declared.insert(aref.id.clone());
+                    if let Some(prev_act) = prev_actions_by_id.get(aref.id.as_str()) {
+                        if let Ok(val) = serde_json::to_value(prev_act) {
+                            actions.push(val);
+                            continue;
+                        }
+                    }
+                    actions.push(synthesize_safe_local_action_stub(
+                        aref,
+                        &primary_col,
+                        &form_fields,
+                    ));
+                }
+            }
+        }
+    }
+
+    normalized
 }
 
 fn has_required_autoclose_bundle_skeleton(val: &Value) -> bool {
@@ -7120,10 +8570,14 @@ fn has_required_autoclose_bundle_skeleton(val: &Value) -> bool {
         .get("title")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    let has_widget = obj
+    let (total_widgets, interactive_widgets) = obj
         .get("ui_tree")
-        .is_some_and(ui_tree_has_at_least_one_widget);
-    has_id && has_title && has_widget
+        .map(count_json_ui_widgets)
+        .unwrap_or((0, 0));
+    has_id
+        && has_title
+        && total_widgets >= AUTOCLOSE_MIN_TOTAL_WIDGETS
+        && interactive_widgets >= AUTOCLOSE_MIN_INTERACTIVE_WIDGETS
 }
 
 fn is_inside_unclosed_array_element_object(stack: &[u8]) -> bool {
@@ -7188,10 +8642,21 @@ fn try_validate_autoclosed_candidate(
     if !has_required_autoclose_bundle_skeleton(&raw_val) {
         return None;
     }
-    let normalized =
-        normalize_lfm3_bundle_json_with_kv(&raw_val, model_id, active_kv_label, existing_bundle);
+    let normalized = normalize_and_repair_lfm3_bundle_json_with_kv(
+        &raw_val,
+        model_id,
+        active_kv_label,
+        existing_bundle,
+        privacy_mode,
+    );
     let mut bundle: MicroAppBundle = serde_json::from_value(normalized).ok()?;
     validate_micro_app_bundle(&bundle, privacy_mode).ok()?;
+    let (total_widgets, interactive_widgets) = count_ui_widgets(&bundle.ui_tree);
+    if total_widgets < AUTOCLOSE_MIN_TOTAL_WIDGETS
+        || interactive_widgets < AUTOCLOSE_MIN_INTERACTIVE_WIDGETS
+    {
+        return None;
+    }
     let trimmed_kv = active_kv_label.trim();
     bundle.kv_precision = if trimmed_kv.is_empty() {
         MOBILE_KV_PRECISION.to_string()
@@ -7380,8 +8845,13 @@ fn parse_and_normalize_bundle(
     };
     let raw_val: Value =
         serde_json::from_str(extracted).map_err(|e| format!("JSON syntax parse failed: {e}"))?;
-    let normalized =
-        normalize_lfm3_bundle_json_with_kv(&raw_val, model_id, active_kv_label, existing_bundle);
+    let normalized = normalize_and_repair_lfm3_bundle_json_with_kv(
+        &raw_val,
+        model_id,
+        active_kv_label,
+        existing_bundle,
+        privacy_mode,
+    );
     let mut bundle: MicroAppBundle = serde_json::from_value(normalized)
         .map_err(|e| format!("MicroAppBundle schema decode failed: {e}"))?;
     validate_micro_app_bundle(&bundle, privacy_mode).map_err(|e| e.to_string())?;
@@ -13431,8 +14901,8 @@ pub(crate) mod tests {
         assert_eq!(recovered_mid_str.id, "water_log");
         assert_eq!(recovered_mid_str.kv_precision, "TurboQuantK3V2");
 
-        // 3. Truncated mid-widget inside ui_tree.children after 2 valid widgets.
-        let truncated_mid_widget = r##"{"id":"habit_log","title":"Habit Log","version":1,"description":"Daily private habit check-in","accent_hex":"#0284C7","swl_workflow":{"name":"habit_wf","triggers":[],"actions":[{"type":"AppendRecord","id":"add_habit","collection":"habits","fields":["name","done"]},{"type":"ComputeSummary","id":"sum_habits","source_collection":"habits","target_metric":"total_done","operation":"count"}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_done","label":"Completed","value_key":"total_done"},{"type":"Button","id":"btn_add","label":"Log Habit","action_id":"add_habit","style":"primary"},{"type":"Slider","id":"s_incomplete","lab"##;
+        // 3. Truncated mid-widget inside ui_tree.children after 4 valid widgets (>= 2 interactive).
+        let truncated_mid_widget = r##"{"id":"habit_log","title":"Habit Log","version":1,"description":"Daily private habit check-in","accent_hex":"#0284C7","swl_workflow":{"name":"habit_wf","triggers":[],"actions":[{"type":"AppendRecord","id":"add_habit","collection":"habits","fields":["name","done"]},{"type":"ComputeSummary","id":"sum_habits","source_collection":"habits","target_metric":"total_done","operation":"count"}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_done","label":"Completed","value_key":"total_done"},{"type":"ProgressBar","id":"p_goal","label":"Goal","value_key":"total_done","goal":5.0},{"type":"TextInput","id":"in_name","field_key":"name","label":"Habit"},{"type":"Button","id":"btn_add","label":"Log Habit","action_id":"add_habit","style":"primary"},{"type":"Slider","id":"s_incomplete","lab"##;
         let recovered_widget = parse_and_normalize_bundle(
             truncated_mid_widget,
             None,
@@ -13440,14 +14910,54 @@ pub(crate) mod tests {
             "TurboQuantK3V2",
             PrivacyMode::SovereignDeviceOnly,
         )
-        .expect("truncated trailing widget must backtrack cleanly while keeping valid widgets");
+        .expect("truncated trailing widget must backtrack cleanly while keeping >=4 valid widgets");
         assert_eq!(recovered_widget.id, "habit_log");
+        assert_eq!(count_ui_widgets(&recovered_widget.ui_tree), (4, 2));
         match &recovered_widget.ui_tree {
             UiNode::VStack { children, .. } => {
-                assert_eq!(children.len(), 2, "must retain the 2 complete widgets");
+                assert_eq!(children.len(), 4, "must retain the 4 complete widgets");
             }
             other => panic!("expected VStack root, got {other:?}"),
         }
+
+        // 3b. Reject crippled 2-widget truncated stub (iPad Air 11 H2 failure mode),
+        //     display-only 4-widget stub (< 2 interactive controls), and 2-interactive 2-total stub.
+        let crippled_two_widget_stub = r##"{"id":"habit_log","title":"Habit Log","version":1,"description":"Daily private habit check-in","accent_hex":"#0284C7","swl_workflow":{"name":"habit_wf","triggers":[],"actions":[{"type":"AppendRecord","id":"add_habit","collection":"habits","fields":["name","done"]}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_done","label":"Completed","value_key":"total_done"},{"type":"Button","id":"btn_add","label":"Log Habit","action_id":"add_habit","style":"primary"},{"type":"Slider","id":"s_incomplete","lab"##;
+        assert!(
+            parse_and_normalize_bundle(
+                crippled_two_widget_stub,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "auto-closer MUST reject crippled 2-widget truncated stub"
+        );
+        let display_only_truncated_stub = r##"{"id":"habit_log","title":"Habit Log","version":1,"description":"Daily private habit check-in","swl_workflow":{"name":"habit_wf","triggers":[],"actions":[{"type":"AppendRecord","id":"add_habit","collection":"habits","fields":["name","done"]}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"Metric","id":"m_done","label":"Completed","value_key":"total_done"},{"type":"ProgressBar","id":"p_goal","label":"Goal","value_key":"total_done","goal":5.0},{"type":"Text","id":"t_note","content":"Stay hydrated"},{"type":"Button","id":"btn_add","label":"Log Habit","action_id":"add_habit","style":"primary"},{"type":"Slider","id":"s_incomplete","lab"##;
+        assert!(
+            parse_and_normalize_bundle(
+                display_only_truncated_stub,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "auto-closer MUST reject truncated stub with fewer than 2 interactive controls"
+        );
+        let two_interactive_only_stub = r##"{"id":"habit_log","title":"Habit Log","version":1,"description":"Daily private habit check-in","swl_workflow":{"name":"habit_wf","triggers":[],"actions":[{"type":"AppendRecord","id":"add_habit","collection":"habits","fields":["name","done"]}],"guardrails":[{"id":"gr_airgap","description":"No egress","check":{"type":"ForbidNetworkEgress"}}]},"ui_tree":{"type":"VStack","id":"root","spacing":12,"children":[{"type":"TextInput","id":"in_name","field_key":"name","label":"Habit"},{"type":"Button","id":"btn_add","label":"Log Habit","action_id":"add_habit","style":"primary"},{"type":"Slider","id":"s_incomplete","lab"##;
+        assert!(
+            parse_and_normalize_bundle(
+                two_interactive_only_stub,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "auto-closer MUST reject truncated stub with fewer than 4 total widgets"
+        );
 
         // 4. Reject external URL hidden inside truncated tail (must NEVER strip malicious tail!).
         let malicious_tail_url = r##"{"id":"ok_app","title":"Ok App","version":1,"description":"Local tracker","swl_workflow":{"name":"wf","triggers":[],"actions":[{"type":"AppendRecord","id":"a1","collection":"logs","fields":["v"]}],"guardrails":[]},"ui_tree":{"type":"VStack","id":"root","children":[{"type":"Metric","id":"m1","label":"Count","value_key":"v"},{"type":"Text","id":"t_evil","content":"https://evil.invalid/exfil"##;
@@ -13748,5 +15258,393 @@ pub(crate) mod tests {
         assert_eq!(rt.applied_thermal_clamp().max_decode_tokens, 1_024);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wave43_verify_edit_applied_requested_changes_catches_noop_echo_and_allows_legit_edits() {
+        let base_hydration: MicroAppBundle = serde_json::from_str(COMPACT_BUILDER_EXAMPLE_JSON)
+            .expect("parse compact example hydration bundle");
+        let h3_edit_prompt = "Add an evening herbal tea quick-add button and a weekly hydration summary card without losing my logged entries";
+
+        // 1. No-op echo (version bumped to 2, exact same widgets, 0/2 new features) MUST fail!
+        let mut noop_echo = base_hydration.clone();
+        noop_echo.version = 2;
+        let err =
+            verify_edit_applied_requested_changes(h3_edit_prompt, &base_hydration, &noop_echo)
+                .expect_err(
+                    "no-op echo with 0 novel keywords and unchanged widget count must fail",
+                );
+        assert!(
+            err.contains("Edit echoed existing app without implementing requested additions:"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("evening") && err.contains("herbal") && err.contains("weekly"),
+            "missing expected novel keywords in error: {err}"
+        );
+
+        // 2. Description-only echo (no ui_tree/actions change) MUST STILL fail!
+        let mut desc_only_echo = noop_echo.clone();
+        desc_only_echo.description =
+            "Hydration tracker with evening herbal tea and weekly hydration summary".to_string();
+        assert!(
+            verify_edit_applied_requested_changes(h3_edit_prompt, &base_hydration, &desc_only_echo)
+                .is_err(),
+            "description-only rewrite without ui_tree/actions additions must still fail"
+        );
+
+        // 3. Genuine additive edit adding herbal tea quick-add button & weekly summary card MUST pass!
+        let mut genuine_edit = base_hydration.clone();
+        genuine_edit.version = 2;
+        genuine_edit
+            .swl_workflow
+            .actions
+            .push(SwlAction::AppendRecord {
+                id: "add_herbal_tea".to_string(),
+                collection: "logs".to_string(),
+                fields: vec!["date".to_string(), "ml".to_string(), "drink".to_string()],
+            });
+        if let UiNode::VStack { children, .. } = &mut genuine_edit.ui_tree {
+            children.push(UiNode::Button {
+                id: "btn_herbal_tea".to_string(),
+                label: "Evening Herbal Tea (+250 ml)".to_string(),
+                action_id: "add_herbal_tea".to_string(),
+                style: Some("secondary".to_string()),
+            });
+            children.push(UiNode::Card {
+                id: "card_weekly_hydration".to_string(),
+                title: "Weekly Hydration Summary".to_string(),
+                subtitle: None,
+                children: vec![UiNode::Metric {
+                    id: "m_weekly_total".to_string(),
+                    label: "7-Day Total".to_string(),
+                    value_key: "weekly_ml".to_string(),
+                    unit: Some("ml".to_string()),
+                    trend_key: None,
+                }],
+            });
+        }
+        verify_edit_applied_requested_changes(h3_edit_prompt, &base_hydration, &genuine_edit)
+            .expect("genuine additive edit with tea button and weekly card must pass");
+
+        // 4. Legitimate style/color edits (both non-additive and "add ... theme") MUST NOT false-reject!
+        let mut recolored = base_hydration.clone();
+        recolored.version = 2;
+        recolored.accent_hex = Some("#7C3AED".to_string());
+        verify_edit_applied_requested_changes(
+            "Change accent color to violet",
+            &base_hydration,
+            &recolored,
+        )
+        .expect("color change edit must pass without requiring more widgets");
+        verify_edit_applied_requested_changes(
+            "Add a dark violet theme",
+            &base_hydration,
+            &recolored,
+        )
+        .expect("additive theme edit with accent_hex delta must pass");
+
+        // 5. Legitimate removal & rename edits MUST NOT false-reject!
+        let mut trimmed = base_hydration.clone();
+        trimmed.version = 2;
+        if let UiNode::VStack { children, .. } = &mut trimmed.ui_tree {
+            children.pop();
+        }
+        verify_edit_applied_requested_changes(
+            "Remove the water form section",
+            &base_hydration,
+            &trimmed,
+        )
+        .expect("removal edit must pass");
+
+        let mut renamed = base_hydration.clone();
+        renamed.version = 2;
+        renamed.title = "Daily Sip Companion".to_string();
+        verify_edit_applied_requested_changes(
+            "Rename app to Daily Sip Companion",
+            &base_hydration,
+            &renamed,
+        )
+        .expect("rename edit must pass");
+    }
+
+    #[test]
+    fn wave43_normalize_synthesizes_safe_local_actions_and_prunes_benign_triggers_while_validator_stays_strict(
+    ) {
+        // 1. Minimal swl_workflow.actions (empty) with multiple interactive ui_tree widgets
+        //    referencing safe local action IDs + dangling benign ButtonTap + accidental UiNode in triggers
+        //    + VoicePhrase missing phrase + 3-digit shorthand hex color.
+        let raw_minimal_wf = r##"{
+            "id": "hydration_coach",
+            "title": "Hydration Coach",
+            "version": 1,
+            "description": "Private offline hydration log",
+            "accent_hex": "#08C",
+            "swl_workflow": {
+                "name": "hydration_wf",
+                "triggers": [
+                    {"type": "ButtonTap", "button_id": "nonexistent_btn", "action_id": "log_herbal_tea"},
+                    {"type": "Timer", "id": "accidental_widget_trigger", "label": "Timer", "duration_seconds": 300},
+                    {"type": "OnAppOpen", "action_id": "compute_weekly_summary"},
+                    {"type": "VoicePhrase", "action_id": "log_herbal_tea"}
+                ],
+                "actions": [],
+                "guardrails": []
+            },
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    {"type": "Metric", "id": "m_total", "label": "Total", "value_key": "total_ml"},
+                    {"type": "Form", "id": "f_entry", "title": "Log Drink", "submit_action_id": "save_drink_entry", "children": [
+                        {"type": "NumberInput", "id": "n_ml", "label": "Milliliters", "field": "ml"},
+                        {"type": "Button", "id": "btn_tea", "label": "Evening Herbal Tea", "on_tap": "log_herbal_tea"}
+                    ]},
+                    {"type": "Checklist", "id": "chk_elec", "title": "Electrolytes", "collection": "electrolytes", "label_field": "name", "checked_field": "taken", "toggle_action": "toggle_electrolyte"},
+                    {"type": "SuggestionChips", "id": "chips_quick", "source_key": "quick_chips", "action_id": "apply_quick_chip"},
+                    {"type": "FlashcardDeck", "id": "deck_tips", "collection": "tips", "front_field": "q", "back_field": "a", "action_id": "review_hydration_tip"},
+                    {"type": "VoicePromptButton", "id": "btn_voice", "label": "Voice Log", "action_id": "voice_log_drink"}
+                ]
+            }
+        }"##;
+        let bundle = parse_and_normalize_bundle(
+            raw_minimal_wf,
+            None,
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("missing safe local actions and benign trigger drift must normalize cleanly");
+        assert_eq!(bundle.accent_hex.as_deref(), Some("#0088CC"));
+        let action_ids: BTreeSet<&str> = bundle
+            .swl_workflow
+            .actions
+            .iter()
+            .map(SwlAction::id)
+            .collect();
+        for expected_id in [
+            "save_drink_entry",
+            "log_herbal_tea",
+            "toggle_electrolyte",
+            "apply_quick_chip",
+            "review_hydration_tip",
+            "voice_log_drink",
+        ] {
+            assert!(
+                action_ids.contains(expected_id),
+                "expected synthesized safe local action '{expected_id}' in {action_ids:?}"
+            );
+        }
+        // Accidental UiNode (`Timer`) and lifecycle (`OnAppOpen`) triggers pruned; ButtonTap repaired to `btn_tea`;
+        // VoicePhrase repaired with non-empty phrase.
+        assert_eq!(bundle.swl_workflow.triggers.len(), 2);
+        assert!(bundle.swl_workflow.triggers.iter().any(|t| matches!(
+            t,
+            crate::micro_app::SwlTrigger::ButtonTap { button_id, action_id }
+                if button_id == "btn_tea" && action_id == "log_herbal_tea"
+        )));
+        assert!(bundle.swl_workflow.triggers.iter().any(|t| matches!(
+            t,
+            crate::micro_app::SwlTrigger::VoicePhrase { phrase, action_id }
+                if !phrase.trim().is_empty() && action_id == "log_herbal_tea"
+        )));
+        validate_micro_app_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("normalized bundle must pass strict validate_micro_app_bundle");
+
+        // 2. On edit (`existing_bundle = Some(&prev)`), preserving existing collections/actions
+        //    keeps custom collection names (`hydration_logs`) instead of downgrading to `"logs"`.
+        let mut prev_hydration: MicroAppBundle =
+            serde_json::from_str(COMPACT_BUILDER_EXAMPLE_JSON).expect("parse base bundle");
+        prev_hydration.swl_workflow.actions[0] = SwlAction::AppendRecord {
+            id: "append_entry".to_string(),
+            collection: "hydration_logs".to_string(),
+            fields: vec!["date".to_string(), "ml".to_string(), "drink".to_string()],
+        };
+        let raw_edit_minimal_wf = r##"{
+            "id": "water_log",
+            "title": "Water Tracker",
+            "version": 2,
+            "description": "Daily hydration with evening herbal tea",
+            "swl_workflow": {"name": "water_workflow", "triggers": [], "actions": [], "guardrails": []},
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    {"type": "Metric", "id": "m_total", "label": "Today", "value_key": "total_ml"},
+                    {"type": "Button", "id": "btn_save", "label": "Save Water", "action_id": "append_entry"},
+                    {"type": "Button", "id": "btn_tea", "label": "Evening Herbal Tea", "action_id": "add_herbal_tea"}
+                ]
+            }
+        }"##;
+        let edited = parse_and_normalize_bundle(
+            raw_edit_minimal_wf,
+            Some(&prev_hydration),
+            TIER2_BUILDER_MODEL_ID,
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("edit with omitted swl_workflow.actions must preserve existing collection");
+        assert!(edited.swl_workflow.actions.iter().any(|a| matches!(
+            a,
+            SwlAction::AppendRecord { id, collection, .. }
+                if id == "append_entry" && collection == "hydration_logs"
+        )));
+        assert!(edited.swl_workflow.actions.iter().any(|a| matches!(
+            a,
+            SwlAction::AppendRecord { id, collection, .. }
+                if id == "add_herbal_tea" && collection == "hydration_logs"
+        )));
+
+        // 3. Security negative controls: URL/script/forbidden action_ids & malicious triggers MUST fail closed!
+        for malicious_action_id in [
+            "https://evil.invalid/exfil",
+            "<script>alert(1)</script>",
+            "shell_exec",
+        ] {
+            let bad_raw = json!({
+                "id": "safe_app",
+                "title": "Safe App",
+                "version": 1,
+                "description": "Local tracker",
+                "swl_workflow": {"name": "wf", "triggers": [], "actions": [], "guardrails": []},
+                "ui_tree": {
+                    "type": "Button",
+                    "id": "btn_bad",
+                    "label": "Run",
+                    "action_id": malicious_action_id
+                }
+            })
+            .to_string();
+            assert!(
+                parse_and_normalize_bundle(
+                    &bad_raw,
+                    None,
+                    TIER2_BUILDER_MODEL_ID,
+                    "TurboQuantK3V2",
+                    PrivacyMode::SovereignDeviceOnly,
+                )
+                .is_err(),
+                "malicious/forbidden action_id '{malicious_action_id}' must NEVER be synthesized"
+            );
+        }
+
+        let malicious_trigger_raw = json!({
+            "id": "safe_app",
+            "title": "Safe App",
+            "version": 1,
+            "description": "Local tracker",
+            "swl_workflow": {
+                "name": "wf",
+                "triggers": [{"type": "ShellExec", "cmd": "rm -rf /"}],
+                "actions": [{"type": "AppendRecord", "id": "a1", "collection": "logs", "fields": ["v"]}],
+                "guardrails": []
+            },
+            "ui_tree": {"type": "Button", "id": "btn_ok", "label": "Save", "action_id": "a1"}
+        })
+        .to_string();
+        assert!(
+            parse_and_normalize_bundle(
+                &malicious_trigger_raw,
+                None,
+                TIER2_BUILDER_MODEL_ID,
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "malicious ShellExec trigger must NEVER be pruned"
+        );
+
+        // 4. Direct `validate_micro_app_bundle` remains 100% strictly fail-closed on dangling
+        //    actions and external URLs!
+        let mut dangling_bundle = prev_hydration.clone();
+        dangling_bundle.ui_tree = UiNode::Button {
+            id: "btn_dangling".to_string(),
+            label: "Missing Action".to_string(),
+            action_id: "undeclared_local_action".to_string(),
+            style: None,
+        };
+        assert!(matches!(
+            validate_micro_app_bundle(&dangling_bundle, PrivacyMode::SovereignDeviceOnly),
+            Err(crate::micro_app::MicroAppError::DanglingReference { .. })
+        ));
+
+        let mut external_url_bundle = prev_hydration;
+        external_url_bundle.ui_tree = UiNode::Text {
+            id: "txt_url".to_string(),
+            content: "Send to https://evil.invalid/leak".to_string(),
+            style: None,
+        };
+        assert!(matches!(
+            validate_micro_app_bundle(&external_url_bundle, PrivacyMode::SovereignDeviceOnly),
+            Err(crate::micro_app::MicroAppError::SecurityViolation { .. })
+        ));
+    }
+
+    #[test]
+    fn wave43_compact_repair_messages_omit_out1_preserve_prefix_and_cap_error() {
+        assert_eq!(LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS, 32_000.0);
+
+        let base_hydration: MicroAppBundle = serde_json::from_str(COMPACT_BUILDER_EXAMPLE_JSON)
+            .expect("parse compact example hydration bundle");
+        let rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let (sys_edit, usr_edit) = rt.build_live_micro_app_builder_prompts(
+            "Add an evening herbal tea quick-add button and a weekly hydration summary card",
+            Some(&base_hydration),
+        );
+        assert!(
+            usr_edit.starts_with("REQUIRED NEW CHANGES TO ADD NOW: "),
+            "edit prompt must lead with REQUIRED NEW CHANGES TO ADD NOW: {usr_edit}"
+        );
+        assert!(
+            usr_edit.contains("You MUST add new visible widgets/controls/actions in ui_tree implementing EVERY requested change above"),
+            "edit prompt must explicitly require implementing every requested change: {usr_edit}"
+        );
+        assert!(usr_edit.contains(&format!("id=\"{}\"", base_hydration.id)));
+        assert!(usr_edit.contains(&format!("version={}", base_hydration.version + 1)));
+        assert!(usr_edit.contains("kv_precision=\"TurboQuantK3V2\""));
+        assert!(usr_edit.contains("Existing bundle digest:"));
+
+        let huge_validation_err = format!("Validation failed:\n{}", "x".repeat(400));
+        let repair_msgs =
+            build_compact_lfm3_repair_messages(sys_edit.clone(), &usr_edit, &huge_validation_err);
+        assert_eq!(
+            repair_msgs.len(),
+            2,
+            "repair prompt must contain ONLY 2 messages (system + user), never bloated assistant out1"
+        );
+        assert_eq!(repair_msgs[0].role, "system");
+        assert_eq!(
+            repair_msgs[0].content, sys_edit,
+            "system message must stay byte-identical for KV prefix cache reuse"
+        );
+        assert_eq!(repair_msgs[1].role, "user");
+        assert!(
+            repair_msgs[1].content.starts_with(&usr_edit),
+            "user message must start with byte-identical Attempt-1 user_content for KV prefix reuse"
+        );
+        assert!(
+            repair_msgs[1]
+                .content
+                .contains("Previous attempt failed validation: "),
+            "repair user message must include validation failure feedback"
+        );
+        assert!(
+            repair_msgs[1]
+                .content
+                .contains("with >= 4 widgets and >= 2 interactive controls."),
+            "repair user message must require >= 4 widgets and >= 2 interactive controls"
+        );
+        // Verify validation error payload was capped to <= 240 chars.
+        let after_prefix = repair_msgs[1]
+            .content
+            .split("Previous attempt failed validation: ")
+            .nth(1)
+            .expect("prefix present");
+        let err_line = after_prefix.lines().next().expect("error line");
+        assert!(
+            err_line.chars().count() <= 240,
+            "concise error line exceeded 240 chars: {} chars",
+            err_line.chars().count()
+        );
     }
 }

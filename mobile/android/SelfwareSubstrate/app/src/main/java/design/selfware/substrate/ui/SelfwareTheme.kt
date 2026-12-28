@@ -39,11 +39,12 @@ import androidx.compose.ui.semantics.semantics
 import java.util.Locale
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
@@ -889,15 +890,18 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
 fun SyncSystemBarAppearance(isDarkSurface: Boolean) {
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = view.context.findHostActivity()?.window ?: return@SideEffect
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !isDarkSurface
-            controller.isAppearanceLightNavigationBars = !isDarkSurface
-            window.decorView.setBackgroundColor(
-                if (isDarkSurface) SelfwarePalette.OledDark.canvas.toArgb()
-                else SelfwarePalette.Light.canvas.toArgb()
-            )
+        DisposableEffect(view, isDarkSurface) {
+            val window = view.context.findHostActivity()?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !isDarkSurface
+                controller.isAppearanceLightNavigationBars = !isDarkSurface
+                window.decorView.setBackgroundColor(
+                    if (isDarkSurface) SelfwarePalette.OledDark.canvas.toArgb()
+                    else SelfwarePalette.Light.canvas.toArgb()
+                )
+            }
+            onDispose {}
         }
     }
 }
@@ -924,36 +928,38 @@ fun SelfwareSubstrateTheme(
 
     SyncSystemBarAppearance(isDarkSurface = isDarkEffective)
 
-    val colorScheme = if (isDarkEffective) {
-        darkColorScheme(
-            primary = accentColor,
-            onPrimary = onAccent,
-            secondary = effectivePalette.accentAlt,
-            onSecondary = contrastContentColor(effectivePalette.accentAlt),
-            background = effectivePalette.canvas,
-            onBackground = effectivePalette.textPrimary,
-            surface = effectivePalette.panel,
-            onSurface = effectivePalette.textPrimary,
-            surfaceVariant = effectivePalette.panelAlt,
-            onSurfaceVariant = effectivePalette.textSecondary,
-            outline = effectivePalette.hairline,
-            error = effectivePalette.statusBlocked
-        )
-    } else {
-        lightColorScheme(
-            primary = accentColor,
-            onPrimary = onAccent,
-            secondary = effectivePalette.accentAlt,
-            onSecondary = contrastContentColor(effectivePalette.accentAlt),
-            background = effectivePalette.canvas,
-            onBackground = effectivePalette.textPrimary,
-            surface = effectivePalette.panel,
-            onSurface = effectivePalette.textPrimary,
-            surfaceVariant = effectivePalette.panelAlt,
-            onSurfaceVariant = effectivePalette.textSecondary,
-            outline = effectivePalette.hairline,
-            error = effectivePalette.statusBlocked
-        )
+    val colorScheme = remember(effectivePalette, isDarkEffective, onAccent) {
+        if (isDarkEffective) {
+            darkColorScheme(
+                primary = accentColor,
+                onPrimary = onAccent,
+                secondary = effectivePalette.accentAlt,
+                onSecondary = contrastContentColor(effectivePalette.accentAlt),
+                background = effectivePalette.canvas,
+                onBackground = effectivePalette.textPrimary,
+                surface = effectivePalette.panel,
+                onSurface = effectivePalette.textPrimary,
+                surfaceVariant = effectivePalette.panelAlt,
+                onSurfaceVariant = effectivePalette.textSecondary,
+                outline = effectivePalette.hairline,
+                error = effectivePalette.statusBlocked
+            )
+        } else {
+            lightColorScheme(
+                primary = accentColor,
+                onPrimary = onAccent,
+                secondary = effectivePalette.accentAlt,
+                onSecondary = contrastContentColor(effectivePalette.accentAlt),
+                background = effectivePalette.canvas,
+                onBackground = effectivePalette.textPrimary,
+                surface = effectivePalette.panel,
+                onSurface = effectivePalette.textPrimary,
+                surfaceVariant = effectivePalette.panelAlt,
+                onSurfaceVariant = effectivePalette.textSecondary,
+                outline = effectivePalette.hairline,
+                error = effectivePalette.statusBlocked
+            )
+        }
     }
 
     CompositionLocalProvider(LocalSelfwarePalette provides effectivePalette) {

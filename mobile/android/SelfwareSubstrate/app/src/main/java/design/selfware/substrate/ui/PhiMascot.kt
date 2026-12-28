@@ -1081,23 +1081,154 @@ internal object PhiCachedGeometry {
         val rightEarCavityPath: Path
     )
 
+    private val polygonLock = Any()
+    @Volatile
+    private var normalBodyPoints: List<Pair<Double, Double>>? = null
+    @Volatile
+    private var calmBodyPoints: List<Pair<Double, Double>>? = null
+    @Volatile
+    private var normalTailRibbonPoints: List<Pair<Double, Double>>? = null
+    @Volatile
+    private var calmTailRibbonPoints: List<Pair<Double, Double>>? = null
+    @Volatile
+    private var normalTailTipPoints: List<Pair<Double, Double>>? = null
+    @Volatile
+    private var calmTailTipPoints: List<Pair<Double, Double>>? = null
+    private val headPointsCache = object : LinkedHashMap<HeadCacheKey, List<Pair<Double, Double>>>(32, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<HeadCacheKey, List<Pair<Double, Double>>>?
+        ): Boolean = size > MAX_HEAD_CACHE_ENTRIES
+    }
+
+    internal fun bodyPoints(calmMode: Boolean): List<Pair<Double, Double>> {
+        val existing = if (calmMode) calmBodyPoints else normalBodyPoints
+        if (existing != null) return existing
+        val computed = PhiParametricGeometry.sampleBodyForLod(calmMode = calmMode)
+        synchronized(polygonLock) {
+            if (calmMode) {
+                calmBodyPoints?.let { return it }
+                calmBodyPoints = computed
+            } else {
+                normalBodyPoints?.let { return it }
+                normalBodyPoints = computed
+            }
+        }
+        return computed
+    }
+
+    internal fun tailRibbonPoints(calmMode: Boolean): List<Pair<Double, Double>> {
+        val existing = if (calmMode) calmTailRibbonPoints else normalTailRibbonPoints
+        if (existing != null) return existing
+        val computed = PhiParametricGeometry.sampleTailRibbonForLod(calmMode = calmMode)
+        synchronized(polygonLock) {
+            if (calmMode) {
+                calmTailRibbonPoints?.let { return it }
+                calmTailRibbonPoints = computed
+            } else {
+                normalTailRibbonPoints?.let { return it }
+                normalTailRibbonPoints = computed
+            }
+        }
+        return computed
+    }
+
+    internal fun tailTipPoints(calmMode: Boolean): List<Pair<Double, Double>> {
+        val existing = if (calmMode) calmTailTipPoints else normalTailTipPoints
+        if (existing != null) return existing
+        val computed = PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = calmMode)
+        synchronized(polygonLock) {
+            if (calmMode) {
+                calmTailTipPoints?.let { return it }
+                calmTailTipPoints = computed
+            } else {
+                normalTailTipPoints?.let { return it }
+                normalTailTipPoints = computed
+            }
+        }
+        return computed
+    }
+
+    internal fun headPoints(calmMode: Boolean, earsParam: Double): List<Pair<Double, Double>> {
+        val quantized = PhiParametricGeometry.quantizeEarsParam(earsParam)
+        val key = HeadCacheKey(calmMode = calmMode, quantizedEars = quantized)
+        synchronized(polygonLock) {
+            headPointsCache[key]?.let { return it }
+            val snappedEars = quantized / 100.0
+            val computed = PhiParametricGeometry.sampleHeadForLod(calmMode = calmMode, ears = snappedEars)
+            headPointsCache[key] = computed
+            return computed
+        }
+    }
+
+    /**
+     * Pure-Kotlin pre-warming of trigonometric mascot polygons (body, tail ribbon, tail tip,
+     * and default idle/greeting head) suitable for `Dispatchers.Default` and JVM unit tests.
+     */
+    internal fun prewarmPolygons(calmMode: Boolean): Int {
+        bodyPoints(calmMode)
+        tailRibbonPoints(calmMode)
+        tailTipPoints(calmMode)
+        val idleEars = PhiParametricGeometry.earAlertnessFromTilt(PhiMood.IDLE.spec.earTilt)
+        headPoints(calmMode = calmMode, earsParam = idleEars)
+        return 4
+    }
+
+    internal fun isPolygonsPrewarmed(calmMode: Boolean): Boolean {
+        val idleKey = HeadCacheKey(
+            calmMode = calmMode,
+            quantizedEars = PhiParametricGeometry.quantizeEarsParam(
+                PhiParametricGeometry.earAlertnessFromTilt(PhiMood.IDLE.spec.earTilt)
+            )
+        )
+        val hasBodyAndTail = if (calmMode) {
+            calmBodyPoints != null && calmTailRibbonPoints != null && calmTailTipPoints != null
+        } else {
+            normalBodyPoints != null && normalTailRibbonPoints != null && normalTailTipPoints != null
+        }
+        if (!hasBodyAndTail) return false
+        return synchronized(polygonLock) { headPointsCache.containsKey(idleKey) }
+    }
+
+    /**
+     * Pre-warms both pure-Kotlin trigonometric polygons and native Compose [Path] geometry off
+     * the main thread (`Dispatchers.Default`) during `MainActivity.onCreate` so Frame 0 draws
+     * with zero trigonometry or static path construction on the UI thread.
+     */
+    internal fun prewarm(calmMode: Boolean): Boolean {
+        prewarmPolygons(calmMode)
+        return runCatching {
+            bodyPath(calmMode)
+            tailRibbonPath(calmMode)
+            tailTipPath(calmMode)
+            chestPath
+            muzzlePath
+            nosePath
+            haunchPath
+            toesPath
+            headPaths(
+                calmMode = calmMode,
+                earsParam = PhiParametricGeometry.earAlertnessFromTilt(PhiMood.IDLE.spec.earTilt)
+            )
+        }.isSuccess
+    }
+
     private val normalBodyPath: Path by lazy {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleBodyForLod(calmMode = false)) }
+        Path().apply { writeMascotPolygon(bodyPoints(calmMode = false)) }
     }
     private val calmBodyPath: Path by lazy {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleBodyForLod(calmMode = true)) }
+        Path().apply { writeMascotPolygon(bodyPoints(calmMode = true)) }
     }
     private val normalTailRibbonPath: Path by lazy {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailRibbonForLod(calmMode = false)) }
+        Path().apply { writeMascotPolygon(tailRibbonPoints(calmMode = false)) }
     }
     private val calmTailRibbonPath: Path by lazy {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailRibbonForLod(calmMode = true)) }
+        Path().apply { writeMascotPolygon(tailRibbonPoints(calmMode = true)) }
     }
     private val normalTailTipPath: Path by lazy {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = false)) }
+        Path().apply { writeMascotPolygon(tailTipPoints(calmMode = false)) }
     }
     private val calmTailTipPath: Path by lazy {
-        Path().apply { writeMascotPolygon(PhiParametricGeometry.sampleTailTipRibbonForLod(calmMode = true)) }
+        Path().apply { writeMascotPolygon(tailTipPoints(calmMode = true)) }
     }
 
     val chestPath: Path by lazy { buildChestPath() }
@@ -1125,10 +1256,9 @@ internal object PhiCachedGeometry {
             headPathsCache[key]?.let { return it }
             val snappedEars = quantized / 100.0
             val earPeakY = PhiParametricGeometry.innerEarPeakY(snappedEars)
+            val points = headPoints(calmMode = calmMode, earsParam = snappedEars)
             val built = CachedHeadPaths(
-                headPath = Path().apply {
-                    writeMascotPolygon(PhiParametricGeometry.sampleHeadForLod(calmMode = calmMode, ears = snappedEars))
-                },
+                headPath = Path().apply { writeMascotPolygon(points) },
                 leftInnerEarPath = Path().also { populateInnerEarPath(it, earPeakY, mirrorX = true) },
                 rightInnerEarPath = Path().also { populateInnerEarPath(it, earPeakY, mirrorX = false) },
                 leftEarCavityPath = Path().also { populateInnerEarCavityPath(it, earPeakY, mirrorX = true) },
@@ -1226,6 +1356,13 @@ object LiquidSubstrateMotion {
     fun particlesEnabled(reduceMotion: Boolean, thermalThrottled: Boolean): Boolean =
         !(reduceMotion || thermalThrottled)
 
+    /**
+     * Returns `true` when calm / low-overdraw mode should bypass multi-pass radial-gradient shaders,
+     * elevation shadows, and idle `animateFloatAsState` state machines on entry GPUs.
+     */
+    fun useLowOverdrawShaders(reduceMotion: Boolean, thermalThrottled: Boolean): Boolean =
+        reduceMotion || thermalThrottled
+
     /** Normalizes incoming spectrum bands to exactly 16 clamped `0f..1f` values (all zeros in calm mode). */
     fun normalizedHaloBands(
         audioBands: List<Float>,
@@ -1302,94 +1439,12 @@ fun PhiMascot(
     }
     val clampedAudio = if (audioLevel.isFinite()) audioLevel.coerceIn(0f, 1f) else 0f
 
-    // Smooth expression interpolation across mood & 6-state facial pose transitions.
-    val animBrowAngleL by animateFloatAsState(
-        targetValue = targetPose.browAngleL,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_angle_l"
-    )
-    val animBrowAngleR by animateFloatAsState(
-        targetValue = targetPose.browAngleR,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_angle_r"
-    )
-    val animBrowLiftL by animateFloatAsState(
-        targetValue = targetPose.browLiftL,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_lift_l"
-    )
-    val animBrowLiftR by animateFloatAsState(
-        targetValue = targetPose.browLiftR,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 260, easing = FastOutSlowInEasing),
-        label = "phi_brow_lift_r"
-    )
-    val animEyeOpenL by animateFloatAsState(
-        targetValue = targetPose.eyeOpenL,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_eye_open_l"
-    )
-    val animEyeOpenR by animateFloatAsState(
-        targetValue = targetPose.eyeOpenR,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_eye_open_r"
-    )
-    val animGazeX by animateFloatAsState(
-        targetValue = targetPose.gazeX,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
-        label = "phi_gaze_x"
-    )
-    val animGazeY by animateFloatAsState(
-        targetValue = targetPose.gazeY,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
-        label = "phi_gaze_y"
-    )
-    val animEyeArc by animateFloatAsState(
-        targetValue = targetPose.eyeArc,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_eye_arc"
-    )
-    val animPupilScale by animateFloatAsState(
-        targetValue = targetPose.pupilScale,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
-        label = "phi_pupil_scale"
-    )
-    val animLidSlopeL by animateFloatAsState(
-        targetValue = targetPose.lidSlopeL,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_lid_slope_l"
-    )
-    val animLidSlopeR by animateFloatAsState(
-        targetValue = targetPose.lidSlopeR,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_lid_slope_r"
-    )
     val targetEarTilt = if (isListening) {
         (max(spec.earTilt, 4f) + clampedAudio * 8.5f).coerceIn(-20f, 14f)
     } else {
         (spec.earTilt + clampedAudio * 4f).coerceIn(-20f, 14f)
     }
-    val animEarTilt by animateFloatAsState(
-        targetValue = targetEarTilt,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 180, easing = FastOutSlowInEasing),
-        label = "phi_ear_tilt"
-    )
-    val animSmile by animateFloatAsState(
-        targetValue = targetPose.smile,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
-        label = "phi_smile"
-    )
-    val animSmirkSkew by animateFloatAsState(
-        targetValue = targetPose.smirkSkew,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 240, easing = FastOutSlowInEasing),
-        label = "phi_smirk_skew"
-    )
-    val animTailEnergy by animateFloatAsState(
-        targetValue = if (isListening) max(spec.tailEnergy, 1.15f) else spec.tailEnergy,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 300, easing = FastOutSlowInEasing),
-        label = "phi_tail_energy"
-    )
-
-    // Spring-interpolated 16-band neural soundwave halo energies.
+    val targetTailEnergy = if (isListening) max(spec.tailEnergy, 1.15f) else spec.tailEnergy
     val targetHaloBands = remember(audioBands, clampedAudio, isListening, reduceMotion, thermalThrottled) {
         LiquidSubstrateMotion.normalizedHaloBands(
             audioBands = audioBands,
@@ -1399,86 +1454,215 @@ fun PhiMascot(
             thermalThrottled = thermalThrottled
         )
     }
-    val animHaloBands = List(LiquidSubstrateMotion.HALO_BAND_COUNT) { idx ->
-        animateFloatAsState(
-            targetValue = targetHaloBands[idx],
-            animationSpec = if (calmMode) {
-                tween(durationMillis = 0)
-            } else {
-                spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
-            },
-            label = "phi_halo_band_$idx"
-        ).value
-    }
-
     val isDecoding = mood == PhiMood.EVOLVE || mood == PhiMood.FLOW || streamingTokenCount > 0
-    val animDecodeGlow by animateFloatAsState(
-        targetValue = LiquidSubstrateMotion.decodeGlowIntensity(
-            streamingTokenCount = streamingTokenCount,
-            isDecoding = isDecoding,
-            reduceMotion = reduceMotion,
-            thermalThrottled = thermalThrottled
-        ),
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 220, easing = FastOutSlowInEasing),
-        label = "phi_decode_glow"
+    val targetDecodeGlow = LiquidSubstrateMotion.decodeGlowIntensity(
+        streamingTokenCount = streamingTokenCount,
+        isDecoding = isDecoding,
+        reduceMotion = reduceMotion,
+        thermalThrottled = thermalThrottled
     )
 
-    // Fast co-articulation smoothing for Preston Blair 10-viseme mouth shapes.
-    val animMouthHalfW by animateFloatAsState(
-        targetValue = viseme.halfWidth,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_w"
-    )
-    val animMouthTopY by animateFloatAsState(
-        targetValue = viseme.topY,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_top"
-    )
-    val animMouthBottomY by animateFloatAsState(
-        targetValue = viseme.bottomY,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_bottom"
-    )
-    val animMouthRound by animateFloatAsState(
-        targetValue = viseme.roundness,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_round"
-    )
-    val animTeethAlpha by animateFloatAsState(
-        targetValue = viseme.teethAlpha,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_teeth"
-    )
-    val animTongueAlpha by animateFloatAsState(
-        targetValue = viseme.tongueAlpha,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_tongue"
-    )
-    val animTongueY by animateFloatAsState(
-        targetValue = viseme.tongueY,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_tongue_y"
-    )
-    val animTongueWidth by animateFloatAsState(
-        targetValue = viseme.tongueWidth,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 60, easing = LinearEasing),
-        label = "phi_mouth_tongue_w"
-    )
-
-    // Continuous 120 Hz secondary animation oscillators — unmounted cleanly when calmMode is true
-    // so reduced-motion, budget-RAM, and thermally-throttled devices do zero idle VSYNC recomposition.
+    // In calmMode, bypass all 41 animateFloatAsState state machines + 5 infinite oscillators so
+    // frame-0 composition on entry SoCs allocates zero idle Animatables, Channels, or LaunchedEffects.
+    val animBrowAngleL: Float
+    val animBrowAngleR: Float
+    val animBrowLiftL: Float
+    val animBrowLiftR: Float
+    val animEyeOpenL: Float
+    val animEyeOpenR: Float
+    val animGazeX: Float
+    val animGazeY: Float
+    val animEyeArc: Float
+    val animPupilScale: Float
+    val animLidSlopeL: Float
+    val animLidSlopeR: Float
+    val animEarTilt: Float
+    val animSmile: Float
+    val animSmirkSkew: Float
+    val animTailEnergy: Float
+    val animHaloBands: List<Float>
+    val animDecodeGlow: Float
+    val animMouthHalfW: Float
+    val animMouthTopY: Float
+    val animMouthBottomY: Float
+    val animMouthRound: Float
+    val animTeethAlpha: Float
+    val animTongueAlpha: Float
+    val animTongueY: Float
+    val animTongueWidth: Float
     val breathPhase: Float
     val tailCycle: Float
     val blinkClock: Float
     val pulse: Float
     val orbitAngle: Float
     if (calmMode) {
+        animBrowAngleL = targetPose.browAngleL
+        animBrowAngleR = targetPose.browAngleR
+        animBrowLiftL = targetPose.browLiftL
+        animBrowLiftR = targetPose.browLiftR
+        animEyeOpenL = targetPose.eyeOpenL
+        animEyeOpenR = targetPose.eyeOpenR
+        animGazeX = targetPose.gazeX
+        animGazeY = targetPose.gazeY
+        animEyeArc = targetPose.eyeArc
+        animPupilScale = targetPose.pupilScale
+        animLidSlopeL = targetPose.lidSlopeL
+        animLidSlopeR = targetPose.lidSlopeR
+        animEarTilt = targetEarTilt
+        animSmile = targetPose.smile
+        animSmirkSkew = targetPose.smirkSkew
+        animTailEnergy = targetTailEnergy
+        animHaloBands = targetHaloBands
+        animDecodeGlow = targetDecodeGlow
+        animMouthHalfW = viseme.halfWidth
+        animMouthTopY = viseme.topY
+        animMouthBottomY = viseme.bottomY
+        animMouthRound = viseme.roundness
+        animTeethAlpha = viseme.teethAlpha
+        animTongueAlpha = viseme.tongueAlpha
+        animTongueY = viseme.tongueY
+        animTongueWidth = viseme.tongueWidth
         breathPhase = 0f
         tailCycle = 0f
         blinkClock = 0f
         pulse = 0f
         orbitAngle = 0f
     } else {
+        // Smooth expression interpolation across mood & 6-state facial pose transitions.
+        val rawBrowAngleL by animateFloatAsState(
+            targetValue = targetPose.browAngleL,
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            label = "phi_brow_angle_l"
+        )
+        val rawBrowAngleR by animateFloatAsState(
+            targetValue = targetPose.browAngleR,
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            label = "phi_brow_angle_r"
+        )
+        val rawBrowLiftL by animateFloatAsState(
+            targetValue = targetPose.browLiftL,
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            label = "phi_brow_lift_l"
+        )
+        val rawBrowLiftR by animateFloatAsState(
+            targetValue = targetPose.browLiftR,
+            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+            label = "phi_brow_lift_r"
+        )
+        val rawEyeOpenL by animateFloatAsState(
+            targetValue = targetPose.eyeOpenL,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "phi_eye_open_l"
+        )
+        val rawEyeOpenR by animateFloatAsState(
+            targetValue = targetPose.eyeOpenR,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "phi_eye_open_r"
+        )
+        val rawGazeX by animateFloatAsState(
+            targetValue = targetPose.gazeX,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            label = "phi_gaze_x"
+        )
+        val rawGazeY by animateFloatAsState(
+            targetValue = targetPose.gazeY,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            label = "phi_gaze_y"
+        )
+        val rawEyeArc by animateFloatAsState(
+            targetValue = targetPose.eyeArc,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "phi_eye_arc"
+        )
+        val rawPupilScale by animateFloatAsState(
+            targetValue = targetPose.pupilScale,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            label = "phi_pupil_scale"
+        )
+        val rawLidSlopeL by animateFloatAsState(
+            targetValue = targetPose.lidSlopeL,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "phi_lid_slope_l"
+        )
+        val rawLidSlopeR by animateFloatAsState(
+            targetValue = targetPose.lidSlopeR,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "phi_lid_slope_r"
+        )
+        val rawEarTilt by animateFloatAsState(
+            targetValue = targetEarTilt,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "phi_ear_tilt"
+        )
+        val rawSmile by animateFloatAsState(
+            targetValue = targetPose.smile,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            label = "phi_smile"
+        )
+        val rawSmirkSkew by animateFloatAsState(
+            targetValue = targetPose.smirkSkew,
+            animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            label = "phi_smirk_skew"
+        )
+        val rawTailEnergy by animateFloatAsState(
+            targetValue = targetTailEnergy,
+            animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+            label = "phi_tail_energy"
+        )
+        // Spring-interpolated 16-band neural soundwave halo energies.
+        val rawHaloBands = List(LiquidSubstrateMotion.HALO_BAND_COUNT) { idx ->
+            animateFloatAsState(
+                targetValue = targetHaloBands[idx],
+                animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                label = "phi_halo_band_$idx"
+            ).value
+        }
+        val rawDecodeGlow by animateFloatAsState(
+            targetValue = targetDecodeGlow,
+            animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+            label = "phi_decode_glow"
+        )
+        // Fast co-articulation smoothing for Preston Blair 10-viseme mouth shapes.
+        val rawMouthHalfW by animateFloatAsState(
+            targetValue = viseme.halfWidth,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_w"
+        )
+        val rawMouthTopY by animateFloatAsState(
+            targetValue = viseme.topY,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_top"
+        )
+        val rawMouthBottomY by animateFloatAsState(
+            targetValue = viseme.bottomY,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_bottom"
+        )
+        val rawMouthRound by animateFloatAsState(
+            targetValue = viseme.roundness,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_round"
+        )
+        val rawTeethAlpha by animateFloatAsState(
+            targetValue = viseme.teethAlpha,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_teeth"
+        )
+        val rawTongueAlpha by animateFloatAsState(
+            targetValue = viseme.tongueAlpha,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_tongue"
+        )
+        val rawTongueY by animateFloatAsState(
+            targetValue = viseme.tongueY,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_tongue_y"
+        )
+        val rawTongueWidth by animateFloatAsState(
+            targetValue = viseme.tongueWidth,
+            animationSpec = tween(durationMillis = 60, easing = LinearEasing),
+            label = "phi_mouth_tongue_w"
+        )
         val infiniteTransition = rememberInfiniteTransition(label = "phi_rig_loop")
         val rawBreathPhase by infiniteTransition.animateFloat(
             initialValue = 0f,
@@ -1525,6 +1709,32 @@ fun PhiMascot(
             ),
             label = "phi_routing_orbit"
         )
+        animBrowAngleL = rawBrowAngleL
+        animBrowAngleR = rawBrowAngleR
+        animBrowLiftL = rawBrowLiftL
+        animBrowLiftR = rawBrowLiftR
+        animEyeOpenL = rawEyeOpenL
+        animEyeOpenR = rawEyeOpenR
+        animGazeX = rawGazeX
+        animGazeY = rawGazeY
+        animEyeArc = rawEyeArc
+        animPupilScale = rawPupilScale
+        animLidSlopeL = rawLidSlopeL
+        animLidSlopeR = rawLidSlopeR
+        animEarTilt = rawEarTilt
+        animSmile = rawSmile
+        animSmirkSkew = rawSmirkSkew
+        animTailEnergy = rawTailEnergy
+        animHaloBands = rawHaloBands
+        animDecodeGlow = rawDecodeGlow
+        animMouthHalfW = rawMouthHalfW
+        animMouthTopY = rawMouthTopY
+        animMouthBottomY = rawMouthBottomY
+        animMouthRound = rawMouthRound
+        animTeethAlpha = rawTeethAlpha
+        animTongueAlpha = rawTongueAlpha
+        animTongueY = rawTongueY
+        animTongueWidth = rawTongueWidth
         breathPhase = rawBreathPhase
         tailCycle = rawTailCycle
         blinkClock = rawBlinkClock
@@ -1588,16 +1798,57 @@ fun PhiMascot(
             end = Offset(172f, 192f)
         )
     }
-    val headCrownBrush = remember(furHighlight, furLight, furArchitectural) {
-        Brush.radialGradient(
-            colorStops = arrayOf(
-                0.0f to furHighlight.copy(alpha = 0.72f),
-                0.55f to furLight.copy(alpha = 0.25f),
-                1.0f to furArchitectural.copy(alpha = 0f)
-            ),
-            center = Offset(94f, 52f),
-            radius = 52f
-        )
+    val useLowOverdrawShaders = LiquidSubstrateMotion.useLowOverdrawShaders(
+        reduceMotion = reduceMotion,
+        thermalThrottled = thermalThrottled
+    )
+    val headCrownBrush = remember(useLowOverdrawShaders, furHighlight, furLight, furArchitectural) {
+        if (useLowOverdrawShaders) {
+            null
+        } else {
+            Brush.radialGradient(
+                colorStops = arrayOf(
+                    0.0f to furHighlight.copy(alpha = 0.72f),
+                    0.55f to furLight.copy(alpha = 0.25f),
+                    1.0f to furArchitectural.copy(alpha = 0f)
+                ),
+                center = Offset(94f, 52f),
+                radius = 52f
+            )
+        }
+    }
+    val groundShadowBrush = remember(useLowOverdrawShaders, isDarkSurface, ink) {
+        if (useLowOverdrawShaders) {
+            null
+        } else {
+            Brush.radialGradient(
+                colors = listOf(ink.copy(alpha = if (isDarkSurface) 0.34f else 0.14f), Color.Transparent),
+                center = Offset(104f, 190f),
+                radius = 48f
+            )
+        }
+    }
+    val neckShadowBrush = remember(useLowOverdrawShaders, neckShadowColor) {
+        if (useLowOverdrawShaders) {
+            null
+        } else {
+            Brush.radialGradient(
+                colors = listOf(neckShadowColor.copy(alpha = 0.34f), Color.Transparent),
+                center = Offset(100f, 121f),
+                radius = 24f
+            )
+        }
+    }
+    val noseBrush = remember(useLowOverdrawShaders, ink, pupilColor) {
+        if (useLowOverdrawShaders) {
+            null
+        } else {
+            Brush.radialGradient(
+                colors = listOf(ink, pupilColor),
+                center = Offset(100f, 107.2f),
+                radius = 4.5f
+            )
+        }
     }
     val tailBrush = remember(tailLight, tailBase, tailDeep) {
         Brush.linearGradient(
@@ -1726,15 +1977,23 @@ fun PhiMascot(
             }
             val auraAlpha = (baseAuraAlpha + animDecodeGlow * 0.20f).coerceIn(0f, 0.55f)
             val auraRadius = if (calmMode) 94f else (94f + animDecodeGlow * 5f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(accentColor.copy(alpha = auraAlpha), Color.Transparent),
-                    center = Offset(100f, 102f),
-                    radius = auraRadius
-                ),
-                radius = auraRadius,
-                center = Offset(100f, 102f)
-            )
+            if (useLowOverdrawShaders) {
+                drawCircle(
+                    color = accentColor.copy(alpha = (auraAlpha * 0.42f).coerceIn(0.04f, 0.22f)),
+                    radius = auraRadius * 0.88f,
+                    center = Offset(100f, 102f)
+                )
+            } else {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accentColor.copy(alpha = auraAlpha), Color.Transparent),
+                        center = Offset(100f, 102f),
+                        radius = auraRadius
+                    ),
+                    radius = auraRadius,
+                    center = Offset(100f, 102f)
+                )
+            }
 
             // 1a. 16-band organic radial soundwave halo while listening (Emerald + Cobalt peaks, zero yellow).
             if (isListening) {
@@ -1835,15 +2094,19 @@ fun PhiMascot(
             }) {
                 // Ground contact shadow (Hero LOD only)
                 if (lodSpec.showSubPixelDetails) {
-                    drawOval(
-                        brush = Brush.radialGradient(
-                            colors = listOf(ink.copy(alpha = if (isDarkSurface) 0.34f else 0.14f), Color.Transparent),
-                            center = Offset(104f, 190f),
-                            radius = 48f
-                        ),
-                        topLeft = Offset(56f, 178f),
-                        size = Size(96f, 20f)
-                    )
+                    if (groundShadowBrush != null) {
+                        drawOval(
+                            brush = groundShadowBrush,
+                            topLeft = Offset(56f, 178f),
+                            size = Size(96f, 20f)
+                        )
+                    } else {
+                        drawOval(
+                            color = ink.copy(alpha = if (isDarkSurface) 0.18f else 0.08f),
+                            topLeft = Offset(62f, 181f),
+                            size = Size(84f, 14f)
+                        )
+                    }
                 }
 
                 // 2. Body + Tail Group with thoracic breathing about (100, 152).
@@ -1879,15 +2142,19 @@ fun PhiMascot(
                         style = Stroke(width = 0.9f * lodSpec.strokeScale, join = StrokeJoin.Round)
                     )
                     // Chin / neck occlusion shadow beneath head
-                    drawOval(
-                        brush = Brush.radialGradient(
-                            colors = listOf(neckShadowColor.copy(alpha = 0.34f), Color.Transparent),
-                            center = Offset(100f, 121f),
-                            radius = 24f
-                        ),
-                        topLeft = Offset(76f, 111f),
-                        size = Size(48f, 20f)
-                    )
+                    if (neckShadowBrush != null) {
+                        drawOval(
+                            brush = neckShadowBrush,
+                            topLeft = Offset(76f, 111f),
+                            size = Size(48f, 20f)
+                        )
+                    } else {
+                        drawOval(
+                            color = neckShadowColor.copy(alpha = 0.20f),
+                            topLeft = Offset(80f, 113f),
+                            size = Size(40f, 16f)
+                        )
+                    }
                     if (lodSpec.showSubPixelDetails) {
                         drawPath(
                             path = haunchPath,
@@ -1912,7 +2179,9 @@ fun PhiMascot(
                     }) {
                         // Head silhouette + forehead crown light + crisp Light/Dark rim separation
                         drawPath(path = headPath, brush = furBrush)
-                        drawPath(path = headPath, brush = headCrownBrush)
+                        if (headCrownBrush != null) {
+                            drawPath(path = headPath, brush = headCrownBrush)
+                        }
                         drawPath(
                             path = headPath,
                             color = surfaceRimColor,
@@ -1934,14 +2203,11 @@ fun PhiMascot(
                         )
 
                         // Nose + soft bridge highlight
-                        drawPath(
-                            path = nosePath,
-                            brush = Brush.radialGradient(
-                                colors = listOf(ink, pupilColor),
-                                center = Offset(100f, 107.2f),
-                                radius = 4.5f
-                            )
-                        )
+                        if (noseBrush != null) {
+                            drawPath(path = nosePath, brush = noseBrush)
+                        } else {
+                            drawPath(path = nosePath, color = ink)
+                        }
                         drawOval(
                             color = noseHighlightColor.copy(alpha = 0.60f),
                             topLeft = Offset(97.9f, 105.5f),
@@ -2027,6 +2293,7 @@ fun PhiMascot(
                                 lidCoverage = lidCoverageL,
                                 lidSlope = animLidSlopeL,
                                 isDarkSurface = isDarkSurface,
+                                lowOverdraw = useLowOverdrawShaders,
                                 sclera = scleraColor,
                                 scleraShadow = scleraShadowColor,
                                 irisOuter = irisOuterColor,
@@ -2050,6 +2317,7 @@ fun PhiMascot(
                                 lidCoverage = lidCoverageR,
                                 lidSlope = animLidSlopeR,
                                 isDarkSurface = isDarkSurface,
+                                lowOverdraw = useLowOverdrawShaders,
                                 sclera = scleraColor,
                                 scleraShadow = scleraShadowColor,
                                 irisOuter = irisOuterColor,
@@ -2265,6 +2533,7 @@ private fun DrawScope.drawPhiEye(
     lidCoverage: Float,
     lidSlope: Float,
     isDarkSurface: Boolean,
+    lowOverdraw: Boolean = false,
     sclera: Color,
     scleraShadow: Color,
     irisOuter: Color,
@@ -2302,33 +2571,54 @@ private fun DrawScope.drawPhiEye(
 
     clipPath(almondPath) {
         // 1. Sclera + subtle top ambient shadow
-        drawRect(
-            brush = Brush.verticalGradient(
-                colorStops = arrayOf(
-                    0.0f to scleraShadow,
-                    0.32f to sclera,
-                    1.0f to sclera
+        if (lowOverdraw) {
+            drawRect(
+                color = sclera,
+                topLeft = Offset(cx - rx - 1f, cy - ry - 1f),
+                size = Size((rx + 1f) * 2f, (ry + 1f) * 2f)
+            )
+        } else {
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to scleraShadow,
+                        0.32f to sclera,
+                        1.0f to sclera
+                    ),
+                    startY = cy - ry,
+                    endY = cy + ry
                 ),
-                startY = cy - ry,
-                endY = cy + ry
-            ),
-            topLeft = Offset(cx - rx - 1f, cy - ry - 1f),
-            size = Size((rx + 1f) * 2f, (ry + 1f) * 2f)
-        )
+                topLeft = Offset(cx - rx - 1f, cy - ry - 1f),
+                size = Size((rx + 1f) * 2f, (ry + 1f) * 2f)
+            )
+        }
 
         // 2. Layered iris shifted by live gaze
         val irisR = 3.2f * featureScale
         val irisX = cx + gazeX * featureScale * 0.85f
         val irisY = cy + gazeY * featureScale * 0.85f
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(irisInner, irisOuter),
-                center = Offset(irisX, irisY + irisR * 0.15f),
-                radius = irisR
-            ),
-            radius = irisR,
-            center = Offset(irisX, irisY)
-        )
+        if (lowOverdraw) {
+            drawCircle(
+                color = irisOuter,
+                radius = irisR,
+                center = Offset(irisX, irisY)
+            )
+            drawCircle(
+                color = irisInner,
+                radius = irisR * 0.68f,
+                center = Offset(irisX, irisY + irisR * 0.12f)
+            )
+        } else {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(irisInner, irisOuter),
+                    center = Offset(irisX, irisY + irisR * 0.15f),
+                    radius = irisR
+                ),
+                radius = irisR,
+                center = Offset(irisX, irisY)
+            )
+        }
         drawCircle(
             color = pupilColor.copy(alpha = 0.42f),
             radius = irisR,

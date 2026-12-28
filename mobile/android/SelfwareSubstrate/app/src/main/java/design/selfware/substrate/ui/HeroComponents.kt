@@ -41,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -332,46 +333,63 @@ fun ShiningPrimarySpeakButton(
                 )
             }
 
+            val buttonShape = remember { RoundedCornerShape(18.dp) }
+            val buttonFillBrush = remember(calmMode, baseFill, gradientEnd) {
+                if (calmMode) null else Brush.horizontalGradient(listOf(baseFill, gradientEnd))
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 58.dp)
-                    .shadow(
-                        elevation = if (isGuiding) 8.dp else 4.dp,
-                        shape = RoundedCornerShape(18.dp),
-                        ambientColor = baseFill,
-                        spotColor = baseFill
-                    )
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(
-                        Brush.horizontalGradient(listOf(baseFill, gradientEnd)),
-                        RoundedCornerShape(18.dp)
-                    )
-                    .drawWithContent {
-                        drawContent()
-                        if (!calmMode) {
-                            val bandW = size.width * 0.38f
-                            val cx = shinePhase * size.width
-                            drawRect(
-                                brush = Brush.linearGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        Color.White.copy(alpha = if (isGuiding) 0.34f else 0.24f),
-                                        Color.White.copy(alpha = if (isGuiding) 0.44f else 0.30f),
-                                        Color.Transparent
-                                    ),
-                                    start = Offset(cx - bandW, 0f),
-                                    end = Offset(cx + bandW * 0.45f, size.height)
-                                )
+                    .then(
+                        if (calmMode) {
+                            Modifier
+                        } else {
+                            Modifier.shadow(
+                                elevation = if (isGuiding) 8.dp else 4.dp,
+                                shape = buttonShape,
+                                ambientColor = baseFill,
+                                spotColor = baseFill
                             )
                         }
-                    }
+                    )
+                    .clip(buttonShape)
+                    .then(
+                        if (buttonFillBrush != null) {
+                            Modifier.background(buttonFillBrush, buttonShape)
+                        } else {
+                            Modifier.background(baseFill, buttonShape)
+                        }
+                    )
+                    .then(
+                        if (calmMode) {
+                            Modifier
+                        } else {
+                            Modifier.drawWithContent {
+                                drawContent()
+                                val bandW = size.width * 0.38f
+                                val cx = shinePhase * size.width
+                                drawRect(
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = if (isGuiding) 0.34f else 0.24f),
+                                            Color.White.copy(alpha = if (isGuiding) 0.44f else 0.30f),
+                                            Color.Transparent
+                                        ),
+                                        start = Offset(cx - bandW, 0f),
+                                        end = Offset(cx + bandW * 0.45f, size.height)
+                                    )
+                                )
+                            }
+                        }
+                    )
                     .border(
                         BorderStroke(
                             width = if (isGuiding) 1.5.dp else 1.dp,
                             color = Color.White.copy(alpha = if (isGuiding) 0.55f else 0.28f)
                         ),
-                        RoundedCornerShape(18.dp)
+                        buttonShape
                     )
                     .clickable(onClick = onClick)
                     .testTag("hero_primary_speak_cta")
@@ -429,12 +447,9 @@ fun ShiningPrimarySpeakButton(
             }
         }
 
-        // Animated idle stall-guidance hint explaining what to do if the user pauses on Hero
-        AnimatedVisibility(
-            visible = isGuiding,
-            enter = fadeIn(tween(320)),
-            exit = fadeOut(tween(220))
-        ) {
+        // Animated idle stall-guidance hint explaining what to do if the user pauses on Hero.
+        // Bypass AnimatedVisibility Transition state allocation on Frame 0 when calmMode is true.
+        val renderGuideHint: @Composable () -> Unit = {
             val guideText = when (stallStage) {
                 HeroStallGuideStage.GUIDE_FLOATING_ORB ->
                     "Tap Speak above, pick a starter below, or tap the Phi Orb for Health & Vault"
@@ -457,9 +472,15 @@ fun ShiningPrimarySpeakButton(
                     tint = accentColor,
                     modifier = Modifier
                         .size(16.dp)
-                        .graphicsLayer {
-                            translationY = if (calmMode) 0f else (-3f + hintBounce * 4f)
-                        }
+                        .then(
+                            if (calmMode) {
+                                Modifier
+                            } else {
+                                Modifier.graphicsLayer {
+                                    translationY = -3f + hintBounce * 4f
+                                }
+                            }
+                        )
                 )
                 Text(
                     text = guideText,
@@ -468,6 +489,19 @@ fun ShiningPrimarySpeakButton(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+        if (calmMode) {
+            if (isGuiding) {
+                renderGuideHint()
+            }
+        } else {
+            AnimatedVisibility(
+                visible = isGuiding,
+                enter = fadeIn(tween(320)),
+                exit = fadeOut(tween(220))
+            ) {
+                renderGuideHint()
             }
         }
     }

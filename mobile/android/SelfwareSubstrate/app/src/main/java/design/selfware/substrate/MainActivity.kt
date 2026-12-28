@@ -249,6 +249,7 @@ import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelManagerScreen
 import design.selfware.substrate.ui.MorphTypeSheetContent
 import design.selfware.substrate.ui.OrbSheet
+import design.selfware.substrate.ui.PhiCachedGeometry
 import design.selfware.substrate.ui.PhiMascot
 import design.selfware.substrate.ui.PhiMascotSize
 import design.selfware.substrate.ui.PhiMood
@@ -314,6 +315,8 @@ import design.selfware.substrate.voice.VoiceGuideState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -476,6 +479,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
     private var thermalLevel by mutableStateOf(MobileThermalLevel.UNMEASURED)
     private var reduceMotionEnabled by mutableStateOf(false)
     private var adaptiveLowOverheadMotion by mutableStateOf(false)
+    private var hardwareMotionProfileCached: Boolean = false
+    private var cachedIsLowRamDevice: Boolean = false
+    private var cachedTotalRamMb: Long? = null
+    private var cachedSocModel: String = ""
+    private var cachedHardwareHint: String = ""
     private val adaptiveMotionBudgetTracker = AdaptiveMotionBudgetTracker()
     private var frameMetricsHandlerInitialized: Boolean = false
     private val frameMetricsHandler: Handler by lazy {
@@ -641,7 +649,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         } else {
             "Local BLE GATT runtime permission not granted (neverForLocation)."
         }
-        deviceConditionBridge.refresh()
+        deviceConditionBridge.scheduleBackgroundRefresh()
     }
 
     internal fun requestBlePermissionsIfNeeded(): Boolean {
@@ -709,9 +717,16 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         biometricGateManager = AndroidBiometricGateManager(this, keystoreManager)
         strongBoxBacked = false
         reduceMotionEnabled = readSystemReduceMotion()
+        val initialCalmMode = effectiveCalmMode
+        lifecycleScope.launch(Dispatchers.Default) {
+            PhiCachedGeometry.prewarm(calmMode = initialCalmMode)
+        }
         restoreSavedUiState(savedInstanceState)
 
-        voiceGuide = VoiceGuideManager(this) { transcript ->
+        voiceGuide = VoiceGuideManager(
+            context = this,
+            deferInitializationMs = VOICE_GUIDE_DEFER_INIT_MS
+        ) { transcript ->
             handleInstruction(transcript)
         }.also { mgr ->
             mgr.onTurnSpeechCompleted = {
@@ -759,12 +774,14 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
 
         deviceConditionBridge = DeviceConditionBridge(this)
         deviceConditionBridge.applyIntentOverrides(intent)
-        deviceConditionBridge.refresh()
 
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         syncThermalLevelFromBridge(notifyCore = false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             powerManager?.addThermalStatusListener(mainExecutor, thermalListener)
+        }
+        lifecycleScope.launch(Dispatchers.Default) {
+            deviceConditionBridge.scheduleBackgroundRefresh()
         }
 
         applyControlPreviewIntent(intent)
@@ -910,7 +927,6 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         applyLoadingGalleryIntent(intent)
 
         setContent {
-            val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
             LaunchedEffect(
                 client,
                 airGapHardLock,
@@ -1484,6 +1500,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         showHardenedPrivacySheet = false
                     }
                     if (showHardenedPrivacySheet) {
+                        val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
                         var sheetWitnessRevision by remember { mutableIntStateOf(0) }
                         var sheetWitnessedLedger by remember(client, airGapHardLock) { mutableStateOf<PrivacyLedger?>(null) }
                         var liveUidTx by remember(client, airGapHardLock) { mutableStateOf(observedOsUidTxBytes) }
@@ -1596,7 +1613,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     networkController = AirGapNetworkController.shared,
                                     reduceMotion = effectiveCalmMode,
                                     deviceConditions = deviceConditions,
-                                    onRefreshConditions = { deviceConditionBridge.refresh() },
+                                    onRefreshConditions = { deviceConditionBridge.scheduleBackgroundRefresh() },
                                     onTriggerBiometric = {
                                         deviceConditionBridge.authenticate(this@MainActivity) { ok, detail ->
                                             statusMessage = "Biometric check: ${if (ok) "authenticated" else detail}"
@@ -1604,7 +1621,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                     },
                                     ledgerMeasured = ledgerMeasuredFromCore,
                                     onRefresh = {
-                                        deviceConditionBridge.refresh()
+                                        deviceConditionBridge.scheduleBackgroundRefresh()
                                         verifyPrivacyAirlock()
                                     },
                                     onPrivacyModeChanged = { nextMode -> handleUiPrivacyModeChanged(nextMode) },
@@ -2034,27 +2051,35 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val animatorOff = runCatching {
             Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
         }.getOrDefault(false)
-        val am = runCatching {
-            getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        }.getOrNull()
-        val isLowRam = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
-        val totalRamMb = runCatching {
-            val info = ActivityManager.MemoryInfo()
-            am?.getMemoryInfo(info)
-            if (info.totalMem > 0L) info.totalMem / (1024L * 1024L) else null
-        }.getOrNull()
-        val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { Build.SOC_MODEL }.getOrDefault("")
-        } else {
-            ""
+        if (!hardwareMotionProfileCached) {
+            val am = runCatching {
+                getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            }.getOrNull()
+            cachedIsLowRamDevice = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
+            cachedTotalRamMb = runCatching {
+                val info = ActivityManager.MemoryInfo()
+                am?.getMemoryInfo(info)
+                if (info.totalMem > 0L) info.totalMem / (1024L * 1024L) else null
+            }.getOrNull()
+            cachedSocModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { Build.SOC_MODEL }.getOrDefault("")
+            } else {
+                ""
+            }
+            cachedHardwareHint = buildHardwareHint(
+                hardware = Build.HARDWARE,
+                board = Build.BOARD,
+                model = Build.MODEL,
+                device = Build.DEVICE
+            )
+            hardwareMotionProfileCached = true
         }
-        val hardwareHint = "${Build.HARDWARE} ${Build.BOARD}".trim()
         return shouldEnableLowOverheadMotion(
             systemReduceMotion = animatorOff,
-            isLowRamDevice = isLowRam,
-            totalRamMb = totalRamMb,
-            socModel = socModel,
-            hardware = hardwareHint
+            isLowRamDevice = cachedIsLowRamDevice,
+            totalRamMb = cachedTotalRamMb,
+            socModel = cachedSocModel,
+            hardware = cachedHardwareHint
         )
     }
 
@@ -2092,7 +2117,6 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
         val isLocalPcmOnly by voiceGuide.isLocalPcmOnly.collectAsState()
         val localPcmStatusHint by voiceGuide.localPcmStatusHint.collectAsState()
         val shouldFocusComposer by voiceGuide.shouldFocusComposer.collectAsState()
-        val deviceConditions by deviceConditionBridge.snapshot.collectAsState()
         val composerFocusRequester = remember { FocusRequester() }
 
         val accentColor = parseHexColorOrAccent(activeRenderedState?.accentHex ?: activeApp?.accentHex)
@@ -2843,6 +2867,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                             )
                         },
                         privacySheetContent = {
+                            val sheetDeviceConditions by deviceConditionBridge.snapshot.collectAsState()
                             PrivacyLedgerScreen(
                                 ledger = ledger,
                                 airGapHardLock = airGapHardLock,
@@ -2856,8 +2881,8 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 },
                                 networkController = AirGapNetworkController.shared,
                                 reduceMotion = calmMode,
-                                deviceConditions = deviceConditions,
-                                onRefreshConditions = { deviceConditionBridge.refresh() },
+                                deviceConditions = sheetDeviceConditions,
+                                onRefreshConditions = { deviceConditionBridge.scheduleBackgroundRefresh() },
                                 onTriggerBiometric = {
                                     deviceConditionBridge.authenticate(this@MainActivity) { ok, detail ->
                                         statusMessage = "Biometric check: ${if (ok) "authenticated" else detail}"
@@ -2865,7 +2890,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                                 },
                                 ledgerMeasured = ledgerMeasuredFromCore,
                                 onRefresh = {
-                                    deviceConditionBridge.refresh()
+                                    deviceConditionBridge.scheduleBackgroundRefresh()
                                     verifyPrivacyAirlock()
                                 },
                                 onPrivacyModeChanged = { nextMode -> handleUiPrivacyModeChanged(nextMode) },
@@ -3192,7 +3217,11 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 // Single calm top privacy indicator + live Phi status (engine details live in Model Manager)
-                val liveHeroTxBytes = deviceConditionBridge.snapshot.collectAsState().value.uidTxBytes
+                val liveHeroTxBytes by remember(deviceConditionBridge) {
+                    deviceConditionBridge.snapshot
+                        .map { it.uidTxBytes }
+                        .distinctUntilChanged()
+                }.collectAsState(initial = deviceConditionBridge.snapshot.value.uidTxBytes)
                 val heroPostLockDelta = if (airGapHardLock && liveHeroTxBytes >= 0L) {
                     client?.postLockUidTxDeltaFor(liveHeroTxBytes) ?: OsSocketWitnessSnapshot.UNSUPPORTED_BYTES
                 } else {
@@ -7398,14 +7427,30 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
          * main-thread frame budgets even during the first 20 frames before runtime `FrameMetrics`
          * adaptive calm-mode latches.
          */
+        internal const val VOICE_GUIDE_DEFER_INIT_MS: Long = 400L
+
         internal const val AUTO_REDUCE_MOTION_BUDGET_SOC_RAM_CEILING_MB: Long = 6_144L
 
         private val ENTRY_SLOW_GPU_SOC_MARKERS: List<String> = listOf(
-            "mt6769", "helio g80", "helio g85", "helio g88", "helio g96", "mt6833",
+            "mt6769", "mt6765", "mt6768", "mt6833", "mt6835", "mt6853",
+            "helio g80", "helio g85", "helio g88", "helio g96",
+            "dimensity 700", "dimensity 720",
             "sm6225", "sd 680", "snapdragon 680", "bengal",
             "sm6375", "sd 695", "snapdragon 695", "holi",
-            "exynos 850", "s5e3830", "exynos 1280", "s5e8825"
+            "exynos 850", "s5e3830", "exynos 1280", "s5e8825",
+            "sm-m32", "m326b", "sm-a13", "sm-a14", "sm-a23",
+            "moto g", "nova 11 se"
         )
+
+        internal fun buildHardwareHint(
+            hardware: String?,
+            board: String?,
+            model: String?,
+            device: String?
+        ): String = listOfNotNull(hardware, board, model, device)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
 
         internal fun shouldEnableLowOverheadMotion(
             systemReduceMotion: Boolean,
@@ -7419,7 +7464,7 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                 return true
             }
             if (totalRamMb != null && totalRamMb in 1L..AUTO_REDUCE_MOTION_BUDGET_SOC_RAM_CEILING_MB) {
-                val combined = "${socModel.trim()} ${hardware.trim()}".lowercase()
+                val combined = "${socModel.trim()} ${hardware.trim()}".lowercase(Locale.US)
                 if (combined.isNotBlank() && ENTRY_SLOW_GPU_SOC_MARKERS.any { combined.contains(it) }) {
                     return true
                 }

@@ -1,5 +1,6 @@
 package design.selfware.substrate
 
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.security.keystore.KeyProperties
 import androidx.compose.ui.graphics.Color
@@ -18,7 +19,9 @@ import design.selfware.substrate.bridge.AndroidRecoveryResetScope
 import design.selfware.substrate.bridge.AndroidRevocationLockReadOutcome
 import design.selfware.substrate.bridge.AndroidWalReadOutcome
 import design.selfware.substrate.bridge.BiometricIntentSigner
+import design.selfware.substrate.bridge.DeviceConditionBridge
 import design.selfware.substrate.bridge.ExpectedQ8KvOutcome
+import design.selfware.substrate.bridge.MapIntentExtrasReader
 import design.selfware.substrate.bridge.HardwareApprovalAssertion
 import design.selfware.substrate.bridge.HardwareBiometricIntentProofBuilder
 import design.selfware.substrate.bridge.HonestKeystoreKeyProvenance
@@ -50,10 +53,12 @@ import design.selfware.substrate.ui.DefaultBootRecipes
 import org.json.JSONObject
 import design.selfware.substrate.ui.HonestStatusLevel
 import design.selfware.substrate.ui.KaleidoEditionMode
+import design.selfware.substrate.ui.LiquidSubstrateMotion
 import design.selfware.substrate.ui.LiveApprovalLifecycleState
 import design.selfware.substrate.ui.MobilePendingApproval
 import design.selfware.substrate.ui.ModelDownloadState
 import design.selfware.substrate.ui.NanoBananaWaitScene
+import design.selfware.substrate.ui.PhiCachedGeometry
 import design.selfware.substrate.ui.PhiParametricGeometry
 import design.selfware.substrate.ui.PreviewApprovalCard
 import design.selfware.substrate.ui.RecoveryNextAction
@@ -72,6 +77,7 @@ import design.selfware.substrate.ui.downloadResumableSha256
 import design.selfware.substrate.ui.isSovereignLanEndpoint
 import design.selfware.substrate.ui.resolveHeroAirGapBadge
 import design.selfware.substrate.ui.resolvePrivacyLedgerBadge
+import design.selfware.substrate.voice.VoiceGuideManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -3307,5 +3313,161 @@ class ControlPlaneP0P1SecurityUnitTest {
                 hardware = "sun"
             )
         )
+    }
+
+    @Test
+    fun wave43_galaxyM32Android11Dimensity720AndBudgetDevicesTriggerFrame0CalmWithoutAffectingFlagships() {
+        // Exact BrowserStack physical device log: Samsung Galaxy M32 (SM-M326B), Android 11 (SDK 30),
+        // 5,541 MiB RAM, MT6853 Dimensity 720 with empty Build.SOC_MODEL on API 30.
+        val m32HardwareHint = MainActivity.buildHardwareHint(
+            hardware = "mt6853",
+            board = "mt6853",
+            model = "SM-M326B",
+            device = "m32x"
+        )
+        assertEquals("mt6853 mt6853 SM-M326B m32x", m32HardwareHint)
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 5_541L,
+                socModel = "",
+                hardware = m32HardwareHint
+            )
+        )
+        assertTrue(
+            MainActivity.shouldEnableLowOverheadMotion(
+                systemReduceMotion = false,
+                isLowRamDevice = false,
+                totalRamMb = 5_541L,
+                socModel = "",
+                hardware = "mt6853 SM-M326B"
+            )
+        )
+
+        // Additional <= 6 GiB entry-GPU SoCs & Android 10/11 models matched via Build.MODEL/HARDWARE.
+        val budgetCases = listOf(
+            "" to "mt6835",
+            "" to "mt6765",
+            "" to "mt6768",
+            "Dimensity 700" to "",
+            "Dimensity 720" to "",
+            "" to "SM-A135F",
+            "" to "SM-A145F",
+            "" to "SM-A235F",
+            "" to "moto g power",
+            "" to "HUAWEI nova 11 SE"
+        )
+        for ((soc, hw) in budgetCases) {
+            assertTrue(
+                "Expected frame-0 calm mode for <= 6 GiB device soc='$soc' hw='$hw'",
+                MainActivity.shouldEnableLowOverheadMotion(
+                    systemReduceMotion = false,
+                    isLowRamDevice = false,
+                    totalRamMb = 5_800L,
+                    socModel = soc,
+                    hardware = hw
+                )
+            )
+        }
+
+        // Strict RAM ceiling guard (> 6,144 MiB): 8-16 GiB flagships NEVER trip budget SoC markers.
+        for (flagshipRamMb in listOf(8_192L, 12_288L, 16_384L)) {
+            assertFalse(
+                "Flagship ${flagshipRamMb} MiB must not enable frame-0 calm mode",
+                MainActivity.shouldEnableLowOverheadMotion(
+                    systemReduceMotion = false,
+                    isLowRamDevice = false,
+                    totalRamMb = flagshipRamMb,
+                    socModel = "SM8650",
+                    hardware = "pineapple SM-S928B"
+                )
+            )
+            assertFalse(
+                "RAM ceiling must strictly gate entry markers above 6,144 MiB",
+                MainActivity.shouldEnableLowOverheadMotion(
+                    systemReduceMotion = false,
+                    isLowRamDevice = false,
+                    totalRamMb = flagshipRamMb,
+                    socModel = "mt6853",
+                    hardware = "mt6853 SM-M326B"
+                )
+            )
+        }
+
+        // buildHardwareHint trims and omits blank/null fields cleanly.
+        assertEquals(
+            "mt6853 SM-M326B",
+            MainActivity.buildHardwareHint("  mt6853 ", null, "SM-M326B", "   ")
+        )
+    }
+
+    @Test
+    fun wave43_deferredOnCreateHelpersPhiPrewarmAndCalmLowOverdrawChecks() {
+        // 1. Pure-Kotlin PhiCachedGeometry polygon pre-warming caches calm & normal LOD polygons cleanly.
+        val calmWarmed = PhiCachedGeometry.prewarmPolygons(calmMode = true)
+        assertEquals(4, calmWarmed)
+        assertTrue(PhiCachedGeometry.isPolygonsPrewarmed(calmMode = true))
+        assertEquals(
+            PhiParametricGeometry.CALM_BODY_STEPS + 1,
+            PhiCachedGeometry.bodyPoints(calmMode = true).size
+        )
+        assertEquals(
+            PhiParametricGeometry.CALM_HEAD_STEPS + 1,
+            PhiCachedGeometry.headPoints(
+                calmMode = true,
+                earsParam = PhiParametricGeometry.EARS_REST
+            ).size
+        )
+
+        val fullWarmed = PhiCachedGeometry.prewarmPolygons(calmMode = false)
+        assertEquals(4, fullWarmed)
+        assertTrue(PhiCachedGeometry.isPolygonsPrewarmed(calmMode = false))
+        assertEquals(
+            PhiParametricGeometry.FULL_BODY_STEPS + 1,
+            PhiCachedGeometry.bodyPoints(calmMode = false).size
+        )
+        assertEquals(
+            PhiParametricGeometry.FULL_HEAD_STEPS + 1,
+            PhiCachedGeometry.headPoints(
+                calmMode = false,
+                earsParam = PhiParametricGeometry.EARS_REST
+            ).size
+        )
+
+        // 2. Calm-mode low-overdraw shader policy activates under reduceMotion or thermal throttling only.
+        assertFalse(LiquidSubstrateMotion.useLowOverdrawShaders(reduceMotion = false, thermalThrottled = false))
+        assertTrue(LiquidSubstrateMotion.useLowOverdrawShaders(reduceMotion = true, thermalThrottled = false))
+        assertTrue(LiquidSubstrateMotion.useLowOverdrawShaders(reduceMotion = false, thermalThrottled = true))
+        assertTrue(LiquidSubstrateMotion.useLowOverdrawShaders(reduceMotion = true, thermalThrottled = true))
+
+        // 3. Deferred VoiceGuideManager startup configuration preserves headless diagnostics & behavior.
+        assertTrue(MainActivity.VOICE_GUIDE_DEFER_INIT_MS > 0L)
+        val deferredVoice = VoiceGuideManager.createForTesting(
+            deferInitializationMs = MainActivity.VOICE_GUIDE_DEFER_INIT_MS
+        )
+        try {
+            assertEquals(MainActivity.VOICE_GUIDE_DEFER_INIT_MS, deferredVoice.deferInitializationMs)
+            assertEquals("headless", deferredVoice.capabilityDiagnostics.value.ttsStatus)
+        } finally {
+            deferredVoice.shutdown()
+        }
+
+        // 4. DeviceConditionBridge keeps intent overrides synchronous while avoiding no-op refresh storms.
+        val bridge = DeviceConditionBridge.createForTesting(applicationFlags = ApplicationInfo.FLAG_DEBUGGABLE)
+        bridge.applyIntentOverridesFromReader(MapIntentExtrasReader(emptyMap()))
+        assertFalse(bridge.snapshot.value.overrideActive)
+
+        bridge.applyIntentOverridesFromReader(
+            MapIntentExtrasReader(
+                mapOf(DeviceConditionBridge.EXTRA_SIM_THERMAL to "serious")
+            )
+        )
+        assertTrue(bridge.snapshot.value.overrideActive)
+        assertEquals(MobileThermalLevel.SERIOUS, bridge.snapshot.value.thermalLevel)
+
+        bridge.registerCallbacks()
+        bridge.scheduleBackgroundRefresh()
+        bridge.unregisterCallbacks()
     }
 }

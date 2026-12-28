@@ -1140,29 +1140,41 @@ fun FloatingPhiOrbOverlay(
     val targetY = controller.currentRenderCenterY()
     val targetAlpha = controller.currentAlpha()
 
-    val animX by animateFloatAsState(
-        targetValue = targetX,
-        animationSpec = if (controller.isDragging || calmMode) {
-            tween(0)
-        } else {
-            spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
-        },
-        label = "orb_center_x"
-    )
-    val animY by animateFloatAsState(
-        targetValue = targetY,
-        animationSpec = if (controller.isDragging || calmMode) {
-            tween(0)
-        } else {
-            spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
-        },
-        label = "orb_center_y"
-    )
-    val animAlpha by animateFloatAsState(
-        targetValue = targetAlpha,
-        animationSpec = tween(durationMillis = if (calmMode) 0 else 240),
-        label = "orb_alpha"
-    )
+    val animX: Float
+    val animY: Float
+    val animAlpha: Float
+    if (calmMode) {
+        animX = targetX
+        animY = targetY
+        animAlpha = targetAlpha
+    } else {
+        val rawX by animateFloatAsState(
+            targetValue = targetX,
+            animationSpec = if (controller.isDragging) {
+                tween(0)
+            } else {
+                spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
+            },
+            label = "orb_center_x"
+        )
+        val rawY by animateFloatAsState(
+            targetValue = targetY,
+            animationSpec = if (controller.isDragging) {
+                tween(0)
+            } else {
+                spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
+            },
+            label = "orb_center_y"
+        )
+        val rawAlpha by animateFloatAsState(
+            targetValue = targetAlpha,
+            animationSpec = tween(durationMillis = 240),
+            label = "orb_alpha"
+        )
+        animX = rawX
+        animY = rawY
+        animAlpha = rawAlpha
+    }
 
     val ringBorderColor = orbRingColor(
         state = phiMood.toExpressionState(isListening),
@@ -1173,11 +1185,7 @@ fun FloatingPhiOrbOverlay(
 
     Box(modifier = modifier.fillMaxSize()) {
         // 1. Scrim + 6-Action Radial Command Ring overlay
-        AnimatedVisibility(
-            visible = isRingOpen,
-            enter = fadeIn(tween(if (calmMode) 0 else 160)),
-            exit = fadeOut(tween(if (calmMode) 0 else 140))
-        ) {
+        val renderRadialRingOverlay: @Composable () -> Unit = {
             val effViewport = controller.effectiveViewport
             val targets = remember(controller.position, effViewport) {
                 controller.currentTargets()
@@ -1213,6 +1221,7 @@ fun FloatingPhiOrbOverlay(
                             captionPlacement = captionPlacements[idx],
                             isListening = isListening,
                             canUndo = canUndo,
+                            calmMode = calmMode,
                             onClick = {
                                 controller.onSelectAction(target.action)
                                 when (target.action) {
@@ -1227,6 +1236,19 @@ fun FloatingPhiOrbOverlay(
                         )
                     }
                 }
+            }
+        }
+        if (calmMode) {
+            if (isRingOpen) {
+                renderRadialRingOverlay()
+            }
+        } else {
+            AnimatedVisibility(
+                visible = isRingOpen,
+                enter = fadeIn(tween(160)),
+                exit = fadeOut(tween(140))
+            ) {
+                renderRadialRingOverlay()
             }
         }
 
@@ -1244,9 +1266,15 @@ fun FloatingPhiOrbOverlay(
                 }
                 .size(orbDiameterDp.dp)
                 .graphicsLayer { alpha = animAlpha }
-                .shadow(
-                    elevation = if (isRingOpen || controller.isDragging) 14.dp else 8.dp,
-                    shape = CircleShape
+                .then(
+                    if (calmMode) {
+                        Modifier
+                    } else {
+                        Modifier.shadow(
+                            elevation = if (isRingOpen || controller.isDragging) 14.dp else 8.dp,
+                            shape = CircleShape
+                        )
+                    }
                 )
                 .clip(CircleShape)
                 .background(SelfwareColors.Panel.copy(alpha = 0.90f))
@@ -1429,6 +1457,7 @@ private fun RadialRingActionNode(
     captionPlacement: RadialCaptionPlacement,
     isListening: Boolean,
     canUndo: Boolean,
+    calmMode: Boolean = false,
     onClick: () -> Unit
 ) {
     val density = LocalDensity.current
@@ -1453,7 +1482,7 @@ private fun RadialRingActionNode(
             shape = CircleShape,
             color = SelfwareColors.Panel.copy(alpha = 0.96f),
             border = BorderStroke(1.5.dp, borderTone.copy(alpha = if (enabled) 0.85f else 0.45f)),
-            shadowElevation = 6.dp,
+            shadowElevation = if (calmMode) 0.dp else 6.dp,
             modifier = Modifier
                 .offset {
                     with(density) {
