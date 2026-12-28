@@ -2336,7 +2336,15 @@ impl RunSupervisor {
                             .error
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        if e.is_none() {
+                        if timed_out {
+                            let full = format!("{err:#}");
+                            *e = Some(full.clone());
+                            *agent_emitter
+                                .terminal
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) =
+                                Some(AgentEvent::Error { message: full });
+                        } else if e.is_none() {
                             *e = Some(err.to_string());
                         }
                     }
@@ -4012,6 +4020,106 @@ mod cascade_and_taint_tests {
         );
         assert!(!sup2.recorded_session_taint().is_tainted());
         assert!(!sink2.read().unwrap().is_tainted());
+    }
+
+    #[tokio::test]
+    async fn subagent_timeout_preserves_context_when_inner_wall_budget_fires_first() {
+        // Exercise the exact macOS CI scheduler-stall race in `start_subagent`:
+        // `run_task` already emitted an inner `AgentEvent::Error { message: "Wall-clock timeout: 1s >= 1s" }`
+        // into `SupervisedEmitter` before `run_task_bounded` wrapped the typed error with
+        // `.context("subagent timed out after 0s")`. Both `outcome.error` and the terminal
+        // broadcast `AgentEvent::Error` must surface the subagent timeout context.
+        let sup = RunSupervisor::with_max_concurrent(2);
+        let telemetry = Arc::new(RunTelemetry::new(None, 0, None, None));
+        let emitter = Arc::new(SupervisedEmitter::new_with_telemetry(Arc::clone(
+            &telemetry,
+        )));
+        let agent_emitter = Arc::clone(&emitter);
+        let agent_telemetry = Arc::clone(&telemetry);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_notify = Arc::new(Notify::new());
+        let task_control_slot = Arc::new(SyncMutex::new(None));
+        let steering_queue = Arc::new(SyncMutex::new(VecDeque::new()));
+
+        let mut rx = emitter.tx.subscribe();
+        let id = sup
+            .try_spawn_with_options(
+                "slow timed task".to_string(),
+                emitter,
+                telemetry,
+                cancel,
+                cancel_notify,
+                paused,
+                pause_notify,
+                task_control_slot,
+                steering_queue,
+                None,
+                true,
+                None,
+                async move {
+                    // Inner `run_task` emits diagnostic + terminal error before `run_task_bounded` wraps it.
+                    agent_emitter.emit(AgentEvent::Error {
+                        message: "Planning failed: Wall-clock timeout: 1s >= 1s".to_string(),
+                    });
+                    agent_emitter.emit_terminal(AgentEvent::Error {
+                        message: "Wall-clock timeout: 1s >= 1s".to_string(),
+                    });
+                    let err = anyhow::Error::new(crate::api::client::WallClockBudgetExceeded {
+                        elapsed_secs: 1,
+                        limit_secs: 1,
+                    })
+                    .context("subagent timed out after 0s");
+                    let timed_out = err
+                        .chain()
+                        .any(|c| c.is::<crate::api::client::WallClockBudgetExceeded>());
+                    assert!(timed_out);
+                    {
+                        let mut e = agent_telemetry
+                            .error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let full = format!("{err:#}");
+                        *e = Some(full.clone());
+                        *agent_emitter
+                            .terminal
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) =
+                            Some(AgentEvent::Error { message: full });
+                    }
+                    Err(err)
+                },
+            )
+            .await
+            .expect("spawn");
+
+        let outcome = sup
+            .wait_result(&id, Some(Duration::from_secs(2)))
+            .await
+            .expect("settles");
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("subagent timed out after 0s")
+                    && e.contains("Wall-clock timeout: 1s >= 1s")),
+            "expected contextualized subagent timeout error, got {:?}",
+            outcome.error
+        );
+        let mut saw_subagent_timeout = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AgentEvent::Error { message } = ev {
+                if message.contains("subagent timed out after 0s") {
+                    saw_subagent_timeout = true;
+                }
+            }
+        }
+        assert!(
+            saw_subagent_timeout,
+            "terminal AgentEvent::Error must surface subagent timeout context"
+        );
     }
 }
 

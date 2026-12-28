@@ -1218,6 +1218,7 @@ pub struct Agent {
     pub(crate) phi_last_mediation_turn: usize,
     client: ApiClient,
     tools: ToolRegistry,
+    pub(super) ambient_root_adopted: bool,
     memory: AgentMemory,
     safety: SafetyChecker,
     /// Enforces the YOLO-mode safety floor (forbidden operations, protected
@@ -3388,6 +3389,7 @@ impl Agent {
             phi_last_mediation_turn: 0,
             client,
             tools,
+            ambient_root_adopted: false,
             memory,
             safety,
             yolo_manager,
@@ -7480,15 +7482,15 @@ impl Agent {
         );
 
         let outcome = {
+            let pre_cancel_grace = (limit / 10).min(std::time::Duration::from_millis(100));
             let mut fut = Box::pin(self.run_task(task));
             match tokio::time::timeout(limit, &mut fut).await {
                 Ok(res) => Some(res),
                 Err(_) => {
-                    // 1. Brief pre-cancel poll (100ms) so a run about to enter
-                    //    terminal settlement finishes without user-interrupt classification.
-                    match tokio::time::timeout(std::time::Duration::from_millis(100), &mut fut)
-                        .await
-                    {
+                    // 1. Brief pre-cancel poll (<= 100ms, proportional for sub-second limits)
+                    //    so a run about to enter terminal settlement finishes without
+                    //    user-interrupt classification.
+                    match tokio::time::timeout(pre_cancel_grace, &mut fut).await {
                         Ok(res) => Some(res),
                         Err(_) => {
                             // 2. If the run has ALREADY entered terminal settlement or
@@ -9215,6 +9217,12 @@ impl Agent {
     /// fails the baseline is left as `None`.
     pub(super) fn capture_baseline_dirty_paths(&self) {
         let root = self::current_project_root();
+        if git2::Repository::discover(&root).is_err() {
+            if let Ok(mut guard) = self.baseline_dirty_paths.lock() {
+                *guard = Some(Vec::new());
+            }
+            return;
+        }
         let output = std::process::Command::new("git")
             .sanitized_git(&root, GitScope::Internal)
             .args(["diff", "-z", "--name-only", "HEAD", "--"])

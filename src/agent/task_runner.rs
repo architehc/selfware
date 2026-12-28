@@ -1493,7 +1493,7 @@ fn count_unified_diff_lines(patch: &[u8]) -> (usize, usize) {
 
 fn git_work_tree_present(root: &std::path::Path) -> bool {
     use crate::safety::git_exec::{git_command, GitScope};
-    if !root.exists() {
+    if !root.exists() || git2::Repository::discover(root).is_err() {
         return false;
     }
     git_command(root, GitScope::Internal)
@@ -3021,6 +3021,7 @@ impl Agent {
         // cleared unconditionally by `_explicit_ro_guard` when `run_task` exits
         // or is cancelled/dropped.
         let _explicit_ro_guard = self.arm_explicit_mutation_prohibition_guard(task);
+        self.sync_ambient_workspace_root();
         // Run the whole task with this agent's workspace root installed as
         // the task-local root, so project-root detection, verification and
         // every other workspace-relative resolution follows the agent's root
@@ -3954,6 +3955,7 @@ impl Agent {
 
     /// Review code in a specific file
     pub async fn review(&mut self, file_path: &str) -> Result<()> {
+        self.sync_ambient_workspace_root();
         let anchored = self
             .tools
             .workspace_root()
@@ -4154,6 +4156,7 @@ impl Agent {
     /// records the outcome and drains owned resources once at the real end.
     async fn continue_execution_segment(&mut self) -> Result<()> {
         // See `run_task`: resolve against this agent's workspace root.
+        self.sync_ambient_workspace_root();
         let root = self.tools.workspace_root().clone();
         self.continue_execution_in_root_boxed(root).await
     }
@@ -4909,7 +4912,9 @@ impl Agent {
                     reason: reason.clone(),
                 })
                 .await;
-                anyhow::bail!("{}", reason);
+                return Err(anyhow::Error::new(crate::api::client::UsageBudgetExceeded(
+                    reason,
+                )));
             }
         }
         if let Some(max_cost) = budgets.max_cost_usd {
@@ -4928,13 +4933,19 @@ impl Agent {
                     reason: reason.clone(),
                 })
                 .await;
-                anyhow::bail!("{}", reason);
+                return Err(anyhow::Error::new(crate::api::client::UsageBudgetExceeded(
+                    reason,
+                )));
             }
         }
         if let Some(max_secs) = budgets.max_wall_secs {
             let elapsed = self.budget_elapsed_secs();
             if elapsed >= max_secs {
-                let reason = format!("Wall-clock timeout: {}s >= {}s", elapsed, max_secs);
+                let budget_err = crate::api::client::WallClockBudgetExceeded {
+                    elapsed_secs: elapsed,
+                    limit_secs: max_secs,
+                };
+                let reason = budget_err.to_string();
                 warn!("{}", reason);
                 self.record_typed_task_outcome(
                     task_description,
@@ -4945,7 +4956,7 @@ impl Agent {
                     reason: reason.clone(),
                 })
                 .await;
-                anyhow::bail!("{}", reason);
+                return Err(anyhow::Error::new(budget_err));
             }
         }
         Ok(())
@@ -6289,6 +6300,18 @@ impl Agent {
                                     reason: e.to_string(),
                                 })?;
                                 continue;
+                            }
+
+                            if e.chain().any(|c| {
+                                c.is::<crate::api::client::WallClockBudgetExceeded>()
+                                    || c.is::<crate::api::client::CallTimeBudgetExceeded>()
+                                    || c.is::<crate::api::client::UsageBudgetExceeded>()
+                            }) {
+                                record_state_transition("Executing", "Failed");
+                                if let Some(ref mut checkpoint) = self.current_checkpoint {
+                                    checkpoint.log_error(step, e.to_string(), false);
+                                }
+                                return Err(e);
                             }
 
                             if is_fatal_loop_error(&e) {
@@ -9219,5 +9242,43 @@ mod mixed_verification_and_scout_tests {
 
             server.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn enforce_hard_budgets_returns_typed_wall_clock_and_usage_budget_errors() {
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.agent.max_wall_secs = Some(1);
+        let mut agent = Agent::new(cfg).await.expect("mock agent");
+        agent.prior_elapsed_secs = 1;
+        let wall_err = agent
+            .enforce_hard_budgets("slow timed task")
+            .await
+            .expect_err("1s elapsed >= 1s max_wall_secs must fail");
+        assert!(
+            wall_err
+                .chain()
+                .any(|c| c.is::<crate::api::client::WallClockBudgetExceeded>()),
+            "enforce_hard_budgets must return typed WallClockBudgetExceeded: {wall_err:#}"
+        );
+        assert_eq!(wall_err.to_string(), "Wall-clock timeout: 1s >= 1s");
+
+        let mut token_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        token_cfg.agent.max_budget_tokens = Some(100);
+        let mut token_agent = Agent::new(token_cfg).await.expect("mock agent");
+        token_agent.cumulative_token_usage.total = 100;
+        let tok_err = token_agent
+            .enforce_hard_budgets("token cap task")
+            .await
+            .expect_err("100 >= 100 token budget must fail");
+        assert!(
+            tok_err
+                .chain()
+                .any(|c| c.is::<crate::api::client::UsageBudgetExceeded>()),
+            "enforce_hard_budgets must return typed UsageBudgetExceeded: {tok_err:#}"
+        );
+        assert_eq!(
+            tok_err.to_string(),
+            "Token budget exhausted: 100 >= 100 tokens"
+        );
     }
 }

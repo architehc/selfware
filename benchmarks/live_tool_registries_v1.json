@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-27T18:20:36Z",
-  "git_head_sha": "e9c7dc88dab8878f766318902831d4bffa508948",
+  "generated_at_utc": "2026-12-28T00:23:59Z",
+  "git_head_sha": "0549227fde55ea328441c4fe2bd06a6dd7765e90",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",

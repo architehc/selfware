@@ -358,7 +358,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 120
     concurrency:
-      group: macos15-mobile-${{ github.ref }}
+      group: macos26-slot-${{ github.sha }}
       cancel-in-progress: false
 
     steps:

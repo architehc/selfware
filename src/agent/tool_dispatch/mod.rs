@@ -1851,6 +1851,33 @@ impl Agent {
         self.file_tracker.rebase_root(now);
     }
 
+    /// Align this agent's workspace root with an explicit task-local
+    /// `workspace_root::scope(...)` when the agent's own registry was
+    /// constructed with the default `follow_process_cwd()` handle (`AGENTS.md`
+    /// Rule 5 parity with `ToolRegistry::execute`).
+    pub(crate) fn sync_ambient_workspace_root(&mut self) {
+        if (!self.tools.workspace_root().is_explicit() || self.ambient_root_adopted)
+            && !self.tools.workspace_root().is_in_worktree()
+        {
+            let ambient = crate::tools::workspace_root::current();
+            if ambient.is_explicit() {
+                if !self.tools.workspace_root().same_root(&ambient) {
+                    self.path_key_base = ambient.base();
+                    self.tools.set_workspace_root(ambient);
+                    self.sync_path_key_root();
+                }
+                self.ambient_root_adopted = true;
+            } else if self.ambient_root_adopted {
+                let default_root =
+                    crate::tools::workspace_root::WorkspaceRoot::follow_process_cwd();
+                self.path_key_base = default_root.base();
+                self.tools.set_workspace_root(default_root);
+                self.sync_path_key_root();
+                self.ambient_root_adopted = false;
+            }
+        }
+    }
+
     /// Record which paths the mutation just counted touched: named paths
     /// get the current `mutation_sequence`; a mutation without a path list
     /// (shell, VCS, formatter, package tools, subagent) marks opaque sequence

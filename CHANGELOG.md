@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.34] - 2026-12-27
+
+### Fixed
+- **Typed Hard-Budget Stops, Subagent Timeout Context Preservation, & Ambient Workspace-Root Adoption (`src/agent/{task_runner,mod,preexisting_failure}.rs`, `src/agent/tool_dispatch/mod.rs`, `src/agent/interactive/mod.rs`, `src/supervision/run_supervisor.rs`)**: Returned typed `WallClockBudgetExceeded` and `UsageBudgetExceeded` from `Agent::enforce_hard_budgets` and preserved typed budget causes across step-level failures (`AGENTS.md` Rule 3 & Rule 5); ensured `RunSupervisor::start_subagent` overwrites any inner `Wall-clock timeout` diagnostic/terminal payload with the outer `"subagent timed out after ..."` context when the 1-second `max_wall_secs` floor wins a CI scheduler race; adopted explicit task-local `workspace_root::scope(...)` handles in `Agent::sync_ambient_workspace_root` (Rule-5 parity with `ToolRegistry::execute`); scaled `run_task_bounded`'s pre-cancel poll proportionally for sub-second limits; and short-circuited non-Git temp directories via `git2::Repository::discover` before spawning `git` subprocesses.
+- **CI `macos-26` Shared Concurrency Slot (`.github/workflows/ci.yml`, `.github/workflows/mobile-ci.yml`)**: Restored the shared 2-job SHA-scoped `macos26-slot-${{ github.sha }}` concurrency group across `mobile-ci.yml`'s `ios-xcframework` and `ci.yml`'s `test-macos-default` so concurrent workflows serialize cleanly without hitting GitHub's 15-minute hosted macOS ARM64 runner-acquisition timeout.
+- **Release Alignment (`0.9.34`)**: Bumped workspace, mobile crates, Android (`versionCode = 934`), iOS (`CURRENT_PROJECT_VERSION = 934`), Kubernetes manifests, website metadata, and release documentation to `0.9.34`, updating `FROZEN_MOBILE_CARGO_TOML_SHA256` (`AGENTS.md` Rule 2).
+
 ## [0.9.33] - 2026-12-27
 
 ### Fixed

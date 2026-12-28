@@ -119,10 +119,10 @@ jobs:
       - name: Drop linked test binaries before saving cache
         run: bash scripts/disk_guard.sh sweep target --keep-hashes 2 --drop-test-bins || true
 
-  # Run `Test macos-15 / default` and `Test macos-15 / extras` as parallel jobs
-  # directly after `lint` on `macos-26` (GitHub's active Apple Silicon `arm64` +
+  # Run `Test macos-15 / default` and `Test macos-15 / extras` sequentially
+  # after `lint` on `macos-26` (GitHub's active Apple Silicon `arm64` +
   # Paravirtualized Metal pool), sharing the 2-job SHA-scoped concurrency slot
-  # (`macos15-slot-${{ github.sha }}`) strictly between `mobile-ci.yml`'s
+  # (`macos26-slot-${{ github.sha }}`) strictly between `mobile-ci.yml`'s
   # `ios-xcframework` and `test-macos-default`, while preserving the exact
   # `Test macos-15 / *` check-run names required by `release.yml`.
   test-macos-default:
@@ -131,8 +131,8 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     concurrency:
-      group: macos15-ci-${{ github.ref }}
-      cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      group: macos26-slot-${{ github.sha }}
+      cancel-in-progress: false
 
     steps:
       - name: Checkout
