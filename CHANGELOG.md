@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.36] - 2026-12-28
+
+### Added
+- **Inkling-2-Mini On-Device METR Horizon Receipt (`benchmarks/metr_receipts/inkling_2_mini_gsq_rco_compact_h20m_run1.json`)**: Completed the 4-model offline Apple Silicon METR autonomous time-horizon & RE-Bench baseline receipt table (`lfm3-1.7b-gsq-1gb`, `lfm3-omni-2b-looped-latent`, `ternary-bonsai-2.5-27b-ptq1`, `inkling-2-mini-gsq-rco-q2k-xl`) with `0` containment violations.
+
+### Fixed
+- **`selfware engine parity --model <PATH>` Clap Global-Flag Downcast Fix & Sweep (`src/cli/args.rs`, `src/cli/engine_cmd.rs`)**: Aligned `EngineCommands::Parity::model` (`Option<String>`) with the global `Cli::model: Option<String>` argument ID so `selfware engine parity --model <GGUF> --json` and `--path <GGUF>` parse without a `clap` `FromArgMatches` `TypeId` downcast panic, and added `all_subcommands_sharing_global_flag_ids_parse_without_downcast_panic` covering all subcommands sharing global `model` / `endpoint` IDs (`AGENTS.md` Rule 5).
+- **FunctionGemma-270M Boot Tool Schema Alignment (`src/boot/chat.rs`, `benchmarks/live_tool_registries_v1.json`)**: Refined `show_download_commands` and `explain_capabilities` descriptions inside the `< 512`-token SWA budget (`7/8` `auto` and `8/8` `required` tool routing on shipped `functiongemma-270m-it-UD-Q6_K_XL.gguf` under `GsqQ4_0` KV with `zero_egress_verified = true`).
+- **Hermetic Python 3.12 Stdlib MoE Router Oracle Speedup (`scripts/metr_horizon_bench.py`)**: Accelerated `_build_task_09_rebench_moe` with C-level `math.sumprod` / `map(operator.mul)` dot products, `UNPACK_SEQUENCE` combine kernels, and 3 interleaved paired CPU-time trials so hermetic no-NumPy CI runners reliably clear the `>= 2.2x` speedup gate without lowering any assertion threshold (`AGENTS.md` Rule 2) and scaled `step_timeout_secs` up to `180s` when `--max-wall-secs > 90`.
+- **Release Alignment (`0.9.36`)**: Bumped workspace, mobile crates, Android (`versionCode = 936`), iOS (`MARKETING_VERSION = 0.9.36`), Kubernetes manifests, website metadata, and release documentation to `0.9.36`, updating `FROZEN_MOBILE_CARGO_TOML_SHA256` to `1cc3a55905c13bd8c170303f973b493f9dba559def1407a6662e94e9e8615d68` (`AGENTS.md` Rule 2).
+
+
 ## [0.9.35] - 2026-12-28
 
 ### Added

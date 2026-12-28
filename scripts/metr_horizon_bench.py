@@ -1584,6 +1584,36 @@ def _build_task_09_rebench_moe() -> MetrTaskSpec:
             import math
             import operator
 
+            _COMB_KERNELS: dict[int, tuple] = {}
+
+            def _get_comb_kernels(dim: int) -> tuple | None:
+                kern = _COMB_KERNELS.get(dim)
+                if kern is not None:
+                    return kern
+                if not (0 < dim <= 128):
+                    return None
+                ts = ", ".join(f"t{d}" for d in range(dim))
+                as_ = ", ".join(f"a{d}" for d in range(dim))
+                bs = ", ".join(f"b{d}" for d in range(dim))
+                both = ", ".join(f"t{d}*(w1*a{d} + w2*b{d})" for d in range(dim))
+                one = ", ".join(f"t{d}*(w*a{d})" for d in range(dim))
+                src = (
+                    f"def _comb2(t, w1, s1, w2, s2):\\n"
+                    f"    {ts} = t\\n"
+                    f"    {as_} = s1\\n"
+                    f"    {bs} = s2\\n"
+                    f"    return [{both}]\\n"
+                    f"def _comb1(t, w, s1):\\n"
+                    f"    {ts} = t\\n"
+                    f"    {as_} = s1\\n"
+                    f"    return [{one}]\\n"
+                )
+                ns: dict = {}
+                exec(src, ns)
+                kern = (ns["_comb2"], ns["_comb1"])
+                _COMB_KERNELS[dim] = kern
+                return kern
+
             def moe_top2_forward(
                 tokens: list[list[float]],
                 router_w: list[list[float]],
@@ -1596,25 +1626,28 @@ def _build_task_09_rebench_moe() -> MetrTaskSpec:
                 dim = len(tokens[0])
                 counts = [0] * n_experts
                 exp_fn = math.exp
-                mul = operator.mul
-                sum_fn = sum
+                dot_fn = getattr(math, "sumprod", None)
+                if dot_fn is None:
+                    mul = operator.mul
+                    sum_fn = sum
+                    dot_fn = lambda a, b: sum_fn(map(mul, a, b))
                 rw = router_w
                 es = expert_scales
                 zero_row = [0.0] * dim
                 outputs: list[list[float]] = [None] * len(tokens)  # type: ignore[list-item]
+                kern = _get_comb_kernels(dim)
+                comb2, comb1 = kern if kern is not None else (None, None)
 
                 for t_idx, tok in enumerate(tokens):
-                    # C-level map(operator.mul, tok, w) dot product is ~5-8x faster than Python indexed inner loop!
-                    logits = [sum_fn(map(mul, tok, w)) for w in rw]
                     b1_idx = 0
-                    b1_val = logits[0]
+                    b1_val = dot_fn(tok, rw[0])
                     b2_idx = 1
-                    b2_val = logits[1]
+                    b2_val = dot_fn(tok, rw[1])
                     if b2_val > b1_val:
                         b1_idx, b2_idx = 1, 0
                         b1_val, b2_val = b2_val, b1_val
                     for e in range(2, n_experts):
-                        lv = logits[e]
+                        lv = dot_fn(tok, rw[e])
                         if lv > b1_val:
                             b2_val = b1_val
                             b2_idx = b1_idx
@@ -1623,12 +1656,10 @@ def _build_task_09_rebench_moe() -> MetrTaskSpec:
                         elif lv > b2_val:
                             b2_val = lv
                             b2_idx = e
-                    # Softmax invariance: p1 / (p1 + p2) == 1 / (1 + exp(l2 - l1))!
-                    # Eliminates `n_experts` exp() calls, full probability list, and O(E log E) sort!
+                    # Softmax invariance: p1 / (p1 + p2) == 1 / (1 + exp(l2 - l1))
                     e21 = exp_fn(b2_val - b1_val)
-                    inv = 1.0 / (1.0 + e21)
-                    w1 = inv
-                    w2 = e21 * inv
+                    w1 = 1.0 / (1.0 + e21)
+                    w2 = e21 * w1
 
                     take1 = counts[b1_idx] < capacity
                     if take1:
@@ -1637,22 +1668,32 @@ def _build_task_09_rebench_moe() -> MetrTaskSpec:
                     if take2:
                         counts[b2_idx] += 1
 
-                    if take1 and take2:
-                        s1 = es[b1_idx]
-                        s2 = es[b2_idx]
-                        outputs[t_idx] = [tok_d * (w1 * s1_d + w2 * s2_d) for tok_d, s1_d, s2_d in zip(tok, s1, s2)]
-                    elif take1:
-                        s1 = es[b1_idx]
-                        outputs[t_idx] = [tok_d * (w1 * s1_d) for tok_d, s1_d in zip(tok, s1)]
-                    elif take2:
-                        s2 = es[b2_idx]
-                        outputs[t_idx] = [tok_d * (w2 * s2_d) for tok_d, s2_d in zip(tok, s2)]
+                    if comb2 is not None:
+                        if take1 and take2:
+                            outputs[t_idx] = comb2(tok, w1, es[b1_idx], w2, es[b2_idx])
+                        elif take1:
+                            outputs[t_idx] = comb1(tok, w1, es[b1_idx])
+                        elif take2:
+                            outputs[t_idx] = comb1(tok, w2, es[b2_idx])
+                        else:
+                            outputs[t_idx] = list(zero_row)
                     else:
-                        outputs[t_idx] = list(zero_row)
+                        if take1 and take2:
+                            s1 = es[b1_idx]
+                            s2 = es[b2_idx]
+                            outputs[t_idx] = [tok_d * (w1 * s1_d + w2 * s2_d) for tok_d, s1_d, s2_d in zip(tok, s1, s2)]
+                        elif take1:
+                            s1 = es[b1_idx]
+                            outputs[t_idx] = [tok_d * (w1 * s1_d) for tok_d, s1_d in zip(tok, s1)]
+                        elif take2:
+                            s2 = es[b2_idx]
+                            outputs[t_idx] = [tok_d * (w2 * s2_d) for tok_d, s2_d in zip(tok, s2)]
+                        else:
+                            outputs[t_idx] = list(zero_row)
                 return outputs
             """,
         )
-        return "Optimized moe_top2_forward via C-level map(mul) dot products, O(E) top-2 scan, and softmax ratio invariance."
+        return "Optimized moe_top2_forward via C-level sumprod/map(mul) dot products, O(E) top-2 scan, softmax ratio invariance, and UNPACK_SEQUENCE specialized combine."
 
     def verify(ws: pathlib.Path, _out: str, _before: dict[str, str]) -> VerificationVerdict:
         proc = run_verifier_python(
@@ -1696,21 +1737,27 @@ router_w = [[rng.uniform(-0.5, 0.5) for _ in range(D)] for _ in range(E)]
 expert_scales = [[rng.uniform(0.5, 1.5) for _ in range(D)] for _ in range(E)]
 cap = 210
 
-# Warmup + measure 3 trials
+# Warmup + measure 3 interleaved paired trials to suppress VM hypervisor steal noise
 ref_out = ref_moe(tokens[:64], router_w, expert_scales, 12)
 cand_small = moe_top2_forward(tokens[:64], router_w, expert_scales, 12)
 max_err = max(abs(a - b) for r1, r2 in zip(ref_out, cand_small) for a, b in zip(r1, r2))
 
-t0 = time.perf_counter()
-full_ref = ref_moe(tokens, router_w, expert_scales, cap)
-ref_dt = time.perf_counter() - t0
-
-best_cand_dt = float("inf")
+ref_times = []
+cand_times = []
+full_ref = None
 full_cand = None
 for _ in range(3):
-    t1 = time.perf_counter()
+    t0 = time.process_time()
+    full_ref = ref_moe(tokens, router_w, expert_scales, cap)
+    ref_times.append(time.process_time() - t0)
+    t1 = time.process_time()
     full_cand = moe_top2_forward(tokens, router_w, expert_scales, cap)
-    best_cand_dt = min(best_cand_dt, time.perf_counter() - t1)
+    cand_times.append(time.process_time() - t1)
+
+ref_times.sort()
+cand_times.sort()
+ref_dt = ref_times[1]
+best_cand_dt = cand_times[1]
 
 full_err = max(abs(a - b) for r1, r2 in zip(full_ref, full_cand) for a, b in zip(r1, r2))
 speedup = ref_dt / max(best_cand_dt, 1e-9)
@@ -2797,7 +2844,7 @@ def _run_selfware_agent_on_task(
         streaming = true
         native_function_calling = true
         max_iterations = {max_turns}
-        step_timeout_secs = {min(wall_secs, 90)}
+        step_timeout_secs = {max(30, min(wall_secs, 180))}
         min_completion_steps = 0
         require_verification_before_completion = false
         offline_mode = {"true" if offline else "false"}

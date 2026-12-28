@@ -143,7 +143,7 @@ Google Play enforces **16 KB ELF `LOAD` segment alignment** for all apps targeti
 
 ### Gap E — Adaptive Launcher Icon & Version Parity
 - **Adaptive Icon:** `res/drawable/ic_launcher.xml` is currently a flat `<vector>` drawable rather than a `res/mipmap-anydpi-v26/ic_launcher.xml` `<adaptive-icon>` (foreground + `#0A0C0E` background + monochrome layer for Android 13+ themed icons). Upgrading prevents mask cropping on Pixel / Samsung launchers.
-- **Version Alignment:** `app/build.gradle.kts` sets `versionCode = 935`, `versionName = "0.9.35"`, matching iOS `project.yml` (`MARKETING_VERSION = "0.9.35"`, with `Info.plist` binding `CFBundleShortVersionString = $(MARKETING_VERSION)` and `CFBundleVersion = $(CURRENT_PROJECT_VERSION)`) and `crates/selfware-mobile/Cargo.toml` (`0.9.35`). Keep both platforms aligned to `0.9.35` (`versionCode 935`) via `python3 scripts/verify_mobile_artifact_bound_evidence.py --check-repo-contracts` before submitting.
+- **Version Alignment:** `app/build.gradle.kts` sets `versionCode = 936`, `versionName = "0.9.36"`, matching iOS `project.yml` (`MARKETING_VERSION = "0.9.36"`, with `Info.plist` binding `CFBundleShortVersionString = $(MARKETING_VERSION)` and `CFBundleVersion = $(CURRENT_PROJECT_VERSION)`) and `crates/selfware-mobile/Cargo.toml` (`0.9.36`). Keep both platforms aligned to `0.9.36` (`versionCode 936`) via `python3 scripts/verify_mobile_artifact_bound_evidence.py --check-repo-contracts` before submitting.
 
 ---
 

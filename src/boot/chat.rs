@@ -208,13 +208,13 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "show_download_commands",
-                "description": "Show me the CLI download commands to install local models on this machine.",
+                "description": "List exact CLI download commands to install or launch local GGUF, Ollama, MLX, or vLLM backends.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "model_slug": {
                             "type": "string",
-                            "description": "Optional; omit to show all download commands."
+                            "description": "Optional model slug."
                         }
                     },
                     "required": []
@@ -225,13 +225,13 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "explain_capabilities",
-                "description": "Compare and explain the speed, tokens-per-second throughput, and context capabilities of each local model tier.",
+                "description": "Compare realistic tokens-per-second speeds, context windows, and suitable coding workloads across all local model tiers and cloud cards.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "topic": {
                             "type": "string",
-                            "description": "Optional; omit to explain each local model tier."
+                            "description": "Model tier or topic."
                         }
                     },
                     "required": []
