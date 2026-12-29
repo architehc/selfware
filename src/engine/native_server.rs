@@ -10030,6 +10030,10 @@ pub struct FunctionGemmaGrammarVocab {
     tokens_by_first_byte: Box<[Vec<u32>; 256]>,
     escape_safe_bits: Vec<u64>,
     non_escape_plain_tokens: Vec<u32>,
+    quoted_str_safe_bits: Vec<u64>,
+    non_quoted_plain_tokens: Vec<u32>,
+    plain_text_safe_bits: Vec<u64>,
+    non_plain_text_tokens: Vec<u32>,
 }
 
 impl FunctionGemmaGrammarVocab {
@@ -10095,6 +10099,10 @@ impl FunctionGemmaGrammarVocab {
         let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 256];
         let mut escape_safe_bits = vec![0u64; vocab_size.div_ceil(64)];
         let mut non_escape_plain_tokens = Vec::with_capacity(vocab_size / 8);
+        let mut quoted_str_safe_bits = vec![0u64; vocab_size.div_ceil(64)];
+        let mut non_quoted_plain_tokens = Vec::with_capacity(vocab_size / 8);
+        let mut plain_text_safe_bits = vec![0u64; vocab_size.div_ceil(64)];
+        let mut non_plain_text_tokens = Vec::with_capacity(vocab_size / 8);
         let mut lower_buf = Vec::with_capacity(64);
 
         for (idx, piece) in pieces.iter().enumerate() {
@@ -10125,8 +10133,20 @@ impl FunctionGemmaGrammarVocab {
                 if fg_piece_is_escape_body_safe(slice) {
                     flags |= FG_FLAG_ESCAPE_BODY_SAFE;
                     escape_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    if !slice.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+                        quoted_str_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    } else {
+                        non_quoted_plain_tokens.push(tid);
+                    }
+                    if !slice.contains(&b'{') {
+                        plain_text_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    } else {
+                        non_plain_text_tokens.push(tid);
+                    }
                 } else {
                     non_escape_plain_tokens.push(tid);
+                    non_quoted_plain_tokens.push(tid);
+                    non_plain_text_tokens.push(tid);
                 }
                 buckets[slice[0] as usize].push(tid);
             }
@@ -10146,6 +10166,10 @@ impl FunctionGemmaGrammarVocab {
             tokens_by_first_byte,
             escape_safe_bits,
             non_escape_plain_tokens,
+            quoted_str_safe_bits,
+            non_quoted_plain_tokens,
+            plain_text_safe_bits,
+            non_plain_text_tokens,
         }
     }
 
@@ -10533,6 +10557,28 @@ impl FgCallGrammarState {
                     ..
                 }
             )
+            && self.utf8_rem == 0
+            && !self.recent_lower[..self.recent_len as usize].contains(&b'<')
+    }
+
+    #[inline]
+    fn is_plain_json_string_ready(&self) -> bool {
+        matches!(self.phase, FgPhase::InArgs)
+            && matches!(
+                self.scalar,
+                FgScalarState::InJsonString {
+                    escaped: false,
+                    unicode_rem: 0,
+                    ..
+                }
+            )
+            && self.utf8_rem == 0
+            && !self.recent_lower[..self.recent_len as usize].contains(&b'<')
+    }
+
+    #[inline]
+    fn is_plain_text_abstention_ready(&self) -> bool {
+        matches!(self.phase, FgPhase::PlainTextAbstention { .. })
             && self.utf8_rem == 0
             && !self.recent_lower[..self.recent_len as usize].contains(&b'<')
     }
@@ -11895,6 +11941,30 @@ impl FunctionGemmaCallGrammarMask {
                         allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
                     }
                 }
+            } else if self.state.is_plain_json_string_ready() {
+                allowed_bits[..words_needed]
+                    .copy_from_slice(&self.vocab.quoted_str_safe_bits[..words_needed]);
+                for &tid in &self.vocab.non_quoted_plain_tokens {
+                    let idx = tid as usize;
+                    if idx >= vocab_len {
+                        continue;
+                    }
+                    if token_is_valid(tid) {
+                        allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
+            } else if self.state.is_plain_text_abstention_ready() {
+                allowed_bits[..words_needed]
+                    .copy_from_slice(&self.vocab.plain_text_safe_bits[..words_needed]);
+                for &tid in &self.vocab.non_plain_text_tokens {
+                    let idx = tid as usize;
+                    if idx >= vocab_len {
+                        continue;
+                    }
+                    if token_is_valid(tid) {
+                        allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
             } else {
                 allowed_bits[..words_needed].fill(0);
                 if let Some(first_bytes) = self.narrow_candidate_first_bytes(&policy) {
@@ -11907,13 +11977,20 @@ impl FunctionGemmaCallGrammarMask {
                         }
                     }
                 } else {
-                    for idx in 0..vocab_len {
-                        let flags = self.vocab.meta[idx].flags;
-                        if (flags & (FG_FLAG_FORBIDDEN | FG_FLAG_EOG)) != 0 {
+                    for b in 0u8..=255 {
+                        let bucket = &self.vocab.tokens_by_first_byte[b as usize];
+                        if bucket.is_empty() {
                             continue;
                         }
-                        if token_is_valid(idx as u32) {
-                            allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                        let mut probe = self.state;
+                        if !probe.feed_byte(b, &policy) {
+                            continue;
+                        }
+                        for &tid in bucket {
+                            let idx = tid as usize;
+                            if idx < vocab_len && token_is_valid(tid) {
+                                allowed_bits[idx >> 6] |= 1u64 << (idx & 63);
+                            }
                         }
                     }
                 }
@@ -22879,5 +22956,79 @@ mod tests {
         assert!(q_after["cuda_device_name"].is_null(), "{q_after}");
 
         handle.shutdown().await;
+    }
+
+    #[test]
+    fn functiongemma_fast_path_masks_bit_exact_parity_against_feed_bytes() {
+        let pieces: Vec<Vec<u8>> = vec![
+            b"<start_function_call>".to_vec(),
+            b"<end_function_call>".to_vec(),
+            b"<escape>".to_vec(),
+            b"call:".to_vec(),
+            b"ping".to_vec(),
+            b"{".to_vec(),
+            b"}".to_vec(),
+            b",".to_vec(),
+            b":".to_vec(),
+            b"\"".to_vec(),
+            b"\\".to_vec(),
+            b"\\\"".to_vec(),
+            b"hello".to_vec(),
+            b" world".to_vec(),
+            b"foo\"bar".to_vec(),
+            b"abc<escape>def".to_vec(),
+            b"key".to_vec(),
+            b"true".to_vec(),
+            b"123".to_vec(),
+            b"<end_of_turn>".to_vec(),
+            b"<eos>".to_vec(),
+        ];
+        let eog_id = (pieces.len() - 1) as u32;
+        let vocab = Arc::new(FunctionGemmaGrammarVocab::from_pieces(
+            pieces.clone(),
+            vec![eog_id],
+            vec![],
+        ));
+
+        for prefix in [
+            b"".as_slice(),
+            b"<start_function_call>",
+            b"<start_function_call>call:ping{",
+            b"<start_function_call>call:ping{key:\"",
+            b"<start_function_call>call:ping{key:\"hello",
+            b"<start_function_call>call:ping{key:<escape>",
+            b"Refused: ",
+        ] {
+            let mut mask = FunctionGemmaCallGrammarMask::new(
+                Arc::clone(&vocab),
+                vec!["ping".to_string()],
+                NativeToolChoice::Auto,
+            );
+            assert!(
+                mask.advance_bytes(prefix),
+                "prefix must advance cleanly: {:?}",
+                String::from_utf8_lossy(prefix)
+            );
+            let mut logits = vec![1.0f32; pieces.len()];
+            mask.mask_logits_for_current_state_checked(&mut logits)
+                .expect("checked mask must succeed");
+
+            let policy = mask.policy();
+            for (idx, piece) in pieces.iter().enumerate() {
+                if idx == eog_id as usize {
+                    continue;
+                }
+                let mut oracle = mask.state;
+                let forbidden = (vocab.meta[idx].flags & FG_FLAG_FORBIDDEN) != 0;
+                let expected_ok = !forbidden && oracle.feed_bytes(piece, &policy);
+                assert_eq!(
+                    logits[idx].is_finite(),
+                    expected_ok,
+                    "root fast-path mask diverged from brute-force feed_bytes at prefix={:?} token={:?}",
+                    String::from_utf8_lossy(prefix),
+                    String::from_utf8_lossy(piece)
+                );
+            }
+        }
     }
 }

@@ -48,7 +48,7 @@ use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_parallel, row_byte_size,
+    dequantize_row, matvec_batch_q8_0_with_acts, matvec_parallel, row_byte_size,
     uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
@@ -1127,12 +1127,13 @@ fn cpu_matvec_batch_with_acts(
         {
             *dst = chunk;
         }
-        return matvec_batch_q8_0(
+        return matvec_batch_q8_0_with_acts(
             mat.qtype,
             w,
             mat.out_rows,
             mat.in_cols,
             &xs[..batch_size],
+            acts_q8,
             &mut outs[..batch_size],
             isa,
             num_threads,

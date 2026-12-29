@@ -3048,24 +3048,15 @@ impl MobileNeuralRuntime {
         let router_bundled_candidate = models_dir.join(ROUTER_BUNDLED_GGUF_FILENAME);
         let router_onnx_candidate = models_dir.join(ROUTER_ONNX_GQA_FILENAME);
         if router_gguf_candidate.exists() || router_gguf_candidate.symlink_metadata().is_ok() {
-            let (mut router_file, badge) =
-                open_and_verify_pinned_model_fd(TIER1_ROUTER_MODEL_ID, &router_gguf_candidate)?;
+            let (router_file, arc_bytes, badge) =
+                crate::privacy::open_and_verify_pinned_model_fd_with_optional_immutable(
+                    TIER1_ROUTER_MODEL_ID,
+                    &router_gguf_candidate,
+                    IMMUTABLE_MODEL_RETENTION_MAX_BYTES,
+                )?;
             let expected_sha = find_pinned_model(TIER1_ROUTER_MODEL_ID)
                 .map(|s| s.sha256.to_string())
                 .unwrap_or_default();
-            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-                let (ab, _) = read_and_verify_model_fd_immutable(
-                    &badge.model_id,
-                    &badge.quant_format,
-                    &badge.kv_precision,
-                    &mut router_file,
-                    &expected_sha,
-                    badge.size_bytes,
-                )?;
-                Some(ab)
-            } else {
-                None
-            };
             self.router_quant_format = Some(badge.quant_format.clone());
             self.router_verified_file = Some(router_file);
             self.router_verified_bytes = arc_bytes;
@@ -3169,24 +3160,15 @@ impl MobileNeuralRuntime {
         };
 
         if let Some((builder_id, builder_path, tier)) = chosen_builder {
-            let (mut builder_file, badge) =
-                open_and_verify_pinned_model_fd(builder_id, &builder_path)?;
+            let (builder_file, arc_bytes, badge) =
+                crate::privacy::open_and_verify_pinned_model_fd_with_optional_immutable(
+                    builder_id,
+                    &builder_path,
+                    IMMUTABLE_MODEL_RETENTION_MAX_BYTES,
+                )?;
             let expected_sha = find_pinned_model(builder_id)
                 .map(|s| s.sha256.to_string())
                 .unwrap_or_default();
-            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-                let (ab, _) = read_and_verify_model_fd_immutable(
-                    &badge.model_id,
-                    &badge.quant_format,
-                    &badge.kv_precision,
-                    &mut builder_file,
-                    &expected_sha,
-                    badge.size_bytes,
-                )?;
-                Some(ab)
-            } else {
-                None
-            };
             self.builder_verified_file = Some(builder_file);
             self.builder_verified_bytes = arc_bytes;
             self.builder_expected_sha256 = Some(expected_sha);
@@ -4194,8 +4176,8 @@ impl MobileNeuralRuntime {
             NativeChatMessage::new("system", system_content.clone()),
             NativeChatMessage::new("user", user_content.clone()),
         ];
-        // Prime empty thinking block so LFM3-1.7B skips multi-hundred-token
-        // `<think>` prose and emits its MicroAppBundle JSON object immediately.
+        // Prime empty thinking block with trailing newline so `{` starts cleanly on a new line
+        // and LFM3-1.7B skips multi-hundred-token `<think>` prose.
         const LFM3_JSON_PRIME: &str = "<think>\n</think>\n";
         let mut chat_prompt = format_chat_prompt_for_arch("lfm3", &initial_messages, None);
         chat_prompt.push_str(LFM3_JSON_PRIME);
@@ -4236,13 +4218,14 @@ impl MobileNeuralRuntime {
             .as_str()
             .to_string();
 
-        // Attempt 1 with schema-guided JSON/enum token-mask decoding (temp = 0.2, clamped budget).
+        // Attempt 1 with schema-guided JSON/enum token-mask decoding (greedy temp = 0.0
+        // prevents small-model sampling drift into degenerate string prose loops).
         let mut grammar_mask = MicroAppGrammarMask::new(grammar_vocab);
         let (res1, reused1) = run_lfm3_json_generation(
             engine,
             &chat_prompt,
             decode_budget,
-            0.2,
+            0.0,
             42,
             &combined_with_aux,
             &mut grammar_mask,
@@ -6014,8 +5997,10 @@ impl MobileNeuralRuntime {
             .applied_thermal_clamp
             .max_context_tokens
             .min(actual_builder_ctx);
-        let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
-        self.builder_grammar_vocab = Some(grammar_vocab);
+        if self.builder_grammar_vocab.is_none() {
+            let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
+            self.builder_grammar_vocab = Some(grammar_vocab);
+        }
         self.builder_engine = Some(engine);
         Ok(())
     }
@@ -6085,8 +6070,6 @@ fn strip_closed_gemma4_history_thoughts(prompt: &str) -> String {
     out.push_str(rest);
     out
 }
-
-const PREFILL_CANCEL_CHUNK_BYTES: usize = 96;
 
 trait CancelSignal {
     fn is_cancelled(&self) -> bool;
@@ -6383,30 +6366,6 @@ pub(crate) fn build_functiongemma_router_grammar_mask_with_prime(
     }
 }
 
-fn split_prompt_prefill_prefixes(
-    prompt: &str,
-    min_prefix_offset: usize,
-    target_chunk_bytes: usize,
-) -> Vec<usize> {
-    let chunk_step = target_chunk_bytes.max(32);
-    if prompt.len() <= min_prefix_offset.saturating_add(chunk_step) {
-        return Vec::new();
-    }
-    let mut ends = Vec::new();
-    let mut next_target = min_prefix_offset.saturating_add(chunk_step);
-    for (idx, ch) in prompt.char_indices() {
-        let after = idx + ch.len_utf8();
-        if after >= prompt.len() {
-            break;
-        }
-        if after >= next_target {
-            ends.push(after);
-            next_target = after.saturating_add(chunk_step);
-        }
-    }
-    ends
-}
-
 #[cfg(test)]
 fn run_gemma3_cancellable_generation<C, F>(
     engine: &mut NativeGemma3Engine,
@@ -6465,12 +6424,9 @@ where
             completed_tokens: 0,
         });
     }
-    const USER_TURN_MARKER: &str = "<start_of_turn>user\n";
-    let min_offset = prompt
-        .find(USER_TURN_MARKER)
-        .map(|idx| idx + USER_TURN_MARKER.len())
-        .unwrap_or(0);
-    let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
+    // Use NativeGemma3Engine's built-in per-batch prefill cancellation (`prefill_tokens_with_logits_copy`)
+    // instead of legacy 96-byte string-sliced re-tokenization chunks.
+    let chunk_ends: [usize; 0] = [];
 
     let mut emitted_steps = 0usize;
     let mut cancelled_in_decode = false;
@@ -6563,6 +6519,67 @@ fn force_eog_on_cancel(engine_eos_id: u32, logits: &mut [f32]) {
     }
 }
 
+/// Exact n-gram cycle breaker for greedy (`temp = 0.0`) LFM3 JSON synthesis.
+///
+/// Leaves valid compact domain words (`migraine`, `hydration`, `flashcard`) untouched
+/// so normal builds stay minimal (~580 tokens), while penalizing any candidate next
+/// token that would repeat a 4-gram seen `>= 2` times or an 8-gram seen `>= 1` time
+/// in the trailing `160`-token window (instantly breaking degenerate JSON action/prose
+/// cycles without unmasking grammar-forbidden `-inf` tokens).
+fn apply_lfm3_ngram_cycle_breaker(logits: &mut [f32], recent_tokens: &[u32]) {
+    let n = recent_tokens.len();
+    if n < 6 {
+        return;
+    }
+    let window_start = n.saturating_sub(160);
+    let win = &recent_tokens[window_start..];
+    let wlen = win.len();
+
+    // 1. 4-gram cycle check: penalize `next_tok` if `[t[-3], t[-2], t[-1], next_tok]`
+    //    already appeared >= 2 times in the trailing window.
+    if wlen >= 7 {
+        let p3 = &win[wlen - 3..];
+        let mut counts: [(u32, u8); 16] = [(0, 0); 16];
+        let mut num_cands = 0usize;
+        for i in 0..wlen - 3 {
+            if &win[i..i + 3] == p3 {
+                let cand = win[i + 3];
+                if let Some(slot) = counts[..num_cands].iter_mut().find(|(id, _)| *id == cand) {
+                    slot.1 = slot.1.saturating_add(1);
+                } else if num_cands < counts.len() {
+                    counts[num_cands] = (cand, 1);
+                    num_cands += 1;
+                }
+            }
+        }
+        for &(cand, hits) in &counts[..num_cands] {
+            if hits >= 2 {
+                if let Some(slot) = logits.get_mut(cand as usize) {
+                    if slot.is_finite() {
+                        *slot -= 4.5 * f32::from(hits.min(4));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 8-gram cycle check: penalize `next_tok` on the very first repeat of a
+    //    7-token prefix (`{"type":"ToggleRecordField",...}` loops).
+    if wlen >= 15 {
+        let p7 = &win[wlen - 7..];
+        for i in 0..wlen - 7 {
+            if &win[i..i + 7] == p7 {
+                let cand = win[i + 7];
+                if let Some(slot) = logits.get_mut(cand as usize) {
+                    if slot.is_finite() {
+                        *slot -= 6.5;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_lfm3_json_generation<C, F>(
     engine: &mut NativeLfm3Engine,
@@ -6584,45 +6601,12 @@ where
             completed_tokens: 0,
         });
     }
-    const LFM3_USER_MARKER: &str = "<|im_start|>user\n";
-    let min_offset = prompt
-        .find(LFM3_USER_MARKER)
-        .map(|idx| idx + LFM3_USER_MARKER.len())
-        .unwrap_or(0);
-    let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
-    let mut prefix_hit_tracker =
-        crate::engine::native_server::ChunkedPrefixHitTracker::new(!chunk_ends.is_empty());
-    for end_idx in &chunk_ends {
-        if cancel_token.is_cancelled() {
-            return Err(NeuralError::Cancelled {
-                phase: "prefill",
-                completed_tokens: 0,
-            });
-        }
-        let (chunk_res, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
-            engine,
-            &prompt[..*end_idx],
-            0,
-            temperature,
-            40,
-            0.95,
-            seed,
-            &mut |_| true,
-        )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B prefill failed: {e}")))?;
-        prefix_hit_tracker.observe_chunk(chunk_res.prompt_tokens, reused);
-        if cancel_token.is_cancelled() {
-            return Err(NeuralError::Cancelled {
-                phase: "prefill",
-                completed_tokens: 0,
-            });
-        }
-    }
 
     let eos_id = engine.tokenizer().eos_id;
     let mut accumulated = String::new();
     let mut extra_after_complete = 0usize;
     let mut emitted_pieces = 0usize;
+    let mut recent_tokens: Vec<u32> = Vec::with_capacity(256);
     let cancelled_in_decode = AtomicBool::new(false);
     let on_piece = |piece: &str| -> bool {
         if cancel_token.is_cancelled() {
@@ -6642,25 +6626,47 @@ where
         }
         true
     };
+    let is_cancelled = || cancel_token.is_cancelled();
     let (res, final_reused) = engine
-        .generate_streaming_with_prefix_reuse_and_logit_mask(
+        .generate_streaming_with_prefix_reuse_logit_mask_and_cancel(
             prompt,
             max_tokens,
             temperature,
             40,
             0.95,
             seed,
+            &is_cancelled,
             on_piece,
             |logits, last_sampled| {
                 if cancel_token.is_cancelled() {
                     cancelled_in_decode.store(true, Ordering::Release);
                     force_eog_on_cancel(eos_id, logits);
                 } else {
+                    if let Some(prev) = last_sampled {
+                        recent_tokens.push(prev);
+                    }
                     grammar_mask.apply_logits(logits, last_sampled);
+                    apply_lfm3_ngram_cycle_breaker(logits, &recent_tokens);
                 }
             },
         )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}")))?;
+        .map_err(|e| {
+            if e.downcast_ref::<crate::engine::NativeInferenceError>()
+                .is_some_and(|ne| matches!(ne, crate::engine::NativeInferenceError::Cancelled(_)))
+                || cancel_token.is_cancelled()
+            {
+                NeuralError::Cancelled {
+                    phase: if emitted_pieces == 0 {
+                        "prefill"
+                    } else {
+                        "decode"
+                    },
+                    completed_tokens: emitted_pieces,
+                }
+            } else {
+                NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}"))
+            }
+        })?;
 
     if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
@@ -6668,12 +6674,7 @@ where
             completed_tokens: emitted_pieces.min(res.token_ids.len()),
         });
     }
-    let reported_reused = if chunk_ends.is_empty() {
-        final_reused
-    } else {
-        prefix_hit_tracker.finalize(res.prompt_tokens, final_reused)
-    };
-    Ok((res, reported_reused))
+    Ok((res, final_reused))
 }
 
 fn run_lfm3_coder_generation<C: CancelSignal>(
@@ -6687,40 +6688,6 @@ fn run_lfm3_coder_generation<C: CancelSignal>(
             phase: "prefill",
             completed_tokens: 0,
         });
-    }
-    const LFM3_USER_MARKER: &str = "<|im_start|>user\n";
-    let min_offset = prompt
-        .find(LFM3_USER_MARKER)
-        .map(|idx| idx + LFM3_USER_MARKER.len())
-        .unwrap_or(0);
-    let chunk_ends = split_prompt_prefill_prefixes(prompt, min_offset, PREFILL_CANCEL_CHUNK_BYTES);
-    let mut prefix_hit_tracker =
-        crate::engine::native_server::ChunkedPrefixHitTracker::new(!chunk_ends.is_empty());
-    for end_idx in &chunk_ends {
-        if cancel_token.is_cancelled() {
-            return Err(NeuralError::Cancelled {
-                phase: "prefill",
-                completed_tokens: 0,
-            });
-        }
-        let (chunk_res, reused) = NativeCausalModel::generate_streaming_with_prefix_reuse(
-            engine,
-            &prompt[..*end_idx],
-            0,
-            0.0,
-            1,
-            1.0,
-            42,
-            &mut |_| true,
-        )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B coder prefill failed: {e}")))?;
-        prefix_hit_tracker.observe_chunk(chunk_res.prompt_tokens, reused);
-        if cancel_token.is_cancelled() {
-            return Err(NeuralError::Cancelled {
-                phase: "prefill",
-                completed_tokens: 0,
-            });
-        }
     }
 
     let eos_id = engine.tokenizer().eos_id;
@@ -6739,14 +6706,16 @@ fn run_lfm3_coder_generation<C: CancelSignal>(
         }
         !has_complete_coder_json_object(&accumulated)
     };
+    let is_cancelled = || cancel_token.is_cancelled();
     let (res, final_reused) = engine
-        .generate_streaming_with_prefix_reuse_and_logit_mask(
+        .generate_streaming_with_prefix_reuse_logit_mask_and_cancel(
             prompt,
             max_tokens,
             0.0,
             1,
             1.0,
             42,
+            &is_cancelled,
             on_piece,
             |logits, _last_sampled| {
                 if cancel_token.is_cancelled() {
@@ -6755,7 +6724,23 @@ fn run_lfm3_coder_generation<C: CancelSignal>(
                 }
             },
         )
-        .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B coder generation failed: {e}")))?;
+        .map_err(|e| {
+            if e.downcast_ref::<crate::engine::NativeInferenceError>()
+                .is_some_and(|ne| matches!(ne, crate::engine::NativeInferenceError::Cancelled(_)))
+                || cancel_token.is_cancelled()
+            {
+                NeuralError::Cancelled {
+                    phase: if emitted_pieces == 0 {
+                        "prefill"
+                    } else {
+                        "decode"
+                    },
+                    completed_tokens: emitted_pieces,
+                }
+            } else {
+                NeuralError::Engine(format!("LFM3-1.7B coder generation failed: {e}"))
+            }
+        })?;
 
     if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
@@ -6763,12 +6748,7 @@ fn run_lfm3_coder_generation<C: CancelSignal>(
             completed_tokens: emitted_pieces.min(res.token_ids.len()),
         });
     }
-    let reported_reused = if chunk_ends.is_empty() {
-        final_reused
-    } else {
-        prefix_hit_tracker.finalize(res.prompt_tokens, final_reused)
-    };
-    Ok((res, reported_reused))
+    Ok((res, final_reused))
 }
 
 fn has_complete_json_object(raw: &str) -> bool {
@@ -15985,5 +15965,37 @@ pub(crate) mod tests {
             status["last_builder_fallback_reason"].as_str(),
             Some(floor_err.as_str())
         );
+    }
+
+    #[test]
+    fn lfm3_ngram_cycle_breaker_breaks_4gram_and_8gram_loops_without_touching_valid_json() {
+        // 1. 4-gram repeated twice -> candidate completing the 3rd repeat is strongly penalized,
+        //    while non-repeating tokens and `-inf` grammar-masked tokens stay untouched.
+        let recent_4 = [10u32, 11, 12, 13, 10, 11, 12, 13, 10, 11, 12];
+        let mut logits = vec![5.0f32; 20];
+        logits[14] = f32::NEG_INFINITY;
+        apply_lfm3_ngram_cycle_breaker(&mut logits, &recent_4);
+        assert!(
+            logits[13] < 0.0,
+            "4-gram cycle token must be penalized, got {}",
+            logits[13]
+        );
+        assert_eq!(logits[15], 5.0, "unrelated token logit must remain intact");
+        assert_eq!(
+            logits[14],
+            f32::NEG_INFINITY,
+            "grammar-forbidden -inf logit must never become finite"
+        );
+
+        // 2. 8-gram repeat (7-token prefix matching once) -> penalized on very first repeat.
+        let recent_8 = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7];
+        let mut logits8 = vec![4.0f32; 20];
+        apply_lfm3_ngram_cycle_breaker(&mut logits8, &recent_8);
+        assert!(
+            logits8[8] < 0.0,
+            "8-gram cycle token must be penalized on first repeat, got {}",
+            logits8[8]
+        );
+        assert_eq!(logits8[9], 4.0);
     }
 }

@@ -2694,6 +2694,88 @@ pub fn open_and_verify_pinned_model_fd(
     )
 }
 
+/// Single-pass variant of [`open_and_verify_pinned_model_fd`] that also retains an immutable
+/// `Arc<[u8]>` weight buffer when `spec.size_bytes <= retain_max_bytes`, avoiding a redundant
+/// second full-file disk read + SHA-256 pass on mobile router startup while preserving identical
+/// `O_NOFOLLOW`, inode-stability, and FD-bound SHA-256 guarantees.
+pub fn open_and_verify_pinned_model_fd_with_optional_immutable(
+    model_id: &str,
+    path: &Path,
+    retain_max_bytes: u64,
+) -> Result<(File, Option<Arc<[u8]>>, VerifiedModelBadge), PrivacyError> {
+    let spec = find_pinned_model(model_id).ok_or_else(|| PrivacyError::UnknownPinnedModel {
+        model_id: model_id.to_string(),
+    })?;
+    if spec.size_bytes > retain_max_bytes {
+        let (file, badge) = open_and_verify_model_file_against_digest(
+            spec.model_id,
+            spec.quant_format,
+            spec.kv_precision,
+            path,
+            spec.sha256,
+            spec.size_bytes,
+        )?;
+        return Ok((file, None, badge));
+    }
+    let mut file = open_regular_model_file_nofollow(spec.model_id, path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: spec.model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+    if !meta.file_type().is_file() {
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: spec.model_id.to_string(),
+            reason: "refusing to load non-regular model artifact".to_string(),
+        });
+    }
+    #[cfg(unix)]
+    let initial_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    if meta.len() != spec.size_bytes {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: spec.model_id.to_string(),
+            expected: format!("{} ({} bytes)", spec.sha256, spec.size_bytes),
+            actual: format!("size mismatch ({} bytes)", meta.len()),
+        });
+    }
+    let (arc_bytes, badge) = read_and_verify_model_fd_immutable(
+        spec.model_id,
+        spec.quant_format,
+        spec.kv_precision,
+        &mut file,
+        spec.sha256,
+        spec.size_bytes,
+    )?;
+    let meta_after = file
+        .metadata()
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: spec.model_id.to_string(),
+            reason: e.to_string(),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta_after.dev(), meta_after.ino()) != initial_dev_ino {
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: spec.model_id.to_string(),
+                reason: "model file inode changed during verification".to_string(),
+            });
+        }
+    }
+    if meta_after.len() != spec.size_bytes {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: spec.model_id.to_string(),
+            expected: format!("{} bytes", spec.size_bytes),
+            actual: format!("final stat {} bytes", meta_after.len()),
+        });
+    }
+    Ok((file, Some(arc_bytes), badge))
+}
+
 /// Stream-verify a local GGUF model file against a pinned SHA-256 artifact without
 /// loading the entire file into RAM.
 ///
@@ -17894,6 +17976,61 @@ mod airlock_tests {
         assert!(next_badge.sha256_verified);
         assert_eq!(next_badge.size_bytes, next_len);
         assert_eq!(fs::read(&final_path).unwrap(), next_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_and_verify_pinned_model_fd_single_pass_fails_closed_on_unknown_mismatch_and_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "selfware_single_pass_fd_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dummy = dir.join("fake-router.gguf");
+        fs::write(&dummy, b"not a valid pinned router gguf").unwrap();
+
+        // 1. Unknown pinned model ID fails closed.
+        let err_unk = open_and_verify_pinned_model_fd_with_optional_immutable(
+            "unknown-model-id",
+            &dummy,
+            512 * 1024 * 1024,
+        )
+        .expect_err("unknown pinned model must fail closed");
+        assert!(matches!(err_unk, PrivacyError::UnknownPinnedModel { .. }));
+
+        // 2. Known pinned model ID with wrong size/digest fails closed in both retain and stream modes.
+        let err_retain = open_and_verify_pinned_model_fd_with_optional_immutable(
+            "functiongemma-270m-it",
+            &dummy,
+            512 * 1024 * 1024,
+        )
+        .expect_err("wrong size/hash must fail closed when retain_max_bytes covers model");
+        assert!(matches!(err_retain, PrivacyError::ChecksumMismatch { .. }));
+
+        let err_stream = open_and_verify_pinned_model_fd_with_optional_immutable(
+            "functiongemma-270m-it",
+            &dummy,
+            1024,
+        )
+        .expect_err("wrong size/hash must fail closed in streaming mode");
+        assert!(matches!(err_stream, PrivacyError::ChecksumMismatch { .. }));
+
+        // 3. Symlink rejected fail-closed by O_NOFOLLOW in single-pass path.
+        #[cfg(unix)]
+        {
+            let sym = dir.join("sym-router.gguf");
+            std::os::unix::fs::symlink(&dummy, &sym).unwrap();
+            let err_sym = open_and_verify_pinned_model_fd_with_optional_immutable(
+                "functiongemma-270m-it",
+                &sym,
+                512 * 1024 * 1024,
+            )
+            .expect_err("symlink must fail closed via O_NOFOLLOW");
+            assert!(matches!(err_sym, PrivacyError::ArtifactReadError { .. }));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

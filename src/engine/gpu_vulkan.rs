@@ -10278,10 +10278,26 @@ impl VulkanComputeBackend {
 
             // Prove `vkGetInstanceProcAddr` and `vkDestroyInstance` resolve BEFORE calling
             // `vkCreateInstance` so a partial/broken loader can never leak a created `VkInstance`.
+            // Per Vulkan spec `VUID-vkGetInstanceProcAddr-instance-00677`, `vkDestroyInstance` is
+            // an instance-level command (not a global `VK_NULL_HANDLE` command); query it via
+            // raw loader symbol lookup (`dlsym`/`GetProcAddress`) first so Android's `libvulkan.so`
+            // never logs `invalid vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkDestroyInstance")`,
+            // falling back to `get_inst_proc(VK_NULL_HANDLE, ...)` only for mock loaders without a
+            // real dynamic library handle.
             if resolve_pre_instance_sym(&guard, c"vkGetInstanceProcAddr").is_null() {
                 bail!("missing Vulkan symbol \"vkGetInstanceProcAddr\" before vkCreateInstance");
             }
-            let pre_destroy_inst_raw = resolve_pre_instance_sym(&guard, c"vkDestroyInstance");
+            let pre_destroy_inst_raw = {
+                let raw = guard
+                    .lib_handle
+                    .as_ref()
+                    .map_or(ptr::null(), |h| h.lookup_raw_symbol(c"vkDestroyInstance"));
+                if !raw.is_null() {
+                    raw
+                } else {
+                    get_inst_proc(ptr::null_mut(), c"vkDestroyInstance".as_ptr())
+                }
+            };
             if pre_destroy_inst_raw.is_null() {
                 bail!("missing Vulkan destructor symbol \"vkDestroyInstance\" before vkCreateInstance");
             }
@@ -13076,15 +13092,18 @@ impl VulkanComputeBackend {
                 }};
             }
 
+            // Per Vulkan spec `VUID-vkGetInstanceProcAddr-instance-00677`, look up
+            // `vkDestroyInstance` pre-instance via raw loader symbol lookup (`dlsym`) first
+            // so Android `libvulkan.so` never rejects `VK_NULL_HANDLE` for an instance command.
             let pre_destroy_inst = {
-                let p = get_inst_proc(ptr::null_mut(), c"vkDestroyInstance".as_ptr());
-                if !p.is_null() {
-                    p
+                let raw = guard
+                    .lib_handle
+                    .as_ref()
+                    .map_or(ptr::null(), |h| h.lookup_raw_symbol(c"vkDestroyInstance"));
+                if !raw.is_null() {
+                    raw
                 } else {
-                    guard
-                        .lib_handle
-                        .as_ref()
-                        .map_or(ptr::null(), |h| h.lookup_raw_symbol(c"vkDestroyInstance"))
+                    get_inst_proc(ptr::null_mut(), c"vkDestroyInstance".as_ptr())
                 }
             };
             if pre_destroy_inst.is_null() {

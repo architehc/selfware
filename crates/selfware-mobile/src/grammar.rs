@@ -175,6 +175,37 @@ impl GrammarMaskStats {
 /// Maximum single vocabulary token piece length (`256 KiB`) accepted by grammar vocab arenas.
 pub const MAX_GRAMMAR_VOCAB_PIECE_BYTES: usize = 256 * 1024;
 
+/// Maximum UTF-8 byte length permitted inside an unconstrained JSON free string value
+/// (`title`, `description`, `label`, `content`, etc.). Bounds suppressed `<think>` CoT
+/// prose leakage from small 1.7B models while leaving ample room for real UI copy.
+const MAX_FREE_STRING_BYTES: u8 = 220;
+
+/// Maximum UTF-8 byte length permitted inside an unconstrained JSON object key.
+const MAX_FREE_KEY_BYTES: u8 = 48;
+
+#[inline]
+const fn max_array_elems(ctx: SemanticContext) -> u8 {
+    match ctx {
+        SemanticContext::ActionsArray => 10,
+        SemanticContext::TriggersArray => 6,
+        SemanticContext::GuardrailsArray => 6,
+        SemanticContext::UiTabsArray => 6,
+        SemanticContext::UiChildrenArray => 24,
+        _ => u8::MAX,
+    }
+}
+
+#[inline]
+const fn object_requires_type(ctx: SemanticContext) -> bool {
+    matches!(
+        ctx,
+        SemanticContext::UiNodeObj
+            | SemanticContext::ActionObj
+            | SemanticContext::TriggerObj
+            | SemanticContext::GuardrailCheckObj
+    )
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TokenMeta {
     start: u32,
@@ -195,6 +226,7 @@ pub struct MicroAppGrammarVocab {
     eog_ids: Vec<u32>,
     tokens_by_first_byte: Box<[Vec<u32>; 256]>,
     plain_str_safe_bits: Vec<u64>,
+    max_plain_str_piece_len: usize,
     non_plain_tokens: Vec<u32>,
     structural_tokens: Vec<u32>,
     vocab_error: Option<String>,
@@ -284,6 +316,7 @@ impl MicroAppGrammarVocab {
         let mut meta = Vec::with_capacity(vocab_size);
         let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); 256];
         let mut plain_str_safe_bits = vec![0u64; vocab_size.div_ceil(64)];
+        let mut max_plain_str_piece_len = 0usize;
         let mut non_plain_tokens = Vec::with_capacity(vocab_size / 8);
         let mut structural_tokens = Vec::with_capacity(2048);
         let mut lower_buf = Vec::with_capacity(64);
@@ -357,6 +390,7 @@ impl MicroAppGrammarVocab {
                     if piece_is_plain_string_safe(slice) {
                         flags |= FLAG_PLAIN_STR_SAFE;
                         plain_str_safe_bits[idx >> 6] |= 1u64 << (idx & 63);
+                        max_plain_str_piece_len = max_plain_str_piece_len.max(slice.len());
                     } else {
                         non_plain_tokens.push(tid);
                     }
@@ -381,6 +415,7 @@ impl MicroAppGrammarVocab {
             eog_ids,
             tokens_by_first_byte,
             plain_str_safe_bits,
+            max_plain_str_piece_len,
             non_plain_tokens,
             structural_tokens,
             vocab_error,
@@ -611,10 +646,12 @@ enum ContainerFrame {
         ctx: SemanticContext,
         expect: ObjExpect,
         key: KeyTag,
+        seen_type: bool,
     },
     Array {
         ctx: SemanticContext,
         expect: ArrExpect,
+        elem_count: u8,
     },
 }
 
@@ -624,6 +661,7 @@ impl ContainerFrame {
             ctx: SemanticContext::Generic,
             expect: ObjExpect::KeyOrClose,
             key: KeyTag::None,
+            seen_type: false,
         }
     }
 }
@@ -701,6 +739,7 @@ enum ScalarState {
         constraint: KeyConstraint,
         buf: [u8; 20],
         len: u8,
+        byte_len: u8,
         overflow: bool,
         escaped: bool,
         unicode_rem: u8,
@@ -774,6 +813,7 @@ impl JsonSchemaState {
                 ctx,
                 expect: ObjExpect::Value,
                 key,
+                ..
             } = self.stack[self.depth as usize - 1]
             {
                 return matches!(
@@ -798,19 +838,6 @@ impl JsonSchemaState {
     }
 
     #[inline]
-    fn is_plain_key_ready(&self) -> bool {
-        matches!(
-            self.scalar,
-            ScalarState::InKey {
-                constraint: KeyConstraint::Free,
-                escaped: false,
-                unicode_rem: 0,
-                ..
-            }
-        ) && self.utf8_pending == 0
-    }
-
-    #[inline]
     fn is_plain_free_string_ready(&self) -> bool {
         matches!(
             self.scalar,
@@ -821,6 +848,18 @@ impl JsonSchemaState {
                 ..
             }
         ) && self.utf8_pending == 0
+    }
+
+    #[inline]
+    fn scalar_free_byte_len(&self) -> usize {
+        match self.scalar {
+            ScalarState::InString {
+                constraint: StringConstraint::Free,
+                len,
+                ..
+            } => len as usize,
+            _ => 0,
+        }
     }
 
     #[inline]
@@ -860,6 +899,7 @@ impl JsonSchemaState {
                         ctx: SemanticContext::RootBundle,
                         expect: ObjExpect::KeyOrClose,
                         key: KeyTag::None,
+                        seen_type: false,
                     };
                     self.depth = 1;
                     self.phase = Phase::InContainer;
@@ -879,6 +919,7 @@ impl JsonSchemaState {
                 constraint,
                 mut buf,
                 mut len,
+                mut byte_len,
                 mut overflow,
                 mut escaped,
                 mut unicode_rem,
@@ -905,9 +946,19 @@ impl JsonSchemaState {
                         if self.depth == 0 {
                             return false;
                         }
-                        if let ContainerFrame::Object { expect, key, .. } =
-                            &mut self.stack[self.depth as usize - 1]
+                        if let ContainerFrame::Object {
+                            ctx,
+                            expect,
+                            key,
+                            seen_type,
+                        } = &mut self.stack[self.depth as usize - 1]
                         {
+                            if key_tag == KeyTag::Type && object_requires_type(*ctx) {
+                                if *seen_type {
+                                    return false;
+                                }
+                                *seen_type = true;
+                            }
                             *key = key_tag;
                             *expect = ObjExpect::Colon;
                         } else {
@@ -928,70 +979,25 @@ impl JsonSchemaState {
                     }
                     buf[len as usize] = b;
                     len += 1;
+                    byte_len = byte_len.saturating_add(1);
                     self.scalar = ScalarState::InKey {
                         constraint,
                         buf,
                         len,
+                        byte_len,
                         overflow: false,
                         escaped: false,
                         unicode_rem: 0,
                     };
                     return true;
                 }
-                if unicode_rem > 0 {
-                    if !b.is_ascii_hexdigit() {
-                        return false;
-                    }
-                    unicode_rem -= 1;
-                    self.scalar = ScalarState::InKey {
-                        constraint,
-                        buf,
-                        len,
-                        overflow,
-                        escaped,
-                        unicode_rem,
-                    };
-                    return true;
-                }
-                if escaped {
-                    if !matches!(
-                        b,
-                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
-                    ) {
-                        return false;
-                    }
-                    escaped = false;
-                    overflow = true;
-                    if b == b'u' {
-                        unicode_rem = 4;
-                    }
-                    self.scalar = ScalarState::InKey {
-                        constraint,
-                        buf,
-                        len,
-                        overflow,
-                        escaped,
-                        unicode_rem,
-                    };
-                    return true;
-                }
-                if self.utf8_pending > 0 {
-                    if (b & 0xC0) != 0x80 {
-                        return false;
-                    }
-                    self.utf8_pending -= 1;
-                    overflow = true;
-                    self.scalar = ScalarState::InKey {
-                        constraint,
-                        buf,
-                        len,
-                        overflow,
-                        escaped,
-                        unicode_rem,
-                    };
-                    return true;
-                }
+                // Free JSON object keys in MicroAppBundle are strictly non-empty ASCII
+                // schema identifiers (`^[a-zA-Z_][a-zA-Z0-9_-]{0,47}$`), blocking degenerate
+                // punctuation/whitespace key loops like `" ,"`, `" :"`, or empty `""` keys.
                 if b == b'"' {
+                    if byte_len == 0 {
+                        return false;
+                    }
                     let key_tag = if overflow {
                         KeyTag::None
                     } else {
@@ -1000,9 +1006,19 @@ impl JsonSchemaState {
                     if self.depth == 0 {
                         return false;
                     }
-                    if let ContainerFrame::Object { expect, key, .. } =
-                        &mut self.stack[self.depth as usize - 1]
+                    if let ContainerFrame::Object {
+                        ctx,
+                        expect,
+                        key,
+                        seen_type,
+                    } = &mut self.stack[self.depth as usize - 1]
                     {
+                        if key_tag == KeyTag::Type && object_requires_type(*ctx) {
+                            if *seen_type {
+                                return false;
+                            }
+                            *seen_type = true;
+                        }
                         *key = key_tag;
                         *expect = ObjExpect::Colon;
                     } else {
@@ -1011,41 +1027,33 @@ impl JsonSchemaState {
                     self.scalar = ScalarState::None;
                     return true;
                 }
-                if b == b'\\' {
-                    escaped = true;
-                    self.scalar = ScalarState::InKey {
-                        constraint,
-                        buf,
-                        len,
-                        overflow,
-                        escaped,
-                        unicode_rem,
-                    };
-                    return true;
-                }
-                if b < 0x20 || b == 0x7F || b == b'`' {
+                if byte_len >= MAX_FREE_KEY_BYTES {
                     return false;
                 }
-                if b < 0x80 {
-                    if !overflow && (len as usize) < buf.len() {
-                        buf[len as usize] = b;
-                        len += 1;
-                    } else {
-                        overflow = true;
-                    }
-                } else if let Some(cont) = utf8_lead_continuations(b) {
-                    self.utf8_pending = cont;
-                    overflow = true;
+                let valid_key_byte = if byte_len == 0 {
+                    b.is_ascii_alphabetic() || b == b'_'
                 } else {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                };
+                if !valid_key_byte {
                     return false;
                 }
+                if !overflow && (len as usize) < buf.len() {
+                    buf[len as usize] = b;
+                    len += 1;
+                } else {
+                    overflow = true;
+                }
+                byte_len = byte_len.saturating_add(1);
+                let _ = (&mut escaped, &mut unicode_rem);
                 self.scalar = ScalarState::InKey {
                     constraint,
                     buf,
                     len,
+                    byte_len,
                     overflow,
-                    escaped,
-                    unicode_rem,
+                    escaped: false,
+                    unicode_rem: 0,
                 };
                 true
             }
@@ -1117,15 +1125,16 @@ impl JsonSchemaState {
             ScalarState::InString {
                 constraint: StringConstraint::Free,
                 buf,
-                len,
+                mut len,
                 mut escaped,
                 mut unicode_rem,
             } => {
                 if unicode_rem > 0 {
-                    if !b.is_ascii_hexdigit() {
+                    if !b.is_ascii_hexdigit() || len >= MAX_FREE_STRING_BYTES {
                         return false;
                     }
                     unicode_rem -= 1;
+                    len = len.saturating_add(1);
                     self.scalar = ScalarState::InString {
                         constraint: StringConstraint::Free,
                         buf,
@@ -1142,7 +1151,12 @@ impl JsonSchemaState {
                     ) {
                         return false;
                     }
+                    let needed = if b == b'u' { 5u8 } else { 1u8 };
+                    if len.saturating_add(needed) > MAX_FREE_STRING_BYTES {
+                        return false;
+                    }
                     escaped = false;
+                    len = len.saturating_add(1);
                     if b == b'u' {
                         unicode_rem = 4;
                     }
@@ -1156,20 +1170,11 @@ impl JsonSchemaState {
                     return true;
                 }
                 if self.utf8_pending > 0 {
-                    if (b & 0xC0) != 0x80 {
+                    if (b & 0xC0) != 0x80 || len >= MAX_FREE_STRING_BYTES {
                         return false;
                     }
                     self.utf8_pending -= 1;
-                    return true;
-                }
-                if b == b'"' {
-                    self.recent_len = 0;
-                    self.scalar = ScalarState::None;
-                    self.after_value();
-                    return true;
-                }
-                if b == b'\\' {
-                    escaped = true;
+                    len = len.saturating_add(1);
                     self.scalar = ScalarState::InString {
                         constraint: StringConstraint::Free,
                         buf,
@@ -1179,18 +1184,61 @@ impl JsonSchemaState {
                     };
                     return true;
                 }
-                if b < 0x20 || b == 0x7F || b == b'`' {
+                if b == b'"' {
+                    self.recent_len = 0;
+                    self.scalar = ScalarState::None;
+                    self.after_value();
+                    return true;
+                }
+                if b == b'\\' {
+                    if len.saturating_add(2) > MAX_FREE_STRING_BYTES {
+                        return false;
+                    }
+                    escaped = true;
+                    len = len.saturating_add(1);
+                    self.scalar = ScalarState::InString {
+                        constraint: StringConstraint::Free,
+                        buf,
+                        len,
+                        escaped,
+                        unicode_rem,
+                    };
+                    return true;
+                }
+                if b < 0x20 || b == 0x7F || b == b'`' || len >= MAX_FREE_STRING_BYTES {
                     return false;
                 }
                 if b >= 0x80 {
                     let Some(cont) = utf8_lead_continuations(b) else {
                         return false;
                     };
+                    if len.saturating_add(1 + cont) > MAX_FREE_STRING_BYTES {
+                        return false;
+                    }
                     self.utf8_pending = cont;
                     self.recent_len = 0;
+                    len = len.saturating_add(1);
+                    self.scalar = ScalarState::InString {
+                        constraint: StringConstraint::Free,
+                        buf,
+                        len,
+                        escaped,
+                        unicode_rem,
+                    };
                     return true;
                 }
-                self.push_recent_lower(b)
+                if !self.push_recent_lower(b) {
+                    return false;
+                }
+                len = len.saturating_add(1);
+                self.scalar = ScalarState::InString {
+                    constraint: StringConstraint::Free,
+                    buf,
+                    len,
+                    escaped,
+                    unicode_rem,
+                };
+                true
             }
             ScalarState::InLiteral { target, mut pos } => {
                 if (pos as usize) >= target.len() || b != target[pos as usize] {
@@ -1337,7 +1385,12 @@ impl JsonSchemaState {
         }
         let top = self.stack[self.depth as usize - 1];
         match top {
-            ContainerFrame::Object { ctx, expect, key } => {
+            ContainerFrame::Object {
+                ctx,
+                expect,
+                key,
+                seen_type,
+            } => {
                 let key_constraint = match ctx {
                     SemanticContext::RootBundle => KeyConstraint::RootBundle,
                     SemanticContext::SwlWorkflow => KeyConstraint::SwlWorkflow,
@@ -1362,6 +1415,7 @@ impl JsonSchemaState {
                                 constraint: key_constraint,
                                 buf: [0u8; 20],
                                 len: 0,
+                                byte_len: 0,
                                 overflow: false,
                                 escaped: false,
                                 unicode_rem: 0,
@@ -1377,6 +1431,7 @@ impl JsonSchemaState {
                                 constraint: key_constraint,
                                 buf: [0u8; 20],
                                 len: 0,
+                                byte_len: 0,
                                 overflow: false,
                                 escaped: false,
                                 unicode_rem: 0,
@@ -1392,6 +1447,7 @@ impl JsonSchemaState {
                                 ctx,
                                 expect: ObjExpect::Value,
                                 key,
+                                seen_type,
                             };
                             true
                         } else {
@@ -1417,6 +1473,7 @@ impl JsonSchemaState {
                                 ctx,
                                 expect: ObjExpect::KeyOnly,
                                 key: KeyTag::None,
+                                seen_type,
                             };
                             true
                         }
@@ -1425,7 +1482,11 @@ impl JsonSchemaState {
                     },
                 }
             }
-            ContainerFrame::Array { ctx, expect } => match expect {
+            ContainerFrame::Array {
+                ctx,
+                expect,
+                elem_count,
+            } => match expect {
                 ArrExpect::ValueOrClose => {
                     if b == b']' {
                         self.pop_container()
@@ -1436,9 +1497,13 @@ impl JsonSchemaState {
                 ArrExpect::ValueOnly => self.start_array_value(ctx, b),
                 ArrExpect::CommaOrClose => match b {
                     b',' => {
+                        if elem_count >= max_array_elems(ctx) {
+                            return false;
+                        }
                         self.stack[self.depth as usize - 1] = ContainerFrame::Array {
                             ctx,
                             expect: ArrExpect::ValueOnly,
+                            elem_count,
                         };
                         true
                     }
@@ -1520,6 +1585,7 @@ impl JsonSchemaState {
                     ctx: SemanticContext::Generic,
                     expect: ObjExpect::KeyOrClose,
                     key: KeyTag::None,
+                    seen_type: false,
                 }),
                 _ => false,
             };
@@ -1585,6 +1651,7 @@ impl JsonSchemaState {
                     ctx: child_ctx,
                     expect: ObjExpect::KeyOrClose,
                     key: KeyTag::None,
+                    seen_type: false,
                 })
             }
             b'[' => {
@@ -1607,6 +1674,7 @@ impl JsonSchemaState {
                 self.push_container(ContainerFrame::Array {
                     ctx: child_ctx,
                     expect: ArrExpect::ValueOrClose,
+                    elem_count: 0,
                 })
             }
             _ => self.start_general_scalar(b),
@@ -1614,6 +1682,7 @@ impl JsonSchemaState {
     }
 
     fn start_array_value(&mut self, arr_ctx: SemanticContext, b: u8) -> bool {
+        let parent_idx = self.depth.saturating_sub(1) as usize;
         let obj_element_ctx = match arr_ctx {
             SemanticContext::TriggersArray => Some(SemanticContext::TriggerObj),
             SemanticContext::ActionsArray => Some(SemanticContext::ActionObj),
@@ -1622,28 +1691,39 @@ impl JsonSchemaState {
             SemanticContext::UiTabsArray => Some(SemanticContext::UiTabItemObj),
             _ => None,
         };
-        if let Some(elem_ctx) = obj_element_ctx {
+        let started = if let Some(elem_ctx) = obj_element_ctx {
             if b == b'{' {
-                return self.push_container(ContainerFrame::Object {
+                self.push_container(ContainerFrame::Object {
                     ctx: elem_ctx,
                     expect: ObjExpect::KeyOrClose,
                     key: KeyTag::None,
-                });
+                    seen_type: false,
+                })
+            } else {
+                false
             }
-            return false;
+        } else {
+            match b {
+                b'{' => self.push_container(ContainerFrame::Object {
+                    ctx: SemanticContext::Generic,
+                    expect: ObjExpect::KeyOrClose,
+                    key: KeyTag::None,
+                    seen_type: false,
+                }),
+                b'[' => self.push_container(ContainerFrame::Array {
+                    ctx: SemanticContext::Generic,
+                    expect: ArrExpect::ValueOrClose,
+                    elem_count: 0,
+                }),
+                _ => self.start_general_scalar(b),
+            }
+        };
+        if started {
+            if let ContainerFrame::Array { elem_count, .. } = &mut self.stack[parent_idx] {
+                *elem_count = elem_count.saturating_add(1);
+            }
         }
-        match b {
-            b'{' => self.push_container(ContainerFrame::Object {
-                ctx: SemanticContext::Generic,
-                expect: ObjExpect::KeyOrClose,
-                key: KeyTag::None,
-            }),
-            b'[' => self.push_container(ContainerFrame::Array {
-                ctx: SemanticContext::Generic,
-                expect: ArrExpect::ValueOrClose,
-            }),
-            _ => self.start_general_scalar(b),
-        }
+        started
     }
 
     fn start_general_scalar(&mut self, b: u8) -> bool {
@@ -1714,6 +1794,13 @@ impl JsonSchemaState {
     fn pop_container(&mut self) -> bool {
         if self.depth == 0 {
             return false;
+        }
+        // Prevent premature closing of tagged schema objects (`UiNode`, `SwlAction`,
+        // `SwlTrigger`, `GuardrailCheck`) before emitting their required `"type"` discriminator.
+        if let ContainerFrame::Object { ctx, seen_type, .. } = self.stack[self.depth as usize - 1] {
+            if object_requires_type(ctx) && !seen_type {
+                return false;
+            }
         }
         // Prevent premature closing of the root `MicroAppBundle` object (e.g., an
         // accidental extra `}` after `swl_workflow`) until both `swl_workflow` and
@@ -1951,9 +2038,14 @@ impl MicroAppGrammarMask {
             self.allowed_bits.resize(words_needed, 0);
         }
 
-        if self.state.phase == Phase::InContainer
-            && (self.state.is_plain_key_ready() || self.state.is_plain_free_string_ready())
-        {
+        let plain_fast_path_ok = self.state.phase == Phase::InContainer
+            && self.state.is_plain_free_string_ready()
+            && self
+                .state
+                .scalar_free_byte_len()
+                .saturating_add(self.vocab.max_plain_str_piece_len)
+                <= MAX_FREE_STRING_BYTES as usize;
+        if plain_fast_path_ok {
             // Fast path A (O(1) bitset copy + ~3k non-plain tokens): inside an
             // unconstrained JSON string or object key with no pending escape/UTF-8.
             self.allowed_bits[..words_needed]
@@ -2933,6 +3025,19 @@ fn normalize_ui_node(node: &mut Value, parent_form_action: Option<&str>, ctx: &m
                     "collection_key".to_string(),
                     Value::String(ctx.default_collection.to_string()),
                 );
+            }
+            if let Some(cols) = obj.get_mut("columns").and_then(Value::as_array_mut) {
+                for (cidx, col) in cols.iter_mut().enumerate() {
+                    if value_has_security_or_traversal(col) {
+                        continue;
+                    }
+                    if let Some(cobj) = col.as_object_mut() {
+                        promote_alias_string(cobj, "key", &["field", "field_key", "id", "name"]);
+                        promote_alias_string(cobj, "label", &["title", "header", "name"]);
+                        let fallback_key = format!("col_{}", cidx + 1);
+                        ensure_non_empty_string(cobj, "key", &fallback_key);
+                    }
+                }
             }
             let empty_cols = obj
                 .get("columns")
@@ -7628,5 +7733,83 @@ mod fg_v5_grammar_tests {
             vr_err.to_string().contains("duplicate argument key"),
             "unexpected voice_router error: {vr_err}"
         );
+    }
+
+    #[test]
+    fn micro_app_grammar_mask_enforces_required_type_identifier_keys_string_and_array_caps() {
+        let mut pieces: Vec<Vec<u8>> = (0x20u8..=0x7Eu8).map(|b| vec![b]).collect();
+        pieces.push(b"<eos>".to_vec());
+        let eog_id = (pieces.len() - 1) as u32;
+        let vocab = Arc::new(MicroAppGrammarVocab::from_pieces(
+            pieces,
+            vec![eog_id],
+            vec![],
+        ));
+
+        // 1. UiNodeObj & ActionObj cannot close before emitting required `"type"`, nor emit `"type"` twice.
+        let mut mask = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        assert!(mask.advance_bytes(br#"{"ui_tree":{"id":"root""#));
+        assert!(
+            !mask.advance_bytes(b"}"),
+            "UiNodeObj MUST NOT close before required \"type\" field"
+        );
+
+        let mut mask2 = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        assert!(mask2.advance_bytes(br#"{"swl_workflow":{"actions":[{"id":"a1""#));
+        assert!(
+            !mask2.advance_bytes(b"}"),
+            "ActionObj MUST NOT close before required \"type\" field"
+        );
+
+        let mut mask_dup = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        assert!(mask_dup.advance_bytes(br#"{"ui_tree":{"type":"Text","id":"t1",""#));
+        assert!(
+            !mask_dup.advance_bytes(br#"type""#),
+            "UiNodeObj MUST reject duplicate \"type\" key"
+        );
+
+        // 2. Free JSON keys are strictly ASCII schema identifiers (`^[a-zA-Z_][a-zA-Z0-9_-]{0,47}$`).
+        for bad_key in [br#"""#.as_slice(), br#" ,""#, br#" :""#, br#"0bad""#] {
+            let mut mk = MicroAppGrammarMask::new(Arc::clone(&vocab));
+            assert!(mk.advance_bytes(br#"{"ui_tree":{"type":"Text",""#));
+            assert!(
+                !mk.advance_bytes(bad_key),
+                "degenerate non-identifier key {:?} must be rejected",
+                String::from_utf8_lossy(bad_key)
+            );
+        }
+
+        // 3. Free strings cap cleanly at MAX_FREE_STRING_BYTES (220), forcing closing `"`.
+        let mut mstr = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        assert!(mstr.advance_bytes(br#"{"title":""#));
+        let max_s = vec![b'a'; MAX_FREE_STRING_BYTES as usize];
+        assert!(mstr.advance_bytes(&max_s));
+        assert!(
+            !mstr.advance_bytes(b"b"),
+            "free string past MAX_FREE_STRING_BYTES must reject extra body bytes"
+        );
+        // Reset and verify closing quote right at MAX_FREE_STRING_BYTES succeeds.
+        let mut mstr_ok = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        assert!(mstr_ok.advance_bytes(br#"{"title":""#));
+        assert!(mstr_ok.advance_bytes(&max_s));
+        assert!(mstr_ok.advance_bytes(b"\""));
+
+        // 4. ActionsArray caps at 10 items, rejecting an 11th element comma and allowing `]`.
+        let mut marr = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        let mut prefix = String::from(r#"{"swl_workflow":{"actions":["#);
+        for i in 0..10 {
+            if i > 0 {
+                prefix.push(',');
+            }
+            prefix.push_str(&format!(r#"{{"type":"SpeakText","id":"a{i}"}}"#));
+        }
+        assert!(marr.advance_bytes(prefix.as_bytes()));
+        assert!(
+            !marr.advance_bytes(b","),
+            "ActionsArray MUST cap at 10 elements to prevent infinite action loops"
+        );
+        let mut marr_close = MicroAppGrammarMask::new(Arc::clone(&vocab));
+        assert!(marr_close.advance_bytes(prefix.as_bytes()));
+        assert!(marr_close.advance_bytes(b"]"));
     }
 }

@@ -51,8 +51,8 @@ use super::gguf_preflight::GgmlType;
 use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::hardware_probe::probe_hardware;
 use super::k_quants::{
-    dequantize_row, matvec_batch_q8_0, matvec_batch_q8_0_with_acts, matvec_rows_q8_0,
-    row_byte_size, uses_q8_0_activation, Q8_0Activation,
+    dequantize_row, matvec_batch_q8_0_with_acts, matvec_rows_q8_0, row_byte_size,
+    uses_q8_0_activation, Q8_0Activation,
 };
 use super::kv_cache::{
     measured_available_ram_mb_for_auto_kv, resolve_auto_kv_plan_with_provenance,
@@ -2176,12 +2176,13 @@ fn cpu_matvec_batch_with_acts(
         {
             *dst = chunk;
         }
-        return matvec_batch_q8_0(
+        return matvec_batch_q8_0_with_acts(
             mat.qtype,
             w,
             mat.out_rows,
             mat.in_cols,
             &xs[..batch_size],
+            acts_q8,
             &mut outs[..batch_size],
             isa,
             num_threads,
@@ -4055,8 +4056,27 @@ impl NativeLfm3Engine {
         // `NativeLfm3Engine`, guaranteeing zero-copy UMA weight regions release
         // before `GgufModelFile` unmaps the backing `mmap`. Any early error
         // below drops `gpu` while `gguf` is still live.
+        // On Android, `NativeLfm3Engine` does not yet have a Single-CB Vulkan/OpenCL decode graph;
+        // retaining per-op Vulkan/OpenCL in `Auto` mode copies 1.0–1.6 GB of GGUF weights into
+        // non-zero-copy GPU memory and incurs ~120 host-GPU queue syncs per token on PowerVR/Mali.
+        // Skip per-op Vulkan/OpenCL in `Auto` mode on Android (matching `NativeGemma3Engine`) so
+        // optimized multi-core ARM64 i8mm/NEON CPU SIMD executes immediately with zero extra VRAM;
+        // explicit `--device vulkan` / `--device opencl` remain untouched.
+        #[cfg(target_os = "android")]
+        let effective_device_pref = if device_pref == ComputeDevicePreference::Auto {
+            ComputeDevicePreference::Cpu
+        } else {
+            device_pref
+        };
+        #[cfg(not(target_os = "android"))]
+        let effective_device_pref = device_pref;
+
         let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())
+            GpuComputeExecutor::try_open_for_weights(
+                effective_device_pref,
+                gguf.raw_bytes(),
+                gguf.is_mmap(),
+            )
         }
         .with_context(|| {
             format!(
@@ -4912,7 +4932,7 @@ impl NativeLfm3Engine {
         tokens: &[u32],
         start_pos: usize,
         compute_last_logits: bool,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
@@ -4931,7 +4951,7 @@ impl NativeLfm3Engine {
         };
         let mut offset = 0usize;
         while offset < tokens.len() {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            if cancel.is_some_and(|c| c()) {
                 self.reset_kv();
                 return Err(super::native_server::NativeInferenceError::Cancelled(
                     "request cancelled during prompt prefill".to_string(),
@@ -4957,7 +4977,7 @@ impl NativeLfm3Engine {
             }
             offset += batch;
         }
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        if cancel.is_some_and(|c| c()) {
             self.reset_kv();
             return Err(super::native_server::NativeInferenceError::Cancelled(
                 "request cancelled during prompt prefill".to_string(),
@@ -5521,21 +5541,19 @@ impl NativeLfm3Engine {
         // 2. Encode ALL hybrid LFM3 blocks for the entire B-token chunk in ONE command buffer.
         let mut batch = metal.begin_concurrent_batch()?;
         for (l, (layer, gpu_layer)) in self.layers.iter().zip(md.layers.iter()).enumerate() {
-            // 2a. Concurrent pre-operator RMSNorm across all B tokens.
-            for t in 0..batch_size {
-                let off = t * n_embd * f32_bytes;
-                batch.encode_rmsnorm_region(
-                    &pf.x,
-                    off,
-                    weight_region,
-                    layer.attn_norm_ref.byte_offset,
-                    layer.attn_norm_ref.qtype,
-                    &pf.norm,
-                    off,
-                    n_embd,
-                    rms_eps,
-                )?;
-            }
+            // 2a. Batched pre-operator RMSNorm across all B tokens in ONE GPU dispatch.
+            batch.encode_rmsnorm_region_batch(
+                &pf.x,
+                0,
+                weight_region,
+                layer.attn_norm_ref.byte_offset,
+                layer.attn_norm_ref.qtype,
+                &pf.norm,
+                0,
+                n_embd,
+                batch_size,
+                rms_eps,
+            )?;
             batch.memory_barrier()?;
 
             // 2b. Operator branch: ShortConv vs Gated GQA Attention.
@@ -5955,20 +5973,18 @@ impl NativeLfm3Engine {
 
             // 2c. Optional post-operator RMSNorm + batched residual add.
             if let Some(post_ref) = layer.post_attention_norm_ref {
-                for t in 0..batch_size {
-                    let off = t * n_embd * f32_bytes;
-                    batch.encode_rmsnorm_region(
-                        &pf.proj,
-                        off,
-                        weight_region,
-                        post_ref.byte_offset,
-                        post_ref.qtype,
-                        &pf.norm,
-                        off,
-                        n_embd,
-                        rms_eps,
-                    )?;
-                }
+                batch.encode_rmsnorm_region_batch(
+                    &pf.proj,
+                    0,
+                    weight_region,
+                    post_ref.byte_offset,
+                    post_ref.qtype,
+                    &pf.norm,
+                    0,
+                    n_embd,
+                    batch_size,
+                    rms_eps,
+                )?;
                 batch.memory_barrier()?;
                 batch.encode_vec_add(&pf.x, 0, &pf.norm, 0, batch_size * n_embd)?;
             } else {
@@ -5977,20 +5993,18 @@ impl NativeLfm3Engine {
             batch.memory_barrier()?;
 
             // 2d. Pre-FFN RMSNorm + batched SwiGLU FFN + optional post-FFN norm + residual add.
-            for t in 0..batch_size {
-                let off = t * n_embd * f32_bytes;
-                batch.encode_rmsnorm_region(
-                    &pf.x,
-                    off,
-                    weight_region,
-                    layer.ffn_norm_ref.byte_offset,
-                    layer.ffn_norm_ref.qtype,
-                    &pf.norm,
-                    off,
-                    n_embd,
-                    rms_eps,
-                )?;
-            }
+            batch.encode_rmsnorm_region_batch(
+                &pf.x,
+                0,
+                weight_region,
+                layer.ffn_norm_ref.byte_offset,
+                layer.ffn_norm_ref.qtype,
+                &pf.norm,
+                0,
+                n_embd,
+                batch_size,
+                rms_eps,
+            )?;
             batch.memory_barrier()?;
             batch.encode_matvec_multi_token(
                 layer.ffn_gate.qtype,
@@ -6041,20 +6055,18 @@ impl NativeLfm3Engine {
             )?;
             batch.memory_barrier()?;
             if let Some(post_ref) = layer.post_ffw_norm_ref {
-                for t in 0..batch_size {
-                    let off = t * n_embd * f32_bytes;
-                    batch.encode_rmsnorm_region(
-                        &pf.proj,
-                        off,
-                        weight_region,
-                        post_ref.byte_offset,
-                        post_ref.qtype,
-                        &pf.norm,
-                        off,
-                        n_embd,
-                        rms_eps,
-                    )?;
-                }
+                batch.encode_rmsnorm_region_batch(
+                    &pf.proj,
+                    0,
+                    weight_region,
+                    post_ref.byte_offset,
+                    post_ref.qtype,
+                    &pf.norm,
+                    0,
+                    n_embd,
+                    batch_size,
+                    rms_eps,
+                )?;
                 batch.memory_barrier()?;
                 batch.encode_vec_add(&pf.x, 0, &pf.norm, 0, batch_size * n_embd)?;
             } else {
@@ -6965,6 +6977,39 @@ impl NativeLfm3Engine {
         )
     }
 
+    /// Stream generation with lossless KV/`ShortConv` prefix reuse, a per-step
+    /// logit-mask hook, and native per-batch prefill & per-step decode cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming_with_prefix_reuse_logit_mask_and_cancel<F, M>(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        is_cancelled: &dyn Fn() -> bool,
+        mut on_piece: F,
+        mut on_logits: M,
+    ) -> Result<(NativeStreamResult, usize)>
+    where
+        F: FnMut(&str) -> bool,
+        M: FnMut(&mut [f32], Option<u32>),
+    {
+        self.generate_streaming_inner_cancellable(
+            prompt,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            seed,
+            true,
+            &mut on_piece,
+            Some(&mut on_logits),
+            Some(is_cancelled),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn generate_streaming_inner(
         &mut self,
@@ -7004,7 +7049,7 @@ impl NativeLfm3Engine {
         reuse_prefix: bool,
         on_piece: &mut dyn FnMut(&str) -> bool,
         mut logit_mask: Option<Lfm3LogitMask<'_>>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<(NativeStreamResult, usize)> {
         let (prompt_ids, new_token_cache) = if reuse_prefix {
             let prev = if !self.cached_prompt_tokens.is_empty()
@@ -7040,7 +7085,7 @@ impl NativeLfm3Engine {
         // Prefill uncached suffix using micro-batched multi-token prefill,
         // capturing lightweight turn-boundary checkpoints for future ShortConv/SWA reuse.
         let prefill_start = Instant::now();
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+        if cancel.is_some_and(|c| c()) {
             self.reset_kv();
             return Err(super::native_server::NativeInferenceError::Cancelled(
                 "request cancelled during prompt prefill".to_string(),
@@ -7048,6 +7093,7 @@ impl NativeLfm3Engine {
             .into());
         }
         self.last_prefill_batches_executed = 0;
+        let compute_last_logits = max_tokens > 0;
         if reuse_len < prompt_tokens {
             let sys_boundary = self
                 .find_system_prefix_boundary(
@@ -7073,22 +7119,25 @@ impl NativeLfm3Engine {
                 debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
                 self.record_prefix_checkpoint();
 
-                if let Err(err) =
-                    self.prefill_tokens_cancellable(&prompt_ids[sys_len..], sys_len, true, cancel)
-                {
+                if let Err(err) = self.prefill_tokens_cancellable(
+                    &prompt_ids[sys_len..],
+                    sys_len,
+                    compute_last_logits,
+                    cancel,
+                ) {
                     self.reset_kv();
                     return Err(err);
                 }
                 self.cached_prompt_tokens
                     .extend_from_slice(&prompt_ids[sys_len..]);
-                self.logits_seq_len = Some(self.active_seq_len());
+                self.logits_seq_len = compute_last_logits.then(|| self.active_seq_len());
                 debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
                 self.record_prefix_checkpoint();
             } else {
                 if let Err(err) = self.prefill_tokens_cancellable(
                     &prompt_ids[reuse_len..],
                     reuse_len,
-                    true,
+                    compute_last_logits,
                     cancel,
                 ) {
                     self.reset_kv();
@@ -7096,7 +7145,7 @@ impl NativeLfm3Engine {
                 }
                 self.cached_prompt_tokens
                     .extend_from_slice(&prompt_ids[reuse_len..]);
-                self.logits_seq_len = Some(self.active_seq_len());
+                self.logits_seq_len = compute_last_logits.then(|| self.active_seq_len());
                 debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
                 self.record_prefix_checkpoint();
             }
@@ -7384,6 +7433,7 @@ impl NativeCausalModel for NativeLfm3Engine {
             }
             on_piece(piece)
         };
+        let cancel_fn = || cancel.load(std::sync::atomic::Ordering::Acquire);
         self.generate_streaming_inner_cancellable(
             prompt,
             max_tokens,
@@ -7394,7 +7444,7 @@ impl NativeCausalModel for NativeLfm3Engine {
             reuse_prefix,
             &mut wrapped_on_piece,
             None,
-            Some(cancel),
+            Some(&cancel_fn),
         )
     }
 }
@@ -10810,5 +10860,64 @@ mod tests {
         assert!(pieces.is_empty());
         assert_eq!(engine.cached_prefix_len(), 0);
         assert_eq!(engine.kv_stats().seq_len, 0);
+    }
+
+    #[test]
+    fn lfm3_cancellable_logit_mask_prefill_aborts_cleanly_and_max_tokens_zero_skips_decode() {
+        let gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(64), false);
+        let mut engine = NativeLfm3Engine::from_gguf_with_kv_opts(
+            gguf,
+            64,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-cancel".to_string(),
+            true,
+        )
+        .expect("load micro LFM3 engine");
+
+        // 1. Pre-cancelled prefill must return NativeInferenceError::Cancelled with zero pieces.
+        let mut pieces = Vec::new();
+        let err = engine
+            .generate_streaming_with_prefix_reuse_logit_mask_and_cancel(
+                "hello world",
+                4,
+                0.0,
+                1,
+                1.0,
+                42,
+                &|| true,
+                |p| {
+                    pieces.push(p.to_string());
+                    true
+                },
+                |_logits, _prev| {},
+            )
+            .expect_err("cancelled prefill must return error");
+        assert!(
+            err.downcast_ref::<crate::engine::NativeInferenceError>()
+                .is_some_and(|ne| matches!(ne, crate::engine::NativeInferenceError::Cancelled(_))),
+            "expected NativeInferenceError::Cancelled, got {err}"
+        );
+        assert!(pieces.is_empty());
+
+        // 2. max_tokens == 0 completes prefill cleanly with 0 generated tokens & 0 logit-mask calls.
+        let mut mask_calls = 0usize;
+        let (res0, _reused0) = engine
+            .generate_streaming_with_prefix_reuse_logit_mask_and_cancel(
+                "hello",
+                0,
+                0.0,
+                1,
+                1.0,
+                42,
+                &|| false,
+                |_p| true,
+                |_logits, _prev| {
+                    mask_calls += 1;
+                },
+            )
+            .expect("max_tokens=0 prefill must succeed");
+        assert!(res0.token_ids.is_empty());
+        assert_eq!(mask_calls, 0);
+        assert!(engine.cached_prefix_len() > 0);
     }
 }

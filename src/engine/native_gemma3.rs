@@ -4610,6 +4610,7 @@ pub struct NativeGemma3Engine {
     active_turn_shortlist: Vec<u32>,
     auto_device_selection: bool,
     last_prefill_batches_executed: usize,
+    fg_grammar_vocab: std::sync::OnceLock<Option<Arc<FunctionGemmaGrammarVocab>>>,
     #[cfg(test)]
     on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
 }
@@ -5213,6 +5214,7 @@ impl NativeGemma3Engine {
             active_turn_shortlist: Vec::new(),
             auto_device_selection: device_pref == ComputeDevicePreference::Auto,
             last_prefill_batches_executed: 0,
+            fg_grammar_vocab: std::sync::OnceLock::new(),
             #[cfg(test)]
             on_prefill_batch_complete: None,
         };
@@ -8989,7 +8991,7 @@ impl NativeGemma3Engine {
         start_pos: usize,
         compute_last_logits: bool,
         copy_metal_logits: bool,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
         if token_ids.is_empty() {
             return Ok(());
@@ -9015,7 +9017,7 @@ impl NativeGemma3Engine {
 
         let mut offset = 0usize;
         while offset < token_ids.len() {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            if cancel.is_some_and(|c| c()) {
                 self.reset_kv();
                 return Err(super::native_server::NativeInferenceError::Cancelled(
                     "request cancelled during prompt prefill".to_string(),
@@ -9048,7 +9050,7 @@ impl NativeGemma3Engine {
             }
             offset += chunk_len;
         }
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        if cancel.is_some_and(|c| c()) {
             self.reset_kv();
             return Err(super::native_server::NativeInferenceError::Cancelled(
                 "request cancelled during prompt prefill".to_string(),
@@ -9118,6 +9120,34 @@ impl NativeGemma3Engine {
     {
         self.generate_streaming_inner(prompt, opts, on_token, reuse_prefix, Some(&mut logit_mask))
             .map(|(res, _, reused)| (res, reused))
+    }
+
+    /// Encode `prompt` and generate up to `opts.max_tokens` with an optional
+    /// per-step logit mask callback `(logits, prev_token_id)`, optional multi-turn
+    /// KV prefix reuse, and native per-batch prefill cancellation via `is_cancelled`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming_with_prefix_reuse_logit_mask_and_cancel<F, M>(
+        &mut self,
+        prompt: &str,
+        opts: &NativeGenOptions,
+        on_token: F,
+        reuse_prefix: bool,
+        is_cancelled: &dyn Fn() -> bool,
+        mut logit_mask: M,
+    ) -> Result<(NativeGenResult, usize)>
+    where
+        F: FnMut(&str) -> bool,
+        M: FnMut(&mut [f32], Option<u32>),
+    {
+        self.generate_streaming_inner_cancellable(
+            prompt,
+            opts,
+            on_token,
+            reuse_prefix,
+            Some(&mut logit_mask),
+            Some(is_cancelled),
+        )
+        .map(|(res, _, reused)| (res, reused))
     }
 
     #[inline]
@@ -9228,7 +9258,7 @@ impl NativeGemma3Engine {
         mut on_token: F,
         reuse_prefix: bool,
         mut logit_mask: Option<GemmaLogitMaskFn<'_>>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<(NativeGenResult, &'static str, usize)>
     where
         F: FnMut(&str) -> bool,
@@ -9368,6 +9398,7 @@ impl NativeGemma3Engine {
         } else {
             None
         };
+        let need_logits = opts.max_tokens > 0;
         if let Some(stop) = sys_stop {
             if let Err(err) = self.prefill_tokens_with_logits_copy(
                 &prompt_ids[reuse_len..stop],
@@ -9387,9 +9418,13 @@ impl NativeGemma3Engine {
             if let Some(ckpt) = self.capture_prefix_checkpoint(sys_hash) {
                 self.record_prefix_checkpoint(ckpt);
             }
-            if let Err(err) =
-                self.prefill_tokens_with_logits_copy(&prompt_ids[stop..], stop, true, false, cancel)
-            {
+            if let Err(err) = self.prefill_tokens_with_logits_copy(
+                &prompt_ids[stop..],
+                stop,
+                need_logits,
+                false,
+                cancel,
+            ) {
                 self.greedy_argmax_only = false;
                 self.last_greedy_argmax = None;
                 self.reset_kv();
@@ -9401,7 +9436,7 @@ impl NativeGemma3Engine {
             if let Err(err) = self.prefill_tokens_with_logits_copy(
                 &prompt_ids[reuse_len..],
                 reuse_len,
-                true,
+                need_logits,
                 false,
                 cancel,
             ) {
@@ -9727,9 +9762,13 @@ impl NativeCausalModel for NativeGemma3Engine {
     }
 
     fn functiongemma_grammar_vocab(&self) -> Option<Arc<FunctionGemmaGrammarVocab>> {
-        let tok = self.tokenizer();
-        (tokenizer_has_functiongemma_special_tokens(tok) && !tok.eog_ids().is_empty())
-            .then(|| Arc::new(FunctionGemmaGrammarVocab::from_tokenizer(tok)))
+        self.fg_grammar_vocab
+            .get_or_init(|| {
+                let tok = self.tokenizer();
+                (tokenizer_has_functiongemma_special_tokens(tok) && !tok.eog_ids().is_empty())
+                    .then(|| Arc::new(FunctionGemmaGrammarVocab::from_tokenizer(tok)))
+            })
+            .clone()
     }
 
     fn generate_streaming_with_grammar_mask(
@@ -9832,6 +9871,7 @@ impl NativeCausalModel for NativeGemma3Engine {
             }
             on_piece(piece)
         };
+        let cancel_fn = || cancel.load(std::sync::atomic::Ordering::Acquire);
         let outcome = if let Some(mask) = grammar_mask {
             let tok = self.tokenizer();
             if !tokenizer_has_functiongemma_special_tokens(tok) || tok.eog_ids().is_empty() {
@@ -9858,7 +9898,7 @@ impl NativeCausalModel for NativeGemma3Engine {
                     &mut wrapped_on_piece,
                     reuse_prefix,
                     Some(&mut mask_fn),
-                    Some(cancel),
+                    Some(&cancel_fn),
                 )
             };
             if let Some(mask_err) = mask.mask_error() {
@@ -9876,7 +9916,7 @@ impl NativeCausalModel for NativeGemma3Engine {
                 &mut wrapped_on_piece,
                 reuse_prefix,
                 None,
-                Some(cancel),
+                Some(&cancel_fn),
             )
         };
         let (res, finish_reason, reused) = match outcome {
