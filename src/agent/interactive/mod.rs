@@ -43,6 +43,7 @@ impl Agent {
     pub async fn interactive(&mut self) -> Result<()> {
         // Run the session with this agent's workspace root installed as the
         // task-local root (see `run_task`).
+        self.sync_ambient_workspace_root();
         let root = self.tools.workspace_root().clone();
         let result = self.interactive_in_root_boxed(root).await;
         self.run_supervisor().abort_all().await;

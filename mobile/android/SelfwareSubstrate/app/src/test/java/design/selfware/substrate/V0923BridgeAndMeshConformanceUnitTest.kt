@@ -104,7 +104,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         val jniExportCount = lines.count { it.contains("JNIEXPORT") }
         val javaSymbolCount = lines.count { it.trimStart().startsWith("Java_design_selfware_substrate_") }
-        // AGENTS.md Rule-2 sign-off (Wave 44): ABI lock updated from 115 -> 120 JNI exports after adding
+        // AGENTS.md Rule-2 sign-off (Wave 44 / v0.9.39): ABI lock updated from 115 -> 120 JNI exports after adding
         // guarded partial-mutation WAL commit/reconciliation, explicit model fallback consent,
         // connectivity transition continuity, and role-specific model policy exports.
         assertEquals("ABI lock requires exact 120 JNIEXPORT declarations", 120, jniExportCount)

@@ -687,6 +687,10 @@ impl StdioTransport {
         let child_reader = Arc::clone(&child);
         let reader_server_name = safe_server_name.clone();
         let reader_resource_id = resource_id.clone();
+        let stdout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stdout_done_reader = Arc::clone(&stdout_done);
+        let stdout_notify = Arc::new(tokio::sync::Notify::new());
+        let stdout_notify_reader = Arc::clone(&stdout_notify);
 
         // Spawn background task to read JSON-RPC responses from stdout.
         // The framing of each incoming message is auto-detected (see
@@ -789,19 +793,34 @@ impl StdioTransport {
                 }
             }
 
+            stdout_done_reader.store(true, Ordering::Release);
+            stdout_notify_reader.notify_waiters();
             debug!("MCP stdout reader exited");
         });
 
         // An npx/node descendant can inherit stdout after the direct server
         // exits, so observe the group leader independently of pipe EOF.
+        // Give `reader_handle` a bounded EOF-drain window first so a server
+        // that writes a final JSON-RPC response and immediately exits never
+        // has `pending` cleared before `reader_handle` delivers that response.
         let exit_child = Arc::clone(&child);
         let exit_pending = Arc::clone(&pending);
         let exit_dead = Arc::clone(&dead);
         let exit_tail = Arc::clone(&stderr_tail);
         let exit_resource_id = resource_id.clone();
         let exit_server_name = safe_server_name.clone();
+        let exit_stdout_done = Arc::clone(&stdout_done);
+        let exit_stdout_notify = Arc::clone(&stdout_notify);
         let exit_handle = tokio::spawn(async move {
             crate::tools::process_guard::wait_for_locked_child_exit(&exit_child).await;
+            let notified = exit_stdout_notify.notified();
+            tokio::pin!(notified);
+            if !exit_stdout_done.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), notified).await;
+            }
+            if exit_stdout_done.load(Ordering::Acquire) {
+                return;
+            }
             let detail =
                 describe_exit(&exit_child, pgid, exit_resource_id.as_deref(), &exit_tail).await;
             mark_dead(

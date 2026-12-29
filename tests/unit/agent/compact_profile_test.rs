@@ -539,3 +539,48 @@ async fn collect_direct_project_context_discovers_multilanguage_files() {
         "missing workflows/sample.swl: {context}"
     );
 }
+
+#[tokio::test]
+async fn heavy_local_native_models_on_loopback_use_slim_prompt_and_required_tool_scoping() {
+    let _env = EnvGuard::capture(&["SELFWARE_COMPACT_TOOLS"]);
+    std::env::remove_var("SELFWARE_COMPACT_TOOLS");
+
+    // Loopback 32k Bonsai/Inkling activate `should_use_slim_local_native_agent_profile`
+    // while keeping `should_use_compact_local_tool_profile` false for >2B policy compatibility.
+    let mut cfg = mock_agent_config("http://127.0.0.1:18890/v1");
+    cfg.model = "mock-bonsai-27b-ptq1".to_string();
+    cfg.context_length = 32_768;
+    cfg.agent.native_function_calling = true;
+
+    assert!(!should_use_compact_local_tool_profile(
+        &cfg.model,
+        cfg.context_length,
+        None
+    ));
+    assert!(is_heavy_local_native_model(&cfg.model));
+    assert!(should_use_slim_local_native_agent_profile(&cfg));
+
+    // Non-loopback hosted endpoint keeps full profile.
+    let mut remote_cfg = cfg.clone();
+    remote_cfg.endpoint = "https://api.example.com/v1".to_string();
+    assert!(!should_use_slim_local_native_agent_profile(&remote_cfg));
+
+    let mut agent = Agent::new(cfg)
+        .await
+        .expect("construct loopback bonsai agent");
+    let sys_tokens = estimate_content_tokens(agent.messages[0].content.text());
+    assert!(
+        sys_tokens <= 350,
+        "loopback heavy local native model should get slim <=350-token system prompt, got {sys_tokens}"
+    );
+    let default_tools = agent.api_tools().expect("native FC exposes api_tools");
+    assert_eq!(default_tools.len(), COMPACT_LOCAL_CORE_TOOLS.len());
+
+    // When the task explicitly requires `file_edit`, `api_tools()` scopes to `file_edit` + `file_read`.
+    agent.required_task_tools = std::collections::BTreeSet::from(["file_edit".to_string()]);
+    let scoped = agent.api_tools().expect("scoped api_tools");
+    let scoped_names: Vec<&str> = scoped.iter().map(|d| d.function.name.as_str()).collect();
+    assert!(scoped_names.contains(&"file_edit"));
+    assert!(scoped_names.contains(&"file_read"));
+    assert_eq!(scoped_names.len(), 2);
+}

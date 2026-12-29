@@ -1413,6 +1413,8 @@ impl Agent {
         checkpoint.extensions_granted = self.loop_control.extensions_granted();
         checkpoint.cumulative_iterations = self.loop_control.accumulated_iterations();
         checkpoint.cumulative_turns = self.loop_control.turns_run();
+        checkpoint.reconciled_mutations = self.reconciled_mutation_receipts.clone();
+        checkpoint.turn_attributions = self.turn_attributions.clone();
         checkpoint.set_messages(self.messages.clone());
         checkpoint.set_estimated_tokens(self.memory.total_tokens());
 
@@ -2812,8 +2814,28 @@ impl Agent {
             let directive = crate::self_healing::RecoveryDirective::Action(
                 crate::self_healing::RecoveryAction::Fallback { target },
             );
+            let prev_ep = self.config.endpoint.clone();
+            let prev_mod = self.config.model.clone();
             match self.apply_recovery_action(&directive).await {
-                Ok(true) => {}
+                Ok(true) => {
+                    if self.config.endpoint != prev_ep || self.config.model != prev_mod {
+                        let tier = crate::boot::endpoint_scout::classify_recovery_locality_tier(
+                            &self.config.endpoint,
+                        );
+                        let ev = crate::boot::offline_fallback::BackendChangeEvent::new(
+                            &prev_ep,
+                            prev_mod,
+                            &self.config.endpoint,
+                            self.config.model.clone(),
+                            "self_healing_configured_backup_profile",
+                            tier,
+                            true,
+                            self.current_checkpoint.as_ref().map(|c| c.task_id.clone()),
+                            0,
+                        );
+                        self.offline_fallback.record_backend_change(ev);
+                    }
+                }
                 Ok(false) | Err(_) => {
                     warn!(
                         "Self-healing strategy '{}' signaled fallback without switching endpoint/profile",

@@ -1126,6 +1126,52 @@ async fn existing_unread_file_first_write_still_discarded_and_names_accepted_pat
     server.stop().await;
 }
 
+#[tokio::test]
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "mock TCP server unreliable on Windows CI"
+)]
+async fn operator_mentioned_file_first_edit_executes_without_files_guard_discard() {
+    let cwd = crate::test_support::CwdGuard::hold();
+    let dir = tempfile::tempdir().unwrap();
+    cwd.switch_to(dir.path());
+    std::fs::write(
+        dir.path().join("calculator.py"),
+        "def add():\n    return 0\n",
+    )
+    .unwrap();
+
+    let server = MockLlmServer::builder()
+        .with_response(
+            "<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"calculator.py\",\"old_str\":\"return 0\",\"new_str\":\"return 2\"}</arguments>\n</tool>",
+        )
+        .build()
+        .await;
+    let config = test_config(format!("{}/v1", server.url()));
+    let mut agent = Agent::new(config).await.unwrap();
+    agent.current_task_context =
+        "Use file_edit to change return 0 to return 2 in calculator.py, then verify with file_read."
+            .to_string();
+
+    let result = agent.execute_step_internal(false).await;
+    assert!(result.is_ok(), "step must not error: {:?}", result.err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("calculator.py")).unwrap(),
+        "def add():\n    return 2\n",
+        "operator-named file_edit on Turn 1 must execute rather than being discarded by FILES: guard"
+    );
+    assert!(agent.files_checklist_seen);
+    assert!(
+        !agent
+            .messages
+            .iter()
+            .any(|m| m.content.text().contains(FILES_GUARD_DISCARD_MARKER)),
+        "no FILES_GUARD_DISCARD_MARKER should be emitted when target file was explicitly named in task"
+    );
+
+    server.stop().await;
+}
+
 // =========================================================================
 // detect_and_correct_malformed_tools tests
 // =========================================================================

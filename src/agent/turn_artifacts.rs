@@ -219,6 +219,36 @@ pub struct TurnArtifact {
     /// Log probability information for tokens, when requested and returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<serde_json::Value>,
+    /// Per-turn requested vs actual model, GGUF SHA-256, backend/ordinal,
+    /// template/schema version, and fallback provenance (`P0.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_attribution: Option<TurnExecutionAttribution>,
+}
+
+/// Complete per-turn execution attribution record (`P0.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnExecutionAttribution {
+    pub step: usize,
+    pub requested_model: String,
+    pub actual_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_device_ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_template_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_initiator: Option<String>,
 }
 
 /// What the ledger held at the end of a turn. Deliberately a summary plus

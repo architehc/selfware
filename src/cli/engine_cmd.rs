@@ -1179,8 +1179,9 @@ fn run_engine_command_inner(
         } => {
             let emit_json = *as_json || json_global;
             let upstream_llama = find_llama_server();
+            let model_path = model.as_deref().map(Path::new);
             let report = crate::engine::build_host_backend_parity_matrix(
-                model.as_deref(),
+                model_path,
                 upstream_llama.as_deref(),
                 None,
             )?;

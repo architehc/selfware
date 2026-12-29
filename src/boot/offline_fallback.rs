@@ -921,6 +921,8 @@ pub struct BackendChangeEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_checkpoint_id: Option<String>,
     pub queued_deep_synthesis_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiating_component: Option<String>,
 }
 
 impl BackendChangeEvent {
@@ -936,17 +938,47 @@ impl BackendChangeEvent {
         resumed_checkpoint_id: Option<String>,
         queued_deep_synthesis_count: usize,
     ) -> Self {
+        let reason_str = reason.into();
+        let initiating_component = Some(classify_fallback_initiating_component(&reason_str));
         Self {
             previous_endpoint: crate::config::redact_endpoint(previous_endpoint.trim()),
             previous_model: previous_model.into(),
             new_endpoint: crate::config::redact_endpoint(new_endpoint.trim()),
             new_model: new_model.into(),
-            reason: reason.into(),
+            reason: reason_str,
             locality_tier,
             tool_capability_verified,
             resumed_checkpoint_id,
             queued_deep_synthesis_count,
+            initiating_component,
         }
+    }
+}
+
+pub fn classify_fallback_initiating_component(reason: &str) -> String {
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.starts_with("initial_startup") {
+        "cli_startup_preflight".to_string()
+    } else if lower.starts_with("mid_run_planning") {
+        "agent_planning_recovery".to_string()
+    } else if lower.starts_with("mid_run_execution") {
+        "agent_execution_recovery".to_string()
+    } else if lower.contains("self_healing") {
+        "self_healing_engine".to_string()
+    } else if lower.contains("restore") {
+        "operator_restore_primary".to_string()
+    } else if lower.contains("operator") || lower.contains("approved") || lower.contains("slash") {
+        "interactive_operator".to_string()
+    } else {
+        "offline_fallback_controller".to_string()
+    }
+}
+
+impl BackendChangeEvent {
+    #[allow(dead_code)]
+    pub fn with_initiating_component(mut self, component: impl Into<String>) -> Self {
+        self.initiating_component = Some(component.into());
+        self
     }
 
     /// Concise human-readable disclosure banner line for interactive TUI/REPL surfaces.
@@ -4037,8 +4069,43 @@ pub fn is_explicit_offline_fallback_opt_in(config: &Config) -> bool {
                 )))
 }
 
-/// Returns `true` when `error` matches a connectivity / mid-task engine failure
-/// warranting automatic offline failover (`is_endpoint_down_error` + TLS/timeout/FROST).
+/// Returns `true` strictly when `--allow-offline-fallback` / `SELFWARE_ALLOW_OFFLINE_FALLBACK=1`
+/// or an explicit user-set `agent.auto_offline_fallback = true` was opted into, EXCLUDING
+/// bare `--offline` / `SELFWARE_OFFLINE=1` (which enforces zero external egress, NOT
+/// unapproved mid-task model substitution away from a configured local model).
+pub fn is_explicit_mid_task_fallback_consent(config: &Config) -> bool {
+    config.agent.auto_offline_fallback
+        && (is_process_allow_offline_fallback()
+            || crate::config::unpack::provenance_is_user_set(config, "agent.auto_offline_fallback"))
+}
+
+/// Endpoint-aware startup fallback substitution gate (`P0.A`).
+///
+/// Prevents bare `--offline` / `SELFWARE_OFFLINE=1` from silently substituting
+/// `functiongemma-270m-it` when `config.endpoint` is already a local loopback server
+/// (e.g. `Ternary-Bonsai-2.5-27B` or `Inkling-2-Mini` on `127.0.0.1`), while still
+/// allowing `--offline` air-gap failover away from remote non-loopback endpoints
+/// and honoring explicit `--allow-offline-fallback`.
+pub fn is_explicit_offline_fallback_allowed_for_endpoint(config: &Config) -> bool {
+    if is_explicit_mid_task_fallback_consent(config) {
+        return true;
+    }
+    is_offline_forced(config) && !is_offline_loopback_url(&config.endpoint)
+}
+
+/// Returns `true` when `error` indicates a genuine transport/socket drop rather than a
+/// slow prefill or generation request timeout against a live local server.
+pub fn is_hard_transport_disconnect_error(error: &str) -> bool {
+    if is_endpoint_down_error(error) {
+        return true;
+    }
+    let lower = error.to_ascii_lowercase();
+    lower.contains("f_engine_midtask_crash_frost")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("connection refused")
+        || lower.contains("tls handshake")
+}
 pub fn is_offline_connectivity_error(error: &str) -> bool {
     if is_endpoint_down_error(error) {
         return true;
@@ -5197,6 +5264,38 @@ mod tests {
         let mut forced_cfg = Config::default();
         forced_cfg.agent.offline_mode = true;
         assert!(is_explicit_offline_fallback_opt_in(&forced_cfg));
+
+        // Regression test (`P0.A`): `--offline` with an explicit local loopback endpoint
+        // (e.g. Bonsai/Inkling on `127.0.0.1:9348`) MUST NOT authorize silently substituting
+        // `functiongemma-270m-it` when `--allow-offline-fallback` was not opted into.
+        let mut offline_loopback_cfg = Config {
+            endpoint: "http://127.0.0.1:9348/v1".to_string(),
+            model: "Ternary-Bonsai-2.5-27B".to_string(),
+            ..Default::default()
+        };
+        offline_loopback_cfg.agent.offline_mode = true;
+        assert!(
+            !is_explicit_offline_fallback_allowed_for_endpoint(&offline_loopback_cfg),
+            "--offline against an explicit local loopback server must not silently substitute models"
+        );
+
+        let mut offline_remote_cfg = Config {
+            endpoint: "https://api.example.com/v1".to_string(),
+            ..Default::default()
+        };
+        offline_remote_cfg.agent.offline_mode = true;
+        assert!(is_explicit_offline_fallback_allowed_for_endpoint(
+            &offline_remote_cfg
+        ));
+
+        let mut opted_loopback_cfg = offline_loopback_cfg.clone();
+        opted_loopback_cfg.sources.set(
+            "agent.auto_offline_fallback",
+            crate::config::ConfigSource::CliArg("--allow-offline-fallback".into()),
+        );
+        assert!(is_explicit_offline_fallback_allowed_for_endpoint(
+            &opted_loopback_cfg
+        ));
 
         // 2. Latching offline fallback records a structured `BackendChangeEvent`, and
         //    `restore_primary_with_options(..., require_strict_tool_call = true)` verifies

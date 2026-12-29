@@ -1267,7 +1267,7 @@ pub(crate) enum EngineCommands {
     Parity {
         /// Optional path to a local GGUF model file to bind into parity receipts
         #[arg(long, alias = "path", value_name = "MODEL_PATH")]
-        model: Option<std::path::PathBuf>,
+        model: Option<String>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -3634,5 +3634,140 @@ mod a_p2_12_access_and_unpack_args_tests {
             .expect("unpack --dry-run must parse");
         assert!(!crate::config::unpack::is_unpack_yes_approved());
         crate::config::unpack::latch_cli_unpack_flags(false, false, false, false);
+    }
+
+    #[test]
+    fn all_subcommands_sharing_global_flag_ids_parse_without_downcast_panic() {
+        Cli::command().debug_assert();
+
+        // Regression test for `selfware engine parity --model <PATH> --json` (and `--path`)
+        // colliding with global `Cli::model: Option<String>` when typed as `Option<PathBuf>`.
+        let parity_model = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "parity",
+            "--model",
+            "/tmp/test-model.gguf",
+            "--json",
+        ])
+        .expect("engine parity --model must parse without clap downcast panic");
+        assert!(matches!(
+            parity_model.command,
+            Some(Commands::Engine {
+                command: EngineCommands::Parity {
+                    model: Some(ref m),
+                    json: true,
+                }
+            }) if m == "/tmp/test-model.gguf"
+        ));
+
+        let parity_alias = Cli::try_parse_from([
+            "selfware",
+            "engine",
+            "parity",
+            "--path",
+            "/tmp/alias-model.gguf",
+            "--json",
+        ])
+        .expect("engine parity --path alias must parse without clap downcast panic");
+        assert!(matches!(
+            parity_alias.command,
+            Some(Commands::Engine {
+                command: EngineCommands::Parity {
+                    model: Some(ref m),
+                    json: true,
+                }
+            }) if m == "/tmp/alias-model.gguf"
+        ));
+
+        // Sweep every subcommand sharing `model` or `endpoint` with `Cli` globals.
+        let cases: &[&[&str]] = &[
+            &[
+                "selfware",
+                "models",
+                "test",
+                "--model",
+                "gemma",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+                "--json",
+            ],
+            &[
+                "selfware",
+                "models",
+                "upgrade",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+                "--dry-run",
+            ],
+            &[
+                "selfware",
+                "auto-config",
+                "--model",
+                "gemma",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+                "--dry-run",
+            ],
+            &[
+                "selfware",
+                "long-test",
+                "--model",
+                "gemma",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+            ],
+            &[
+                "selfware",
+                "bench",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+            ],
+            &[
+                "selfware",
+                "bench",
+                "swebench-pro",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+            ],
+            &[
+                "selfware",
+                "mobile",
+                "pair",
+                "--endpoint",
+                "http://127.0.0.1:8899",
+            ],
+            &[
+                "selfware",
+                "access",
+                "check",
+                "--endpoint",
+                "http://127.0.0.1:8787/v1",
+                "--json",
+            ],
+            &[
+                "selfware",
+                "engine",
+                "plan",
+                "lfm3-1.7b-gsq-1gb",
+                "--model",
+                "override-model",
+                "--json",
+            ],
+            &[
+                "selfware",
+                "--offline",
+                "engine",
+                "run",
+                "/tmp/m.gguf",
+                "--prompt",
+                "hi",
+            ],
+            &["selfware", "--offline", "engine", "serve", "/tmp/m.gguf"],
+        ];
+        for argv in cases {
+            Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("argv {argv:?} failed to parse: {e}"));
+        }
     }
 }

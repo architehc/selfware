@@ -1,7 +1,7 @@
 {
   "schema_version": "selfware.live_tool_registries.v1",
-  "generated_at_utc": "2026-12-27T19:37:26Z",
-  "git_head_sha": "0549227fde55ea328441c4fe2bd06a6dd7765e90",
+  "generated_at_utc": "2026-12-29T14:31:10Z",
+  "git_head_sha": "8885be8c72484f678a4e2710f87b4334ca9514a6",
   "live_union_count": 171,
   "live_union_tools": [
     "access_check",
@@ -180,7 +180,7 @@
     "boot": {
       "source": "src/boot/chat.rs+src/boot/endpoint_scout.rs",
       "exists": true,
-      "sha256": "c75f2bb406b48363cc27268f1c74cefc5abd017bcbe54f4f1f74018d4af9857e",
+      "sha256": "22eccf1dc103486b4ada4412e1f54be5d73a1ed11cb9f3dfef990d7f6d59da62",
       "endpoint_scout_sha256": "008c290a69efd0ccc3ea5474b26077a938818d3b27854f93135b1a9876122af6",
       "count": 33,
       "tools": [
@@ -814,8 +814,8 @@
     "mobile_strict_grammar": {
       "source": "crates/selfware-mobile/src/grammar.rs+crates/selfware-mobile/src/voice_router.rs",
       "exists": true,
-      "sha256": "c11e3494bbfe9e52a5ffba3296b277da9302b3115ac6fcffd7a4d965d9946458",
-      "voice_router_sha256": "c00e8dd78edaf81a6e73716c52ec54e5835dd35415ac17a9f05dfdd9ab57089c",
+      "sha256": "1a882cfa63062d6c224f83101ea193f8334e8c01dbef7b483d6bfa11af201d54",
+      "voice_router_sha256": "1d4a151eda7fe9133d3dc8ea561b09a0f0d43ede59aa4115574d2d84069b176e",
       "count": 32,
       "tools": [
         "ask_clarification",
@@ -2595,7 +2595,7 @@
       "source": "src/tools/**/*.rs",
       "exists": true,
       "files_scanned": 57,
-      "tree_sha256": "40bf37341d006af9a6d8d380fa0ba0b94cfcc3a7c7278dce925b84da317a9ce6",
+      "tree_sha256": "d37adcda700f57b4b0af63b0c1b9d1fda3806cacd020dcd447808e5bcaefcdd9",
       "count": 120,
       "tools": [
         "access_check",
@@ -5519,5 +5519,5 @@
       }
     }
   },
-  "snapshot_sha256": "0587ae97a7002dab264e35124b50cd53aa2bbc7cc6e531531956879f59f8c0f8"
+  "snapshot_sha256": "a7b8f9487d11a32e5a92bd9d131dfd740160ab6e188ef1d6d14b9475a2f7a16e"
 }

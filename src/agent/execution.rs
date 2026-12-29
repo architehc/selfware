@@ -1571,6 +1571,79 @@ impl Agent {
         saw_write
     }
 
+    /// True when the batch contains at least one file-write-intent call and
+    /// EVERY such call targets an allowed workspace path AND either:
+    /// (a) the active model is a sub-500M FunctionGemma reflex tool-router
+    ///     (whose native tool-call grammar emits `content: ""` on tool turns and
+    ///     therefore cannot emit a prose `FILES: <path>` header alongside a tool
+    ///     call), or
+    /// (b) every target path was explicitly named by the operator in
+    ///     `self.current_task_context` (so the target is operator-authorized,
+    ///     never an unintended blind overwrite).
+    fn writes_target_only_task_mentioned_or_reflex_files(
+        &self,
+        tool_calls: &[CollectedToolCall],
+    ) -> bool {
+        let is_fg_reflex = super::is_functiongemma_reflex_model(&self.config.model);
+        let task_ctx = self.current_task_context.trim();
+        if !is_fg_reflex && task_ctx.is_empty() {
+            return false;
+        }
+        let task_tokens: Vec<String> = task_ctx
+            .split_whitespace()
+            .map(|tok| {
+                tok.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '`' | '\'' | '"' | ',' | ';' | ':' | '(' | ')' | '[' | ']'
+                    )
+                })
+                .trim_end_matches('.')
+                .replace('\\', "/")
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut saw_write = false;
+        for (name, args_str, _) in tool_calls {
+            if !tool_call_is_file_write_intent(name, args_str) {
+                continue;
+            }
+            saw_write = true;
+            let targets = write_targets(name, args_str);
+            if targets.is_empty() {
+                return false;
+            }
+            let all_allowed_and_authorized = targets.iter().all(|p| {
+                let anchored = self
+                    .tools
+                    .workspace_root()
+                    .anchor_path(std::path::Path::new(p));
+                if self.validate_context_path(&anchored).is_err() {
+                    return false;
+                }
+                if is_fg_reflex {
+                    return true;
+                }
+                let norm_target = p.trim().trim_start_matches("./").replace('\\', "/");
+                let basename = std::path::Path::new(&norm_target)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                !norm_target.is_empty()
+                    && task_tokens.iter().any(|tok| {
+                        let norm_tok = tok.trim_start_matches("./");
+                        norm_tok.eq_ignore_ascii_case(&norm_target)
+                            || (!basename.is_empty() && norm_tok.eq_ignore_ascii_case(basename))
+                    })
+            });
+            if !all_allowed_and_authorized {
+                return false;
+            }
+        }
+        saw_write
+    }
+
     /// True if `line` looks like a `FILES:` checklist header.
     ///
     /// Tolerant of leading markdown decoration and case, because capable hosted
@@ -1671,6 +1744,62 @@ impl Agent {
             }
         }
 
+        // Always capture per-turn execution attribution (`P0.A #1`) whenever fresh
+        // `ChatMetadata` arrived, even when `.selfware/turns/` file dumps are disabled.
+        let computed_attribution = chat_metadata.map(|meta| {
+            let requested = self.requested_model().to_string();
+            let rt = meta.runtime_attribution.as_ref();
+            let actual = rt
+                .and_then(|r| r.runtime_model_id.clone())
+                .unwrap_or_else(|| self.config.model.clone());
+            let latest_change = self.backend_changes().into_iter().last();
+            let (fallback_reason, fallback_initiator) = match latest_change {
+                Some(ev) => (
+                    Some(ev.reason.clone()),
+                    ev.initiating_component.or_else(|| {
+                        Some(
+                            crate::boot::offline_fallback::classify_fallback_initiating_component(
+                                &ev.reason,
+                            ),
+                        )
+                    }),
+                ),
+                None => (None, None),
+            };
+            let attr = super::turn_artifacts::TurnExecutionAttribution {
+                step,
+                requested_model: requested.clone(),
+                actual_model: actual.clone(),
+                gguf_sha256: rt.and_then(|r| r.gguf_sha256.clone()),
+                compute_backend: rt.and_then(|r| r.compute_backend.clone()),
+                cuda_device_ordinal: rt.and_then(|r| r.cuda_device_ordinal),
+                cuda_device_name: rt.and_then(|r| r.cuda_device_name.clone()),
+                chat_template_version: rt.and_then(|r| r.chat_template_version.clone()),
+                tool_schema_version: rt.and_then(|r| r.tool_schema_version.clone()),
+                tool_schema_sha256: rt.and_then(|r| r.tool_schema_sha256.clone()),
+                fallback_reason,
+                fallback_initiator,
+            };
+            let already_counted_step = self.turn_attributions.iter().any(|a| a.step == step);
+            if let Some(existing) = self.turn_attributions.iter_mut().find(|a| a.step == step) {
+                *existing = attr.clone();
+            } else {
+                self.turn_attributions.push(attr.clone());
+            }
+            if !already_counted_step
+                && self.backend_changes().is_empty()
+                && !self.offline_fallback.is_active()
+                && crate::boot::wizard::served_model_matches_requested_family(
+                    &requested,
+                    Some(&actual),
+                )
+            {
+                self.requested_model_turns_completed =
+                    self.requested_model_turns_completed.saturating_add(1);
+            }
+            attr
+        });
+
         // Only an artifact written by THIS call may be refined by a later
         // replayed step; a skipped write must not leave an older turn there.
         self.last_turn_artifact = None;
@@ -1756,6 +1885,7 @@ impl Agent {
             time_to_headers_ms: meta.time_to_headers_ms,
             evidence,
             logprobs: meta.logprobs.clone(),
+            execution_attribution: computed_attribution,
         };
         super::turn_artifacts::write_artifact(&workdir, &artifact).await;
     }
@@ -3914,6 +4044,16 @@ impl Agent {
             self.files_checklist_seen = true;
         }
 
+        if has_file_write_intent
+            && !self.files_checklist_seen
+            && self.writes_target_only_task_mentioned_or_reflex_files(&tool_calls)
+        {
+            info!(
+                "Allowing first write to operator-mentioned / FunctionGemma reflex target file(s) — FILES: checklist satisfied"
+            );
+            self.files_checklist_seen = true;
+        }
+
         if self.check_files_guard(has_file_write_intent) {
             info!("Blocked premature edit: no FILES: checklist yet");
             let rejected_tools = artifact_ctx
@@ -3947,6 +4087,19 @@ impl Agent {
             .await;
         self.write_post_execution_evidence_boxed().await;
         batch_result?;
+
+        // P0.B #3: On an exact-output read-only task where all required tools (e.g. `file_read`)
+        // have now succeeded, force a tool-free grounded final answer on the very next turn
+        // so the model produces the exact answer and stops without extra exploratory calls.
+        if !self.is_reflex_or_offline_fallback_active()
+            && (self.current_task_is_read_only() || !self.current_task_requires_mutation())
+            && super::task_runner::task_requests_exact_output(&self.current_task_context)
+            && self.last_read_file.is_some()
+            && self.missing_required_task_tools().is_empty()
+        {
+            self.force_tool_free_answer_next_turn = true;
+        }
+
         self.apply_phi_turn_mediation(content);
 
         self.maybe_auto_write_mixed_response_code_boxed(content)

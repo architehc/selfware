@@ -570,6 +570,7 @@ fn git_stdout(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<String>
 
 /// The repository top level containing `dir`, if any.
 pub(crate) fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
+    git2::Repository::discover(dir).ok()?;
     git_stdout(dir, None, &["rev-parse", "--show-toplevel"])
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)

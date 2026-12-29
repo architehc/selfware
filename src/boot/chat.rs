@@ -125,18 +125,13 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "diagnose_hardware",
-                "description": "Report measured host CPU, SIMD, GPU, RAM, VRAM, disk space, and installed local inference runtimes.",
+                "description": "Diagnose host CPU, GPU, RAM, and VRAM hardware automatically with no required inputs.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "device_target": {
-                            "type": "string",
-                            "enum": ["desktop", "mobile", "android", "ios", "auto"],
-                            "description": "Target device class."
-                        },
                         "include_gpu": {
                             "type": "boolean",
-                            "description": "Include GPU/VRAM details."
+                            "description": "Optional; true by default."
                         }
                     },
                     "required": []
@@ -147,14 +142,13 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "diagnose_environment",
-                "description": "Audit proxy variables, TLS CA paths, writable temp and boot directories, cached GGUF headers, config TOML syntax, loopback ports, and git availability.",
+                "description": "Run a local environment precheck for HTTP_PROXY localhost traps, SSL_CERT_FILE, config TOML, ports, and git.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "scope": {
                             "type": "string",
-                            "enum": ["all", "network_proxy", "tls", "ports", "disk", "config"],
-                            "description": "Preflight check scope."
+                            "enum": ["all", "network_proxy", "tls", "ports", "disk", "config"]
                         }
                     },
                     "required": []
@@ -165,17 +159,12 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "diagnose_endpoint",
-                "description": "Probe the configured LLM endpoint to diagnose connection refused, 401 auth, missing /v1 404, 429 rate limit, 502 tunnel, HTML interstitial, stub, or model mismatch errors.",
+                "description": "Diagnose LLM endpoint HTTP 401, 404, 429, 502, or connection errors on the configured endpoint.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "endpoint_url": {
-                            "type": "string",
-                            "description": "Endpoint URL to probe."
-                        },
                         "error_hint": {
-                            "type": "string",
-                            "description": "Observed HTTP or connection error."
+                            "type": "string"
                         }
                     },
                     "required": []
@@ -186,26 +175,13 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "recommend_model",
-                "description": "Recommend which local model tier and cloud fallback best fit this PC.",
+                "description": "Probe this PC hardware automatically and return which local model fits my PC best.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "ram_mb": {
-                            "type": "integer",
-                            "description": "Available RAM in MiB (auto-detected if omitted)."
-                        },
-                        "disk_free_mb": {
-                            "type": "integer",
-                            "description": "Free disk in MiB (auto-detected if omitted)."
-                        },
-                        "prefer_local": {
+                        "auto_probe": {
                             "type": "boolean",
-                            "description": "Prefer local GGUF over cloud."
-                        },
-                        "target_device": {
-                            "type": "string",
-                            "enum": ["desktop", "mobile"],
-                            "description": "Target device class."
+                            "description": "Auto-probe this PC (true by default)."
                         }
                     },
                     "required": []
@@ -216,22 +192,12 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "configure_recommended",
-                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+                "description": "Select and write the recommended verified recipe card into selfware.toml for this PC.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "card_id": {
-                            "type": "string",
-                            "description": "Verified recipe card id."
-                        },
-                        "kv_precision": {
-                            "type": "string",
-                            "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"],
-                            "description": "KV cache precision."
-                        },
                         "apply": {
-                            "type": "boolean",
-                            "description": "Write config to disk."
+                            "type": "boolean"
                         }
                     },
                     "required": []
@@ -242,7 +208,7 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "show_download_commands",
-                "description": "List exact CLI commands to download, hot-switch, or launch local GGUF, Ollama, MLX, or vLLM backends.",
+                "description": "List exact CLI download commands to install or launch local GGUF, Ollama, MLX, or vLLM backends.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -259,7 +225,7 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "explain_capabilities",
-                "description": "Compare realistic tokens-per-second speeds, context windows, and suitable coding workloads across all local tiers and cloud cards.",
+                "description": "Compare realistic tokens-per-second speeds, context windows, and suitable coding workloads across all local model tiers and cloud cards.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -276,17 +242,13 @@ pub fn functiongemma_boot_tools_json() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": "repair_plan",
-                "description": "Generate a prioritized step-by-step repair checklist from measured environment hazards, endpoint failures, and hardware limits.",
+                "description": "Generate a step-by-step repair plan when Selfware failed to start with a broken config or proxy error.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "failure_class": {
                             "type": "string",
-                            "description": "Failure class identifier."
-                        },
-                        "endpoint_url": {
-                            "type": "string",
-                            "description": "Failing endpoint URL."
+                            "description": "Optional; auto-diagnosed if omitted."
                         }
                     },
                     "required": []
@@ -514,11 +476,185 @@ impl DesktopBootTool {
 /// Return all 26 parameterized OpenAI/FunctionGemma tool declarations for desktop
 /// troubleshooting, access management, scheduled cronjobs, inference setup,
 /// `guide` model lifecycle, mobile ADB/tunnel bridging, and endpoint selection.
+fn functiongemma_desktop_base_eight_tools_json() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "diagnose_hardware",
+                "description": "Report measured host CPU, SIMD, GPU, RAM, VRAM, disk space, and installed local inference runtimes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "device_target": {
+                            "type": "string",
+                            "enum": ["desktop", "mobile", "android", "ios", "auto"],
+                            "description": "Target device class."
+                        },
+                        "include_gpu": {
+                            "type": "boolean",
+                            "description": "Include GPU/VRAM details."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "diagnose_environment",
+                "description": "Audit proxy variables, TLS CA paths, writable temp and boot directories, cached GGUF headers, config TOML syntax, loopback ports, and git availability.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scope": {
+                            "type": "string",
+                            "enum": ["all", "network_proxy", "tls", "ports", "disk", "config"],
+                            "description": "Preflight check scope."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "diagnose_endpoint",
+                "description": "Probe the configured LLM endpoint to diagnose connection refused, 401 auth, missing /v1 404, 429 rate limit, 502 tunnel, HTML interstitial, stub, or model mismatch errors.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "endpoint_url": {
+                            "type": "string",
+                            "description": "Endpoint URL to probe."
+                        },
+                        "error_hint": {
+                            "type": "string",
+                            "description": "Observed HTTP or connection error."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "recommend_model",
+                "description": "Recommend which local model tier and cloud fallback best fit this PC.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ram_mb": {
+                            "type": "integer",
+                            "description": "Available RAM in MiB (auto-detected if omitted)."
+                        },
+                        "disk_free_mb": {
+                            "type": "integer",
+                            "description": "Free disk in MiB (auto-detected if omitted)."
+                        },
+                        "prefer_local": {
+                            "type": "boolean",
+                            "description": "Prefer local GGUF over cloud."
+                        },
+                        "target_device": {
+                            "type": "string",
+                            "enum": ["desktop", "mobile"],
+                            "description": "Target device class."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "configure_recommended",
+                "description": "Show the exact verified recipe card, pure-Rust compute backend, KV cache precision, and one-command setup for this PC.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "card_id": {
+                            "type": "string",
+                            "description": "Verified recipe card id."
+                        },
+                        "kv_precision": {
+                            "type": "string",
+                            "enum": ["gsq_q4_0", "rotated_q4_0", "rotated_q4k2v", "q8_0", "f16"],
+                            "description": "KV cache precision."
+                        },
+                        "apply": {
+                            "type": "boolean",
+                            "description": "Write config to disk."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "show_download_commands",
+                "description": "List exact CLI commands to download, hot-switch, or launch local GGUF, Ollama, MLX, or vLLM backends.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "model_slug": {
+                            "type": "string",
+                            "description": "Optional model slug."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "explain_capabilities",
+                "description": "Compare realistic tokens-per-second speeds, context windows, and suitable coding workloads across all local tiers and cloud cards.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "topic": {
+                            "type": "string",
+                            "description": "Model tier or topic."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "repair_plan",
+                "description": "Generate a prioritized step-by-step repair checklist from measured environment hazards, endpoint failures, and hardware limits.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "failure_class": {
+                            "type": "string",
+                            "description": "Failure class identifier."
+                        },
+                        "endpoint_url": {
+                            "type": "string",
+                            "description": "Failing endpoint URL."
+                        }
+                    },
+                    "required": []
+                }
+            }
+        }),
+    ]
+}
+
 pub fn functiongemma_desktop_tools_json() -> serde_json::Value {
-    let mut tools = functiongemma_boot_tools_json()
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut tools = functiongemma_desktop_base_eight_tools_json();
     tools.extend([
         serde_json::json!({
             "type": "function",

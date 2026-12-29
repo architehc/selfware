@@ -1281,10 +1281,7 @@ fn main() {
                 user_turn,
             )
         } else {
-            let msgs = vec![NativeChatMessage {
-                role: "user".to_string(),
-                content: (*user_turn).to_string(),
-            }];
+            let msgs = vec![NativeChatMessage::new("user", *user_turn)];
             format_chat_prompt_for_arch("gemma3", &msgs, Some(&core_tools))
         };
         let opts = NativeGenOptions {

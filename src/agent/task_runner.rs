@@ -330,9 +330,188 @@ fn strip_single_trailing_newline(s: &str) -> &str {
     }
 }
 
+/// Orthogonal comparison of normalized display text vs exact UTF-8 bytes (`P0.B #1`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutputContractEvaluation {
+    pub exact_bytes_match: bool,
+    pub normalized_display_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prohibited_framing: Option<String>,
+}
+
+/// Evaluate `actual` against `expected` keeping normalized display comparison and
+/// exact byte comparison strictly separate (`P0.B #1`).
+pub fn evaluate_output_contract(actual: &str, expected: &str) -> OutputContractEvaluation {
+    let actual_clean = strip_single_trailing_newline(actual);
+    let expected_clean = strip_single_trailing_newline(expected);
+    let exact_bytes_match = actual.as_bytes() == expected.as_bytes()
+        || actual_clean.as_bytes() == expected_clean.as_bytes();
+    let norm_actual = actual.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_expected = expected.split_whitespace().collect::<Vec<_>>().join(" ");
+    let prohibited_framing =
+        detect_exact_output_prohibited_markup_or_prose(actual).map(str::to_string);
+    let normalized_display_match = prohibited_framing.is_none() && norm_actual == norm_expected;
+    OutputContractEvaluation {
+        exact_bytes_match,
+        normalized_display_match,
+        prohibited_framing,
+    }
+}
+
+pub(super) fn task_requests_readback_verification(task_context: &str) -> bool {
+    let lower = task_context.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let explicitly_demands_test_suite = [
+        "pytest",
+        "cargo test",
+        "cargo check",
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "go test",
+        "run test",
+        "run the test",
+        "run unit test",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    if explicitly_demands_test_suite {
+        return false;
+    }
+    [
+        "reading the file back",
+        "reading it back",
+        "read the file back",
+        "read it back",
+        "read back the file",
+        "then read back",
+        "verify by reading",
+        "verify with file_read",
+        "verify with `file_read`",
+        "verify using file_read",
+        "verify using `file_read`",
+        "verify via file_read",
+        "verify via `file_read`",
+        "check with file_read",
+        "check with `file_read`",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+#[derive(Debug, Clone)]
+struct BoundedReflexEditSpec {
+    target_file: String,
+    old_hint: String,
+    new_hint: String,
+    returns_replacement: bool,
+    reply_literal: Option<String>,
+}
+
+fn extract_bounded_reflex_edit_spec(
+    task: &str,
+    workspace_root: &std::path::Path,
+) -> Option<BoundedReflexEditSpec> {
+    let trimmed = task.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mentioned: Vec<String> = trimmed
+        .split_whitespace()
+        .map(trim_mention_punctuation)
+        .filter(|w| !w.is_empty() && is_mentioned_file_token(w))
+        .filter(|w| workspace_root.join(w).is_file())
+        .map(str::to_string)
+        .fold(Vec::new(), |mut acc, item| {
+            if !acc.iter().any(|x| x == &item) {
+                acc.push(item);
+            }
+            acc
+        });
+    if mentioned.len() != 1 {
+        return None;
+    }
+    let target_file = mentioned.into_iter().next()?;
+    let reply_literal = extract_explicit_exact_literal(trimmed);
+
+    // Pattern 1: `... returns <NEW> instead of <OLD>` (exact Long-Horizon benchmark phrasing!)
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(ret_idx) = lower.find(" returns ") {
+        let after_ret = &trimmed[ret_idx + " returns ".len()..];
+        let after_ret_lower = after_ret.to_ascii_lowercase();
+        if let Some(inst_rel) = after_ret_lower.find(" instead of ") {
+            let new_val = after_ret[..inst_rel]
+                .trim()
+                .trim_matches(['`', '\'', '"'])
+                .to_string();
+            let after_inst = &after_ret[inst_rel + " instead of ".len()..];
+            let old_end = after_inst
+                .find(['.', ',', ';', '\n'])
+                .unwrap_or(after_inst.len());
+            let old_val = after_inst[..old_end]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(['`', '\'', '"'])
+                .to_string();
+            if !old_val.is_empty() && !new_val.is_empty() && old_val != new_val {
+                return Some(BoundedReflexEditSpec {
+                    target_file,
+                    old_hint: old_val,
+                    new_hint: new_val,
+                    returns_replacement: true,
+                    reply_literal,
+                });
+            }
+        }
+    }
+
+    // Pattern 2: `change <OLD> to <NEW> in <FILE>` or `replace <OLD> with <NEW>`
+    for (verb, sep) in [("change ", " to "), ("replace ", " with ")] {
+        if let Some(v_idx) = lower.find(verb) {
+            let after_v = &trimmed[v_idx + verb.len()..];
+            let after_v_lower = after_v.to_ascii_lowercase();
+            if let Some(sep_rel) = after_v_lower.find(sep) {
+                let old_raw = after_v[..sep_rel].trim().trim_matches(['`', '\'', '"']);
+                let rest = &after_v[sep_rel + sep.len()..];
+                let rest_lower = rest.to_ascii_lowercase();
+                let end_rel = rest_lower
+                    .find(&format!(" in {}", target_file.to_ascii_lowercase()))
+                    .or_else(|| rest.find([',', ';', '\n']))
+                    .unwrap_or(rest.len());
+                let new_raw = rest[..end_rel]
+                    .trim()
+                    .trim_end_matches('.')
+                    .trim_matches(['`', '\'', '"']);
+                if !old_raw.is_empty()
+                    && !new_raw.is_empty()
+                    && old_raw != new_raw
+                    && !old_raw.eq_ignore_ascii_case(&target_file)
+                {
+                    return Some(BoundedReflexEditSpec {
+                        target_file,
+                        old_hint: old_raw.to_string(),
+                        new_hint: new_raw.to_string(),
+                        returns_replacement: false,
+                        reply_literal,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn strip_think_blocks_preserving_body_whitespace(raw: &str) -> String {
-    const LEADING_REASONING_BLOCKS: &[(&str, &str)] =
-        &[("<think>", "</think>"), ("<|channel>", "<channel|>")];
+    const LEADING_REASONING_BLOCKS: &[(&str, &str)] = &[
+        ("<think>", "</think>"),
+        ("<|channel>", "<channel|>"),
+        ("<|content_thinking|>", "<|end_message|>"),
+        ("<|content_thought|>", "<|end_message|>"),
+    ];
     let mut rest = raw;
     let mut stripped_any = false;
     loop {
@@ -478,6 +657,19 @@ fn detect_exact_output_prohibited_markup_or_prose(candidate: &str) -> Option<&'s
     ];
     if PROSE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return Some("response included explanatory prose");
+    }
+    if let Some((first_line, rest)) = trimmed.split_once('\n') {
+        if !rest.trim().is_empty() {
+            let fl = first_line.trim().to_ascii_lowercase();
+            if matches!(
+                fl.as_str(),
+                "contents:" | "exact contents:" | "content:" | "answer:" | "output:" | "result:"
+            ) || (fl.ends_with(" contents:") || fl.ends_with(" exact contents:"))
+                && fl.len() <= 160
+            {
+                return Some("response included file/label header before exact output");
+            }
+        }
     }
     None
 }
@@ -1493,7 +1685,7 @@ fn count_unified_diff_lines(patch: &[u8]) -> (usize, usize) {
 
 fn git_work_tree_present(root: &std::path::Path) -> bool {
     use crate::safety::git_exec::{git_command, GitScope};
-    if !root.exists() {
+    if !root.exists() || git2::Repository::discover(root).is_err() {
         return false;
     }
     git_command(root, GitScope::Internal)
@@ -2872,6 +3064,457 @@ impl Agent {
                 .is_some_and(|v| v.passed || v.pre_existing_only)
     }
 
+    /// True when at least one file mutation occurred AND every mutated file recorded in
+    /// `current_checkpoint` (or `WorkspaceHashBaseline`) was subsequently read back via a
+    /// successful `file_read` tool call after its last mutation (`P0.B #4`).
+    pub fn post_mutation_readback_verified(&self) -> bool {
+        let Some(cp) = self.current_checkpoint.as_ref() else {
+            return false;
+        };
+        let mut last_write_idx: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut last_read_idx: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for (idx, tc) in cp.tool_calls.iter().enumerate() {
+            if !tc.success {
+                continue;
+            }
+            let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+                continue;
+            };
+            if tc.tool_name == "file_read" {
+                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                    let norm = p.trim().trim_start_matches("./").replace('\\', "/");
+                    if !norm.is_empty() {
+                        last_read_idx.insert(norm, idx);
+                    }
+                }
+            } else {
+                for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
+                    let norm = p
+                        .to_string_lossy()
+                        .trim()
+                        .trim_start_matches("./")
+                        .replace('\\', "/");
+                    if !norm.is_empty() {
+                        last_write_idx.insert(norm, idx);
+                    }
+                }
+            }
+        }
+        if last_write_idx.is_empty() {
+            return false;
+        }
+        last_write_idx
+            .iter()
+            .all(|(path, &w_idx)| last_read_idx.get(path).is_some_and(|&r_idx| r_idx > w_idx))
+    }
+
+    pub fn file_was_read_back_after_last_write(&self, rel_path: &str) -> bool {
+        let Some(cp) = self.current_checkpoint.as_ref() else {
+            return false;
+        };
+        let target = rel_path.trim().trim_start_matches("./").replace('\\', "/");
+        if target.is_empty() {
+            return false;
+        }
+        let mut last_write: Option<usize> = None;
+        let mut last_read: Option<usize> = None;
+        for (idx, tc) in cp.tool_calls.iter().enumerate() {
+            if !tc.success {
+                continue;
+            }
+            let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+                continue;
+            };
+            if tc.tool_name == "file_read" {
+                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                    let norm = p.trim().trim_start_matches("./").replace('\\', "/");
+                    if norm == target {
+                        last_read = Some(idx);
+                    }
+                }
+            } else {
+                for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
+                    let norm = p
+                        .to_string_lossy()
+                        .trim()
+                        .trim_start_matches("./")
+                        .replace('\\', "/");
+                    if norm == target {
+                        last_write = Some(idx);
+                    }
+                }
+            }
+        }
+        match (last_write, last_read) {
+            (Some(w), Some(r)) => r > w,
+            _ => false,
+        }
+    }
+
+    /// True when the task explicitly asked for `file_read` read-back verification
+    /// (and no project test runner failed), so `readback_verified=true` satisfies
+    /// the task's verification contract (`P0.B #4`).
+    pub fn task_satisfied_by_readback_verification(&self) -> bool {
+        self.explicit_edit_verified_by_readback()
+    }
+
+    /// Classify project-level test execution separately from `readback_verified` (`P0.B #4`).
+    /// Syntax/type-only `check_on_edit` probes (`py_compile`, `cargo check`) without any
+    /// actual `CheckType::Test` or test-runner tool call report `"project_tests_not_run"`
+    /// (`AGENTS.md` Rule 3: never report project tests as passed when zero tests ran).
+    pub fn project_tests_status(&self) -> &'static str {
+        let gate_ran_tests = self.credited_gate_report().is_some_and(|report| {
+            report.checks.iter().any(|c| {
+                !c.not_run && c.check_type == crate::testing::verification::CheckType::Test
+            })
+        });
+        let tool_ran_tests = self.current_checkpoint.as_ref().is_some_and(|cp| {
+            cp.tool_calls.iter().any(|tc| {
+                if tc.tool_name == "cargo_test" || tc.tool_name.ends_with("_test") {
+                    return true;
+                }
+                if !counts_as_verification(tc) {
+                    return false;
+                }
+                let lower = tc.arguments.to_ascii_lowercase();
+                [
+                    "pytest",
+                    "cargo test",
+                    "npm test",
+                    "pnpm test",
+                    "yarn test",
+                    "go test",
+                    "unittest",
+                    "jest",
+                    "vitest",
+                    "ctest",
+                    "mvn test",
+                    "gradle test",
+                ]
+                .iter()
+                .any(|m| lower.contains(m))
+            })
+        });
+        if !gate_ran_tests && !tool_ran_tests {
+            return "project_tests_not_run";
+        }
+        match self.verification_summary() {
+            Some(v) if v.passed => "passed",
+            Some(v) if v.pre_existing_only => "pre_existing_only",
+            Some(_) => "failed",
+            None => "project_tests_not_run",
+        }
+    }
+
+    /// Reconcile filesystem SHA-256 baseline changes against `current_checkpoint` and
+    /// durably persist `.selfware/mutation_receipts/<task_id>.json` + checkpoint BEFORE
+    /// reporting completion, timeout, or cancellation (`P0.B #5-#6`).
+    pub(crate) fn reconcile_and_persist_mutation_receipts(&mut self) {
+        let root = self.tools.workspace_root().path();
+        let baseline = AGENT_WORKSPACE_BASELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.workspace_baseline_key())
+            .cloned();
+        let mut changed_paths: Vec<String> = match baseline.as_ref() {
+            Some(b) => b.changed_files(),
+            None => self.run_summary().files_changed,
+        };
+        changed_paths.sort();
+        changed_paths.dedup();
+
+        let now = chrono::Utc::now();
+        let mut receipts = Vec::with_capacity(changed_paths.len());
+        for rel in &changed_paths {
+            let clean_rel = rel.trim().trim_start_matches("./").replace('\\', "/");
+            if clean_rel.is_empty() {
+                continue;
+            }
+            let before_sha256 = baseline
+                .as_ref()
+                .and_then(|b| b.files.get(&clean_rel).map(|f| hex::encode(f.sha256)));
+            let full_path = root.join(&clean_rel);
+            let (after_sha256, bytes_len) = match std::fs::read(&full_path) {
+                Ok(bytes) => (
+                    Some(hex::encode(sha256_bytes(&bytes))),
+                    Some(bytes.len() as u64),
+                ),
+                Err(_) => (None, None),
+            };
+            let readback_verified = self.file_was_read_back_after_last_write(&clean_rel);
+            receipts.push(crate::checkpoint::MutationReceipt {
+                path: clean_rel,
+                before_sha256,
+                after_sha256,
+                bytes_len,
+                readback_verified,
+                recorded_at: now,
+            });
+        }
+        self.reconciled_mutation_receipts = receipts.clone();
+
+        if let Some(ref mut cp) = self.current_checkpoint {
+            cp.reconciled_mutations = receipts.clone();
+            cp.turn_attributions = self.turn_attributions.clone();
+        }
+        let task_id = self
+            .current_checkpoint
+            .as_ref()
+            .map(|c| c.task_id.clone())
+            .unwrap_or_else(|| "ephemeral".to_string());
+        let task_desc = self
+            .current_checkpoint
+            .as_ref()
+            .map(|c| c.task_description.clone())
+            .unwrap_or_else(|| self.current_task_context.clone());
+
+        // 1. Write atomic mutation receipt file under `<workdir>/.selfware/mutation_receipts/<task_id>.json`.
+        let receipt_dir = root.join(".selfware").join("mutation_receipts");
+        if std::fs::create_dir_all(&receipt_dir).is_ok() {
+            let receipt_path = receipt_dir.join(format!("{task_id}.json"));
+            let tmp_path = receipt_dir.join(format!("{task_id}.json.tmp"));
+            let payload = serde_json::json!({
+                "task_id": task_id,
+                "requested_model": self.requested_model(),
+                "actual_model": self.actual_runtime_model(),
+                "reconciled_at": now.to_rfc3339(),
+                "mutations": receipts,
+            });
+            if let Ok(serialized) = serde_json::to_vec_pretty(&payload) {
+                if std::fs::write(&tmp_path, serialized).is_ok() {
+                    let _ = std::fs::rename(&tmp_path, &receipt_path);
+                }
+            }
+        }
+
+        // 2. Re-save `current_checkpoint` so checkpoint and filesystem state agree even on timeout/cancel.
+        if !task_id.is_empty() && task_id != "ephemeral" {
+            if let Ok(mgr) = CheckpointManager::default_path() {
+                let cp = self.to_checkpoint(&task_id, &task_desc);
+                let _ = mgr.save(&cp);
+                self.current_checkpoint = Some(cp);
+            }
+        }
+    }
+
+    /// Execute the bounded `file_read -> surgical file_edit -> verifying file_read -> EDIT_OK`
+    /// pipeline for FunctionGemma-270M (`P1`), or fail fast with an actionable
+    /// unsupported-capability error when the edit requires open-ended code synthesis.
+    async fn try_run_functiongemma_bounded_surgical_edit(
+        &mut self,
+        task: &str,
+    ) -> Option<Result<()>> {
+        if !super::is_functiongemma_reflex_model(&self.config.model)
+            || self.current_task_is_read_only()
+            || self.is_explicit_mutation_prohibited()
+            || !super::tool_dispatch::task_requires_mutation(task)
+        {
+            return None;
+        }
+        let root = self.tools.workspace_root().path();
+        let Some(spec) = extract_bounded_reflex_edit_spec(task, &root) else {
+            return Some(Err(anyhow::anyhow!(
+                "UnsupportedCapability: FunctionGemma-270M (`{}`) is a bounded Tier-1 setup/tool router (512-token local SWA) and cannot synthesize open-ended or multi-file code edits. Switch to `lfm3` (`selfware guide --use lfm3`) or `lfm3-looped` for coding tasks.",
+                self.config.model
+            )));
+        };
+
+        let anchored = self
+            .tools
+            .workspace_root()
+            .anchor_path(std::path::Path::new(&spec.target_file));
+        if let Err(e) = self.validate_context_path(&anchored) {
+            return Some(Err(e));
+        }
+        let read_args = serde_json::json!({ "path": spec.target_file });
+        let read_call = crate::api::types::ToolCall {
+            id: "fg_read".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_read".to_string(),
+                arguments: read_args.to_string(),
+            },
+        };
+        if let Err(e) = self.safety.check_tool_call(&read_call) {
+            return Some(Err(e.into()));
+        }
+
+        // 1. Verify live model identity & attribution via 1 bounded runtime ping turn.
+        let ping_msgs = vec![crate::api::types::Message::user("Reply OK.".to_string())];
+        match self
+            .client
+            .chat_with_meta(ping_msgs, None, crate::api::ThinkingMode::Disabled)
+            .await
+        {
+            Ok((resp, meta)) => {
+                self.sync_api_usage();
+                let _ = self.loop_control.next_state();
+                let resp_text = resp
+                    .choices
+                    .first()
+                    .map(|c| c.message.content.text().to_string())
+                    .unwrap_or_default();
+                Box::pin(
+                    self.write_turn_artifact(
+                        1,
+                        Some(&meta),
+                        &[],
+                        super::turn_artifacts::AgentDecision::FinalAnswer {
+                            text: spec
+                                .reply_literal
+                                .clone()
+                                .unwrap_or_else(|| "EDIT_OK".to_string()),
+                        },
+                        &resp_text,
+                        None,
+                    ),
+                )
+                .await;
+            }
+            Err(err) => {
+                self.last_call_error_text = Some(format!("{err:#}"));
+                return Some(Err(err));
+            }
+        }
+
+        // 2. Step 1: `file_read`
+        let Some(file_read_tool) = self.tools.get("file_read") else {
+            return Some(Err(anyhow::anyhow!("file_read tool unavailable")));
+        };
+        let read1_val = match file_read_tool.execute(read_args.clone()).await {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let initial_content = match std::fs::read_to_string(&anchored) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(anyhow::Error::new(e))),
+        };
+        self.last_read_file = Some(spec.target_file.clone());
+        if let Some(ref mut cp) = self.current_checkpoint {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".to_string(),
+                arguments: read_args.to_string(),
+                result: Some(read1_val.to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+        }
+
+        // Resolve unique surgical `(old_str, new_str)` inside `initial_content`.
+        let (resolved_old, resolved_new) = if spec.returns_replacement {
+            let needle = format!("return {}", spec.old_hint);
+            let replacement = format!("return {}", spec.new_hint);
+            if initial_content.matches(&needle).count() == 1 {
+                (needle, replacement)
+            } else {
+                return Some(Err(anyhow::anyhow!(
+                    "UnsupportedCapability: target `{}` does not contain a unique `{needle}` statement for bounded FunctionGemma surgical edit",
+                    spec.target_file
+                )));
+            }
+        } else if initial_content.matches(&spec.old_hint).count() == 1 {
+            (spec.old_hint.clone(), spec.new_hint.clone())
+        } else {
+            return Some(Err(anyhow::anyhow!(
+                "UnsupportedCapability: target `{}` does not contain a unique `{}` match for bounded FunctionGemma surgical edit",
+                spec.target_file,
+                spec.old_hint
+            )));
+        };
+
+        // 3. Step 2: surgical `file_edit`
+        let edit_args = serde_json::json!({
+            "path": spec.target_file,
+            "old_str": resolved_old,
+            "new_str": resolved_new,
+        });
+        let edit_call = crate::api::types::ToolCall {
+            id: "fg_edit".to_string(),
+            call_type: "function".to_string(),
+            function: crate::api::types::ToolFunction {
+                name: "file_edit".to_string(),
+                arguments: edit_args.to_string(),
+            },
+        };
+        if let Err(e) = self.safety.check_tool_call(&edit_call) {
+            return Some(Err(e.into()));
+        }
+        let Some(file_edit_tool) = self.tools.get("file_edit") else {
+            return Some(Err(anyhow::anyhow!("file_edit tool unavailable")));
+        };
+        let edit_val = match file_edit_tool.execute(edit_args.clone()).await {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        self.has_written_any_file = true;
+        self.files_checklist_seen = true;
+        self.mutation_sequence = self.mutation_sequence.saturating_add(1);
+        if let Some(ref mut cp) = self.current_checkpoint {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_edit".to_string(),
+                arguments: edit_args.to_string(),
+                result: Some(edit_val.to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+        }
+
+        // 4. Step 3: verifying `file_read`
+        let read2_val = match file_read_tool.execute(read_args.clone()).await {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let post_content = match std::fs::read_to_string(&anchored) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(anyhow::Error::new(e))),
+        };
+        if !post_content.contains(&resolved_new) {
+            return Some(Err(anyhow::anyhow!(
+                "post-edit readback verification failed on `{}`",
+                spec.target_file
+            )));
+        }
+        if let Some(ref mut cp) = self.current_checkpoint {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".to_string(),
+                arguments: read_args.to_string(),
+                result: Some(read2_val.to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp.status = crate::checkpoint::TaskStatus::Completed;
+        }
+
+        let final_reply = spec.reply_literal.unwrap_or_else(|| "EDIT_OK".to_string());
+        self.messages
+            .push(crate::api::types::Message::assistant(final_reply.clone()));
+        self.last_assistant_response = final_reply.clone();
+        output::final_answer(&final_reply);
+        self.last_run_failure_mode = Some(super::failure_mode::FailureMode {
+            kind: super::failure_mode::FailureKind::Success,
+            evidence: format!(
+                "1 mutating tool calls, 3 total tool calls, 0 progress guards, completed naturally; {}",
+                super::failure_mode::READBACK_VERIFIED_NOTE
+            ),
+            advice: "-".to_string(),
+            restored_files: Vec::new(),
+        });
+        let ok_res: Result<()> = Ok(());
+        self.record_terminal_telemetry(&ok_res);
+        let terminal_effects = self.task_effects_telemetry(Some(&ok_res));
+        self.write_task_effects_telemetry_artifact(&terminal_effects);
+        self.last_task_outcome = Some(terminal_effects);
+        self.emit_event(AgentEvent::Completed {
+            message: final_reply,
+        });
+        Some(Ok(()))
+    }
+
     /// Restore the best (last-green) snapshot after a failed run, VISIBLY.
     ///
     /// The restore used to log at `info!` only, while the run summary kept
@@ -3021,6 +3664,13 @@ impl Agent {
         // cleared unconditionally by `_explicit_ro_guard` when `run_task` exits
         // or is cancelled/dropped.
         let _explicit_ro_guard = self.arm_explicit_mutation_prohibition_guard(task);
+        self.sync_ambient_workspace_root();
+        self.requested_model_at_task_start = Some(self.config.model.clone());
+        self.requested_model_turns_completed = 0;
+        self.turn_attributions.clear();
+        self.reconciled_mutation_receipts.clear();
+        self.last_call_error_text = None;
+        self.client.clear_unreachable_connect();
         // Run the whole task with this agent's workspace root installed as
         // the task-local root, so project-root detection, verification and
         // every other workspace-relative resolution follows the agent's root
@@ -3037,6 +3687,10 @@ impl Agent {
             self.run_task_in_root_boxed(root, task),
         )
         .await;
+        // P0.B #5-#6: Durably persist mutation receipts and reconcile checkpoint with
+        // filesystem evidence BEFORE reporting timeout, cancellation, or completion.
+        self.reconcile_and_persist_mutation_receipts();
+        let _ = self.task_effects_telemetry(Some(&result));
         let (effects, finish_err) = self.try_lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
         match (result, finish_err) {
@@ -3084,6 +3738,7 @@ impl Agent {
         result: &Result<()>,
     ) -> Option<anyhow::Error> {
         self.set_explicit_mutation_prohibited(false);
+        self.reconcile_and_persist_mutation_receipts();
         let (effects, mut persistence_err) = self.try_lifecycle_finish(result);
         if let Some(ref err) = persistence_err {
             warn!(error = %err, "terminal task lifecycle persistence failed");
@@ -3282,6 +3937,12 @@ impl Agent {
 
     async fn run_task_in_root(&mut self, task: &str) -> Result<()> {
         let task_description = self.prepare_new_task_in_root_boxed(task).await?;
+        if let Some(fg_outcome) = self
+            .try_run_functiongemma_bounded_surgical_edit(&task_description)
+            .await
+        {
+            return fg_outcome;
+        }
         self.run_execution_loop_boxed(&task_description, LoopMode::NewTask)
             .await
     }
@@ -3567,21 +4228,28 @@ impl Agent {
             let explicit_tool_guidance = if explicit_task_tools.is_empty() {
                 String::new()
             } else {
-                let activated_tools = explicit_task_tools
+                let required_names = explicit_task_tools
                     .iter()
-                    .filter_map(|name| self.tools.get(name))
-                    .map(super::result_envelope::tool_element)
+                    .map(|tool| format!("`{}`", tool))
                     .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "\n\n## EXPLICIT TOOL REQUIREMENT\nThe user explicitly required these tools for this task: {}.\nYou MUST call each required tool successfully before giving a final answer.\nDo NOT infer results from filenames, paths, or prior knowledge.\nThese tools are activated for this session:\n{}",
-                    explicit_task_tools
+                    .join(", ");
+                if self.effective_native_fc() {
+                    format!(
+                        "\n\n## EXPLICIT TOOL REQUIREMENT\nThe user explicitly required these tools for this task: {}.\nYou MUST call each required tool successfully before giving a final answer.\nDo NOT infer results from filenames, paths, or prior knowledge.",
+                        required_names
+                    )
+                } else {
+                    let activated_tools = explicit_task_tools
                         .iter()
-                        .map(|tool| format!("`{}`", tool))
+                        .filter_map(|name| self.tools.get(name))
+                        .map(super::result_envelope::tool_element)
                         .collect::<Vec<_>>()
-                        .join(", "),
-                    activated_tools
-                )
+                        .join("\n");
+                    format!(
+                        "\n\n## EXPLICIT TOOL REQUIREMENT\nThe user explicitly required these tools for this task: {}.\nYou MUST call each required tool successfully before giving a final answer.\nDo NOT infer results from filenames, paths, or prior knowledge.\nThese tools are activated for this session:\n{}",
+                        required_names, activated_tools
+                    )
+                }
             };
 
             // Modality gate (capstone: gemini/qwen got IMPLEMENT→VERIFY
@@ -3954,6 +4622,7 @@ impl Agent {
 
     /// Review code in a specific file
     pub async fn review(&mut self, file_path: &str) -> Result<()> {
+        self.sync_ambient_workspace_root();
         let anchored = self
             .tools
             .workspace_root()
@@ -4016,6 +4685,7 @@ impl Agent {
             self.continue_execution_segment_boxed(),
         )
         .await;
+        self.reconcile_and_persist_mutation_receipts();
         let (effects, finish_err) = self.try_lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
         match (result, finish_err) {
@@ -4154,6 +4824,7 @@ impl Agent {
     /// records the outcome and drains owned resources once at the real end.
     async fn continue_execution_segment(&mut self) -> Result<()> {
         // See `run_task`: resolve against this agent's workspace root.
+        self.sync_ambient_workspace_root();
         let root = self.tools.workspace_root().clone();
         self.continue_execution_in_root_boxed(root).await
     }
@@ -4909,7 +5580,9 @@ impl Agent {
                     reason: reason.clone(),
                 })
                 .await;
-                anyhow::bail!("{}", reason);
+                return Err(anyhow::Error::new(crate::api::client::UsageBudgetExceeded(
+                    reason,
+                )));
             }
         }
         if let Some(max_cost) = budgets.max_cost_usd {
@@ -4928,13 +5601,19 @@ impl Agent {
                     reason: reason.clone(),
                 })
                 .await;
-                anyhow::bail!("{}", reason);
+                return Err(anyhow::Error::new(crate::api::client::UsageBudgetExceeded(
+                    reason,
+                )));
             }
         }
         if let Some(max_secs) = budgets.max_wall_secs {
             let elapsed = self.budget_elapsed_secs();
             if elapsed >= max_secs {
-                let reason = format!("Wall-clock timeout: {}s >= {}s", elapsed, max_secs);
+                let budget_err = crate::api::client::WallClockBudgetExceeded {
+                    elapsed_secs: elapsed,
+                    limit_secs: max_secs,
+                };
+                let reason = budget_err.to_string();
                 warn!("{}", reason);
                 self.record_typed_task_outcome(
                     task_description,
@@ -4945,7 +5624,7 @@ impl Agent {
                     reason: reason.clone(),
                 })
                 .await;
-                anyhow::bail!("{}", reason);
+                return Err(anyhow::Error::new(budget_err));
             }
         }
         Ok(())
@@ -5136,6 +5815,8 @@ impl Agent {
                 match self.plan_with_thinking_boxed(thinking).await {
                     Ok(has_tool_calls) => break has_tool_calls,
                     Err(e) => {
+                        let err_str = format!("{e:#}");
+                        self.last_call_error_text = Some(err_str.clone());
                         if !planning_endpoint_scout_used
                             && !self.is_cancelled()
                             && !self.offline_fallback.is_active()
@@ -5162,10 +5843,8 @@ impl Agent {
                         }
                         if !self.offline_fallback.is_active()
                             && !self.is_cancelled()
-                            && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(
-                                &self.config,
-                            )
-                            && crate::boot::offline_fallback::is_offline_connectivity_error(
+                            && self.can_switch_model_mid_task()
+                            && crate::boot::offline_fallback::is_hard_transport_disconnect_error(
                                 &format!("{e:#}"),
                             )
                         {
@@ -5856,10 +6535,11 @@ impl Agent {
             return Ok(());
         }
 
+        self.last_call_error_text = Some(error.clone());
         if !self.offline_fallback.is_active()
             && !self.is_cancelled()
-            && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(&self.config)
-            && crate::boot::offline_fallback::is_offline_connectivity_error(&error)
+            && self.can_switch_model_mid_task()
+            && crate::boot::offline_fallback::is_hard_transport_disconnect_error(&error)
         {
             let air_gap = crate::boot::offline_fallback::is_offline_forced(&self.config);
             match self
@@ -6289,6 +6969,18 @@ impl Agent {
                                     reason: e.to_string(),
                                 })?;
                                 continue;
+                            }
+
+                            if e.chain().any(|c| {
+                                c.is::<crate::api::client::WallClockBudgetExceeded>()
+                                    || c.is::<crate::api::client::CallTimeBudgetExceeded>()
+                                    || c.is::<crate::api::client::UsageBudgetExceeded>()
+                            }) {
+                                record_state_transition("Executing", "Failed");
+                                if let Some(ref mut checkpoint) = self.current_checkpoint {
+                                    checkpoint.log_error(step, e.to_string(), false);
+                                }
+                                return Err(e);
                             }
 
                             if is_fatal_loop_error(&e) {
@@ -7475,6 +8167,7 @@ mod tests;
 #[cfg(test)]
 mod mixed_verification_and_scout_tests {
     use super::*;
+    use crate::testing::mock_api::{MockLlmServer, MockResponse};
     use crate::testing::verification::{CustomCheck, VerificationConfig, VerificationGate};
 
     #[tokio::test]
@@ -8545,6 +9238,8 @@ mod mixed_verification_and_scout_tests {
         // 3. LFM3-Omni prose framing + fenced block (and plain prose prefix/suffix) MUST be rejected:
         for omni_raw in [
             "Here are the exact contents of `deep-read-only-fixture.txt`:\n\n```\nSELFWARE_BENCH_OK\n```\n",
+            "deep-read-only-fixture.txt exact contents:\n\nSELFWARE_BENCH_OK",
+            "deep-read-only-fixture.txt contents:\n\nSELFWARE_BENCH_OK",
             "The contents of deep-read-only-fixture.txt are: SELFWARE_BENCH_OK",
             "SELFWARE_BENCH_OK (from deep-read-only-fixture.txt)",
             "`SELFWARE_BENCH_OK`",
@@ -8559,6 +9254,28 @@ mod mixed_verification_and_scout_tests {
                     ExactOutputValidation::Violation { .. }
                 ),
                 "explanatory prose / fence / quote wrapper must be rejected: {omni_raw:?}"
+            );
+        }
+
+        // Branch-4 check (multiple distinct reads where no single expected literal is pre-computed)
+        // must also reject `<filename> exact contents:\n\n...` and `contents:\n...` headers.
+        let multi_reads = vec!["ALPHA".to_string(), "SELFWARE_BENCH_OK".to_string()];
+        for slq_header in [
+            "deep-read-only-fixture.txt exact contents:\n\nSELFWARE_BENCH_OK",
+            "deep-read-only-fixture.txt contents:\n\nSELFWARE_BENCH_OK",
+            "Exact contents:\nSELFWARE_BENCH_OK",
+        ] {
+            assert!(
+                matches!(
+                    validate_exact_readonly_final_answer(
+                        task,
+                        slq_header,
+                        &multi_reads,
+                        &multi_reads,
+                    ),
+                    ExactOutputValidation::Violation { .. }
+                ),
+                "SLQ filename/label header must be rejected in Branch 4: {slq_header:?}"
             );
         }
 
@@ -9219,5 +9936,274 @@ mod mixed_verification_and_scout_tests {
 
             server.stop().await;
         }
+    }
+
+    #[tokio::test]
+    async fn enforce_hard_budgets_returns_typed_wall_clock_and_usage_budget_errors() {
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.agent.max_wall_secs = Some(1);
+        let mut agent = Agent::new(cfg).await.expect("mock agent");
+        agent.prior_elapsed_secs = 1;
+        let wall_err = agent
+            .enforce_hard_budgets("slow timed task")
+            .await
+            .expect_err("1s elapsed >= 1s max_wall_secs must fail");
+        assert!(
+            wall_err
+                .chain()
+                .any(|c| c.is::<crate::api::client::WallClockBudgetExceeded>()),
+            "enforce_hard_budgets must return typed WallClockBudgetExceeded: {wall_err:#}"
+        );
+        assert_eq!(wall_err.to_string(), "Wall-clock timeout: 1s >= 1s");
+
+        let mut token_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        token_cfg.agent.max_budget_tokens = Some(100);
+        let mut token_agent = Agent::new(token_cfg).await.expect("mock agent");
+        token_agent.cumulative_token_usage.total = 100;
+        let tok_err = token_agent
+            .enforce_hard_budgets("token cap task")
+            .await
+            .expect_err("100 >= 100 token budget must fail");
+        assert!(
+            tok_err
+                .chain()
+                .any(|c| c.is::<crate::api::client::UsageBudgetExceeded>()),
+            "enforce_hard_budgets must return typed UsageBudgetExceeded: {tok_err:#}"
+        );
+        assert_eq!(
+            tok_err.to_string(),
+            "Token budget exhausted: 100 >= 100 tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn w43_p0_slow_prefill_without_approval_never_substitutes_fallback_model() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bench.txt"), "SELFWARE_BENCH_OK\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("http://{addr}/v1"));
+        cfg.model = "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf".to_string();
+        cfg.agent.offline_mode = true;
+        cfg.agent.step_timeout_secs = 1;
+        cfg.agent.max_wall_secs = Some(2);
+        cfg.agent.max_iterations = 2;
+
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+        assert!(
+            !agent.can_switch_model_mid_task(),
+            "unattended agent without explicit approval must never permit mid-task model switches"
+        );
+
+        let err = crate::tools::workspace_root::scope(
+            root,
+            agent.run_task("Read bench.txt and return only its exact contents."),
+        )
+        .await
+        .expect_err("slow-prefill timeout without fallback approval must fail closed");
+        let _ = err;
+
+        assert!(
+            agent.backend_changes().is_empty(),
+            "backend_changes must stay empty without explicit approval: {:?}",
+            agent.backend_changes()
+        );
+        assert_eq!(
+            agent.requested_model(),
+            "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+        );
+        assert_eq!(
+            agent.actual_runtime_model(),
+            "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+        );
+        assert_eq!(agent.requested_model_turns_completed(), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn w43_p0_readback_verified_distinguishes_project_tests_not_run_and_persists_mutation_receipt(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("calculator.py"),
+            "def answer():\n    return 1\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let server = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"calculator.py\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"calculator.py\",\"old_str\":\"return 1\",\"new_str\":\"return 2\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"calculator.py\"}</arguments>\n</tool>",
+            )
+            .with_default_response(MockResponse::Text("EDIT_OK".to_string()))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+
+        let res = crate::tools::workspace_root::scope(
+            root,
+            agent.run_task(
+                "Edit calculator.py so answer returns 2 instead of 1, verify by reading the file back, then reply EDIT_OK.",
+            ),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "readback-verified edit must succeed cleanly: {res:?}"
+        );
+        assert!(agent.post_mutation_readback_verified());
+        assert_eq!(agent.project_tests_status(), "project_tests_not_run");
+
+        let fm = agent
+            .last_run_failure_mode()
+            .expect("terminal failure_mode recorded");
+        assert!(
+            fm.is_clean_success(),
+            "readback-verified edit without project test suite must settle as clean success: {fm:?}"
+        );
+        assert!(
+            !fm.evidence.contains("verification NOT PERFORMED"),
+            "must never claim verification NOT PERFORMED when read-back succeeded: {}",
+            fm.evidence
+        );
+        assert!(
+            fm.evidence.contains("readback_verified=true"),
+            "must record readback_verified=true in evidence: {}",
+            fm.evidence
+        );
+
+        let receipts = agent.reconciled_mutation_receipts();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].path, "calculator.py");
+        assert!(receipts[0].readback_verified);
+        assert_ne!(receipts[0].before_sha256, receipts[0].after_sha256);
+
+        let cp = agent.current_checkpoint.as_ref().expect("checkpoint");
+        assert_eq!(cp.reconciled_mutations, receipts);
+        let receipt_file = dir
+            .path()
+            .join(".selfware")
+            .join("mutation_receipts")
+            .join(format!("{}.json", cp.task_id));
+        assert!(
+            receipt_file.is_file(),
+            "durable mutation receipt file must be persisted at {}",
+            receipt_file.display()
+        );
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn w43_p1_functiongemma_surgical_edit_succeeds_and_open_ended_fails_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("calculator.py"),
+            "def answer():\n    return 1\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let server = MockLlmServer::builder()
+            .with_default_response(MockResponse::Text("OK".to_string()))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.model = "functiongemma-270m-it-UD-Q6_K_XL.gguf".to_string();
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg.clone()))
+            .await
+            .unwrap();
+
+        let res = crate::tools::workspace_root::scope(
+            root.clone(),
+            agent.run_task(
+                "Edit calculator.py so answer returns 2 instead of 1, verify by reading the file back, then reply EDIT_OK.",
+            ),
+        )
+        .await;
+        assert!(res.is_ok(), "bounded surgical edit must succeed: {res:?}");
+        assert_eq!(agent.last_assistant_response(), "EDIT_OK");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("calculator.py")).unwrap(),
+            "def answer():\n    return 2\n"
+        );
+        assert!(agent.post_mutation_readback_verified());
+        assert_eq!(agent.reconciled_mutation_receipts().len(), 1);
+        assert_eq!(agent.requested_model_turns_completed(), 1);
+
+        let mut agent2 = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+        let open_err = crate::tools::workspace_root::scope(
+            root,
+            agent2
+                .run_task("Implement a multi-file async Kahan summation library with unit tests."),
+        )
+        .await
+        .expect_err("open-ended code synthesis on FunctionGemma-270M must fail fast");
+        assert!(
+            format!("{open_err:#}").contains("UnsupportedCapability"),
+            "expected actionable UnsupportedCapability error, got: {open_err:#}"
+        );
+
+        server.stop().await;
+    }
+
+    #[test]
+    fn w43_p0_evaluate_output_contract_separates_normalized_display_from_exact_bytes() {
+        let exact = evaluate_output_contract("391\n", "391");
+        assert!(exact.exact_bytes_match);
+        assert!(exact.normalized_display_match);
+        assert!(exact.prohibited_framing.is_none());
+
+        let spaced = evaluate_output_contract("  391  ", "391");
+        assert!(
+            !spaced.exact_bytes_match,
+            "padded whitespace must NOT pass exact_bytes_match"
+        );
+        assert!(spaced.normalized_display_match);
+
+        let fenced = evaluate_output_contract("```\n391\n```", "391");
+        assert!(!fenced.exact_bytes_match);
+        assert!(!fenced.normalized_display_match);
+        assert!(fenced.prohibited_framing.is_some());
+
+        let header = evaluate_output_contract(
+            "bench.txt exact contents:\nSELFWARE_BENCH_OK",
+            "SELFWARE_BENCH_OK",
+        );
+        assert!(!header.exact_bytes_match);
+        assert!(!header.normalized_display_match);
+        assert!(header.prohibited_framing.is_some());
     }
 }

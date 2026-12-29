@@ -3576,6 +3576,24 @@ async fn probe_cached_local_boot_candidate(
 
     if let Some(port) = healthy_port {
         let live_url = format!("http://127.0.0.1:{port}/v1");
+        if crate::agent::is_heavy_local_native_model(resolved_model) {
+            if let Err(canary_err) =
+                verify_heavy_model_direct_canary(&live_url, resolved_model, offline_active).await
+            {
+                return Some(ReadinessVerificationOutcome {
+                    level: crate::boot::state_machine::ReadinessEvidenceLevel::EndpointVerified,
+                    served_model: Some(resolved_model.to_string()),
+                    context_length: Some(resolved_ctx),
+                    endpoint_verified: true,
+                    tool_use_verified: false,
+                    first_task_verified: false,
+                    stub_rejected: false,
+                    latency_ms: 0,
+                    detail: format!("heavy-model direct canary failed: {canary_err}"),
+                    stage_notes: vec![canary_err],
+                });
+            }
+        }
         Some(
             verify_coding_readiness_evidence_in_workspace_with_offline(
                 &live_url,
@@ -3606,15 +3624,50 @@ async fn probe_cached_local_boot_candidate(
         .await
         {
             Ok(Ok(live_url)) => {
-                let res = verify_coding_readiness_evidence_in_workspace_with_offline(
-                    &live_url,
-                    resolved_model,
-                    None,
-                    Some(cwd),
-                    std::time::Duration::from_secs(15),
-                    offline_active,
-                )
-                .await;
+                let res = if crate::agent::is_heavy_local_native_model(resolved_model) {
+                    match verify_heavy_model_direct_canary(
+                        &live_url,
+                        resolved_model,
+                        offline_active,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            verify_coding_readiness_evidence_in_workspace_with_offline(
+                                &live_url,
+                                resolved_model,
+                                None,
+                                Some(cwd),
+                                std::time::Duration::from_secs(30),
+                                offline_active,
+                            )
+                            .await
+                        }
+                        Err(canary_err) => ReadinessVerificationOutcome {
+                            level:
+                                crate::boot::state_machine::ReadinessEvidenceLevel::EndpointVerified,
+                            served_model: Some(resolved_model.to_string()),
+                            context_length: Some(resolved_ctx),
+                            endpoint_verified: true,
+                            tool_use_verified: false,
+                            first_task_verified: false,
+                            stub_rejected: false,
+                            latency_ms: 0,
+                            detail: format!("heavy-model direct canary failed: {canary_err}"),
+                            stage_notes: vec![canary_err],
+                        },
+                    }
+                } else {
+                    verify_coding_readiness_evidence_in_workspace_with_offline(
+                        &live_url,
+                        resolved_model,
+                        None,
+                        Some(cwd),
+                        std::time::Duration::from_secs(15),
+                        offline_active,
+                    )
+                    .await
+                };
                 crate::boot::model::shutdown_native_boot_server_async().await;
                 crate::boot::model::shutdown_background_boot_server();
                 res
@@ -3662,6 +3715,91 @@ async fn probe_cached_local_boot_candidate(
     }
 }
 
+async fn verify_heavy_model_direct_canary(
+    live_url: &str,
+    expected_model: &str,
+    offline_active: bool,
+) -> std::result::Result<(), String> {
+    if let Err(e) = crate::boot::offline_fallback::ensure_endpoint_allowed_for_offline_state(
+        live_url,
+        offline_active,
+    ) {
+        return Err(format!("offline egress check failed: {e}"));
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(45))
+        .build()
+        .map_err(|e| format!("building direct canary client failed: {e}"))?;
+    let url = format!("{}/chat/completions", live_url.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": expected_model,
+            "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "stream": false
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("direct canary request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("direct canary HTTP {}", resp.status()));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("direct canary invalid JSON: {e}"))?;
+    let served = body.get("model").and_then(|v| v.as_str()).unwrap_or("");
+    if !served_model_matches_requested_family(expected_model, Some(served)) {
+        return Err(format!(
+            "direct canary served substituted model `{served}` instead of requested `{expected_model}`"
+        ));
+    }
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if content != "OK" {
+        return Err(format!(
+            "direct exact-output canary expected `OK`, got `{}`",
+            content.chars().take(80).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn served_model_matches_requested_family(
+    requested_model: &str,
+    served_model: Option<&str>,
+) -> bool {
+    let Some(served) = served_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let req_norm = requested_model
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let srv_norm = served.to_ascii_lowercase().replace('_', "-");
+    if srv_norm.contains("functiongemma") || srv_norm == "boot-assistant" {
+        return req_norm.contains("functiongemma") || req_norm == "boot-assistant";
+    }
+    if req_norm.contains("bonsai") {
+        return srv_norm.contains("bonsai");
+    }
+    if req_norm.contains("inkling") {
+        return srv_norm.contains("inkling");
+    }
+    if req_norm.contains("lfm3") || req_norm.contains("lfm-3") {
+        return srv_norm.contains("lfm3")
+            || srv_norm.contains("lfm-3")
+            || srv_norm.contains("lfm 3");
+    }
+    true
+}
+
 fn candidate_passes_auto_readiness_gate(
     model_id: &str,
     outcome: &ReadinessVerificationOutcome,
@@ -3669,8 +3807,20 @@ fn candidate_passes_auto_readiness_gate(
     if outcome.stub_rejected {
         return false;
     }
+    // P1: Heavy 26B-27B models (`bonsai`, `inkling`) are blocked from automatic
+    // onboarding until the ORIGINAL model (never a fallback substitute) passes
+    // both direct tool/exact canaries (`tool_use_verified`) and an actual agent
+    // workspace task (`first_task_verified` / `FirstTaskVerified`).
+    if crate::agent::is_heavy_local_native_model(model_id) {
+        return outcome.endpoint_verified
+            && outcome.tool_use_verified
+            && outcome.first_task_verified
+            && outcome.level
+                == crate::boot::state_machine::ReadinessEvidenceLevel::FirstTaskVerified
+            && served_model_matches_requested_family(model_id, outcome.served_model.as_deref());
+    }
     if outcome.level.is_coding_ready() {
-        return true;
+        return served_model_matches_requested_family(model_id, outcome.served_model.as_deref());
     }
     is_bounded_setup_router_model(model_id)
         && outcome.tool_use_verified
@@ -5798,5 +5948,67 @@ context_length = 32768
         assert!(format!("{err:#}").contains("local-lfm3-omni-looped-128k"));
 
         let _ = (env_guard, clear_guard);
+    }
+
+    #[test]
+    fn w43_p1_heavy_models_require_first_task_verified_and_reject_substituted_served_model() {
+        use crate::boot::state_machine::ReadinessEvidenceLevel;
+
+        for heavy_model in [
+            "Ternary-Bonsai-2.5-27B-PTQ1_0",
+            "Inkling-2-Mini-GSQ-RCO-Q2_K_XL",
+        ] {
+            let tool_only = ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::ToolUseVerified,
+                served_model: Some(heavy_model.to_string()),
+                context_length: Some(32768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: false,
+                stub_rejected: false,
+                latency_ms: 150,
+                detail: "tool probe only".to_string(),
+                stage_notes: Vec::new(),
+            };
+            assert!(
+                !candidate_passes_auto_readiness_gate(heavy_model, &tool_only),
+                "{heavy_model} must be blocked from auto-onboarding without FirstTaskVerified"
+            );
+
+            let substituted_fg = ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some("functiongemma-270m-it".to_string()),
+                context_length: Some(32768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 80,
+                detail: "substituted fallback served_model".to_string(),
+                stage_notes: Vec::new(),
+            };
+            assert!(
+                !candidate_passes_auto_readiness_gate(heavy_model, &substituted_fg),
+                "{heavy_model} must never pass readiness via substituted functiongemma served_model"
+            );
+
+            let genuine_ready = ReadinessVerificationOutcome {
+                level: ReadinessEvidenceLevel::FirstTaskVerified,
+                served_model: Some(heavy_model.to_string()),
+                context_length: Some(32768),
+                endpoint_verified: true,
+                tool_use_verified: true,
+                first_task_verified: true,
+                stub_rejected: false,
+                latency_ms: 350,
+                detail: "direct canary + Stage 3 workspace task verified on original model"
+                    .to_string(),
+                stage_notes: Vec::new(),
+            };
+            assert!(
+                candidate_passes_auto_readiness_gate(heavy_model, &genuine_ready),
+                "{heavy_model} must pass readiness once original model passes FirstTaskVerified"
+            );
+        }
     }
 }

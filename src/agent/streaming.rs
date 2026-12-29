@@ -1955,6 +1955,7 @@ impl Agent {
                 effective_max_tokens: request_meta.effective_max_tokens,
                 max_tokens_clamped: request_meta.max_tokens_clamped,
                 prompt_floor_verified,
+                runtime_attribution: request_meta.runtime_attribution,
             };
         }
 

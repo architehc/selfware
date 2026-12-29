@@ -485,6 +485,7 @@ const EXPOSED_REASONING_MARKERS: &[&str] = &[
     "<|thought|>",
     "</|thought|>",
     "<|end_thought|>",
+    "<|content_thinking|>",
     "<|content_thought|>",
     "<|channel>thought",
     "<channel|>",
