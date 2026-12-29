@@ -18336,25 +18336,43 @@ mod tests {
             );
             stream.write_all(raw_req.as_bytes()).await.unwrap();
 
+            // Read until the HTTP 200 header AND the first model-generated SSE piece
+            // ("xxxx") arrive so the worker thread has definitely entered
+            // `MockNativeModel::generate_streaming` (not still queued at `generated == 0`
+            // behind parallel unit tests on 4-vCPU ARM64 CI runners).
+            let mut initial_buf = Vec::new();
             let mut first_buf = [0u8; 1024];
-            let n = stream.read(&mut first_buf).await.unwrap();
-            assert!(n > 0);
+            while !String::from_utf8_lossy(&initial_buf).contains("xxxx") {
+                let n = stream.read(&mut first_buf).await.unwrap();
+                assert!(
+                    n > 0,
+                    "server closed before emitting first generated SSE chunk"
+                );
+                initial_buf.extend_from_slice(&first_buf[..n]);
+            }
 
-            // Pause reading so TCP window + bounded SSE channel apply backpressure.
+            // Wait for the producer to fill the bounded SSE channel + TCP socket buffers,
+            // then pause reading so backpressure stalls generation well before 800 chunks.
+            for _ in 0..300 {
+                if generated.load(Ordering::Acquire) >= NATIVE_SSE_CHANNEL_CAPACITY {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             tokio::time::sleep(Duration::from_millis(80)).await;
             let stalled_at = generated.load(Ordering::Acquire);
             assert!(
-                stalled_at < 750,
-                "bounded SSE backpressure must prevent generating all 800 4KiB chunks into RAM, stalled_at={stalled_at}"
+                (NATIVE_SSE_CHANNEL_CAPACITY..750).contains(&stalled_at),
+                "bounded SSE backpressure must stall generation between {NATIVE_SSE_CHANNEL_CAPACITY} and 750 chunks, stalled_at={stalled_at}"
             );
 
             // Disconnect paused TCP client -> worker unblocks, aborts generation, and resets KV.
             drop(stream);
-            for _ in 0..200 {
+            for _ in 0..300 {
                 if aborted.load(Ordering::Acquire) && resets.load(Ordering::Acquire) >= 1 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
             }
             assert!(
                 aborted.load(Ordering::Acquire),

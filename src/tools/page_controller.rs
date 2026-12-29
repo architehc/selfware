@@ -615,12 +615,16 @@ impl PlaywrightBridge {
         let dead: BridgeDeadState = Arc::new(std::sync::Mutex::new(None));
         let stderr_tail: BridgeStderrTail = Arc::new(std::sync::Mutex::new(Default::default()));
         let stderr_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stdout_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stdout_notify = Arc::new(tokio::sync::Notify::new());
         let child = Arc::new(Mutex::new(child));
 
         let reader_dead = Arc::clone(&dead);
         let reader_child = Arc::clone(&child);
         let reader_tail = Arc::clone(&stderr_tail);
         let reader_stderr_done = Arc::clone(&stderr_done);
+        let reader_stdout_done = Arc::clone(&stdout_done);
+        let reader_stdout_notify = Arc::clone(&stdout_notify);
         let reader_registry_entry = registry_entry.clone();
 
         // Background reader task — reads NDJSON responses from stdout. On EOF
@@ -703,20 +707,35 @@ impl PlaywrightBridge {
                 }
             }
 
+            reader_stdout_done.store(true, std::sync::atomic::Ordering::Release);
+            reader_stdout_notify.notify_waiters();
             debug!("Playwright-bridge stdout reader exited");
         });
 
         // A descendant can inherit stdout and keep it open after Node exits,
         // so EOF alone is not a reliable lifecycle signal. Observe the direct
         // child independently; WNOWAIT pins its pgid until group teardown.
+        // Give `reader_handle` a bounded EOF-drain window first so responses
+        // written immediately before child exit are delivered before `pending`
+        // is cleared.
         let exit_child = Arc::clone(&child);
         let exit_pending = Arc::clone(&pending);
         let exit_dead = Arc::clone(&dead);
         let exit_tail = Arc::clone(&stderr_tail);
         let exit_stderr_done = Arc::clone(&stderr_done);
+        let exit_stdout_done = Arc::clone(&stdout_done);
+        let exit_stdout_notify = Arc::clone(&stdout_notify);
         let exit_registry_entry = registry_entry.clone();
         let exit_handle = tokio::spawn(async move {
             crate::tools::process_guard::wait_for_locked_child_exit(&exit_child).await;
+            let notified = exit_stdout_notify.notified();
+            tokio::pin!(notified);
+            if !exit_stdout_done.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), notified).await;
+            }
+            if exit_stdout_done.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let detail = describe_bridge_exit(
                 &exit_child,
                 pgid,

@@ -121,17 +121,19 @@ jobs:
 
   # Run `Test macos-15 / default` and `Test macos-15 / extras` sequentially
   # after `lint` on `macos-26` (GitHub's active Apple Silicon `arm64` +
-  # Paravirtualized Metal pool), sharing the 2-job SHA-scoped concurrency slot
-  # (`macos26-slot-${{ github.sha }}`) strictly between `mobile-ci.yml`'s
-  # `ios-xcframework` and `test-macos-default`, while preserving the exact
-  # `Test macos-15 / *` check-run names required by `release.yml`.
+  # Paravirtualized Metal pool), sharing the 2-job ref+SHA-scoped concurrency
+  # slot (`macos26-slot-${{ github.ref }}-${{ github.sha }}`) strictly between
+  # `mobile-ci.yml`'s `ios-xcframework` and `test-macos-default` on `main`
+  # (never colliding with a simultaneous `refs/tags/v*` CI run), while
+  # preserving the exact `Test macos-15 / *` check-run names required by
+  # `release.yml`.
   test-macos-default:
     name: Test macos-15 / default
     needs: [lint]
     runs-on: macos-26
     timeout-minutes: 180
     concurrency:
-      group: macos26-slot-${{ github.sha }}
+      group: macos26-slot-${{ github.ref }}-${{ github.sha }}
       cancel-in-progress: false
 
     steps:

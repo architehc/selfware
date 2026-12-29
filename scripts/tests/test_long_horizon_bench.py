@@ -208,6 +208,16 @@ class LongHorizonBenchHarnessTests(unittest.TestCase):
                     checked += 1
         self.assertGreaterEqual(checked, 8)
 
+    def test_macos26_concurrency_slot_is_ref_and_sha_scoped_across_workflows(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        mob_text = (REPO_ROOT / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+        expected_slot = "group: macos26-slot-${{ github.ref }}-${{ github.sha }}"
+        unscoped_slot = "group: macos26-slot-${{ github.sha }}"
+        self.assertIn(expected_slot, ci_text)
+        self.assertIn(expected_slot, mob_text)
+        self.assertNotIn(unscoped_slot, ci_text)
+        self.assertNotIn(unscoped_slot, mob_text)
+
 
 if __name__ == "__main__":
     unittest.main()

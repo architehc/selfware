@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.39] - 2026-12-29
+
+### Fixed
+- **MCP `StdioTransport` & `PlaywrightBridge` Child-Exit vs `stdout` EOF Drain Race (`src/mcp/transport.rs`, `src/tools/page_controller.rs`)**: Synchronized `exit_handle` (`wait_for_locked_child_exit`) with `reader_handle` via a bounded `300 ms` `stdout` EOF-drain notification window so a server that flushes a final JSON-RPC response immediately before `exit(0)` delivers that response cleanly to `pending` before `mark_dead` clears pending requests, while still terminating orphaned background descendants holding `stdout` open within `~320 ms`.
+- **Bounded Subprocess Probe Post-Kill Pipe-Reader Scheduling Window & Non-Poisonable `rustup` Toolchain Cache (`src/tools/process_guard.rs`, `src/safety/process_env.rs`, `tests/unit/doctor/doctor_test.rs`)**: Widened the post-`SIGKILL` / post-`TerminateJobObject` pipe-reader drain timeout in `std_output_bounded_in_process_group_cancellable` from `200 ms` to `2–5 s` so `std::thread::spawn` scheduling latency across 8 concurrent `selfware doctor` probes (16 reader threads) on 4-vCPU CI VMs never falsely times out an already-exited `rustc --version` probe, and changed `default_rustup_toolchain()` to cache only positive `OnceLock<String>` hits so temporary `HOME` isolation in tests never latches `None`.
+- **ARM64 SSE Backpressure Disconnect Test Worker-Entry Synchronization (`src/engine/native_server.rs`)**: Waited for the first model-generated SSE chunk and `NATIVE_SSE_CHANNEL_CAPACITY` backpressure threshold in `bounded_sse_channel_applies_backpressure_and_cancels_promptly_on_disconnect` before dropping the client socket so parallel 4-vCPU ARM64 test load cannot disconnect at `generated == 0` before `generate_streaming` begins.
+- **Ref+SHA-Scoped `macos-26` CI Concurrency Slot (`.github/workflows/ci.yml`, `.github/workflows/mobile-ci.yml`, `scripts/tests/test_long_horizon_bench.py`)**: Scoped the shared `macos-26` runner concurrency group to `macos26-slot-${{ github.ref }}-${{ github.sha }}` so simultaneous `refs/heads/main` (`mobile-ci.yml` + `ci.yml`, 2 jobs) and `refs/tags/v*` (`ci.yml`, 1 job) pushes never exceed GitHub's 1-running + 1-pending group limit and cancel `Test macos-15 / default`.
+- **Release Alignment (`0.9.39`)**: Lockstep bump across workspace, mobile crates, Android (`versionCode = 939`), iOS (`MARKETING_VERSION = 0.9.39`), Kubernetes manifests, website metadata, and release documentation (`AGENTS.md` Rule 2 `FROZEN_MOBILE_CARGO_TOML_SHA256` updated).
+
 ## [0.9.38] - 2026-12-29
 
 ### Added

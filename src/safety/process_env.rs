@@ -520,36 +520,42 @@ pub fn pin_std_rustup_toolchain(cmd: &mut std::process::Command) {
     cmd.env("RUSTUP_TOOLCHAIN", resolved_rustup_toolchain());
 }
 
-/// Resolve the operator's default `rustup` toolchain name once, from a safe
+/// Resolve the operator's default `rustup` toolchain name from a safe
 /// directory (`$HOME`, never the workspace) and with `RUSTUP_HOME` /
 /// `CARGO_HOME` taken from the sanitized keep-list.
+///
+/// Caches only a positive resolution (`OnceLock<String>`) so a test that
+/// temporarily points `HOME` at an isolated empty temp directory before
+/// `RUSTUP_HOME` is read can never permanently latch `None` for the rest of
+/// the process.
 fn default_rustup_toolchain() -> Option<&'static str> {
-    static TOOLCHAIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    TOOLCHAIN
-        .get_or_init(|| {
-            // `$RUSTUP_HOME/settings.toml` holds `default_toolchain = "..."`
-            // directly — read it without spawning a child when available.
-            let rustup_home = std::env::var_os("RUSTUP_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| dirs::home_dir().map(|h| h.join(".rustup")))?;
-            let settings = crate::tools::file::read_to_string_capped(
-                &rustup_home.join("settings.toml"),
-                65_536,
-            )
-            .ok()?;
-            for line in settings.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("default_toolchain") {
-                    let rest = rest.trim_start().strip_prefix('=')?.trim();
-                    let val = rest.strip_prefix('"')?.strip_suffix('"')?;
-                    if !val.is_empty() && !val.contains(['/', '\\']) {
-                        return Some(val.to_string());
-                    }
+    static TOOLCHAIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(cached) = TOOLCHAIN.get() {
+        return Some(cached.as_str());
+    }
+    let resolved = (|| -> Option<String> {
+        // `$RUSTUP_HOME/settings.toml` holds `default_toolchain = "..."`
+        // directly — read it without spawning a child when available.
+        let rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".rustup")))?;
+        let settings =
+            crate::tools::file::read_to_string_capped(&rustup_home.join("settings.toml"), 65_536)
+                .ok()?;
+        for line in settings.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("default_toolchain") {
+                let rest = rest.trim_start().strip_prefix('=')?.trim();
+                let val = rest.strip_prefix('"')?.strip_suffix('"')?;
+                if !val.is_empty() && !val.contains(['/', '\\']) {
+                    return Some(val.to_string());
                 }
             }
-            None
-        })
-        .as_deref()
+        }
+        None
+    })()?;
+    let _ = TOOLCHAIN.set(resolved);
+    TOOLCHAIN.get().map(String::as_str)
 }
 
 #[cfg(test)]

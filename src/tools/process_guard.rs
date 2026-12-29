@@ -1949,12 +1949,12 @@ pub fn std_output_bounded_in_process_group_cancellable(
             if aborted.load(Ordering::Acquire) {
                 let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);
                 let err = out_rx
-                    .recv_timeout(Duration::from_millis(100))
+                    .recv_timeout(Duration::from_millis(500))
                     .ok()
                     .and_then(Result::err)
                     .or_else(|| {
                         err_rx
-                            .recv_timeout(Duration::from_millis(100))
+                            .recv_timeout(Duration::from_millis(500))
                             .ok()
                             .and_then(Result::err)
                     })
@@ -2038,27 +2038,31 @@ pub fn std_output_bounded_in_process_group_cancellable(
             }
         };
 
+        // Once `terminate_pg_and_reap` has delivered `SIGKILL` / `TerminateJobObject`
+        // to the entire process group and reaped the leader, only OS scheduler latency on
+        // the `spawn_pipe_reader` thread (or a rare `setsid()`-escaped pipe holder) can
+        // delay `out_rx` / `err_rx`. Allow 2-5s rather than 200ms so 8 concurrent probes
+        // (16 reader threads) under 4-vCPU CI load never falsely time out an exited tool.
+        let post_kill_drain_timeout = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .clamp(Duration::from_secs(2), Duration::from_secs(5));
         let stdout = match out_first {
             Ok(res) => res?,
-            Err(_) => out_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "probe subprocess stdout pipe held open past process-group kill",
-                    )
-                })??,
+            Err(_) => out_rx.recv_timeout(post_kill_drain_timeout).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "probe subprocess stdout pipe held open past process-group kill",
+                )
+            })??,
         };
         let stderr = match err_first {
             Ok(res) => res?,
-            Err(_) => err_rx
-                .recv_timeout(Duration::from_millis(200))
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "probe subprocess stderr pipe held open past process-group kill",
-                    )
-                })??,
+            Err(_) => err_rx.recv_timeout(post_kill_drain_timeout).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "probe subprocess stderr pipe held open past process-group kill",
+                )
+            })??,
         };
 
         Ok(std::process::Output {

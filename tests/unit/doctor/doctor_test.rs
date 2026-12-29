@@ -352,9 +352,16 @@ async fn test_run_doctor_completes() {
     let report = run_doctor(None).await;
     assert!(!report.checks.is_empty());
     // rustc must be present in a Rust build environment
-    let rustc = report.checks.iter().find(|c| c.name == "rustc");
-    assert!(rustc.is_some());
-    assert_eq!(rustc.unwrap().status, CheckStatus::Ok);
+    let rustc = report
+        .checks
+        .iter()
+        .find(|c| c.name == "rustc")
+        .expect("rustc check present");
+    assert_eq!(
+        rustc.status,
+        CheckStatus::Ok,
+        "rustc probe failed during run_doctor: {rustc:?}"
+    );
     // MSRV check present
     assert!(report.checks.iter().any(|c| c.name == MSRV_CHECK_NAME));
 }
