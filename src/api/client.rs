@@ -20,6 +20,62 @@ fn estimate_tool_definitions_tokens_opt(tools: Option<&Vec<ToolDefinition>>) -> 
         .unwrap_or(0)
 }
 
+fn extract_runtime_attribution_from_response(
+    headers: Option<&reqwest::header::HeaderMap>,
+    fallback_model: Option<&str>,
+    body_attr: Option<RuntimeExecutionAttribution>,
+) -> Option<RuntimeExecutionAttribution> {
+    let mut attr = body_attr.unwrap_or_default();
+    if let Some(hdrs) = headers {
+        let hdr_str = |name: &str| -> Option<String> {
+            hdrs.get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if attr.gguf_sha256.is_none() {
+            attr.gguf_sha256 = hdr_str("x-selfware-gguf-sha256");
+        }
+        if attr.runtime_model_id.is_none() {
+            attr.runtime_model_id = hdr_str("x-selfware-runtime-model");
+        }
+        if attr.compute_backend.is_none() {
+            attr.compute_backend = hdr_str("x-selfware-compute-backend");
+        }
+        if attr.cuda_device_ordinal.is_none() {
+            attr.cuda_device_ordinal =
+                hdr_str("x-selfware-cuda-device-ordinal").and_then(|s| s.parse::<u32>().ok());
+        }
+        if attr.cuda_device_name.is_none() {
+            attr.cuda_device_name = hdr_str("x-selfware-cuda-device-name");
+        }
+        if attr.chat_template_version.is_none() {
+            attr.chat_template_version = hdr_str("x-selfware-chat-template-version");
+        }
+        if attr.tool_schema_version.is_none() {
+            attr.tool_schema_version = hdr_str("x-selfware-tool-schema-version");
+        }
+        if attr.tool_schema_sha256.is_none() {
+            attr.tool_schema_sha256 = hdr_str("x-selfware-tool-schema-sha256");
+        }
+    }
+    if attr.runtime_model_id.is_none() {
+        attr.runtime_model_id = fallback_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    let has_any = attr.gguf_sha256.is_some()
+        || attr.runtime_model_id.is_some()
+        || attr.compute_backend.is_some()
+        || attr.cuda_device_ordinal.is_some()
+        || attr.chat_template_version.is_some()
+        || attr.tool_schema_version.is_some()
+        || attr.tool_schema_sha256.is_some();
+    has_any.then_some(attr)
+}
+
 use super::streaming::StreamingResponse;
 use super::types::*;
 use super::{
@@ -909,6 +965,11 @@ pub struct ApiClient {
     /// Whether environment proxies were explicitly disabled for this client
     /// regardless of endpoint locality (e.g., artifact harness).
     force_no_proxy: bool,
+    /// Latched true when the last transport attempt saw a TCP/DNS `is_connect()`
+    /// failure and cleared whenever HTTP response headers arrive, so even a
+    /// `max_wall_secs` cutoff mid-retry-backoff classifies `unreachable_endpoint`
+    /// rather than `slow_prefill` (`P0.A #3`).
+    saw_unreachable_connect: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only override for the zero-content long-call threshold, so unit
     /// tests can exercise the typed outcome without waiting out the real
     /// (60 s) constant.
@@ -1245,11 +1306,53 @@ impl ApiClient {
             speed_tracker: Arc::new(std::sync::Mutex::new(ServerSpeedTracker::new())),
             single_physical_request,
             force_no_proxy,
+            saw_unreachable_connect: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             zero_content_threshold_override_ms: None,
             #[cfg(test)]
             side_call_wait_tick_override: None,
         })
+    }
+
+    pub fn saw_unreachable_connect(&self) -> bool {
+        self.saw_unreachable_connect
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn clear_unreachable_connect(&self) {
+        self.saw_unreachable_connect
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_unreachable_connect_error(e: &reqwest::Error) -> bool {
+        if e.is_connect() {
+            return true;
+        }
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+        while let Some(err) = cur {
+            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::HostUnreachable
+                ) {
+                    return true;
+                }
+            }
+            let lower = err.to_string().to_ascii_lowercase();
+            if lower.contains("connection refused")
+                || lower.contains("error trying to connect")
+                || lower.contains("tcp connect error")
+                || lower.contains("dns error")
+                || lower.contains("failed to lookup address")
+            {
+                return true;
+            }
+            cur = err.source();
+        }
+        false
     }
 
     /// Response timeout for the non-streaming chat path, adapted to the
@@ -1708,6 +1811,8 @@ impl ApiClient {
                     return Ok(resp);
                 }
                 Ok(response) => {
+                    self.saw_unreachable_connect
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     let status = response.status();
                     attempt_usage.status(status.as_u16());
                     let header_retry_after = Self::parse_retry_after(response.headers());
@@ -1746,6 +1851,10 @@ impl ApiClient {
                     ));
                 }
                 Err(e) => {
+                    if Self::is_unreachable_connect_error(&e) {
+                        self.saw_unreachable_connect
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if !e.is_connect() && e.is_timeout() {
                         if let Some(stop) = self.budget_stop() {
                             return Err(stop);
@@ -2005,6 +2114,11 @@ impl ApiClient {
         let max_tokens_clamped = final_effective_max_tokens < out_budget.requested_max_tokens;
         resp.effective_max_tokens = Some(final_effective_max_tokens);
         resp.max_tokens_clamped = max_tokens_clamped;
+        let runtime_attribution = extract_runtime_attribution_from_response(
+            None,
+            Some(&resp.model),
+            resp.execution_attribution.clone(),
+        );
         let meta = ChatMetadata {
             request_body: body,
             elapsed_ms,
@@ -2020,6 +2134,7 @@ impl ApiClient {
             effective_max_tokens: Some(final_effective_max_tokens),
             max_tokens_clamped,
             prompt_floor_verified,
+            runtime_attribution,
         };
         Ok((resp, meta))
     }
@@ -2300,6 +2415,8 @@ impl ApiClient {
             .and_then(|v| v.as_u64())
             .map(|v| v as usize)
             .unwrap_or(out_budget.effective_max_tokens);
+        let stream_runtime_attribution =
+            extract_runtime_attribution_from_response(Some(stream.headers()), None, None);
         let meta = ChatMetadata {
             request_body: body_for_meta,
             // Provisional: the stream consumer replaces it with the whole-call
@@ -2317,6 +2434,7 @@ impl ApiClient {
             effective_max_tokens: Some(final_effective_max_tokens),
             max_tokens_clamped: final_effective_max_tokens < out_budget.requested_max_tokens,
             prompt_floor_verified: None,
+            runtime_attribution: stream_runtime_attribution,
         };
         Ok((stream, meta))
     }
@@ -2552,6 +2670,11 @@ impl ApiClient {
                         },
                     );
                     let logprobs = response.choices.first().and_then(|c| c.logprobs.clone());
+                    let side_runtime_attribution = extract_runtime_attribution_from_response(
+                        None,
+                        Some(&response.model),
+                        response.execution_attribution.clone(),
+                    );
                     let meta = ChatMetadata {
                         request_body: attempt_body,
                         elapsed_ms,
@@ -2571,6 +2694,7 @@ impl ApiClient {
                         effective_max_tokens: Some(effective_side_max_tokens),
                         max_tokens_clamped: side_max_tokens_clamped,
                         prompt_floor_verified: winning_prompt_floor_verified,
+                        runtime_attribution: side_runtime_attribution,
                     };
                     return Ok((response, meta));
                 }
@@ -2759,6 +2883,8 @@ impl ApiClient {
                 Ok(matched) => {
                     match matched {
                         Ok(response) => {
+                            self.saw_unreachable_connect
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
                             let status = response.status();
                             attempt_usage.status(status.as_u16());
                             if status.is_success() {
@@ -2933,7 +3059,12 @@ impl ApiClient {
                             ));
                         }
                         Err(e) => {
-                            saw_connect_error |= e.is_connect();
+                            let is_unreach = Self::is_unreachable_connect_error(&e);
+                            if is_unreach {
+                                self.saw_unreachable_connect
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            saw_connect_error |= is_unreach;
                             let redacted_endpoint = crate::config::redact_endpoint(&self.base_url);
                             let err_text =
                                 Self::sanitize_reqwest_error(&e, &[&url, &self.base_url]);
@@ -3096,6 +3227,9 @@ impl ApiClient {
         {
             client.zero_content_threshold_override_ms = self.zero_content_threshold_override_ms;
             client.side_call_wait_tick_override = self.side_call_wait_tick_override;
+        }
+        if config.endpoint == self.config.endpoint {
+            client.saw_unreachable_connect = Arc::clone(&self.saw_unreachable_connect);
         }
         if config.endpoint == self.config.endpoint && config.model == self.config.model {
             client.speed_tracker = Arc::clone(&self.speed_tracker);
@@ -3723,6 +3857,8 @@ impl ApiClient {
 
             match result {
                 Ok(response) => {
+                    self.saw_unreachable_connect
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                     let status = response.status();
                     attempt_usage.status(status.as_u16());
 
@@ -4020,6 +4156,10 @@ impl ApiClient {
                     ));
                 }
                 Err(e) => {
+                    if Self::is_unreachable_connect_error(&e) {
+                        self.saw_unreachable_connect
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let err_text = Self::sanitize_reqwest_error(&e, &[&url, endpoint]);
                     if Self::is_retryable_post_send_error(&e) {
                         saw_connect_error |= e.is_connect();

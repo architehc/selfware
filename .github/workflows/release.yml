@@ -628,26 +628,26 @@ jobs:
               cat "${{ matrix.name }}.boot-bench.json" >&2 || true
               exit 1
             fi
-            python3 -c '
-            import json, sys
-            r = json.load(open(sys.argv[1], encoding="utf-8"))
-            rc = int(sys.argv[2])
-            assert rc == 0, f"boot --bench must exit 0 for release sign-off, got {rc}"
-            axis1_ok = r.get("axis1_hardware_status") == "Pass" and r.get("axis1_passed") == 12
-            axis2_ok = r.get("axis2_chaos_status") == "Pass" and r.get("axis2_passed") == 16
-            axis3_ok = r.get("axis3_functiongemma_status") == "Pass"
-            axis4_ok = (
-                r.get("axis4_perf_status") == "Pass"
-                and isinstance(r.get("perf_matrix"), list)
-                and len(r["perf_matrix"]) >= 2
-                and any(isinstance(row, dict) and row.get("measured_live") is True for row in r["perf_matrix"])
-            )
-            assert axis1_ok and axis2_ok and axis3_ok and axis4_ok, r
-            assert r.get("zero_fabrication_passed") == 8 and r.get("required_tool_routing_passed", 0) >= 7, r
-            assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
-            assert r.get("all_run_axes_passed") is True, r
-            print("Linux x86_64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
-            ' "${{ matrix.name }}.boot-bench.json" "${bench_rc}"
+            python3 - "${{ matrix.name }}.boot-bench.json" "${bench_rc}" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          rc = int(sys.argv[2])
+          assert rc == 0, f"boot --bench must exit 0 for release sign-off, got {rc}"
+          axis1_ok = r.get("axis1_hardware_status") == "Pass" and r.get("axis1_passed") == 12
+          axis2_ok = r.get("axis2_chaos_status") == "Pass" and r.get("axis2_passed") == 16
+          axis3_ok = r.get("axis3_functiongemma_status") == "Pass"
+          axis4_ok = (
+              r.get("axis4_perf_status") == "Pass"
+              and isinstance(r.get("perf_matrix"), list)
+              and len(r["perf_matrix"]) >= 2
+              and any(isinstance(row, dict) and row.get("measured_live") is True for row in r["perf_matrix"])
+          )
+          assert axis1_ok and axis2_ok and axis3_ok and axis4_ok, r
+          assert r.get("zero_fabrication_passed") == 8 and r.get("required_tool_routing_passed", 0) >= 7, r
+          assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
+          assert r.get("all_run_axes_passed") is True, r
+          print("Linux x86_64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
+          PY
             rm -rf "${BENCH_BOOT_DIR}"
           elif [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
             LLAMA_URL="https://github.com/ggml-org/llama.cpp/releases/download/b12859/llama-b12859-bin-ubuntu-arm64.tar.gz"
@@ -700,26 +700,26 @@ jobs:
               cat "${{ matrix.name }}.boot-bench.json" >&2 || true
               exit 1
             fi
-            python3 -c '
-            import json, sys
-            r = json.load(open(sys.argv[1], encoding="utf-8"))
-            rc = int(sys.argv[2])
-            assert rc == 0, f"boot --bench must exit 0 for release sign-off, got {rc}"
-            axis1_ok = r.get("axis1_hardware_status") == "Pass" and r.get("axis1_passed") == 12
-            axis2_ok = r.get("axis2_chaos_status") == "Pass" and r.get("axis2_passed") == 16
-            axis3_ok = r.get("axis3_functiongemma_status") == "Pass"
-            axis4_ok = (
-                r.get("axis4_perf_status") == "Pass"
-                and isinstance(r.get("perf_matrix"), list)
-                and len(r["perf_matrix"]) >= 2
-                and any(isinstance(row, dict) and row.get("measured_live") is True for row in r["perf_matrix"])
-            )
-            assert axis1_ok and axis2_ok and axis3_ok and axis4_ok, r
-            assert r.get("zero_fabrication_passed") == 8 and r.get("required_tool_routing_passed", 0) >= 7, r
-            assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
-            assert r.get("all_run_axes_passed") is True, r
-            print("macOS aarch64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
-            ' "${{ matrix.name }}.boot-bench.json" "${bench_rc}"
+            python3 - "${{ matrix.name }}.boot-bench.json" "${bench_rc}" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1], encoding="utf-8"))
+          rc = int(sys.argv[2])
+          assert rc == 0, f"boot --bench must exit 0 for release sign-off, got {rc}"
+          axis1_ok = r.get("axis1_hardware_status") == "Pass" and r.get("axis1_passed") == 12
+          axis2_ok = r.get("axis2_chaos_status") == "Pass" and r.get("axis2_passed") == 16
+          axis3_ok = r.get("axis3_functiongemma_status") == "Pass"
+          axis4_ok = (
+              r.get("axis4_perf_status") == "Pass"
+              and isinstance(r.get("perf_matrix"), list)
+              and len(r["perf_matrix"]) >= 2
+              and any(isinstance(row, dict) and row.get("measured_live") is True for row in r["perf_matrix"])
+          )
+          assert axis1_ok and axis2_ok and axis3_ok and axis4_ok, r
+          assert r.get("zero_fabrication_passed") == 8 and r.get("required_tool_routing_passed", 0) >= 7, r
+          assert "zero_egress_verified" in r and r["zero_egress_verified"] is True, r
+          assert r.get("all_run_axes_passed") is True, r
+          print("macOS aarch64 boot --bench PASS (rc=0, all_run_axes_passed=true):", r["axis3_note"], "|", r["axis4_note"])
+          PY
             rm -rf "${BENCH_BOOT_DIR}"
           fi
           cd dist

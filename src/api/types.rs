@@ -644,6 +644,31 @@ pub struct ChatResponse {
     /// True when `effective_max_tokens` was clamped below the caller's requested `max_tokens`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub max_tokens_clamped: bool,
+    /// Structured runtime execution attribution reported by Selfware's native
+    /// engine (or reconstructed from provider response metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_attribution: Option<RuntimeExecutionAttribution>,
+}
+
+/// Cryptographic and hardware attribution reported by the inference runtime for a single turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeExecutionAttribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_device_ordinal: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_template_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema_sha256: Option<String>,
 }
 
 /// A single completion choice within a chat response.
@@ -964,6 +989,8 @@ pub struct ChatMetadata {
     /// prompt floor, `Some(false)` when they dropped below it, or `None` when
     /// unreported / below the floor activation threshold.
     pub prompt_floor_verified: Option<bool>,
+    /// Per-turn runtime model/backend/digest/schema attribution reported by the endpoint.
+    pub runtime_attribution: Option<RuntimeExecutionAttribution>,
 }
 
 impl ChatMetadata {

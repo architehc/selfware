@@ -2433,6 +2433,151 @@ fn session_result_json_with_non_git_effects(
     Some(line)
 }
 
+fn classify_execution_failure_category(
+    agent: &Agent,
+    run_result: &Result<()>,
+    stop_reason: &str,
+) -> Option<&'static str> {
+    let is_clean = run_result.is_ok()
+        && agent
+            .last_run_failure_mode()
+            .is_none_or(|fm| fm.kind.is_nonfailure());
+    if is_clean {
+        return None;
+    }
+    let combined = format!(
+        "{} | {} | {}",
+        stop_reason,
+        agent
+            .last_run_failure_mode()
+            .map(|fm| format!("{}: {}", fm.kind.tag(), fm.evidence))
+            .unwrap_or_default(),
+        agent.last_call_error_text().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+
+    let is_timeout = combined.contains("timeout")
+        || combined.contains("timed out")
+        || combined.contains("wall-clock")
+        || combined.contains("deadline");
+    if !agent.backend_changes().is_empty() && is_timeout {
+        return Some("fallback_followed_by_timeout");
+    }
+    if agent.client_saw_unreachable_connect()
+        || crate::boot::endpoint_scout::is_endpoint_down_error(&combined)
+        || combined.contains("connection refused")
+        || combined.contains("dns error")
+        || combined.contains("failed to connect")
+        || combined.contains("tls handshake")
+        || combined.contains("unreachable")
+    {
+        return Some("unreachable_endpoint");
+    }
+    if is_timeout {
+        if agent.requested_model_turns_completed() == 0 && agent.turn_attributions().is_empty() {
+            return Some("slow_prefill");
+        }
+        return Some("generation_timeout");
+    }
+    if combined.contains("tool")
+        && (combined.contains("failed")
+            || combined.contains("invalid")
+            || combined.contains("safety")
+            || combined.contains("denied")
+            || combined.contains("schema"))
+    {
+        return Some("tool_failure");
+    }
+    Some("controller_failure")
+}
+
+fn session_result_json_with_execution_truth(
+    base_line: String,
+    agent: &Agent,
+    run_result: &Result<()>,
+    session: &headless::SessionResult,
+) -> Option<String> {
+    let requested_model = agent.requested_model().to_string();
+    let actual_model = agent.actual_runtime_model();
+    let requested_turns = agent.requested_model_turns_completed();
+    let has_fallback = !agent.backend_changes().is_empty();
+    let is_nonfailure = run_result.is_ok()
+        && agent
+            .last_run_failure_mode()
+            .is_none_or(|fm| fm.kind.is_nonfailure());
+    let eval_validity = if requested_turns == 0 && (!is_nonfailure || has_fallback) {
+        "integration_aborted_not_model_eval"
+    } else if has_fallback {
+        "contaminated_by_fallback"
+    } else {
+        "valid_model_eval"
+    };
+    let failure_cat = classify_execution_failure_category(agent, run_result, &session.stop_reason);
+    let readback_verified = agent.post_mutation_readback_verified();
+    let project_tests_status = agent.project_tests_status();
+    let mutation_receipts = agent.reconciled_mutation_receipts();
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "requested_model".to_string(),
+        serde_json::Value::String(requested_model),
+    );
+    map.insert(
+        "actual_model".to_string(),
+        serde_json::Value::String(actual_model),
+    );
+    map.insert(
+        "requested_model_turns_completed".to_string(),
+        serde_json::json!(requested_turns),
+    );
+    map.insert(
+        "eval_validity".to_string(),
+        serde_json::Value::String(eval_validity.to_string()),
+    );
+    if let Some(cat) = failure_cat {
+        map.insert(
+            "execution_failure_category".to_string(),
+            serde_json::Value::String(cat.to_string()),
+        );
+    }
+    if !agent.turn_attributions().is_empty() {
+        if let Ok(v) = serde_json::to_value(agent.turn_attributions()) {
+            map.insert("turn_attributions".to_string(), v);
+        }
+    }
+    map.insert(
+        "readback_verified".to_string(),
+        serde_json::Value::Bool(readback_verified),
+    );
+    map.insert(
+        "project_tests_status".to_string(),
+        serde_json::Value::String(project_tests_status.to_string()),
+    );
+    map.insert(
+        "checkpoint_filesystem_reconciled".to_string(),
+        serde_json::Value::Bool(true),
+    );
+    if !mutation_receipts.is_empty() {
+        if let Ok(v) = serde_json::to_value(mutation_receipts) {
+            map.insert("mutation_receipts".to_string(), v);
+        }
+    }
+
+    let extra_str = serde_json::to_string(&serde_json::Value::Object(map)).ok()?;
+    let extra_inner = extra_str.strip_prefix('{')?.strip_suffix('}')?;
+    if extra_inner.is_empty() {
+        return Some(base_line);
+    }
+    let head = base_line.strip_suffix('}')?;
+    let sep = if head.ends_with('{') { "" } else { "," };
+    let line = format!("{head}{sep}{extra_inner}}}");
+    if line.contains('\n') || line.contains('\r') {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&line).ok()?;
+    Some(line)
+}
+
 pub(crate) fn emit_structured_result_to<W: std::io::Write>(
     writer: W,
     agent: &Agent,
@@ -2455,6 +2600,7 @@ pub(crate) fn emit_structured_result_to<W: std::io::Write>(
         ver_summary.as_ref(),
     )
     .and_then(|l| session_result_json_with_non_git_effects(l, &effects, &measured_files))
+    .and_then(|l| session_result_json_with_execution_truth(l, agent, run_result, &result))
     .ok_or_else(|| anyhow::anyhow!("failed to serialize headless structured session result"))?;
     write_headless_line_to(writer, &line)?;
     if run_result.is_err() {
@@ -2659,7 +2805,7 @@ fn cold_offline_fallback_unready_notice_with_cache(
     has_cached_gguf: bool,
     cache_dir: &std::path::Path,
 ) -> Option<String> {
-    if !crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(config)
+    if !crate::boot::offline_fallback::is_explicit_offline_fallback_allowed_for_endpoint(config)
         || !crate::boot::offline_fallback::is_offline_connectivity_error(primary_err_text)
         || has_cached_gguf
     {
@@ -2965,7 +3111,7 @@ pub(crate) async fn preflight_or_rescue_llm_endpoint_with_fallback_intent(
     };
 
     let err_text = format!("{primary_err:#}");
-    if crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(config)
+    if crate::boot::offline_fallback::is_explicit_offline_fallback_allowed_for_endpoint(config)
         && crate::boot::offline_fallback::is_offline_connectivity_error(&err_text)
         && crate::boot::offline_fallback::has_cached_offline_gguf_for_host()
     {
@@ -7444,7 +7590,9 @@ async fn run_live_agent_tui(mut config: Config) -> Result<()> {
 
     let initial_tui_offline_fallback_due =
         !crate::boot::offline_fallback::is_offline_forced(&config)
-            && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(&config)
+            && crate::boot::offline_fallback::is_explicit_offline_fallback_allowed_for_endpoint(
+                &config,
+            )
             && crate::llm_doctor::preflight_endpoint(&config)
                 .await
                 .err()
@@ -9072,11 +9220,7 @@ async fn recover_tui_failed_task_run(
                     state.connected = false;
                 }
             }
-            if !offline_already_active
-                && crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(
-                    agent.config(),
-                )
-            {
+            if !offline_already_active && agent.can_switch_model_mid_task() {
                 if let Ok(banner) = agent
                     .activate_offline_fallback_live_with_reason(
                         None,
@@ -10046,10 +10190,9 @@ async fn handle_command_inner(
                 crate::llm_doctor::preflight_endpoint(&config).await.err()
             };
             let should_activate_initial_offline = offline_preflight_err.as_ref().is_some_and(|e| {
-                crate::boot::offline_fallback::is_explicit_offline_fallback_opt_in(&config)
-                    && crate::boot::offline_fallback::is_offline_connectivity_error(&format!(
-                        "{e:#}"
-                    ))
+                crate::boot::offline_fallback::is_explicit_offline_fallback_allowed_for_endpoint(
+                    &config,
+                ) && crate::boot::offline_fallback::is_offline_connectivity_error(&format!("{e:#}"))
             });
             // The REPL prints the one (compact) welcome itself; the workshop
             // banner + greeting here made two greetings back to back.

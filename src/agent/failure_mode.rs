@@ -127,6 +127,12 @@ pub(crate) const VERIFICATION_INFORMATIONAL_NOTE: &str =
 pub(crate) const VERIFICATION_NOT_PERFORMED_NOTE: &str =
     "verification NOT PERFORMED — no check ran on the final tree";
 
+/// Evidence note when every mutated file was explicitly read back (`file_read`)
+/// after its final edit (`readback_verified=true`), while no project test suite
+/// ran (`project_tests_not_run`). Distinct from [`VERIFICATION_NOT_PERFORMED_NOTE`]
+/// so read-back verified edits never falsely claim `"verification NOT PERFORMED"`.
+pub(crate) const READBACK_VERIFIED_NOTE: &str = "readback_verified=true; project_tests_not_run";
+
 /// Evidence note for a completed run whose checks still fail on the final
 /// tree, but only with errors the tree the task started from already had
 /// (`agent::preexisting_failure`); `cli_banner` keys its non-✅ header on it.
@@ -353,10 +359,12 @@ impl FailureMode {
                     with_citation_status(
                         with_audit_status(
                             with_preexisting_failures(
-                                with_verification_verdict(
+                                with_verification_and_readback_verdict(
                                     base,
                                     agent.credited_verification_summary(),
                                     read_only,
+                                    agent.post_mutation_readback_verified(),
+                                    agent.task_satisfied_by_readback_verification(),
                                 ),
                                 &agent.preexisting_failure_notes(),
                             ),
@@ -1003,16 +1011,43 @@ fn safety_blocked_share(agent: &Agent) -> Option<(usize, usize)> {
 ///   carries `VERIFICATION_NOT_PERFORMED_NOTE`, so the banner is not ✅.
 ///
 /// Failure verdicts pass through unchanged.
+#[cfg(test)]
 pub(crate) fn with_verification_verdict(
     base: FailureMode,
     verification: Option<(bool, usize)>,
     read_only: bool,
 ) -> FailureMode {
+    with_verification_and_readback_verdict(base, verification, read_only, false, false)
+}
+
+pub(crate) fn with_verification_and_readback_verdict(
+    base: FailureMode,
+    verification: Option<(bool, usize)>,
+    read_only: bool,
+    readback_verified: bool,
+    readback_satisfies_contract: bool,
+) -> FailureMode {
     let checks = match verification {
         Some((false, checks)) => checks,
-        // Edits landed but no check ran: still a success (exit 0), but the
-        // evidence says so and the banner is not a clean ✅ (Rule 3).
+        Some((true, _)) if base.kind == FailureKind::Success && readback_verified && !read_only => {
+            return FailureMode {
+                evidence: format!("{}; readback_verified=true", base.evidence),
+                ..base
+            };
+        }
         None if base.kind == FailureKind::Success => {
+            if readback_verified {
+                if readback_satisfies_contract {
+                    return FailureMode {
+                        evidence: format!("{}; {READBACK_VERIFIED_NOTE}", base.evidence),
+                        ..base
+                    };
+                }
+                return FailureMode {
+                    evidence: format!("{}; {READBACK_VERIFIED_NOTE}", base.evidence),
+                    ..base
+                };
+            }
             return FailureMode {
                 evidence: format!("{}; {VERIFICATION_NOT_PERFORMED_NOTE}", base.evidence),
                 ..base

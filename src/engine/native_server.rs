@@ -2786,6 +2786,15 @@ enum JobSink {
     Stream(mpsc::Sender<StreamTokenEvent>),
 }
 
+#[derive(Debug, Clone)]
+enum StructuredResponseFormat {
+    JsonObject,
+    JsonSchema {
+        name: Option<String>,
+        schema: Option<Value>,
+    },
+}
+
 struct InferenceJob {
     raw_prompt: Option<String>,
     messages: Vec<NativeChatMessage>,
@@ -2796,6 +2805,7 @@ struct InferenceJob {
     allowed_chips: Option<Vec<String>>,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<f32>,
+    response_format: Option<StructuredResponseFormat>,
     max_tokens: usize,
     temperature: f32,
     top_k: usize,
@@ -3409,7 +3419,13 @@ fn format_model_prompt_for_job(
         "lfm3" | "lfm2" | "lfm"
     ) && extract_gguf_tokenizer(model).is_some_and(tokenizer_has_lfm3_xml_think_tokens)
     {
-        let suffix = if enable_thinking == Some(true) {
+        // Match LFM3's official GGUF Jinja `chat_template`:
+        // `{%- set enable_thinking = enable_thinking | default(true) -%}`
+        // Open `<think>` unless the caller explicitly disabled thinking (`enable_thinking=false`
+        // or `reasoning_effort=0.0`) or set a tiny `< 32`-token generation cap.
+        let use_open_think =
+            enable_thinking != Some(false) && reasoning_effort != Some(0.0) && max_tokens >= 32;
+        let suffix = if use_open_think {
             "<|im_start|>assistant\n<think>"
         } else {
             "<|im_start|>assistant\n<think></think>"
@@ -3439,18 +3455,124 @@ fn format_model_prompt_for_job(
     prompt
 }
 
+fn parse_structured_response_format(raw: Option<&Value>) -> Option<StructuredResponseFormat> {
+    let obj = raw?.as_object()?;
+    let fmt_type = obj.get("type")?.as_str()?.trim();
+    if fmt_type.eq_ignore_ascii_case("json_object") {
+        return Some(StructuredResponseFormat::JsonObject);
+    }
+    if fmt_type.eq_ignore_ascii_case("json_schema") {
+        let js = obj.get("json_schema").and_then(Value::as_object);
+        let name = js
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let schema = js
+            .and_then(|m| m.get("schema"))
+            .or_else(|| obj.get("schema"))
+            .cloned();
+        return Some(StructuredResponseFormat::JsonSchema { name, schema });
+    }
+    None
+}
+
+fn build_structured_response_format_directive(fmt: &StructuredResponseFormat) -> String {
+    match fmt {
+        StructuredResponseFormat::JsonObject => {
+            "Response format requirement: Return ONLY a raw valid JSON object (`{...}`). Do NOT wrap the JSON in ```json or ``` markdown fences and do NOT add prose before or after the JSON.".to_string()
+        }
+        StructuredResponseFormat::JsonSchema { name, schema } => {
+            let label = name.as_deref().unwrap_or("response");
+            if let Some(schema_val) = schema {
+                let compact_schema =
+                    serde_json::to_string(schema_val).unwrap_or_else(|_| "{}".to_string());
+                format!(
+                    "Response format requirement (`{label}` JSON schema): Return ONLY a raw valid JSON value matching this JSON Schema: {compact_schema}. Do NOT wrap the JSON in ```json or ``` markdown fences and do NOT add prose before or after the JSON."
+                )
+            } else {
+                format!(
+                    "Response format requirement (`{label}` JSON schema): Return ONLY a raw valid JSON object. Do NOT wrap the JSON in ```json or ``` markdown fences and do NOT add prose before or after the JSON."
+                )
+            }
+        }
+    }
+}
+
+fn normalize_structured_json_response(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return trimmed.to_string();
+    }
+    // 1. Strip outer markdown ```json ... ``` or ~~~json ... ~~~ code fences.
+    for fence in ["```", "~~~"] {
+        if let Some(start_pos) = trimmed.find(fence) {
+            let after_open = &trimmed[start_pos + fence.len()..];
+            let body_after_lang = if let Some(nl) = after_open.find('\n') {
+                let lang = after_open[..nl].trim();
+                if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+                    &after_open[nl + 1..]
+                } else {
+                    after_open
+                }
+            } else {
+                after_open
+            };
+            if let Some(end_rel) = body_after_lang.rfind(fence) {
+                let inner = body_after_lang[..end_rel].trim();
+                if serde_json::from_str::<Value>(inner).is_ok() {
+                    return inner.to_string();
+                }
+            }
+        }
+    }
+    // 2. Balanced `{...}` or `[...]` extraction when surrounded by minor framing.
+    for (open_b, close_b) in [(b'{', b'}'), (b'[', b']')] {
+        if let Some(first_idx) = trimmed.as_bytes().iter().position(|&b| b == open_b) {
+            if let Some((json_slice, _)) =
+                extract_balanced_json_delim(&trimmed[first_idx..], open_b, close_b)
+            {
+                if serde_json::from_str::<Value>(json_slice).is_ok() {
+                    return json_slice.to_string();
+                }
+            }
+        }
+    }
+    content.to_string()
+}
+
 fn build_prompt_for_job(
     model: &dyn NativeCausalModel,
     job: &InferenceJob,
     effective_tools: Option<&Value>,
 ) -> (String, Option<String>) {
+    let effective_enable_thinking = if job.response_format.is_some() {
+        job.enable_thinking.or(Some(false))
+    } else {
+        job.enable_thinking
+    };
+    let base_messages: std::borrow::Cow<'_, [NativeChatMessage]> =
+        if let Some(ref fmt) = job.response_format {
+            let mut msgs = job.messages.clone();
+            msgs.push(NativeChatMessage::new(
+                "system",
+                build_structured_response_format_directive(fmt),
+            ));
+            std::borrow::Cow::Owned(msgs)
+        } else {
+            std::borrow::Cow::Borrowed(&job.messages)
+        };
     match &job.tool_choice {
         NativeToolChoice::None => (
             format_model_prompt_for_job(
                 model,
-                &job.messages,
+                &base_messages,
                 None,
-                job.enable_thinking,
+                effective_enable_thinking,
                 job.reasoning_effort,
                 job.max_tokens,
             ),
@@ -3459,9 +3581,9 @@ fn build_prompt_for_job(
         NativeToolChoice::Auto => (
             format_model_prompt_for_job(
                 model,
-                &job.messages,
+                &base_messages,
                 effective_tools,
-                job.enable_thinking,
+                effective_enable_thinking,
                 job.reasoning_effort,
                 job.max_tokens,
             ),
@@ -3469,12 +3591,12 @@ fn build_prompt_for_job(
         ),
         NativeToolChoice::Required => {
             if is_gemma3_arch(model.architecture()) && has_non_empty_tools(effective_tools) {
-                let mut prompt = model.format_chat_prompt(&job.messages, effective_tools);
+                let mut prompt = model.format_chat_prompt(&base_messages, effective_tools);
                 let prefix = "<start_function_call>call:".to_string();
                 prompt.push_str(&prefix);
                 (prompt, Some(prefix))
             } else {
-                let mut messages = job.messages.clone();
+                let mut messages = base_messages.into_owned();
                 messages.push(NativeChatMessage::new(
                     "system",
                     "Tool choice requirement: You MUST invoke one of the declared tools in this turn. Do not answer with plain text alone.",
@@ -3484,7 +3606,7 @@ fn build_prompt_for_job(
                         model,
                         &messages,
                         effective_tools,
-                        job.enable_thinking,
+                        effective_enable_thinking,
                         job.reasoning_effort,
                         job.max_tokens,
                     ),
@@ -3494,12 +3616,12 @@ fn build_prompt_for_job(
         }
         NativeToolChoice::Function(fn_name) => {
             if is_gemma3_arch(model.architecture()) && has_non_empty_tools(effective_tools) {
-                let mut prompt = model.format_chat_prompt(&job.messages, effective_tools);
+                let mut prompt = model.format_chat_prompt(&base_messages, effective_tools);
                 let prefix = format!("<start_function_call>call:{fn_name}{{");
                 prompt.push_str(&prefix);
                 (prompt, Some(prefix))
             } else {
-                let mut messages = job.messages.clone();
+                let mut messages = base_messages.into_owned();
                 messages.push(NativeChatMessage::new(
                     "system",
                     format!(
@@ -3511,7 +3633,7 @@ fn build_prompt_for_job(
                         model,
                         &messages,
                         effective_tools,
-                        job.enable_thinking,
+                        effective_enable_thinking,
                         job.reasoning_effort,
                         job.max_tokens,
                     ),
@@ -3545,6 +3667,77 @@ fn apply_envelope_completion(
     }
 }
 
+fn compact_wire_description_str(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let first_sentence = trimmed
+        .split_once(". ")
+        .map(|(head, _)| format!("{head}."))
+        .unwrap_or_else(|| trimmed.to_string());
+    if first_sentence.chars().count() <= max_chars {
+        return first_sentence;
+    }
+    first_sentence
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>()
+        + "…"
+}
+
+fn compact_wire_schema_descriptions_recursive(val: &mut Value, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    if let Value::Object(map) = val {
+        if let Some(Value::String(desc)) = map.get_mut("description") {
+            *desc = compact_wire_description_str(desc, 80);
+        }
+        if let Some(Value::Object(props)) = map.get_mut("properties") {
+            for prop_val in props.values_mut() {
+                compact_wire_schema_descriptions_recursive(prop_val, depth + 1);
+            }
+        }
+        if let Some(items) = map.get_mut("items") {
+            compact_wire_schema_descriptions_recursive(items, depth + 1);
+        }
+    }
+}
+
+fn compact_heavy_model_wire_tools(tools_val: &Value) -> Option<Value> {
+    let Value::Array(items) = tools_val else {
+        return None;
+    };
+    let serialized_len = serde_json::to_string(tools_val)
+        .map(|s| s.len())
+        .unwrap_or(0);
+    if items.len() <= 8 && serialized_len <= 8_192 {
+        return None;
+    }
+    let mut compacted = Vec::with_capacity(items.len());
+    for item in items {
+        let mut cloned = item.clone();
+        if let Value::Object(ref mut outer) = cloned {
+            let target = if outer.contains_key("function") {
+                outer.get_mut("function").and_then(Value::as_object_mut)
+            } else {
+                Some(outer)
+            };
+            if let Some(fn_obj) = target {
+                if let Some(Value::String(desc)) = fn_obj.get_mut("description") {
+                    *desc = compact_wire_description_str(desc, 120);
+                }
+                if let Some(params) = fn_obj.get_mut("parameters") {
+                    compact_wire_schema_descriptions_recursive(params, 0);
+                }
+            }
+        }
+        compacted.push(cloned);
+    }
+    Some(Value::Array(compacted))
+}
+
 fn resolve_effective_job_tools<'a>(
     model: &dyn NativeCausalModel,
     job: &'a InferenceJob,
@@ -3555,16 +3748,25 @@ fn resolve_effective_job_tools<'a>(
             job.tool_choice,
             NativeToolChoice::Auto | NativeToolChoice::Required
         )
-        && is_functiongemma_router_model(model, fg_vocab)
     {
-        if let Some(ref tools_val) = job.tools {
-            if collect_tool_items(Some(tools_val)).len() > FUNCTIONGEMMA_MAX_RANKED_TOOLS {
-                let ranked = prerank_functiongemma_tools(
-                    tools_val,
-                    &job.messages,
-                    FUNCTIONGEMMA_MAX_RANKED_TOOLS,
-                );
-                return std::borrow::Cow::Owned(Some(ranked));
+        if is_functiongemma_router_model(model, fg_vocab) {
+            if let Some(ref tools_val) = job.tools {
+                if collect_tool_items(Some(tools_val)).len() > FUNCTIONGEMMA_MAX_RANKED_TOOLS {
+                    let ranked = prerank_functiongemma_tools(
+                        tools_val,
+                        &job.messages,
+                        FUNCTIONGEMMA_MAX_RANKED_TOOLS,
+                    );
+                    return std::borrow::Cow::Owned(Some(ranked));
+                }
+            }
+        } else if is_inkling2_arch(model.architecture())
+            || is_qwen3_or_bonsai_arch(model.architecture())
+        {
+            if let Some(ref tools_val) = job.tools {
+                if let Some(compacted) = compact_heavy_model_wire_tools(tools_val) {
+                    return std::borrow::Cow::Owned(Some(compacted));
+                }
             }
         }
     }
@@ -4512,6 +4714,7 @@ fn run_inference_worker(
     live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
+    active_progress: Arc<RwLock<ActiveInferenceProgress>>,
     worker_health: Arc<WorkerHealthTracker>,
     active_job_cancel: Arc<std::sync::Mutex<Option<NativeCancellationToken>>>,
     global_shutdown: NativeCancellationToken,
@@ -4709,14 +4912,32 @@ fn run_inference_worker(
             ) || matches!(envelope_mode, PromptEnvelopeMode::FastChipPreseeded(_));
         let job_cancel = job.cancel.clone();
         *active_job_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_cancel.clone());
+        let est_prompt_toks = cur_prompt_tokens
+            .as_ref()
+            .map(Vec::len)
+            .unwrap_or_else(|| crate::token_count::estimate_content_tokens(&prompt));
+        {
+            let mut prog = active_progress.write().unwrap_or_else(|p| p.into_inner());
+            prog.phase = Some("prefill");
+            prog.started_at = Some(Instant::now());
+            prog.estimated_prompt_tokens = Some(est_prompt_toks);
+        }
+        let active_prog_for_piece = Arc::clone(&active_progress);
         let shutdown_tok = global_shutdown.clone();
         let job_messages_for_retention = job.messages;
 
         match job.sink {
             JobSink::Unary(reply_tx) => {
                 let mut aborted = false;
+                let mut marked_decode = false;
                 let exec_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut on_piece = |_piece: &str| {
+                        if !marked_decode {
+                            marked_decode = true;
+                            if let Ok(mut p) = active_prog_for_piece.write() {
+                                p.phase = Some("decode");
+                            }
+                        }
                         if job_cancel.is_cancelled()
                             || shutdown_tok.is_cancelled()
                             || reply_tx.is_closed()
@@ -4846,6 +5067,8 @@ fn run_inference_worker(
                 }
 
                 *active_job_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *active_progress.write().unwrap_or_else(|p| p.into_inner()) =
+                    ActiveInferenceProgress::default();
                 let _ = reply_tx.send(outcome);
             }
             JobSink::Stream(event_tx) => {
@@ -5011,6 +5234,8 @@ fn run_inference_worker(
                 }
 
                 *active_job_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *active_progress.write().unwrap_or_else(|p| p.into_inner()) =
+                    ActiveInferenceProgress::default();
                 if !was_cancelled {
                     let terminal_event = match outcome {
                         Ok((res, obs)) => StreamTokenEvent::Finished(res, obs),
@@ -5057,6 +5282,100 @@ struct ModelMetadata {
     accepted_aliases: RwLock<Vec<String>>,
 }
 
+const NATIVE_CHAT_TEMPLATE_VERSION: &str = "selfware-native-chat-template-v2";
+const NATIVE_TOOL_SCHEMA_VERSION: &str = "selfware-openai-tools-v2";
+
+#[derive(Debug, Clone, Default)]
+struct ActiveInferenceProgress {
+    phase: Option<&'static str>,
+    started_at: Option<Instant>,
+    estimated_prompt_tokens: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ActiveRequestTelemetry {
+    phase: &'static str,
+    elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_prompt_tokens: Option<usize>,
+    cancellable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NativeExecutionAttribution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gguf_sha256: Option<String>,
+    runtime_model_id: String,
+    compute_backend: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cuda_device_ordinal: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cuda_device_name: Option<String>,
+    chat_template_version: &'static str,
+    tool_schema_version: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_schema_sha256: Option<String>,
+}
+
+fn attach_execution_attribution_headers(
+    mut resp: Response,
+    attr: &NativeExecutionAttribution,
+) -> Response {
+    use axum::http::header::{HeaderName, HeaderValue};
+    let mut set_hdr = |name: &'static str, val: &str| {
+        if let Ok(hv) = HeaderValue::from_str(val) {
+            resp.headers_mut().insert(HeaderName::from_static(name), hv);
+        }
+    };
+    set_hdr("x-selfware-runtime-model", &attr.runtime_model_id);
+    set_hdr("x-selfware-compute-backend", attr.compute_backend);
+    set_hdr(
+        "x-selfware-chat-template-version",
+        attr.chat_template_version,
+    );
+    set_hdr("x-selfware-tool-schema-version", attr.tool_schema_version);
+    if let Some(ref sha) = attr.gguf_sha256 {
+        set_hdr("x-selfware-gguf-sha256", sha);
+    }
+    if let Some(ord) = attr.cuda_device_ordinal {
+        set_hdr("x-selfware-cuda-device-ordinal", &ord.to_string());
+    }
+    if let Some(ref cname) = attr.cuda_device_name {
+        set_hdr("x-selfware-cuda-device-name", cname);
+    }
+    if let Some(ref tsha) = attr.tool_schema_sha256 {
+        set_hdr("x-selfware-tool-schema-sha256", tsha);
+    }
+    resp
+}
+
+fn snapshot_execution_attribution(
+    state: &ServerState,
+    tool_schema_sha256: Option<String>,
+) -> NativeExecutionAttribution {
+    let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+    let (cuda_device_ordinal, cuda_device_name) = if live_backend == ComputeBackendKind::NvidiaCuda
+    {
+        state
+            .live_cuda_device
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    } else {
+        (None, None)
+    };
+    NativeExecutionAttribution {
+        gguf_sha256: state.meta.model_sha256.clone(),
+        runtime_model_id: state.meta.model_id.clone(),
+        compute_backend: live_backend.as_str(),
+        cuda_device_ordinal,
+        cuda_device_name,
+        chat_template_version: NATIVE_CHAT_TEMPLATE_VERSION,
+        tool_schema_version: NATIVE_TOOL_SCHEMA_VERSION,
+        tool_schema_sha256,
+    }
+}
+
 #[derive(Clone)]
 struct ServerState {
     meta: Arc<ModelMetadata>,
@@ -5064,6 +5383,7 @@ struct ServerState {
     live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
+    active_progress: Arc<RwLock<ActiveInferenceProgress>>,
     quant_repack: QuantRepackMode,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
@@ -5099,6 +5419,8 @@ struct ChatCompletionRequest {
     reasoning_effort: Option<Value>,
     #[serde(default)]
     chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -5180,6 +5502,8 @@ struct HealthResponse {
     is_stub: bool,
     architecture: String,
     model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_sha256: Option<String>,
     cpu_isa: &'static str,
     compute_backend: &'static str,
     cuda_device_ordinal: Option<u32>,
@@ -5188,6 +5512,8 @@ struct HealthResponse {
     max_context: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_request: Option<ActiveRequestTelemetry>,
     kv_cache: KvCacheStats,
     prefix_cache: PrefixCacheTelemetry,
     usage_estimated: bool,
@@ -5218,6 +5544,7 @@ struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
     usage: UsageResponse,
     timings: TimingsResponse,
+    execution_attribution: NativeExecutionAttribution,
 }
 
 #[derive(Debug, Serialize)]
@@ -5931,6 +6258,7 @@ fn strip_inkling2_outer_framing(text: &str) -> String {
         "<|message_model|>",
         "<|content_text|>",
         "<|content_xml|>",
+        "<|content_tool_error|>",
         "<|end_message|>",
         "<|content_model_end_sampling|>",
         "<|endoftext|>",
@@ -6108,10 +6436,23 @@ pub fn separate_reasoning_and_content(
         stripped_reasoning = true;
     }
 
-    // 4. Inkling-2 `<|content_thought|>...` blocks (closed by `<|end_message|>`,
-    //    `<|content_text|>`, `<|content_invoke_tool_json|>`, or EOF).
-    while let Some(open_pos) = find_tag_outside_markdown_code(&text, "<|content_thought|>") {
-        let after_open = open_pos + "<|content_thought|>".len();
+    // 4. Inkling-2 `<|content_thinking|>...` and `<|content_thought|>...` blocks
+    //    (closed by `<|end_message|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
+    //    `<|content_invoke_tool_text|>`, `<|content_xml|>`, or EOF).
+    loop {
+        let next_open = [
+            find_tag_outside_markdown_code(&text, "<|content_thinking|>")
+                .map(|p| (p, "<|content_thinking|>".len())),
+            find_tag_outside_markdown_code(&text, "<|content_thought|>")
+                .map(|p| (p, "<|content_thought|>".len())),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(pos, _)| *pos);
+        let Some((open_pos, open_len)) = next_open else {
+            break;
+        };
+        let after_open = open_pos + open_len;
         let rest = &text[after_open..];
         let next_end_msg = rest
             .find("<|end_message|>")
@@ -6120,8 +6461,11 @@ pub fn separate_reasoning_and_content(
         let next_tool = rest
             .find("<|content_invoke_tool_json|>")
             .map(|p| (p, 0usize));
+        let next_tool_text = rest
+            .find("<|content_invoke_tool_text|>")
+            .map(|p| (p, 0usize));
         let next_xml = rest.find("<|content_xml|>").map(|p| (p, 0usize));
-        let earliest = [next_end_msg, next_text, next_tool, next_xml]
+        let earliest = [next_end_msg, next_text, next_tool, next_tool_text, next_xml]
             .into_iter()
             .flatten()
             .min_by_key(|(pos, _)| *pos);
@@ -6151,6 +6495,37 @@ pub fn separate_reasoning_and_content(
                 break;
             }
         }
+    }
+
+    // 4b. Inkling-2 multi-turn effort-0 fallback: if the model emitted a leading
+    //     `<|content_text|>deliberation...<|end_message|><|message_model|>` turn
+    //     containing no tool-call markers followed by another `<|message_model|>`
+    //     answer/tool turn, move the leading deliberation turn(s) into `reasoning_segments`.
+    while let Some(boundary_pos) =
+        find_tag_outside_markdown_code(&text, "<|end_message|><|message_model|>")
+    {
+        let leading = &text[..boundary_pos];
+        let after_boundary = &text[boundary_pos + "<|end_message|>".len()..];
+        let leading_trimmed = leading
+            .trim_start()
+            .strip_prefix("<|message_model|>")
+            .unwrap_or_else(|| leading.trim_start())
+            .trim_start();
+        let next_has_payload = after_boundary.starts_with("<|message_model|><|content_text|>")
+            || after_boundary.starts_with("<|message_model|><|content_invoke_tool_json|>")
+            || after_boundary.starts_with("<|message_model|><|content_xml|>")
+            || after_boundary
+                .strip_prefix("<|message_model|>")
+                .is_some_and(|s| s.contains("<|content_invoke_tool_json|>"));
+        if let Some(delib_body) = leading_trimmed.strip_prefix("<|content_text|>") {
+            if next_has_payload && !contains_tool_call_marker(delib_body) {
+                push_reasoning_segment(&mut reasoning_segments, delib_body);
+                text = after_boundary.to_string();
+                stripped_reasoning = true;
+                continue;
+            }
+        }
+        break;
     }
 
     // 5. Gemma 4 `<|channel>thought...<channel|>` and `<|thought|>...` blocks.
@@ -6330,12 +6705,44 @@ fn normalize_inkling2_tool_invocations(text: &str) -> std::borrow::Cow<'_, str> 
         let body_start = after_marker_abs + ws_len;
         let body = &text[body_start..];
 
+        // Inkling-2's official Jinja `chat_template` formats native tool calls as
+        // `<|message_model|>{fn.name}<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>`
+        // (placing `{fn.name}` BEFORE `<|content_invoke_tool_json|>`). Detect and consume that
+        // header identifier so it does not remain behind in `content`.
+        let before_slice = &text[cursor..marker_abs];
+        let (effective_prefix_end, header_fn_name): (usize, Option<&str>) = {
+            let trimmed_end = before_slice.trim_end_matches([' ', '\t']);
+            let ident_len = trimmed_end
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            if ident_len > 0 {
+                let ident_start = trimmed_end.len() - ident_len;
+                let cand = &trimmed_end[ident_start..];
+                let preceding = &trimmed_end[..ident_start];
+                let is_valid_ident = cand
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_');
+                let preceded_by_model_header = preceding.ends_with("<|message_model|>")
+                    || (cursor == 0 && preceding.trim().is_empty());
+                if is_valid_ident && preceded_by_model_header {
+                    (cursor + ident_start, Some(cand))
+                } else {
+                    (marker_abs, None)
+                }
+            } else {
+                (marker_abs, None)
+            }
+        };
+
         // 1. XML tool wrapper immediately after `<|content_invoke_tool_json|>` or `<|content_xml|>`.
         if body.starts_with("<tool_call>")
             || body.starts_with("<function=")
             || body.starts_with("<tool>")
         {
-            out.push_str(&text[cursor..marker_abs]);
+            out.push_str(&text[cursor..effective_prefix_end]);
             cursor = body_start;
             modified = true;
             continue;
@@ -6347,10 +6754,10 @@ fn normalize_inkling2_tool_invocations(text: &str) -> std::borrow::Cow<'_, str> 
                 if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(arr_str) {
                     let converted: Option<Vec<(String, Value)>> = items
                         .iter()
-                        .map(|item| extract_inkling2_name_and_args(item, None))
+                        .map(|item| extract_inkling2_name_and_args(item, header_fn_name))
                         .collect();
                     if let Some(calls) = converted.filter(|c| !c.is_empty()) {
-                        out.push_str(&text[cursor..marker_abs]);
+                        out.push_str(&text[cursor..effective_prefix_end]);
                         for (name, args) in calls {
                             out.push_str(JSON_MARKER);
                             out.push_str(&json!({ "name": name, "args": args }).to_string());
@@ -6365,7 +6772,7 @@ fn normalize_inkling2_tool_invocations(text: &str) -> std::borrow::Cow<'_, str> 
 
         // 3. Optional leading tool identifier `tool_name` followed by `{...}` JSON payload.
         let (prefix_name, json_rel_offset): (Option<&str>, usize) = if body.starts_with('{') {
-            (None, 0)
+            (header_fn_name, 0)
         } else if body
             .as_bytes()
             .first()
@@ -6400,6 +6807,7 @@ fn normalize_inkling2_tool_invocations(text: &str) -> std::borrow::Cow<'_, str> 
                 if let Ok(parsed_val) = serde_json::from_str::<Value>(json_str) {
                     let already_canonical = marker == JSON_MARKER
                         && prefix_name.is_none()
+                        && header_fn_name.is_none()
                         && parsed_val.as_object().is_some_and(|obj| {
                             obj.get("name")
                                 .and_then(Value::as_str)
@@ -6411,7 +6819,7 @@ fn normalize_inkling2_tool_invocations(text: &str) -> std::borrow::Cow<'_, str> 
                         if let Some((name, args)) =
                             extract_inkling2_name_and_args(&parsed_val, prefix_name)
                         {
-                            out.push_str(&text[cursor..marker_abs]);
+                            out.push_str(&text[cursor..effective_prefix_end]);
                             out.push_str(JSON_MARKER);
                             out.push_str(&json!({ "name": name, "args": args }).to_string());
                             cursor = body_start + json_rel_offset + json_len;
@@ -6557,6 +6965,22 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         (StatusCode::OK, "ok", true)
     };
 
+    let active_request = {
+        let prog = state
+            .active_progress
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        prog.phase.map(|phase| ActiveRequestTelemetry {
+            phase,
+            elapsed_ms: prog
+                .started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0),
+            estimated_prompt_tokens: prog.estimated_prompt_tokens,
+            cancellable: true,
+        })
+    };
+
     let payload = HealthResponse {
         status: status_str,
         engine: NATIVE_ENGINE_LABEL,
@@ -6565,12 +6989,14 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         is_stub: false,
         architecture: state.meta.architecture.clone(),
         model: state.meta.model_id.clone(),
+        model_sha256: state.meta.model_sha256.clone(),
         cpu_isa: state.meta.cpu_isa.label(),
         compute_backend: live_backend.as_str(),
         cuda_device_ordinal,
         cuda_device_name,
         max_context: state.meta.reported_max_context,
         worker_error: if degraded { worker_error } else { None },
+        active_request,
         kv_cache,
         prefix_cache,
         usage_estimated: state.meta.usage_estimated,
@@ -6745,12 +7171,17 @@ async fn chat_completions_handler(
     let tools_supplied = !is_tool_none && !declared_tool_names.is_empty();
     let fast_chip_active =
         !is_tool_none && (req.fast_chip.unwrap_or(false) || req.chip_mode.unwrap_or(false));
+    let response_format = parse_structured_response_format(req.response_format.as_ref());
+    let structured_json_requested = response_format.is_some();
     let sse_mode = match &tool_choice {
+        NativeToolChoice::None if structured_json_requested => SseToolExtractionMode::FullBuffer,
         NativeToolChoice::None => SseToolExtractionMode::Skip,
         NativeToolChoice::Required | NativeToolChoice::Function(_) => {
             SseToolExtractionMode::FullBuffer
         }
-        NativeToolChoice::Auto if fast_chip_active && tools_supplied => {
+        NativeToolChoice::Auto
+            if (fast_chip_active && tools_supplied) || structured_json_requested =>
+        {
             SseToolExtractionMode::FullBuffer
         }
         NativeToolChoice::Auto => SseToolExtractionMode::AutoLookahead { tools_supplied },
@@ -6805,6 +7236,7 @@ async fn chat_completions_handler(
 
     let cancel = NativeCancellationToken::new();
 
+    let req_tools_sha = canonical_tools_sha256(effective_tools.as_ref());
     if stream_requested {
         let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
         let sse_tool_choice = tool_choice.clone();
@@ -6818,6 +7250,7 @@ async fn chat_completions_handler(
             allowed_chips: effective_allowed_chips,
             enable_thinking,
             reasoning_effort,
+            response_format: response_format.clone(),
             max_tokens,
             temperature,
             top_k,
@@ -6860,12 +7293,15 @@ async fn chat_completions_handler(
             sse_tool_choice,
             declared_tool_names,
             state.meta.usage_estimated,
+            structured_json_requested,
             Arc::clone(&state.worker_health),
             state.worker_shutdown.clone(),
         );
-        return Sse::new(sse_stream)
+        let sse_attr = snapshot_execution_attribution(&state, req_tools_sha);
+        let sse_resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        return attach_execution_attribution_headers(sse_resp, &sse_attr);
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -6881,6 +7317,7 @@ async fn chat_completions_handler(
         allowed_chips: effective_allowed_chips,
         enable_thinking,
         reasoning_effort,
+        response_format,
         max_tokens,
         temperature,
         top_k,
@@ -6937,7 +7374,7 @@ async fn chat_completions_handler(
     };
     drop(cancel_guard);
 
-    let (content, reasoning_content, tool_calls) = if skip_tool_extraction {
+    let (mut content, reasoning_content, tool_calls) = if skip_tool_extraction {
         let (clean, reasoning) =
             separate_reasoning_and_content(&result.text, prefix_obs.prompt_preopened_think);
         (strip_inkling2_outer_framing(&clean), reasoning, None)
@@ -6948,6 +7385,9 @@ async fn chat_completions_handler(
             prefix_obs.prompt_preopened_think,
         )
     };
+    if structured_json_requested && tool_calls.is_none() {
+        content = normalize_structured_json_response(&content);
+    }
     if let Err(unsatisfied) = validate_tool_choice_satisfaction(
         &expected_tool_choice,
         &declared_tool_names,
@@ -6980,6 +7420,7 @@ async fn chat_completions_handler(
         result.finish_reason.clone()
     };
 
+    let exec_attr = snapshot_execution_attribution(&state, req_tools_sha);
     let response = ChatCompletionResponse {
         id: completion_id,
         object: "chat.completion",
@@ -6997,9 +7438,13 @@ async fn chat_completions_handler(
         }],
         usage,
         timings: build_timings(&result, prefix_obs, state.meta.usage_estimated),
+        execution_attribution: exec_attr.clone(),
     };
 
-    (StatusCode::OK, Json(response)).into_response()
+    attach_execution_attribution_headers(
+        (StatusCode::OK, Json(response)).into_response(),
+        &exec_attr,
+    )
 }
 
 fn extract_text_completion_prompt(
@@ -7077,6 +7522,7 @@ async fn completions_handler(
     let cancel = NativeCancellationToken::new();
     let marker_messages = vec![NativeChatMessage::new("__raw_completion__", &prompt_str)];
 
+    let req_tools_sha: Option<String> = None;
     if stream_requested {
         let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
         let job = InferenceJob {
@@ -7089,6 +7535,7 @@ async fn completions_handler(
             allowed_chips: None,
             enable_thinking: None,
             reasoning_effort: None,
+            response_format: None,
             max_tokens,
             temperature,
             top_k,
@@ -7131,9 +7578,11 @@ async fn completions_handler(
             Arc::clone(&state.worker_health),
             state.worker_shutdown.clone(),
         );
-        return Sse::new(sse_stream)
+        let sse_attr = snapshot_execution_attribution(&state, req_tools_sha);
+        let sse_resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        return attach_execution_attribution_headers(sse_resp, &sse_attr);
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -7147,6 +7596,7 @@ async fn completions_handler(
         allowed_chips: None,
         enable_thinking: None,
         reasoning_effort: None,
+        response_format: None,
         max_tokens,
         temperature,
         top_k,
@@ -7865,6 +8315,7 @@ enum SseReasoningKind {
 
 const SSE_REASONING_OPENERS: &[(&str, SseReasoningKind)] = &[
     ("<think>", SseReasoningKind::ThinkXml),
+    ("<|content_thinking|>", SseReasoningKind::InklingThought),
     ("<|content_thought|>", SseReasoningKind::InklingThought),
     ("<|channel>thought", SseReasoningKind::GemmaChannelThought),
     ("<|thought|>", SseReasoningKind::GemmaPipeThought),
@@ -7873,6 +8324,7 @@ const SSE_REASONING_OPENERS: &[(&str, SseReasoningKind)] = &[
 const SSE_INKLING_FRAMING_TOKENS: &[&str] = &[
     "<|message_model|>",
     "<|content_text|>",
+    "<|content_tool_error|>",
     "<|content_model_end_sampling|>",
     "<|endoftext|>",
 ];
@@ -7886,6 +8338,7 @@ impl SseReasoningKind {
                 ("<|end_message|>", true),
                 ("<|content_text|>", true),
                 ("<|content_invoke_tool_json|>", false),
+                ("<|content_invoke_tool_text|>", false),
                 ("<|content_xml|>", false),
             ],
             Self::GemmaChannelThought => &[("<channel|>", true)],
@@ -7904,6 +8357,7 @@ struct SseStreamState {
     tool_choice: NativeToolChoice,
     declared_tool_names: Vec<String>,
     usage_estimated: bool,
+    structured_json_requested: bool,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
     pending_buf: String,
@@ -7974,13 +8428,55 @@ fn strip_sse_inkling_non_tool_framing(
     stripped_any: &mut bool,
 ) {
     // Strip outer Inkling-2 prose framing tokens before `<|content_invoke_tool_json|>` / `<|content_xml|>`
-    // without touching `<|end_message|>` belonging to `<|content_invoke_tool_json|>...<|end_message|>`.
+    // or any reasoning opener (`<|content_thinking|>`, `<|content_thought|>`, `<think>`, etc.)
+    // without touching `<|end_message|>` belonging to a reasoning or tool block.
     let tool_pos = buf[..*limit]
         .find("<|content_invoke_tool_json|>")
         .into_iter()
+        .chain(buf[..*limit].find("<|content_invoke_tool_text|>"))
         .chain(buf[..*limit].find("<|content_xml|>"))
         .min();
-    let active_end = tool_pos.unwrap_or(*limit);
+    let reasoning_pos = SSE_REASONING_OPENERS
+        .iter()
+        .filter_map(|&(tag, _)| buf[..*limit].find(tag))
+        .min();
+    let guard_pos = [tool_pos, reasoning_pos].into_iter().flatten().min();
+
+    // When `<|message_model|>{fn_name}` immediately precedes `<|content_invoke_tool_json|>`,
+    // strip `<|message_model|>{fn_name}` together so `{fn_name}` does not leak into SSE content.
+    if let Some(tpos) = tool_pos.filter(|&tp| guard_pos == Some(tp)) {
+        if let Some(mm_rel) = buf[..tpos].rfind("<|message_model|>") {
+            let ident_slice = &buf[mm_rel + "<|message_model|>".len()..tpos];
+            let trimmed_ident = ident_slice.trim();
+            if !trimmed_ident.is_empty()
+                && trimmed_ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                let remove_len = tpos - mm_rel;
+                buf.drain(mm_rel..tpos);
+                *limit = limit.saturating_sub(remove_len);
+                *stripped_any = true;
+                return;
+            }
+        }
+    }
+    // Hold `<|message_model|>{ident}` at the tail of `!at_eof` until `<` of `<|content_...` arrives.
+    if !at_eof && guard_pos.is_none() {
+        if let Some(mm_rel) = buf[..*limit].rfind("<|message_model|>") {
+            let tail_after_mm = &buf[mm_rel + "<|message_model|>".len()..*limit];
+            if tail_after_mm.len() <= 64
+                && tail_after_mm
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                *limit = mm_rel;
+                return;
+            }
+        }
+    }
+
+    let active_end = guard_pos.unwrap_or(*limit);
     let mut changed = false;
     let mut cleaned = buf[..active_end].to_string();
     for tok in SSE_INKLING_FRAMING_TOKENS {
@@ -7989,7 +8485,7 @@ fn strip_sse_inkling_non_tool_framing(
             changed = true;
         }
     }
-    if tool_pos.is_none() && cleaned.contains("<|end_message|>") {
+    if guard_pos.is_none() && cleaned.contains("<|end_message|>") {
         cleaned = cleaned.replace("<|end_message|>", "");
         changed = true;
     }
@@ -8241,6 +8737,7 @@ fn build_sse_stream(
     tool_choice: NativeToolChoice,
     declared_tool_names: Vec<String>,
     usage_estimated: bool,
+    structured_json_requested: bool,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
@@ -8254,6 +8751,7 @@ fn build_sse_stream(
         tool_choice,
         declared_tool_names,
         usage_estimated,
+        structured_json_requested,
         worker_health,
         worker_shutdown,
         pending_buf: String::new(),
@@ -8421,12 +8919,23 @@ fn build_sse_stream(
                             }
                         }
                         SseToolExtractionMode::FullBuffer => {
-                            let (content, reasoning_content, tool_calls) =
-                                extract_openai_tool_calls_with_reasoning(
+                            let skip_tools = matches!(st.tool_choice, NativeToolChoice::None);
+                            let (mut content, reasoning_content, tool_calls) = if skip_tools {
+                                let (clean, reasoning) = separate_reasoning_and_content(
                                     &res.text,
-                                    true,
                                     prefix_obs.prompt_preopened_think,
                                 );
+                                (strip_inkling2_outer_framing(&clean), reasoning, None)
+                            } else {
+                                extract_openai_tool_calls_with_reasoning(
+                                    &res.text,
+                                    !st.declared_tool_names.is_empty(),
+                                    prefix_obs.prompt_preopened_think,
+                                )
+                            };
+                            if st.structured_json_requested && tool_calls.is_none() {
+                                content = normalize_structured_json_response(&content);
+                            }
                             if let Err(unsatisfied) = validate_tool_choice_satisfaction(
                                 &st.tool_choice,
                                 &st.declared_tool_names,
@@ -9217,10 +9726,12 @@ async fn spawn_native_openai_server_with_config_checked(
     let (job_tx, job_rx) = std_mpsc::sync_channel::<InferenceJob>(NATIVE_QUEUE_CAPACITY);
     let rt_handle = tokio::runtime::Handle::try_current().ok();
 
+    let active_progress = Arc::new(RwLock::new(ActiveInferenceProgress::default()));
     let worker_backend = Arc::clone(&live_compute_backend);
     let worker_cuda = Arc::clone(&live_cuda_device);
     let worker_kv = Arc::clone(&latest_kv_stats);
     let worker_prefix = Arc::clone(&prefix_telemetry);
+    let worker_prog = Arc::clone(&active_progress);
     let worker_health_cl = Arc::clone(&worker_health);
     let worker_active_cancel = Arc::clone(&active_job_cancel);
     let worker_flag = worker_shutdown.clone();
@@ -9234,6 +9745,7 @@ async fn spawn_native_openai_server_with_config_checked(
                 worker_cuda,
                 worker_kv,
                 worker_prefix,
+                worker_prog,
                 worker_health_cl,
                 worker_active_cancel,
                 worker_flag,
@@ -9253,6 +9765,7 @@ async fn spawn_native_openai_server_with_config_checked(
         live_cuda_device: Arc::clone(&live_cuda_device),
         latest_kv_stats,
         prefix_telemetry,
+        active_progress,
         quant_repack,
         worker_health: Arc::clone(&worker_health),
         worker_shutdown: worker_shutdown.clone(),
@@ -22877,6 +23390,255 @@ mod tests {
         assert_eq!(q_after["compute_backend"], json!("cpu-simd"));
         assert!(q_after["cuda_device_ordinal"].is_null(), "{q_after}");
         assert!(q_after["cuda_device_name"].is_null(), "{q_after}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w43_long_horizon_inkling_content_thinking_header_fn_and_response_format_json_schema() {
+        // 1. Direct unit checks reproducing exact v0.9.34 Inkling & LFM3/Bonsai failure modes.
+        let (clean_ok, reasoning_ok) = separate_reasoning_and_content(
+            "<|message_model|><|content_thinking|>The user asks to reply with exactly OK. Final only OK.<|end_message|><|message_model|><|content_text|>OK<|end_message|>",
+            false,
+        );
+        assert_eq!(strip_inkling2_outer_framing(&clean_ok), "OK");
+        assert_eq!(
+            reasoning_ok.as_deref(),
+            Some("The user asks to reply with exactly OK. Final only OK.")
+        );
+
+        // Official Inkling-2 Jinja tool format places `{fn.name}` BETWEEN `<|message_model|>` and `<|content_invoke_tool_json|>`.
+        let (tool_prose, tool_reasoning, tool_calls) = extract_openai_tool_calls_with_reasoning(
+            "<|message_model|><|content_thinking|>The user asks for weather in Paris, France using get_current_weather in celsius. Need call tool.<|end_message|><|message_model|>get_current_weather<|content_invoke_tool_json|>{\"name\":\"get_current_weather\",\"args\":{\"location\":\"Paris, France\",\"unit\":\"celsius\"}}<|end_message|>",
+            true,
+            false,
+        );
+        assert_eq!(
+            tool_prose, "",
+            "header tool name before <|content_invoke_tool_json|> must not leak into content"
+        );
+        assert!(tool_reasoning
+            .as_deref()
+            .is_some_and(|r| r.contains("Need call tool.")));
+        let tcs = tool_calls.expect("extracted Inkling tool call");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].function.name, "get_current_weather");
+
+        // 2. Live HTTP server test covering SSE `<|content_thinking|>` + header `{fn.name}` AND
+        //    OpenAI `response_format` (`json_schema` / `json_object`) fence unwrapping in unary & SSE.
+        struct ScriptedW43Model {
+            turns: Mutex<VecDeque<(Vec<String>, &'static str)>>,
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+        impl NativeCausalModel for ScriptedW43Model {
+            fn model_id(&self) -> &str {
+                "inkling-2-mini-w43-test"
+            }
+            fn architecture(&self) -> &str {
+                "inkling2_loop"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                8192
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(32, 1024)
+            }
+            fn reset_kv(&mut self) {}
+            fn format_chat_prompt(
+                &self,
+                messages: &[NativeChatMessage],
+                tools: Option<&Value>,
+            ) -> String {
+                super::super::native_inkling2::format_inkling2_chat_prompt(messages, tools)
+            }
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> anyhow::Result<NativeStreamResult> {
+                self.prompts.lock().unwrap().push(prompt.to_string());
+                let (pieces, finish) = self
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| (vec!["OK".to_string()], "stop"));
+                let mut full = String::new();
+                for p in &pieces {
+                    full.push_str(p);
+                    if !on_piece(p) {
+                        break;
+                    }
+                }
+                Ok(NativeStreamResult {
+                    text: full,
+                    token_ids: vec![1; pieces.len().max(1)],
+                    prompt_tokens: 24,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 100.0,
+                    decode_tps: 100.0,
+                    finish_reason: finish.to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+        }
+
+        let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+        let model = ScriptedW43Model {
+            turns: Mutex::new(VecDeque::from([
+                // Unary `response_format: json_schema` with ```json fence (exact v0.9.34 bonsai/lfm3/slq output)
+                (
+                    vec!["```json\n{\n  \"city\": \"Paris\",\n  \"temperature\": 21\n}\n```".to_string()],
+                    "stop",
+                ),
+                // SSE `response_format: json_object` with ```json fence
+                (
+                    vec![
+                        "```json\n".to_string(),
+                        "{\"city\":\"Paris\",\"temperature\":21}\n```".to_string(),
+                    ],
+                    "stop",
+                ),
+                // SSE Inkling `<|content_thinking|>` + `<|message_model|>get_current_weather<|content_invoke_tool_json|>`
+                (
+                    vec![
+                        "<|message_model|><|content_think".to_string(),
+                        "ing|>Check Paris weather.<|end_message|>".to_string(),
+                        "<|message_model|>get_current_wea".to_string(),
+                        "ther<|content_invoke_tool_json|>{\"name\":\"get_current_weather\",\"args\":{\"location\":\"Paris, France\",\"unit\":\"celsius\"}}<|end_message|>".to_string(),
+                    ],
+                    "stop",
+                ),
+            ])),
+            prompts: Arc::clone(&captured_prompts),
+        };
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .expect("spawn w43 server");
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+        let schema_fmt = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city_temp",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "temperature": {"type": "integer"}
+                    },
+                    "required": ["city", "temperature"]
+                }
+            }
+        });
+
+        let r_unary: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Paris 21C as JSON"}],
+                "response_format": schema_fmt,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let unary_content = r_unary["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("unary content");
+        assert!(!unary_content.contains("```"), "{unary_content}");
+        let parsed_unary: Value = serde_json::from_str(unary_content).expect("raw valid JSON");
+        assert_eq!(parsed_unary, json!({"city": "Paris", "temperature": 21}));
+
+        let r_sse_json = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Paris 21C as JSON"}],
+                "response_format": {"type": "json_object"},
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut sse_json_text = String::new();
+        for (_ev, data) in parse_sse_frames(&r_sse_json) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(&data).unwrap();
+            if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                sse_json_text.push_str(c);
+            }
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&sse_json_text).unwrap(),
+            json!({"city": "Paris", "temperature": 21})
+        );
+
+        let r_sse_tool = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_current_weather",
+                        "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}
+                    }
+                }],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut sse_tool_content = String::new();
+        let mut sse_tool_reasoning = String::new();
+        let mut sse_tool_calls = Vec::new();
+        for (_ev, data) in parse_sse_frames(&r_sse_tool) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(&data).unwrap();
+            let delta = &chunk["choices"][0]["delta"];
+            if let Some(c) = delta["content"].as_str() {
+                sse_tool_content.push_str(c);
+            }
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                sse_tool_reasoning.push_str(r);
+            }
+            if let Some(arr) = delta["tool_calls"].as_array() {
+                sse_tool_calls.extend(arr.iter().cloned());
+            }
+        }
+        assert_eq!(sse_tool_content, "");
+        assert_eq!(sse_tool_reasoning, "Check Paris weather.");
+        assert_eq!(sse_tool_calls.len(), 1);
+        assert_eq!(sse_tool_calls[0]["function"]["name"], "get_current_weather");
+
+        let prompts = captured_prompts.lock().unwrap().clone();
+        assert!(
+            prompts[0].contains("Response format requirement") && prompts[0].contains("city_temp"),
+            "expected JSON schema directive in prompt: {}",
+            prompts[0]
+        );
 
         handle.shutdown().await;
     }

@@ -156,7 +156,10 @@ pub use planning::Planner;
 pub use review_coverage::{ReviewCoverageReport, ReviewPhase};
 pub use review_shards::ShardRunReport;
 pub(crate) use task_runner::RESTORED_FILE_NOTE;
-pub use task_runner::{RequirementsAuditStatus, RunBudgets, RunSummary, VerificationSummary};
+pub use task_runner::{
+    evaluate_output_contract, OutputContractEvaluation, RequirementsAuditStatus, RunBudgets,
+    RunSummary, VerificationSummary,
+};
 pub use tui_events::{AgentEvent, EventEmitter, NoopEmitter};
 pub use verification_scope::{DeviceVerificationWitness, TaskVerificationScope};
 mod verification;
@@ -254,6 +257,39 @@ pub fn is_functiongemma_reflex_model(model: &str) -> bool {
     normalized == "boot-assistant"
         || normalized.contains("functiongemma")
         || normalized.contains("gemma-3-270m")
+}
+
+/// Returns `true` when `model` is a 26B–27B pure-Rust native local model
+/// (`Ternary-Bonsai-2.5-27B` or `Inkling-2-Mini-26B`) whose ~5–11 tok/s local
+/// prompt prefill throughput requires the slim system prompt and compacted
+/// core tool schemas (`<= 1,100` tokens instead of `~8,600` tokens) when served
+/// over a local loopback endpoint.
+pub fn is_heavy_local_native_model(model: &str) -> bool {
+    let normalized = model.trim().to_ascii_lowercase().replace('_', "-");
+    normalized.contains("bonsai") || normalized.contains("inkling")
+}
+
+/// Decide whether the slim local-model system prompt and compact core tool
+/// definitions should be active for `config`.
+///
+/// Preserves [`should_use_compact_local_tool_profile`] / [`resolve_compact_local_tool_profile`]
+/// unchanged for `<=2B` compact models and `<=16k` context windows, and additionally
+/// activates the slim profile for 26B–27B `bonsai` / `inkling` GGUFs served over a
+/// verified local loopback endpoint unless `SELFWARE_COMPACT_TOOLS` is explicitly falsy.
+pub fn should_use_slim_local_native_agent_profile(config: &Config) -> bool {
+    if let Ok(raw) = std::env::var("SELFWARE_COMPACT_TOOLS") {
+        if matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ) {
+            return false;
+        }
+    }
+    if resolve_compact_local_tool_profile(config) {
+        return true;
+    }
+    is_heavy_local_native_model(&config.model)
+        && session_usage::is_verified_local_loopback_endpoint(&config.endpoint)
 }
 
 /// Detected project type for adapting verification instructions.
@@ -1894,6 +1930,18 @@ pub struct Agent {
     /// Wave-created `(root_canon, target_path)` files whose rollback deletion was deferred
     /// pending confirmation via `settle_pending_repair_rollback_deletions` (`Z3(c)`).
     pub(crate) pending_repair_rollback_deletions: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Model requested at the start of the active task (`P0.A`), never overwritten by mid-run fallback.
+    pub(crate) requested_model_at_task_start: Option<String>,
+    /// Number of completed LLM turns actually served by the originally requested model (`P0.A #4`).
+    pub(crate) requested_model_turns_completed: usize,
+    /// Per-turn model/digest/backend/ordinal/schema/fallback attribution records (`P0.A #1`).
+    pub(crate) turn_attributions: Vec<turn_artifacts::TurnExecutionAttribution>,
+    /// Filesystem-reconciled mutation receipts persisted before reporting completion, timeout, or cancel (`P0.B`).
+    pub(crate) reconciled_mutation_receipts: Vec<crate::checkpoint::MutationReceipt>,
+    /// Last raw LLM / controller error string observed in the active task for typed failure diagnosis (`P0.A #3`).
+    pub(crate) last_call_error_text: Option<String>,
+    /// Explicit mid-task model-switch approval callback / interactive consent flag (`P0.A #2`).
+    pub(crate) mid_task_switch_approved: bool,
 }
 
 /// Mutation-anchored record of an artifact SHA-256 produced by a passing,
@@ -2552,8 +2600,11 @@ fn build_agent_system_prompt(
     project_type: ProjectType,
     native_function_calling: bool,
 ) -> String {
-    if resolve_compact_local_tool_profile(config) {
+    if should_use_slim_local_native_agent_profile(config) {
+        let is_heavy_loopback = is_heavy_local_native_model(&config.model)
+            && session_usage::is_verified_local_loopback_endpoint(&config.endpoint);
         let allow_tool_search = !is_functiongemma_reflex_model(&config.model)
+            && !is_heavy_loopback
             && (config.context_length == 0
                 || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD);
         let prompt = build_compact_agent_system_prompt_with_options(
@@ -2864,7 +2915,9 @@ fn assemble_wire_native_tool_definitions(
     allowed_tools: Option<&HashSet<String>>,
     read_only_mode: bool,
 ) -> Vec<crate::api::types::ToolDefinition> {
-    let mut defs = if resolve_compact_local_tool_profile(config) {
+    let is_heavy_loopback = is_heavy_local_native_model(&config.model)
+        && session_usage::is_verified_local_loopback_endpoint(&config.endpoint);
+    let mut defs = if should_use_slim_local_native_agent_profile(config) {
         let mut explicit_allowed_names: Vec<&str> = allowed_tools
             .map(|set| {
                 let mut names: Vec<&str> = set.iter().map(String::as_str).collect();
@@ -2874,6 +2927,7 @@ fn assemble_wire_native_tool_definitions(
             .unwrap_or_default();
 
         if !is_functiongemma_reflex_model(&config.model)
+            && !is_heavy_loopback
             && (config.context_length == 0
                 || config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD)
         {
@@ -2912,6 +2966,7 @@ fn assemble_wire_native_tool_definitions(
     };
     if let Some(allowed) = allowed_tools {
         let use_compact_desc = is_functiongemma_reflex_model(&config.model)
+            || is_heavy_loopback
             || (config.context_length > 0
                 && config.context_length <= COMPACT_LOCAL_CONTEXT_THRESHOLD);
         for ctx_def in crate::tools::context::context_tool_definitions() {
@@ -3607,7 +3662,14 @@ impl Agent {
             pinned_device_run_artifacts: std::collections::HashMap::new(),
             active_device_repair: None,
             pending_repair_rollback_deletions: Vec::new(),
+            requested_model_at_task_start: None,
+            requested_model_turns_completed: 0,
+            turn_attributions: Vec::new(),
+            reconciled_mutation_receipts: Vec::new(),
+            last_call_error_text: None,
+            mid_task_switch_approved: false,
         };
+        agent.requested_model_at_task_start = Some(agent.config.model.clone());
         agent.rebind_subagent_tool();
 
         if crate::boot::offline_fallback::is_offline_forced(&agent.config)
@@ -4509,6 +4571,40 @@ impl Agent {
                 self.allowed_tools.as_ref(),
                 self.read_only_mode,
             );
+            let scope_to_required = !self.required_task_tools.is_empty()
+                && (is_functiongemma_reflex_model(&self.config.model)
+                    || (is_heavy_local_native_model(&self.config.model)
+                        && session_usage::is_verified_local_loopback_endpoint(
+                            &self.config.endpoint,
+                        )));
+            if scope_to_required {
+                let mut scoped_names: Vec<String> =
+                    self.required_task_tools.iter().cloned().collect();
+                let needs_read_companion = scoped_names
+                    .iter()
+                    .any(|n| matches!(n.as_str(), "file_edit" | "file_write" | "file_multi_edit"));
+                if needs_read_companion && !scoped_names.iter().any(|n| n == "file_read") {
+                    scoped_names.push("file_read".to_string());
+                }
+                defs.retain(|def| scoped_names.iter().any(|req| req == &def.function.name));
+                for req_name in &scoped_names {
+                    if !defs.iter().any(|d| &d.function.name == req_name) {
+                        if let Some(extra) = self
+                            .tools
+                            .compact_definitions(&[req_name.as_str()])
+                            .into_iter()
+                            .next()
+                        {
+                            if !self.read_only_mode
+                                || crate::safety::tool_metadata::classify_tool_metadata(req_name)
+                                    .is_some_and(|m| m.read_only)
+                            {
+                                defs.push(extra);
+                            }
+                        }
+                    }
+                }
+            }
             if !self.current_task_context.trim().is_empty() {
                 let task_type =
                     crate::tools::classify_task(self.active_task_context_for_classification());
@@ -8813,6 +8909,52 @@ impl Agent {
     }
 
     /// Explicit backend transition events recorded during this session (`P1.1`).
+    /// Grant explicit operator approval for a mid-task model/backend switch (`P0.A #2`).
+    /// Never set automatically in unattended / `--no-input` / headless CLI runs.
+    #[allow(dead_code)]
+    pub fn approve_mid_task_model_switch(&mut self, approved: bool) {
+        self.mid_task_switch_approved = approved;
+    }
+
+    pub fn requested_model(&self) -> &str {
+        self.requested_model_at_task_start
+            .as_deref()
+            .unwrap_or_else(|| self.model())
+    }
+
+    pub fn actual_runtime_model(&self) -> String {
+        self.turn_attributions
+            .last()
+            .map(|a| a.actual_model.clone())
+            .unwrap_or_else(|| self.model().to_string())
+    }
+
+    pub fn requested_model_turns_completed(&self) -> usize {
+        self.requested_model_turns_completed
+    }
+
+    pub fn turn_attributions(&self) -> &[turn_artifacts::TurnExecutionAttribution] {
+        &self.turn_attributions
+    }
+
+    pub fn reconciled_mutation_receipts(&self) -> &[crate::checkpoint::MutationReceipt] {
+        &self.reconciled_mutation_receipts
+    }
+
+    pub fn last_call_error_text(&self) -> Option<&str> {
+        self.last_call_error_text.as_deref()
+    }
+
+    pub fn client_saw_unreachable_connect(&self) -> bool {
+        self.client.saw_unreachable_connect()
+    }
+
+    /// Require explicit user approval before switching models or backends mid-task (`P0.A #2`).
+    pub(crate) fn can_switch_model_mid_task(&self) -> bool {
+        self.mid_task_switch_approved
+            && crate::boot::offline_fallback::is_explicit_mid_task_fallback_consent(&self.config)
+    }
+
     pub fn backend_changes(&self) -> Vec<crate::boot::offline_fallback::BackendChangeEvent> {
         self.offline_fallback.backend_changes()
     }
@@ -8876,7 +9018,7 @@ impl Agent {
     ) {
         let prev_native_fc = !self.tool_schema_in_prompt;
         let prev_model = self.config.model.clone();
-        let prev_compact_profile = resolve_compact_local_tool_profile(&self.config);
+        let prev_compact_profile = should_use_slim_local_native_agent_profile(&self.config);
         let prev_above_compact_threshold = self.config.context_length == 0
             || self.config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD;
         let content_ratio = config.effective_context_content_ratio();
@@ -8899,7 +9041,7 @@ impl Agent {
 
         let effective_native_fc = self.effective_native_fc();
         let want_tool_schema_in_prompt = !effective_native_fc;
-        let next_compact_profile = resolve_compact_local_tool_profile(&self.config);
+        let next_compact_profile = should_use_slim_local_native_agent_profile(&self.config);
         let next_above_compact_threshold = self.config.context_length == 0
             || self.config.context_length > COMPACT_LOCAL_CONTEXT_THRESHOLD;
         if Self::should_rebuild_system_prompt_on_config_install(

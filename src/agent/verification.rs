@@ -2328,9 +2328,6 @@ impl Agent {
     }
 
     pub(super) fn explicit_edit_verified_by_readback(&self) -> bool {
-        let Some(contract) = self.explicit_edit_contract_for_gate() else {
-            return false;
-        };
         if !(self.mutation_sequence > 0 || self.has_written_any_file) {
             return false;
         }
@@ -2348,8 +2345,14 @@ impl Agent {
         {
             return false;
         }
-        self.evaluate_explicit_edit_contract(&contract)
-            .is_ok_and(|eval| eval.post_edit_readback_satisfied)
+        if let Some(contract) = self.explicit_edit_contract_for_gate() {
+            return self
+                .evaluate_explicit_edit_contract(&contract)
+                .is_ok_and(|eval| eval.post_edit_readback_satisfied);
+        }
+        self.task_test_command().is_none()
+            && self.post_mutation_readback_verified()
+            && super::task_runner::task_requests_readback_verification(self.completion_gate_task())
     }
 
     fn check_explicit_edit_contract_gate(&self) -> Option<String> {

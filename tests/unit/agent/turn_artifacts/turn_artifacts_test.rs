@@ -76,6 +76,7 @@ fn sample_artifact() -> TurnArtifact {
         elapsed_ms: 1234,
         time_to_headers_ms: Some(56),
         logprobs: None,
+        execution_attribution: None,
     }
 }
 

@@ -1575,6 +1575,11 @@ fn sanitize_inkling2_delimiters(text: &str) -> std::borrow::Cow<'_, str> {
             "<|content_invoke_tool_json|>",
             "&lt;|content_invoke_tool_json|&gt;",
         ),
+        (
+            "<|content_invoke_tool_text|>",
+            "&lt;|content_invoke_tool_text|&gt;",
+        ),
+        ("<|content_thinking|>", "&lt;|content_thinking|&gt;"),
         ("<|content_thought|>", "&lt;|content_thought|&gt;"),
         ("<|message_system|>", "&lt;|message_system|&gt;"),
         ("<|message_model|>", "&lt;|message_model|&gt;"),
@@ -1765,6 +1770,14 @@ pub fn format_inkling2_chat_prompt_with_effort(
             _ => "<|message_user|>",
         };
         out.push_str(role_tok);
+        if role == "tool" {
+            if let Some(ref tool_name) = msg.name {
+                let clean_name = sanitize_inkling2_delimiters(tool_name.trim());
+                if !clean_name.is_empty() {
+                    out.push_str(&clean_name);
+                }
+            }
+        }
         if matches!(role.as_str(), "assistant" | "model") {
             let sanitized = sanitize_inkling2_assistant_boundaries(&msg.content);
             if !sanitized.starts_with("<|content_invoke_tool_json|>") {
@@ -3442,14 +3455,84 @@ impl NativeInkling2Engine {
 
         let decode_start = Instant::now();
         let mut decode_steps = 0usize;
+        // Bounded hidden-thinking token allowance for Inkling-2-Mini `<|content_thinking|>...`
+        // segments: even at `Thinking effort level: 0`, the physical 26B GGUF emits a ~35-90 token
+        // `<|content_thinking|>...<|end_message|>` block before `<|message_model|><|content_text|>`.
+        // Granting bounded thinking headroom keeps short `max_tokens` requests (`64..128`) from
+        // truncating mid-thought while strictly enforcing `opts.max_tokens` on visible output tokens.
+        const INKLING2_THINKING_HEADROOM_TOKENS: usize = 192;
+        let allow_thinking_headroom = !opts.include_special_tokens && opts.max_tokens > 0;
+        let mut in_thinking_block = false;
+        let mut saw_thinking_block = false;
+        let mut thinking_headroom_used = 0usize;
 
-        while generated_ids.len() < opts.max_tokens {
+        while generated_ids.len() < opts.max_tokens.saturating_add(thinking_headroom_used) {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 callback_stopped = true;
                 break;
             }
             if is_stop_token(next_tok, &self.tokenizer, &opts.stop_token_ids) {
                 hit_eog = true;
+                break;
+            }
+            if allow_thinking_headroom {
+                if let Some(tok_str) = self
+                    .tokenizer
+                    .tokens
+                    .get(next_tok as usize)
+                    .map(String::as_str)
+                {
+                    match tok_str {
+                        "<|content_thinking|>" | "<|content_thought|>" => {
+                            in_thinking_block = true;
+                            saw_thinking_block = true;
+                            // Reclaim the preceding `<|message_model|>` opener if it was token 0.
+                            if generated_ids.len() == 1
+                                && thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS
+                                && self
+                                    .tokenizer
+                                    .tokens
+                                    .get(generated_ids[0] as usize)
+                                    .is_some_and(|s| s == "<|message_model|>")
+                            {
+                                thinking_headroom_used += 1;
+                            }
+                            if thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS {
+                                thinking_headroom_used += 1;
+                            }
+                        }
+                        "<|end_message|>" => {
+                            if in_thinking_block {
+                                in_thinking_block = false;
+                                if thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS {
+                                    thinking_headroom_used += 1;
+                                }
+                            }
+                        }
+                        "<|content_text|>"
+                        | "<|content_invoke_tool_json|>"
+                        | "<|content_invoke_tool_text|>"
+                        | "<|content_xml|>" => {
+                            in_thinking_block = false;
+                        }
+                        "<|message_model|>"
+                            if saw_thinking_block
+                                && !in_thinking_block
+                                && thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS =>
+                        {
+                            thinking_headroom_used += 1;
+                        }
+                        _ if in_thinking_block
+                            && thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS =>
+                        {
+                            thinking_headroom_used += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let effective_cap = opts.max_tokens.saturating_add(thinking_headroom_used);
+            if generated_ids.len() >= effective_cap {
                 break;
             }
             generated_ids.push(next_tok);
@@ -3465,7 +3548,7 @@ impl NativeInkling2Engine {
                 callback_stopped = true;
                 break;
             }
-            if generated_ids.len() >= opts.max_tokens || pos >= self.config.max_context {
+            if generated_ids.len() >= effective_cap || pos >= self.config.max_context {
                 break;
             }
             if let Err(err) = self.forward_step(next_tok, pos, true) {
@@ -6534,9 +6617,12 @@ fn is_inkling2_wire_special_token(tok: &GgufTokenizer, id: u32) -> bool {
         matches!(
             s.as_str(),
             "<|message_model|>"
+                | "<|content_thinking|>"
                 | "<|content_thought|>"
                 | "<|content_text|>"
                 | "<|content_invoke_tool_json|>"
+                | "<|content_invoke_tool_text|>"
+                | "<|content_tool_error|>"
                 | "<|content_xml|>"
                 | "<|end_message|>"
         )
@@ -10028,5 +10114,99 @@ mod tests {
         // Verify `<|content_invoke_tool_json|>` and `<|content_xml|>` are also preserved as wire tokens.
         assert!(is_inkling2_wire_special_token(&engine.tokenizer, invoke_id));
         assert!(is_inkling2_wire_special_token(&engine.tokenizer, xml_id));
+    }
+
+    #[test]
+    fn inkling2_preserves_content_thinking_token_and_grants_bounded_thinking_headroom() {
+        let spec = default_micro_spec();
+        let gguf = GgufModelFile::from_bytes(build_micro_inkling2_gguf_with_ctx(&spec, Some(256)))
+            .unwrap();
+        let mut engine = NativeInkling2Engine::from_gguf_with_kv(
+            gguf,
+            256,
+            Some(KvPrecision::Q8_0),
+            "micro-inkling2-thinking-headroom".to_string(),
+        )
+        .expect("load micro inkling2");
+        engine.gpu = None;
+
+        // Assign the real GGUF `<|content_thinking|>` token inside a TOKEN_TYPE_CONTROL slot.
+        let thinking_id = 257u32;
+        engine.tokenizer.tokens[thinking_id as usize] = "<|content_thinking|>".to_string();
+        engine.tokenizer.token_types[thinking_id as usize] = TOKEN_TYPE_CONTROL;
+        let msg_model_id = 258u32;
+        let content_text_id = 261u32;
+        let end_msg_id = 262u32;
+        let end_sampling_id = 263u32;
+        let z_id = b'Z' as u32;
+        let t_id = b't' as u32;
+
+        // Build a 40-token `<|content_thinking|>ttt...<|end_message|><|message_model|><|content_text|>ZZ<|end_message|><|content_model_end_sampling|>`
+        // sequence and request `max_tokens: 16` (smaller than the 40-token thinking preamble!).
+        let mut scripted = Vec::new();
+        scripted.push(msg_model_id);
+        scripted.push(thinking_id);
+        scripted.extend(std::iter::repeat_n(t_id, 36));
+        scripted.push(end_msg_id);
+        scripted.push(msg_model_id);
+        scripted.push(content_text_id);
+        scripted.push(z_id);
+        scripted.push(z_id);
+        scripted.push(end_msg_id);
+        scripted.push(end_sampling_id);
+
+        let mut step_cursor = 0usize;
+        let mut force_seq = |logits: &mut [f32], _prev: Option<u32>| {
+            logits.fill(-1e9);
+            let target = scripted[step_cursor.min(scripted.len() - 1)] as usize;
+            logits[target] = 100.0;
+            step_cursor += 1;
+        };
+        let opts = NativeGenOptions {
+            max_tokens: 16,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+            include_special_tokens: false,
+            stop_token_ids: Vec::new(),
+        };
+        let mut sink = |_p: &str| true;
+        let (res, cancelled, _) = engine
+            .generate_streaming_internal_cancellable(
+                "Hi",
+                &opts,
+                false,
+                &mut sink,
+                Some(&mut force_seq),
+                None,
+            )
+            .expect("decode scripted thinking headroom sequence");
+        assert!(!cancelled);
+        assert_eq!(res.finish_reason, "stop");
+        assert!(
+            res.text.contains("<|content_thinking|>")
+                && res.text.ends_with("<|content_text|>ZZ<|end_message|>"),
+            "expected preserved <|content_thinking|> and completed ZZ answer: {}",
+            res.text
+        );
+
+        // Non-thinking sequences still strictly enforce `opts.max_tokens` (`finish_reason == "length"`).
+        let mut plain_only = |logits: &mut [f32], _prev: Option<u32>| {
+            logits.fill(-1e9);
+            logits[z_id as usize] = 100.0;
+        };
+        let (plain_res, _, _) = engine
+            .generate_streaming_internal_cancellable(
+                "Hi",
+                &opts,
+                false,
+                &mut sink,
+                Some(&mut plain_only),
+                None,
+            )
+            .expect("decode non-thinking sequence");
+        assert_eq!(plain_res.finish_reason, "length");
+        assert_eq!(plain_res.token_ids.len(), 16);
     }
 }

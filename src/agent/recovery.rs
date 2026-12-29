@@ -187,7 +187,12 @@ pub(super) fn detect_oscillating_batch_pair(
 
 /// Reasoning block delimiters a model may emit inline in `content`:
 /// Qwen/DeepSeek `<think>…</think>` and gemma `<|channel>thought…<channel|>`.
-const REASONING_BLOCKS: &[(&str, &str)] = &[("<think>", "</think>"), ("<|channel>", "<channel|>")];
+const REASONING_BLOCKS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<|channel>", "<channel|>"),
+    ("<|content_thinking|>", "<|end_message|>"),
+    ("<|content_thought|>", "<|end_message|>"),
+];
 
 /// The reasoning block whose opening marker starts exactly at `text`.
 fn reasoning_block_at(text: &str) -> Option<(&'static str, &'static str)> {

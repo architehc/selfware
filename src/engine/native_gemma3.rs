@@ -9362,42 +9362,45 @@ impl NativeGemma3Engine {
         let prefill_start = Instant::now();
         self.last_prefill_batches_executed = 0;
         let has_swa = reuse_prefix && self.kv_cache.min_swa_window().is_some();
-        let sys_stop = if has_swa {
-            self.find_gemma3_system_prefix_boundary(prompt, &prompt_ids)
+        if has_swa && reuse_len < prompt_tokens {
+            let mut ckpt_stops: Vec<usize> = Vec::with_capacity(3);
+            if let Some(stop) = self
+                .find_gemma3_system_prefix_boundary(prompt, &prompt_ids)
                 .filter(|&stop| stop > reuse_len && stop < prompt_tokens)
-        } else {
-            None
-        };
-        if let Some(stop) = sys_stop {
-            if let Err(err) = self.prefill_tokens_with_logits_copy(
-                &prompt_ids[reuse_len..stop],
-                reuse_len,
-                false,
-                false,
-                cancel,
-            ) {
-                self.greedy_argmax_only = false;
-                self.last_greedy_argmax = None;
-                self.reset_kv();
-                return Err(err);
-            }
-            self.cached_prompt_tokens
-                .extend_from_slice(&prompt_ids[reuse_len..stop]);
-            let sys_hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
-            if let Some(ckpt) = self.capture_prefix_checkpoint(sys_hash) {
-                self.record_prefix_checkpoint(ckpt);
-            }
-            if let Err(err) =
-                self.prefill_tokens_with_logits_copy(&prompt_ids[stop..], stop, true, false, cancel)
             {
-                self.greedy_argmax_only = false;
-                self.last_greedy_argmax = None;
-                self.reset_kv();
-                return Err(err);
+                ckpt_stops.push(stop);
             }
-            self.cached_prompt_tokens
-                .extend_from_slice(&prompt_ids[stop..]);
-        } else {
+            if prompt_tokens >= 2 && prompt_tokens - 1 > reuse_len {
+                ckpt_stops.push(prompt_tokens - 1);
+            }
+            ckpt_stops.push(prompt_tokens);
+            ckpt_stops.sort_unstable();
+            ckpt_stops.dedup();
+
+            let mut cursor = reuse_len;
+            for stop in ckpt_stops {
+                let compute_last = stop == prompt_tokens;
+                if let Err(err) = self.prefill_tokens_with_logits_copy(
+                    &prompt_ids[cursor..stop],
+                    cursor,
+                    compute_last,
+                    false,
+                    cancel,
+                ) {
+                    self.greedy_argmax_only = false;
+                    self.last_greedy_argmax = None;
+                    self.reset_kv();
+                    return Err(err);
+                }
+                self.cached_prompt_tokens
+                    .extend_from_slice(&prompt_ids[cursor..stop]);
+                let seg_hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
+                if let Some(ckpt) = self.capture_prefix_checkpoint(seg_hash) {
+                    self.record_prefix_checkpoint(ckpt);
+                }
+                cursor = stop;
+            }
+        } else if reuse_len < prompt_tokens {
             if let Err(err) = self.prefill_tokens_with_logits_copy(
                 &prompt_ids[reuse_len..],
                 reuse_len,
@@ -9423,16 +9426,6 @@ impl NativeGemma3Engine {
         }
         debug_assert_eq!(self.cached_prompt_tokens.len(), prompt_tokens);
         debug_assert_eq!(self.cached_prompt_tokens.len(), self.live_seq_len());
-
-        // Capture a compact SWA-ring checkpoint right after prompt prefill so
-        // subsequent turns branching from this prompt can restore SWA rings
-        // bit-exact even after autoregressive decode wraps past `sliding_window`.
-        if has_swa {
-            let hash = KvPrefixCheckpoint::hash_token_ids(&self.cached_prompt_tokens);
-            if let Some(ckpt) = self.capture_prefix_checkpoint(hash) {
-                self.record_prefix_checkpoint(ckpt);
-            }
-        }
 
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prompt_tps = if prefill_ms > 0.0 {

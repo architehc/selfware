@@ -427,6 +427,9 @@ pub struct NativeChatMessage {
     pub role: String,
     /// Plain-text content of the message.
     pub content: String,
+    /// Optional function/tool name associated with `"tool"` or `"assistant"` turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl NativeChatMessage {
@@ -435,6 +438,20 @@ impl NativeChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            name: None,
+        }
+    }
+
+    /// Construct a new [`NativeChatMessage`] carrying an explicit function/tool `name`.
+    pub fn with_name(
+        role: impl Into<String>,
+        content: impl Into<String>,
+        name: Option<String>,
+    ) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            name,
         }
     }
 }

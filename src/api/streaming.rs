@@ -222,6 +222,10 @@ impl StreamingResponse {
         }
     }
 
+    pub(crate) fn headers(&self) -> &reqwest::header::HeaderMap {
+        self.response.headers()
+    }
+
     pub(crate) fn with_attempt(
         mut self,
         attempt: super::usage::AttemptGuard,
@@ -1033,6 +1037,7 @@ impl StreamingResponse {
                 usage: final_usage,
                 effective_max_tokens,
                 max_tokens_clamped,
+                execution_attribution: None,
             },
             final_coverage,
             winning_prompt_floor_verified,

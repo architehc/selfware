@@ -8238,3 +8238,199 @@ fn subcommand_json_flags_suppress_workdir_garden_banner() {
         Cli::try_parse_from(["selfware", "-C", ".", "config", "path"]).expect("plain config path");
     assert!(!cli_subcommand_requests_json(&plain_cfg));
 }
+
+#[tokio::test]
+async fn w43_p0_structured_result_records_turn_attribution_slow_prefill_and_unreachable_categories()
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Live turn carrying `x-selfware-*` headers + `execution_attribution` populates
+    //    `turn_attributions`, `requested_model_turns_completed == 1`, and `eval_validity == "valid_model_eval"`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gguf_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+    let schema_sha = "00ffeeddccbbaa9988776655443322110f9e8d7c6b5a4938271605f4e3d2c1b0";
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let body = serde_json::json!({
+                "id": "chatcmpl-w43",
+                "object": "chat.completion",
+                "created": 1700000000u64,
+                "model": "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "OK" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 24, "completion_tokens": 2, "total_tokens": 26 },
+                "execution_attribution": {
+                    "gguf_sha256": gguf_sha,
+                    "runtime_model_id": "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf",
+                    "compute_backend": "cuda",
+                    "cuda_device_ordinal": 0,
+                    "cuda_device_name": "NVIDIA GeForce RTX 5090",
+                    "chat_template_version": "lfm3-jinja-v2",
+                    "tool_schema_version": "openai-tools-v2",
+                    "tool_schema_sha256": schema_sha
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-selfware-gguf-sha256: {gguf_sha}\r\nx-selfware-runtime-model-id: LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf\r\nx-selfware-compute-backend: cuda\r\nx-selfware-cuda-device-ordinal: 0\r\nx-selfware-chat-template-version: lfm3-jinja-v2\r\nx-selfware-tool-schema-version: openai-tools-v2\r\nx-selfware-tool-schema-sha256: {schema_sha}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let mut cfg = crate::test_support::mock_agent_config(&format!("http://{addr}/v1"));
+    cfg.model = "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf".to_string();
+    let mut agent =
+        crate::tools::workspace_root::scope(root.clone(), crate::agent::Agent::new(cfg))
+            .await
+            .unwrap();
+    let run_res = crate::tools::workspace_root::scope(root, agent.run_task("Reply OK.")).await;
+    assert!(
+        run_res.is_ok(),
+        "single-turn attributed run must succeed: {run_res:?}"
+    );
+
+    let mut out_buf = Vec::new();
+    let line = emit_structured_result_to(
+        &mut out_buf,
+        &agent,
+        &run_res,
+        42,
+        Some("OK".to_string()),
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        parsed["requested_model"],
+        "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"
+    );
+    assert_eq!(parsed["actual_model"], "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf");
+    assert!(
+        parsed["requested_model_turns_completed"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(parsed["eval_validity"], "valid_model_eval");
+    assert!(parsed.get("execution_failure_category").is_none());
+    let attrs = parsed["turn_attributions"]
+        .as_array()
+        .expect("turn_attributions array");
+    assert!(!attrs.is_empty());
+    assert_eq!(attrs[0]["gguf_sha256"], gguf_sha);
+    assert_eq!(attrs[0]["compute_backend"], "cuda");
+    assert_eq!(attrs[0]["cuda_device_ordinal"], 0);
+    assert_eq!(attrs[0]["chat_template_version"], "lfm3-jinja-v2");
+    assert_eq!(attrs[0]["tool_schema_version"], "openai-tools-v2");
+    assert_eq!(attrs[0]["tool_schema_sha256"], schema_sha);
+    srv.abort();
+
+    // 2. Zero-turn timeout on Bonsai -> `integration_aborted_not_model_eval` + `slow_prefill`.
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let slow_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = slow_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
+    let slow_root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let mut slow_cfg = crate::test_support::mock_agent_config(&format!("http://{slow_addr}/v1"));
+    slow_cfg.model = "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf".to_string();
+    slow_cfg.agent.offline_mode = true;
+    slow_cfg.agent.step_timeout_secs = 1;
+    slow_cfg.agent.max_wall_secs = Some(2);
+    slow_cfg.agent.max_iterations = 2;
+    let mut slow_agent =
+        crate::tools::workspace_root::scope(slow_root.clone(), crate::agent::Agent::new(slow_cfg))
+            .await
+            .unwrap();
+    let slow_res =
+        crate::tools::workspace_root::scope(slow_root, slow_agent.run_task("Reply OK.")).await;
+    assert!(slow_res.is_err());
+
+    let mut slow_buf = Vec::new();
+    let slow_line = emit_structured_result_to(
+        &mut slow_buf,
+        &slow_agent,
+        &slow_res,
+        2100,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let slow_json: serde_json::Value = serde_json::from_str(&slow_line).unwrap();
+    assert_eq!(
+        slow_json["requested_model"],
+        "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+    );
+    assert_eq!(slow_json["requested_model_turns_completed"], 0);
+    assert_eq!(
+        slow_json["eval_validity"],
+        "integration_aborted_not_model_eval"
+    );
+    assert_eq!(slow_json["execution_failure_category"], "slow_prefill");
+    slow_srv.abort();
+
+    // 3. Closed loopback port -> `integration_aborted_not_model_eval` + `unreachable_endpoint`.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let dead_root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let mut dead_cfg = crate::test_support::mock_agent_config(&format!("http://{dead_addr}/v1"));
+    dead_cfg.model = "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf".to_string();
+    dead_cfg.agent.offline_mode = true;
+    dead_cfg.agent.max_iterations = 1;
+    dead_cfg.agent.max_wall_secs = Some(2);
+    dead_cfg.retry.max_retries = 1;
+    dead_cfg.retry.base_delay_ms = 50;
+    let mut dead_agent =
+        crate::tools::workspace_root::scope(dead_root.clone(), crate::agent::Agent::new(dead_cfg))
+            .await
+            .unwrap();
+    let dead_res =
+        crate::tools::workspace_root::scope(dead_root, dead_agent.run_task("Reply OK.")).await;
+    assert!(dead_res.is_err());
+
+    let mut dead_buf = Vec::new();
+    let dead_line = emit_structured_result_to(
+        &mut dead_buf,
+        &dead_agent,
+        &dead_res,
+        50,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let dead_json: serde_json::Value = serde_json::from_str(&dead_line).unwrap();
+    assert_eq!(
+        dead_json["requested_model"],
+        "Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf"
+    );
+    assert_eq!(dead_json["requested_model_turns_completed"], 0);
+    assert_eq!(
+        dead_json["eval_validity"],
+        "integration_aborted_not_model_eval"
+    );
+    assert_eq!(
+        dead_json["execution_failure_category"],
+        "unreachable_endpoint"
+    );
+}

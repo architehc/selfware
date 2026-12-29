@@ -687,7 +687,6 @@ impl OpenRouterReferencePricing {
 /// Transport/topology helper only: MUST NOT be used to infer `$0.00` billing
 /// or `cost_complete = true`, because loopback ports commonly front billed
 /// proxies, SSH tunnels, or gateways.
-#[cfg(test)]
 pub fn is_verified_local_loopback_endpoint(endpoint: &str) -> bool {
     let Ok(url) = url::Url::parse(endpoint.trim()) else {
         return false;

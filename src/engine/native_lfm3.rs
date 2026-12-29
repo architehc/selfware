@@ -7049,41 +7049,72 @@ impl NativeLfm3Engine {
         }
         self.last_prefill_batches_executed = 0;
         if reuse_len < prompt_tokens {
-            let sys_boundary = self
-                .find_system_prefix_boundary(
-                    prompt,
-                    &prompt_ids,
-                    new_token_cache.as_ref().map(|s| s.boundaries.as_slice()),
-                )
-                .filter(|&b| b > reuse_len && b < prompt_tokens);
+            if reuse_prefix {
+                let sys_boundary = self
+                    .find_system_prefix_boundary(
+                        prompt,
+                        &prompt_ids,
+                        new_token_cache.as_ref().map(|s| s.boundaries.as_slice()),
+                    )
+                    .filter(|&b| b > reuse_len && b < prompt_tokens);
 
-            if let Some(sys_len) = sys_boundary {
-                if let Err(err) = self.prefill_tokens_cancellable(
-                    &prompt_ids[reuse_len..sys_len],
-                    reuse_len,
-                    false,
-                    cancel,
-                ) {
-                    self.reset_kv();
-                    return Err(err);
+                let mut ckpt_stops: Vec<usize> = Vec::with_capacity(5);
+                if let Some(sys_len) = sys_boundary {
+                    ckpt_stops.push(sys_len);
                 }
-                self.cached_prompt_tokens
-                    .extend_from_slice(&prompt_ids[reuse_len..sys_len]);
-                self.logits_seq_len = None;
-                debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
-                self.record_prefix_checkpoint();
+                // Capture first and last ChatML `<|im_end|>` turn boundaries before the
+                // final prompt token so multi-turn chats and tool-use loops can restore
+                // `ShortConv` + SWA state at intermediate turn boundaries.
+                let im_end_id = self
+                    .tokenizer
+                    .tokens
+                    .iter()
+                    .position(|s| s == "<|im_end|>")
+                    .map(|idx| idx as u32);
+                if let Some(end_tok) = im_end_id {
+                    if let Some(first_end) = prompt_ids.iter().enumerate().find_map(|(idx, &t)| {
+                        let stop = idx + 1;
+                        (t == end_tok && stop > reuse_len && stop + 1 < prompt_tokens)
+                            .then_some(stop)
+                    }) {
+                        ckpt_stops.push(first_end);
+                    }
+                    if let Some(last_end) =
+                        prompt_ids.iter().enumerate().rev().find_map(|(idx, &t)| {
+                            let stop = idx + 1;
+                            (t == end_tok && stop > reuse_len && stop + 1 < prompt_tokens)
+                                .then_some(stop)
+                        })
+                    {
+                        ckpt_stops.push(last_end);
+                    }
+                }
+                // Always capture `prompt_tokens - 1` so exact-prompt replays and shared-stem
+                // queries satisfy `prepare_prefix_reuse`'s `s <= prompt_tokens - 1` rollback bound
+                // even after autoregressive decode advances `cached_prompt_tokens` past `prompt_tokens`.
+                if prompt_tokens >= 2 && prompt_tokens - 1 > reuse_len {
+                    ckpt_stops.push(prompt_tokens - 1);
+                }
+                ckpt_stops.push(prompt_tokens);
+                ckpt_stops.sort_unstable();
+                ckpt_stops.dedup();
 
-                if let Err(err) =
-                    self.prefill_tokens_cancellable(&prompt_ids[sys_len..], sys_len, true, cancel)
-                {
-                    self.reset_kv();
-                    return Err(err);
+                let mut cursor = reuse_len;
+                for stop in ckpt_stops {
+                    let seg = &prompt_ids[cursor..stop];
+                    let compute_last_logits = stop == prompt_tokens;
+                    if let Err(err) =
+                        self.prefill_tokens_cancellable(seg, cursor, compute_last_logits, cancel)
+                    {
+                        self.reset_kv();
+                        return Err(err);
+                    }
+                    self.cached_prompt_tokens.extend_from_slice(seg);
+                    self.logits_seq_len = compute_last_logits.then(|| self.active_seq_len());
+                    debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
+                    self.record_prefix_checkpoint();
+                    cursor = stop;
                 }
-                self.cached_prompt_tokens
-                    .extend_from_slice(&prompt_ids[sys_len..]);
-                self.logits_seq_len = Some(self.active_seq_len());
-                debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
-                self.record_prefix_checkpoint();
             } else {
                 if let Err(err) = self.prefill_tokens_cancellable(
                     &prompt_ids[reuse_len..],
@@ -7098,7 +7129,6 @@ impl NativeLfm3Engine {
                     .extend_from_slice(&prompt_ids[reuse_len..]);
                 self.logits_seq_len = Some(self.active_seq_len());
                 debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
-                self.record_prefix_checkpoint();
             }
         }
         if let Some(state) = new_token_cache {
@@ -7154,10 +7184,15 @@ impl NativeLfm3Engine {
         let mut emitted_bytes = 0usize;
         let mut finish_reason = "length";
 
+        const LFM3_THINKING_HEADROOM_TOKENS: usize = 320;
+        let mut in_thinking = prompt.trim_end().ends_with("<think>");
+        let mut thinking_tokens_used = 0usize;
+        let mut non_thinking_tokens = 0usize;
+
         let decode_start = Instant::now();
         let mut decode_steps = 0usize;
 
-        while generated_ids.len() < max_tokens {
+        while non_thinking_tokens < max_tokens {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 finish_reason = "cancelled";
                 break;
@@ -7167,6 +7202,23 @@ impl NativeLfm3Engine {
                 break;
             }
             generated_ids.push(next_tok);
+            let tok_piece = self
+                .tokenizer
+                .tokens
+                .get(next_tok as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if tok_piece == "<think>" {
+                in_thinking = true;
+                thinking_tokens_used += 1;
+            } else if tok_piece == "</think>" {
+                in_thinking = false;
+                thinking_tokens_used += 1;
+            } else if in_thinking {
+                thinking_tokens_used += 1;
+            } else {
+                non_thinking_tokens += 1;
+            }
             self.tokenizer
                 .decode_token_bytes(next_tok, false, &mut decoded_bytes);
             if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
@@ -7177,7 +7229,11 @@ impl NativeLfm3Engine {
                 finish_reason = "cancelled";
                 break;
             }
-            if generated_ids.len() >= max_tokens || pos >= self.config.max_context {
+            let budget_reached = non_thinking_tokens >= max_tokens
+                || (in_thinking
+                    && thinking_tokens_used
+                        >= max_tokens.saturating_add(LFM3_THINKING_HEADROOM_TOKENS));
+            if budget_reached || pos >= self.config.max_context {
                 finish_reason = "length";
                 break;
             }
@@ -10818,5 +10874,60 @@ mod tests {
         assert!(pieces.is_empty());
         assert_eq!(engine.cached_prefix_len(), 0);
         assert_eq!(engine.kv_stats().seq_len, 0);
+    }
+
+    #[test]
+    fn lfm3_prefix_checkpoint_captures_n_minus_one_and_turn_boundaries_for_post_decode_reuse() {
+        let gguf_warm = build_micro_lfm3_gguf_with_opts(true, true, Some(128), false);
+        let gguf_cold = build_micro_lfm3_gguf_with_opts(true, true, Some(128), false);
+        let mut warm = NativeLfm3Engine::from_gguf_with_kv(
+            gguf_warm,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-prefix-n-minus-1".to_string(),
+        )
+        .expect("build warm LFM3 engine");
+        warm.gpu = None;
+        let mut cold = NativeLfm3Engine::from_gguf_with_kv(
+            gguf_cold,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-prefix-cold".to_string(),
+        )
+        .expect("build cold LFM3 engine");
+        cold.gpu = None;
+
+        let prompt = "hello world";
+        let prompt_len = warm.tokenizer().encode(prompt).len();
+        assert!(
+            prompt_len >= 4,
+            "expected >=4 prompt tokens, got {prompt_len}"
+        );
+
+        let mut sink = |_p: &str| true;
+        let (r1, reused1) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm, prompt, 3, 0.0, 1, 1.0, 42, &mut sink,
+        )
+        .expect("first warm run");
+        assert_eq!(reused1, 0);
+        assert_eq!(r1.token_ids.len(), 3);
+
+        // Second run with the exact same prompt after decode MUST restore the `N - 1`
+        // ShortConv + KV checkpoint (reusing `prompt_len - 1 > 0` tokens instead of 0)
+        // and produce bit-identical token IDs to a cold engine.
+        let (r2, reused2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut warm, prompt, 3, 0.0, 1, 1.0, 42, &mut sink,
+        )
+        .expect("second warm replay");
+        let cold_r2 =
+            NativeCausalModel::generate_streaming(&mut cold, prompt, 3, 0.0, 1, 1.0, 42, &mut sink)
+                .expect("cold reference run");
+        assert_eq!(
+            reused2,
+            prompt_len - 1,
+            "expected N-1 ({}) reused tokens on post-decode replay, got {reused2}",
+            prompt_len - 1
+        );
+        assert_eq!(r2.token_ids, cold_r2.token_ids);
     }
 }

@@ -1359,11 +1359,31 @@ pub struct TaskCheckpoint {
     /// preserved inside this model's own partition (`P1.5`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recovery_sequences: Vec<crate::cognitive::self_improvement::RecoverySequenceRecord>,
+    /// Filesystem-reconciled mutation receipts persisted before reporting completion, timeout, or cancellation (`P0.B`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciled_mutations: Vec<MutationReceipt>,
+    /// Per-turn requested vs actual model, digest, backend/ordinal, and fallback attribution (`P0.A`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turn_attributions: Vec<crate::agent::turn_artifacts::TurnExecutionAttribution>,
     /// Transient load/recovery provenance recorded by [`CheckpointManager::load_with_status`]
     /// (`A-P2-3`): distinguishes a clean latest `.json` load from `.json.bak` rollback or
     /// `.chk.zst` archive fallback.
     #[serde(skip)]
     pub recovery_provenance: CheckpointRecoveryProvenance,
+}
+
+/// Verified per-file filesystem mutation receipt reconciled against pre-task SHA-256 baseline (`P0.B`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationReceipt {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_len: Option<u64>,
+    pub readback_verified: bool,
+    pub recorded_at: DateTime<Utc>,
 }
 
 /// The endpoint as a checkpoint may store it: scheme, host, port and path,
@@ -1808,6 +1828,8 @@ impl TaskCheckpoint {
             partition: None,
             rejected_attempts: Vec::new(),
             recovery_sequences: Vec::new(),
+            reconciled_mutations: Vec::new(),
+            turn_attributions: Vec::new(),
             recovery_provenance: CheckpointRecoveryProvenance::Clean,
         }
     }
