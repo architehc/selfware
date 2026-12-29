@@ -293,7 +293,7 @@ class Top17ProductivitySensoryE2EComposeTest {
                 .assertTextEquals(anchor.expectedTitle)
             composeRule.onNodeWithTag("sculptor_egress_badge")
                 .assertIsDisplayed()
-                .assertTextEquals("0 B CLOUD")
+                .assertTextEquals("EGRESS UNMEASURED")
             composeRule.onNodeWithTag("sculptor_rail_version_tag")
                 .assertIsDisplayed()
                 .assertTextEquals("v1")
@@ -892,7 +892,7 @@ class Top17ProductivitySensoryE2EComposeTest {
                 .assertTextEquals(item.expectedTitle)
             composeRule.onNodeWithTag("sculptor_egress_badge")
                 .assertIsDisplayed()
-                .assertTextEquals("0 B CLOUD")
+                .assertTextEquals("EGRESS UNMEASURED")
             composeRule.onNodeWithTag("sculptor_jepa_chip_title_3", useUnmergedTree = true)
                 .assertTextEquals(item.expectedChip3Title)
 

@@ -9183,7 +9183,9 @@ mod tests {
             ffi::sw_mobile_pair_lan_node(lan_handle, attested_pair_cstr.as_ptr())
         });
         assert_eq!(attested_pair_out["ok"], true, "{attested_pair_out}");
-        assert_eq!(attested_pair_out["biometric_hardware_attested"], true);
+        assert_eq!(attested_pair_out["key_provenance"], "enrolled_p256_root");
+        // Synthetic `p256_root_transcript_v1` debug fixture MUST NEVER stamp `biometric_hardware_attested: true`!
+        assert_eq!(attested_pair_out["biometric_hardware_attested"], false);
 
         // Polling BEFORE `desktop_signature_hex` is verified must fail closed!
         let poll_req_cstr = CString::new(
@@ -9381,8 +9383,10 @@ mod tests {
         });
         assert_eq!(once_out["ok"], true, "{once_out}");
         assert_eq!(once_out["decision"], "once");
+        assert_eq!(once_out["key_provenance"], "enrolled_p256_root");
         assert_eq!(once_out["biometric_key_signature_valid"], true);
-        assert_eq!(once_out["hardware_attestation_verified"], true);
+        // Phone signer MUST NOT stamp `hardware_attestation_verified: true` for the synthetic transcript form!
+        assert_eq!(once_out["hardware_attestation_verified"], false);
         assert_eq!(once_out["biometric_verified"], true);
         let dec_sig_hex = once_out["request_body"]["signature_hex"].as_str().unwrap();
         let dec_sig = ed25519_mesh::hex_decode_exact::<64>(dec_sig_hex).unwrap();

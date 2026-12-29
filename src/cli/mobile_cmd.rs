@@ -3376,7 +3376,13 @@ pub(crate) fn enroll_mesh_trusted_roots_for_project(
             clean_label,
         )
         .map_err(|e| anyhow::anyhow!("failed onboarding PEM/JSON trusted roots: {e}"))?;
-        let root_count = parsed.trusted_roots_spki_sha256.len();
+        let root_count = {
+            let mut unique_labels = std::collections::BTreeSet::new();
+            unique_labels.extend(parsed.trusted_roots_spki_sha256.keys().cloned());
+            unique_labels.extend(parsed.trusted_roots_p256_hex.keys().cloned());
+            unique_labels.extend(parsed.trusted_root_certs_der_hex.keys().cloned());
+            unique_labels.len()
+        };
         if root_count == 0 {
             bail!(
                 "no trusted attestation roots were found in --pem-or-json input (0 roots enrolled; refusing to save mesh_trusted_roots.json)"
@@ -5169,7 +5175,8 @@ mod tests {
         );
         assert!(!tmp.path().join(".selfware").exists());
 
-        // 2. Enroll P-256 root + SPKI-SHA256 enterprise MDM pin + expected Apple App ID.
+        // 2. Enroll raw P-256 root (segregated from X.509 SPKI anchors) + explicit SPKI-SHA256
+        //    enterprise MDM pin + expected Apple App ID.
         let mdm_pin = "1111111111111111111111111111111111111111111111111111111111111111";
         let enrolled = enroll_mesh_trusted_roots_for_project(
             tmp.path(),
@@ -5181,17 +5188,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(enrolled["persisted"], json!(true));
-        assert_eq!(enrolled["trusted_root_count"], json!(1));
+        // Raw P-256 transcript roots MUST stay segregated from X.509 SPKI trust anchors so a
+        // software P-256 root can never verify an X.509 attestation chain.
+        assert_eq!(enrolled["trusted_root_count"], json!(0));
+        assert_eq!(enrolled["trusted_p256_root_count"], json!(1));
         assert_eq!(
-            enrolled["trusted_roots_spki_sha256"]["apple_se_root_v1"],
-            json!(expected_spki_sha)
+            enrolled["trusted_roots_p256_hex"]["apple_se_root_v1"],
+            json!(root_pk_hex)
         );
+        assert!(enrolled["trusted_roots_spki_sha256"]["apple_se_root_v1"].is_null());
         assert_eq!(
             enrolled["expected_apple_app_id"],
             json!("TEAM123456.design.selfware.substrate")
         );
 
-        // Also enroll via JSON manifest payload.
+        // Also enroll explicit SPKI-SHA256 X.509 anchors via CLI + JSON manifest payload.
+        let enrolled_spki = enroll_mesh_trusted_roots_for_project(
+            tmp.path(),
+            Some("apple_x509_spki_v1"),
+            None,
+            Some(&expected_spki_sha),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(enrolled_spki["trusted_root_count"], json!(1));
+        assert_eq!(
+            enrolled_spki["trusted_roots_spki_sha256"]["apple_x509_spki_v1"],
+            json!(expected_spki_sha)
+        );
+
         let json_manifest = format!(
             "{{\"roots\":[{{\"label\":\"enterprise_mdm_rsa\",\"spki_sha256\":\"{mdm_pin}\"}}],\"revoked_attestation_serials\":[\"00deadbeef\"]}}"
         );
@@ -5205,6 +5231,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(enrolled2["trusted_root_count"], json!(2));
+        assert_eq!(enrolled2["trusted_p256_root_count"], json!(1));
         assert_eq!(enrolled2["revoked_serial_count"], json!(1));
 
         // 3. Revoke an additional serial and verify normalization + owner-only 0600 permissions on disk.
@@ -5232,8 +5259,12 @@ mod tests {
         );
         let hub_roots = hub.list_trusted_attestation_roots_spki_sha256();
         assert_eq!(hub_roots.len(), 2);
+        assert!(
+            !hub_roots.contains_key("apple_se_root_v1"),
+            "raw P-256 root must never be mirrored into X.509 SPKI anchors on reload"
+        );
         assert_eq!(
-            hub_roots.get("apple_se_root_v1").map(String::as_str),
+            hub_roots.get("apple_x509_spki_v1").map(String::as_str),
             Some(expected_spki_sha.as_str())
         );
         assert_eq!(

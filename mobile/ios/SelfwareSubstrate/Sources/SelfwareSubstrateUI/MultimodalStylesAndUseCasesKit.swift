@@ -1906,7 +1906,7 @@ public struct OfflineVoiceCaptureCardView: View {
     public var body: some View {
         MultimodalCardSurface(
             useCase: .offlineVoiceCaptureStudio,
-            badgeText: isRecording ? "REC · LOCAL" : "OFFLINE · 0 B",
+            badgeText: isRecording ? "REC · LOCAL" : "LOCAL READY",
             palette: palette
         ) {
             // Expressive Captions Strip with [JOY] + ALL CAPS emphasis

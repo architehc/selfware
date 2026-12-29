@@ -1772,6 +1772,11 @@ impl MobileNeuralRuntime {
             },
         };
 
+        if thermal_code >= 3 {
+            // Match `on_thermal_change(ThermalState::Critical)` so direct Critical thermal
+            // application cannot be silently cleared by a later cool snapshot without verified RAM recovery.
+            self.memory_pressure_active = true;
+        }
         if thermal_code >= 2 || self.memory_pressure_active {
             self.residency_policy = ResidencyPolicy::SingleResidentSwap;
             self.router_kv_precision = KvPrecision::TurboQuantK3V2;
@@ -2371,8 +2376,9 @@ impl MobileNeuralRuntime {
     }
 
     /// Clear the memory-pressure downgrade latch ONLY when an explicit fresh measured recovery
-    /// profile confirms comfortable RAM (`total > 6_144 MiB`, `available >= 3_584 MiB`),
-    /// measured cool thermal (`Nominal` or `Fair`), and `!low_power_mode`.
+    /// profile confirms comfortable RAM (`total > 6_144 MiB`, `available >= 2_800 MiB` DualResident
+    /// floor), measured cool thermal (`Nominal` or `Fair`), and `!low_power_mode`.
+    /// MedGemma 2 E4B, `Q8_0`/`RotatedQ4_0`, and `> 8_192` context remain strictly gated at `>= 3_584 MiB`.
     pub fn clear_memory_pressure_after_measured_recovery(
         &mut self,
         device: &MobileDeviceProfile,
@@ -2380,7 +2386,7 @@ impl MobileNeuralRuntime {
         let recovered = device.ram_measured
             && device.thermal_measured
             && device.total_ram_mb > 6_144
-            && device.available_ram_mb >= 3_584
+            && device.available_ram_mb >= TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
             && !device.low_power_mode
             && matches!(
                 device.thermal_state,
@@ -2501,6 +2507,20 @@ impl MobileNeuralRuntime {
                 self.applied_thermal_clamp.max_context_tokens,
             );
         }
+        // Keep DualResident residency aligned with `TRACK4B_DUAL_RESIDENT_MIN_RAM_MB` (2,800 MiB)
+        // and `load_models_from_dir` so 12 GB iPhones with ~3,350 MiB measured Jetsam headroom
+        // retain co-resident router + 1 GB builder KV caches instead of thrashing on every turn,
+        // while keeping MedGemma 2 E4B, `Q8_0`/`RotatedQ4_0`, and `> 8_192` ctx strictly gated at 3,584 MiB.
+        if self.memory_pressure_active
+            || self.thermal_throttled
+            || !device.thermal_measured
+            || !has_ram_witness
+            || device.total_ram_mb <= 4_096
+            || device.available_ram_mb < TRACK4B_DUAL_RESIDENT_MIN_RAM_MB
+            || device.low_power_mode
+        {
+            self.residency_policy = ResidencyPolicy::SingleResidentSwap;
+        }
         if self.memory_pressure_active
             || self.thermal_throttled
             || !device.thermal_measured
@@ -2509,7 +2529,6 @@ impl MobileNeuralRuntime {
             || device.available_ram_mb < 3_584
             || device.low_power_mode
         {
-            self.residency_policy = ResidencyPolicy::SingleResidentSwap;
             self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
             self.builder_max_context = self.builder_max_context.min(8_192);
             self.applied_thermal_clamp.max_context_tokens =
@@ -2686,6 +2705,30 @@ impl MobileNeuralRuntime {
             Some(TIER2_BUILDER_MODEL_ID) => 955,
             _ => 0,
         }
+    }
+
+    /// Total measured weight footprint (MiB) of all currently resident engines (router + builder + health)
+    /// so post-load OS memory snapshots (`os_proc_available_memory()` / `MemAvailable`) do not
+    /// double-charge our own loaded model weights as a memory-pressure drop when post-load headroom
+    /// remains `>= RESIDENT_POST_LOAD_MIN_HEADROOM_MB`.
+    pub fn resident_loaded_weight_mb(&self) -> u64 {
+        let router_mb = if self.router_engine.is_some() {
+            self.router_verified_size
+                .map(|sz| sz.div_ceil(1024 * 1024))
+                .unwrap_or(160)
+        } else {
+            0
+        };
+        let health_mb = if self.health_engine.is_some() {
+            self.health_verified_size
+                .map(|sz| sz.div_ceil(1024 * 1024))
+                .unwrap_or(3_200)
+        } else {
+            0
+        };
+        router_mb
+            .saturating_add(self.resident_builder_weight_mb())
+            .saturating_add(health_mb)
     }
 
     /// Evaluate live RAM headroom before running the Tier 2 builder (`AGENTS.md` Rules 3 & 4).

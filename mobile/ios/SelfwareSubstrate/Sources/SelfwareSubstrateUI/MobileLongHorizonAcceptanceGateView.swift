@@ -1,6 +1,8 @@
 import Foundation
 import SwiftUI
+#if canImport(UIKit)
 import UIKit
+#endif
 import os
 import SelfwareCoreBridge
 
@@ -49,8 +51,13 @@ public struct MobileLongHorizonAcceptanceGateView: View {
 
     private func runGate() async {
         let args = ProcessInfo.processInfo.arguments
+        #if canImport(UIKit)
         let deviceModel = UIDevice.current.model
         let systemVersion = UIDevice.current.systemVersion
+        #else
+        let deviceModel = "macOS"
+        let systemVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        #endif
         let res = await Task.detached(priority: .userInitiated) {
             Self.executeHarness(
                 arguments: args,

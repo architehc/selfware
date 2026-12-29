@@ -5226,23 +5226,17 @@ fn verify_x509_chain_against_policy(
         return Err("X.509 root certificate self-signature verification failed".to_string());
     }
 
-    // Try matching `top` directly against enrolled SPKI SHA-256 or P-256 roots, OR as a child signed
-    // by an enrolled trusted root CA certificate in `policy.trusted_root_certs_der`.
+    // Match `top` ONLY against enrolled X.509 SPKI SHA-256 pins or enrolled X.509 root CA DER
+    // certificates — NEVER raw `policy.trusted_roots_p256` software keys so a software P-256 root
+    // cannot bypass platform attestation by signing a synthetic X.509 security-level claim.
     let top_spki_sha = sha256_bytes(&top.spki_raw);
     let direct_spki_trusted = policy
         .trusted_roots_spki_sha256
         .iter()
         .any(|pin| ct_eq(pin, &top_spki_sha));
-    let direct_p256_trusted = match top.public_key {
-        X509SubjectPublicKey::EcP256(ref pk) => policy
-            .trusted_roots_p256
-            .iter()
-            .any(|trusted| ct_eq(trusted, pk)),
-        _ => false,
-    };
 
     let mut effective_anchor: Option<ParsedX509Cert> = None;
-    if direct_spki_trusted || direct_p256_trusted {
+    if direct_spki_trusted {
         if chain.len() < 2 {
             return Err(
                 "single-certificate chain cannot directly equal an enrolled attestation root"

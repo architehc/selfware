@@ -359,6 +359,10 @@ fn is_enrolled_biometric_root_trusted_in_vault(
         return Ok(false);
     }
     let stored = load_trusted_attestation_roots(vault)?;
+    let is_platform_hw_provenance = matches!(
+        record.key_provenance.trim().to_ascii_lowercase().as_str(),
+        "secure_enclave" | "strongbox" | "hardware_tee"
+    );
     if let Ok(root_raw) = hex_decode(root_hex) {
         if let Some(root_norm) = p256_normalize_uncompressed_pubkey(&root_raw) {
             let spki_der = p256_spki_der_from_uncompressed(&root_norm);
@@ -369,11 +373,13 @@ fn is_enrolled_biometric_root_trusted_in_vault(
                 arr.copy_from_slice(&d);
                 arr
             };
-            for candidate_hex in &stored.trusted_roots_p256_uncompressed_hex {
-                if let Ok(c_raw) = hex_decode(candidate_hex) {
-                    if let Some(c_norm) = p256_normalize_uncompressed_pubkey(&c_raw) {
-                        if ct_eq(&c_norm, &root_norm) {
-                            return Ok(true);
+            if !is_platform_hw_provenance {
+                for candidate_hex in &stored.trusted_roots_p256_uncompressed_hex {
+                    if let Ok(c_raw) = hex_decode(candidate_hex) {
+                        if let Some(c_norm) = p256_normalize_uncompressed_pubkey(&c_raw) {
+                            if ct_eq(&c_norm, &root_norm) {
+                                return Ok(true);
+                            }
                         }
                     }
                 }
@@ -385,11 +391,33 @@ fn is_enrolled_biometric_root_trusted_in_vault(
                     }
                 }
             }
+            for cert_hex in &stored.trusted_root_certs_der_hex {
+                if let Ok(der) = hex_decode(cert_hex) {
+                    if let Ok(parsed) = crate::ed25519_mesh::parse_x509_der_certificate(&der) {
+                        use sha2::Digest as _;
+                        let cert_spki_sha = sha2::Sha256::digest(&parsed.spki_raw);
+                        if ct_eq(&cert_spki_sha, &spki_sha) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
         } else if root_raw.len() == 32 {
             for pin_hex in &stored.trusted_roots_spki_sha256_hex {
                 if let Ok(pin) = hex_decode_exact::<32>(pin_hex) {
                     if ct_eq(&pin, &root_raw) {
                         return Ok(true);
+                    }
+                }
+            }
+            for cert_hex in &stored.trusted_root_certs_der_hex {
+                if let Ok(der) = hex_decode(cert_hex) {
+                    if let Ok(parsed) = crate::ed25519_mesh::parse_x509_der_certificate(&der) {
+                        use sha2::Digest as _;
+                        let cert_spki_sha = sha2::Sha256::digest(&parsed.spki_raw);
+                        if ct_eq(&cert_spki_sha, &root_raw) {
+                            return Ok(true);
+                        }
                     }
                 }
             }
@@ -1256,6 +1284,7 @@ struct MobileRuntimeState {
     last_mutation_reconciliation: Option<crate::vault::MutationCheckpointReconciliationReport>,
     runtime_continuity: Option<crate::vault::RuntimeContinuityRecord>,
     memory_pressure_downgraded: bool,
+    cached_neural_memory_pressure_active: bool,
     allow_debug_test_seams: bool,
 }
 
@@ -1312,6 +1341,7 @@ impl MobileRuntimeState {
             self.cached_router_model_id = neural.router_model_id().map(str::to_string);
             self.cached_builder_model_id = neural.builder_model_id().map(str::to_string);
             self.cached_builder_max_context = neural.builder_max_context();
+            self.cached_neural_memory_pressure_active = neural.is_memory_pressure_active();
         }
     }
 
@@ -1325,10 +1355,10 @@ impl MobileRuntimeState {
 
     fn is_memory_pressure_active(&self) -> bool {
         self.memory_pressure_downgraded
-            || self
-                .neural_slot
-                .as_ref()
-                .is_some_and(MobileNeuralRuntime::is_memory_pressure_active)
+            || self.neural_slot.as_ref().map_or(
+                self.cached_neural_memory_pressure_active,
+                MobileNeuralRuntime::is_memory_pressure_active,
+            )
     }
 
     fn health_capability_json(&self) -> Value {
@@ -2060,11 +2090,7 @@ fn validate_state_kv_override_for_posture(
         },
         (false, false) => state.device_profile.thermal_state,
     };
-    let memory_pressure_active = state.memory_pressure_downgraded
-        || state
-            .neural_slot
-            .as_ref()
-            .is_some_and(MobileNeuralRuntime::is_memory_pressure_active);
+    let memory_pressure_active = state.is_memory_pressure_active();
     let effective_avail_ram_mb = if memory_pressure_active {
         state.device_profile.available_ram_mb.min(2_048)
     } else {
@@ -3100,6 +3126,7 @@ pub unsafe fn sw_mobile_try_init_typed(
             last_mutation_reconciliation: Some(startup_mutation_reconciliation),
             runtime_continuity,
             memory_pressure_downgraded: false,
+            cached_neural_memory_pressure_active: false,
             allow_debug_test_seams: false,
         },
         durable_op_gen,
@@ -3577,7 +3604,22 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
             sanitized.measured_available_ram_mb()
         };
         if let Some(ram_mb) = measured_ram_for_platform {
-            if ram_mb < 3_584 {
+            // Credit our own already-resident model weights when post-load OS headroom remains
+            // >= RESIDENT_POST_LOAD_MIN_HEADROOM_MB (384 MiB), matching `classify_track4b_coder_residency`,
+            // and trigger memory-pressure eviction below `TRACK4B_DUAL_RESIDENT_MIN_RAM_MB` (2,800 MiB)
+            // rather than MedGemma's 3,584 MiB floor so 12 GB iPhones (~3,350 MiB Jetsam) stay DualResident
+            // while MedGemma, Q8_0/RotatedQ4_0, and > 8,192 context remain strictly gated at >= 3,584 MiB.
+            let resident_credit_mb = state
+                .neural_slot
+                .as_ref()
+                .map(MobileNeuralRuntime::resident_loaded_weight_mb)
+                .unwrap_or(0);
+            let effective_ram_mb = crate::engine::apply_resident_weights_credit_mb(
+                ram_mb,
+                state.device_profile.total_ram_mb,
+                resident_credit_mb,
+            );
+            if effective_ram_mb < crate::neural::TRACK4B_DUAL_RESIDENT_MIN_RAM_MB {
                 state.memory_pressure_downgraded = true;
                 state.device_profile.available_ram_mb = ram_mb;
                 state.device_profile.ram_measured = true;
@@ -10873,6 +10915,13 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
             None
         };
 
+        let is_platform_hardware_attested =
+            verified_hw_proof.as_ref().is_some_and(|(proof, _, _, _)| {
+                matches!(
+                    proof.key_provenance.trim().to_ascii_lowercase().as_str(),
+                    "secure_enclave" | "strongbox" | "hardware_tee"
+                )
+            });
         // Persist pending paired mesh session (`desktop_ack_verified: false` until `sw_mobile_record_network_outcome` verifies desktop signature!).
         let pending_session = VaultPairedMeshSession {
             device_id: device_id.to_string(),
@@ -10883,7 +10932,7 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
             paired_timestamp_ms: ts_ms,
             desktop_ack_signature_hex: String::new(),
             desktop_ack_verified: false,
-            biometric_hardware_attested: verified_hw_proof.is_some(),
+            biometric_hardware_attested: is_platform_hardware_attested,
         };
 
         // Transactional persistence with full in-memory + vault rollback on failure (`P1 #8`).
@@ -10977,7 +11026,7 @@ pub unsafe extern "C" fn sw_mobile_pair_lan_node(
             "device_fingerprint_hex": device_fp_hex,
             "totp_code": totp,
             "timestamp_ms": ts_ms,
-            "biometric_hardware_attested": verified_hw_proof.is_some(),
+            "biometric_hardware_attested": is_platform_hardware_attested,
             "tx_accounting_basis": state.ledger.tx_accounting_basis,
             "request_body": request_body,
             "cloud_bytes_sent": 0,
@@ -11684,6 +11733,14 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
             },
         );
 
+        let is_platform_hardware_attested = matches!(
+            enrolled_hw
+                .key_provenance
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "secure_enclave" | "strongbox" | "hardware_tee"
+        );
         Ok(json!({
             "ok": true,
             "approval_id": approval_id,
@@ -11693,7 +11750,7 @@ pub unsafe extern "C" fn sw_mobile_decide_remote_approval(
             "biometric_key_algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
             "key_provenance": enrolled_hw.key_provenance,
             "biometric_key_signature_valid": true,
-            "hardware_attestation_verified": true,
+            "hardware_attestation_verified": is_platform_hardware_attested,
             "biometric_verified": true,
             "biometric_pubkey_hex": bio_pk_hex,
             "biometric_challenge_nonce": challenge_nonce,
@@ -14195,11 +14252,7 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
     };
     let is_apple_mobile =
         eff_platform.eq_ignore_ascii_case("ios") || eff_platform.eq_ignore_ascii_case("ipados");
-    let memory_pressure_active = state.memory_pressure_downgraded
-        || state
-            .neural_slot
-            .as_ref()
-            .is_some_and(MobileNeuralRuntime::is_memory_pressure_active);
+    let memory_pressure_active = state.is_memory_pressure_active();
     let (effective_avail, effective_jetsam, ram_available_measured) = if memory_pressure_active {
         // Clamp only already-measured RAM/Jetsam under memory pressure; never fabricate 2,048 MiB
         // when no OS memory witness exists (`AGENTS.md` Rule 3/4).
@@ -38346,5 +38399,147 @@ mod tests {
         assert_eq!(loaded["bundle"]["version"], 2, "{loaded}");
 
         unsafe { sw_mobile_destroy(h2) };
+    }
+
+    #[test]
+    fn wave46_critical_latch_checked_out_cache_and_iphone_3351mib_dual_resident_guards() {
+        let sb = FfiSandbox::new("wave46_critical_iphone_dual_resident");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x46u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h.is_null());
+
+        // 1. Healthy 12 GB iPhone (`total=11,543 MiB`, `jetsam=3,351 MiB`, `Nominal`, measured)
+        //    MUST NOT falsely trip `memory_pressure_downgraded` or `SingleResidentSwap` on launch,
+        //    retaining `DualResident` while keeping MedGemma / Q8_0 / RotatedQ4_0 / >8192 ctx
+        //    strictly gated at >= 3,584 MiB!
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.platform = MobilePlatform::Ios;
+            st.device_profile.total_ram_mb = 11_543;
+            st.device_profile.available_ram_mb = 3_351;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.device_profile.low_power_mode = false;
+            st.device_profile.low_power_measured = true;
+            st.device_profile.has_metal = true;
+            let dev_snap = st.device_profile.clone();
+            let MobileRuntimeState {
+                ref mut neural_slot,
+                ref mut ledger,
+                ..
+            } = *st;
+            if let Some(ref mut neural) = neural_slot {
+                let empty_models = sb.dir.join("empty_models");
+                std::fs::create_dir_all(&empty_models).unwrap();
+                let rep = neural
+                    .load_models_from_dir(&empty_models, ledger, &dev_snap)
+                    .expect("load empty models");
+                assert_eq!(
+                    rep.residency_policy,
+                    crate::neural::ResidencyPolicy::DualResident
+                );
+            }
+        }
+        let iphone_snap = CString::new(
+            json!({
+                "platform": "ios",
+                "thermal_status": "nominal",
+                "thermal_measured": true,
+                "jetsam_available_ram_mb": 3_351,
+                "jetsam_available_measured": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_resp =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, iphone_snap.as_ptr()) });
+        assert_eq!(snap_resp["ok"], true, "{snap_resp}");
+        {
+            let st = lock_handle(h).unwrap();
+            assert!(
+                !st.is_memory_pressure_active(),
+                "healthy 12 GB iPhone at 3,351 MiB Jetsam must not trip memory_pressure_active"
+            );
+            let neural = st.neural_slot.as_ref().unwrap();
+            assert_eq!(
+                neural.residency_policy(),
+                crate::neural::ResidencyPolicy::DualResident,
+                "12 GB iPhone at 3,351 MiB Jetsam must keep DualResident for warm KV prefix cache"
+            );
+            assert_eq!(
+                neural.active_builder_kv_precision(),
+                crate::engine::KvPrecision::TurboQuantK3V2,
+                "3,351 MiB (< 3,584 MiB) must stay on TurboQuantK3V2"
+            );
+            assert!(
+                neural.builder_max_context() <= 8_192,
+                "3,351 MiB (< 3,584 MiB) must stay <= 8,192 ctx"
+            );
+        }
+        let iphone_probe = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(
+            iphone_probe["plan"]["medgemma_e4b_supported"], false,
+            "{iphone_probe}"
+        );
+        assert_eq!(
+            iphone_probe["plan"]["kv_precision"], "TurboQuantK3V2",
+            "{iphone_probe}"
+        );
+
+        // 2. Direct Critical thermal (`apply_measured_thermal_and_context_settings(3, ...)`)
+        //    WITHOUT setting `state.memory_pressure_downgraded` MUST latch `neural.memory_pressure_active`,
+        //    propagate through `cached_neural_memory_pressure_active` even if `neural_slot` is checked out,
+        //    and force `sw_mobile_probe_device_json` to clamp MedGemma (`supported=false`, `max_context=0`),
+        //    `max_context_tokens <= 8192`, `TurboQuantK3V2`, and non-router `fits == false`!
+        let saved_neural = {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.platform = MobilePlatform::Android;
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 12_288;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.runtime_plan = plan_mobile_runtime(&st.device_profile);
+            st.memory_pressure_downgraded = false;
+            let neural = st.neural_slot.as_mut().unwrap();
+            let _ = neural.apply_measured_thermal_and_context_settings(3, 32_768);
+            assert!(
+                neural.is_memory_pressure_active(),
+                "Critical thermal (code 3) must latch neural.memory_pressure_active"
+            );
+            st.refresh_neural_caches();
+            // Simulate concurrent checked-out `neural_slot == None` while probing!
+            st.neural_slot.take()
+        };
+        let checked_out_probe = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(
+            checked_out_probe["plan"]["medgemma_e4b_supported"], false,
+            "Critical latch with checked-out neural_slot must clamp MedGemma off: {checked_out_probe}"
+        );
+        assert_eq!(
+            checked_out_probe["plan"]["medgemma_e4b_max_context"], 0,
+            "Critical latch must clear medgemma_e4b_max_context to 0: {checked_out_probe}"
+        );
+        assert!(
+            checked_out_probe["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 8_192,
+            "Critical latch must clamp max_context_tokens <= 8192: {checked_out_probe}"
+        );
+        assert_eq!(checked_out_probe["plan"]["kv_precision"], "TurboQuantK3V2");
+        for item in checked_out_probe["model_feasibility"].as_array().unwrap() {
+            assert_eq!(item["kv_precision"], "TurboQuantK3V2", "item={item}");
+            if item["model_id"] != "functiongemma-270m-it" {
+                assert_eq!(item["fits"], false, "item={item}");
+            }
+        }
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.neural_slot = saved_neural;
+        }
+        unsafe { sw_mobile_destroy(h) };
     }
 }

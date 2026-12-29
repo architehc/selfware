@@ -406,7 +406,7 @@ class LiveUiSculptorComposeAuditTest {
             composeRule.waitForIdle()
 
             composeRule.onNodeWithTag("sculptor_archetype_title").assertIsDisplayed().assertTextEquals(expectedTitle)
-            composeRule.onNodeWithTag("sculptor_egress_badge").assertIsDisplayed().assertTextEquals("0 B CLOUD")
+            composeRule.onNodeWithTag("sculptor_egress_badge").assertIsDisplayed().assertTextEquals("EGRESS UNMEASURED")
             composeRule.onNodeWithTag("sculptor_wire_sel_tag").assertIsDisplayed().assertTextEquals("sel=hero_kpi")
             // Tap chip 2 (+ Object) on every representative archetype to verify live mutation
             composeRule.onNodeWithTag("sculptor_jepa_chip_2").performScrollTo().performClick()

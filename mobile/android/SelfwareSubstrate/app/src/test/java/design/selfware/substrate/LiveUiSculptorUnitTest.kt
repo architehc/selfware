@@ -235,6 +235,23 @@ class LiveUiSculptorUnitTest {
         assertFalse(avdMap[AndroidDeviceCapabilityChip.STRONGBOX_KEYSTORE]!!.isHardwareVerified)
         assertFalse(avdMap[AndroidDeviceCapabilityChip.BLE_GATT_HEALTH]!!.isHardwareVerified)
         assertFalse(avdMap[AndroidDeviceCapabilityChip.NFC_NDEF_TRIGGER]!!.isHardwareVerified)
+
+        // Unmeasured Build-only default profile MUST NEVER fabricate 8 GB, StrongBox, BLE, NFC, or verified egress!
+        val unmeasured = AndroidDeviceHardwareProfile.fromBuildProperties(
+            model = null,
+            manufacturer = null,
+            fingerprint = null,
+            sdkInt = 35
+        )
+        assertFalse(unmeasured.isHardwareMeasured)
+        assertEquals(0, unmeasured.ramGb)
+        assertFalse(unmeasured.label.contains("8 GB"))
+        val unmeasuredMap = AndroidDeviceCapabilityGate.evaluateAll(unmeasured).associateBy { it.capability }
+        assertEquals(AndroidCapabilityAvailability.GRACEFUL_FALLBACK, unmeasuredMap[AndroidDeviceCapabilityChip.BUDGET_RAM_TIER]?.availability)
+        assertEquals("RAM Unmeasured", unmeasuredMap[AndroidDeviceCapabilityChip.BUDGET_RAM_TIER]?.statusLabel)
+        assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.STRONGBOX_KEYSTORE]!!.isHardwareVerified)
+        assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.BLE_GATT_HEALTH]!!.isHardwareVerified)
+        assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.NFC_NDEF_TRIGGER]!!.isHardwareVerified)
     }
 
     @Test
@@ -305,12 +322,14 @@ class LiveUiSculptorUnitTest {
         assertTrue(AndroidDeviceCapabilityChip.BLE_GATT_HEALTH in studio.current.boundCapabilities)
         assertNotEquals(initialChips[2].suggestionKey, studio.jepaChips[2].suggestionKey)
 
-        // 1-Click Chip 4 (Export Signed .swzip)
+        // 1-Click Chip 4 (Export Signed .swzip) — MUST stage unverified draft label until Rust FFI signs/verifies!
         val (after4, applied4) = studio.applyJepaChip(4)
         assertNotNull(applied4)
         studio = after4
         assertEquals(5, studio.current.version)
-        assertEquals("SIGNED .SWZIP READY · 0 B", studio.current.exportReceiptLabel)
+        assertEquals("STAGED .SWZIP EXPORT · UNVERIFIED", studio.current.exportReceiptLabel)
+        assertFalse(studio.current.exportReceiptVerified)
+        assertNull(studio.measuredCloudEgressBytes)
         assertNotEquals(initialChips[3].suggestionKey, studio.jepaChips[3].suggestionKey)
 
         // Undo v5 -> v4 -> v3 -> v2 -> v1 exact revert

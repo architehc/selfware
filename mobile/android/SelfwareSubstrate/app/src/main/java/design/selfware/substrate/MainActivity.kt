@@ -1066,7 +1066,19 @@ class MainActivity : FragmentActivity(), ComponentCallbacks2 {
                         ) {
                             when (route) {
                                 UnifiedStudioRoute.LIVE_UI_SCULPTOR -> {
+                                    val liveHardwareProfile = remember {
+                                        design.selfware.substrate.ui.AndroidDeviceHardwareProfile.fromContext(this@MainActivity)
+                                    }
+                                    val measuredCloudBytes = if (ledger.cloudBytesMeasured && !ledger.isFailClosedBlocked) {
+                                        ledger.cloudBytesSent
+                                    } else {
+                                        null
+                                    }
                                     LiveUiSculptorSheet(
+                                        initialState = design.selfware.substrate.ui.LiveUiSculptorState.initial(
+                                            hardwareProfile = liveHardwareProfile,
+                                            measuredCloudEgressBytes = measuredCloudBytes
+                                        ),
                                         isDualPane = false,
                                         onDismiss = { activeStudioRoute = null }
                                     )

@@ -1,5 +1,8 @@
 package design.selfware.substrate.ui
 
+import android.app.ActivityManager
+import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
@@ -649,7 +652,8 @@ data class AndroidDeviceHardwareProfile(
     val hasBleGatt: Boolean,
     val hasNfcHardware: Boolean,
     val hasStrongBoxKeystore: Boolean,
-    val isEmulator: Boolean = false
+    val isEmulator: Boolean = false,
+    val isHardwareMeasured: Boolean = true
 ) {
     companion object {
         val FLAGSHIP_FOLDABLE = AndroidDeviceHardwareProfile(
@@ -660,7 +664,8 @@ data class AndroidDeviceHardwareProfile(
             hasBleGatt = true,
             hasNfcHardware = true,
             hasStrongBoxKeystore = true,
-            isEmulator = false
+            isEmulator = false,
+            isHardwareMeasured = true
         )
 
         val FLAGSHIP_PHONE = AndroidDeviceHardwareProfile(
@@ -671,7 +676,8 @@ data class AndroidDeviceHardwareProfile(
             hasBleGatt = true,
             hasNfcHardware = true,
             hasStrongBoxKeystore = true,
-            isEmulator = false
+            isEmulator = false,
+            isHardwareMeasured = true
         )
 
         val BUDGET_4GB_API29 = AndroidDeviceHardwareProfile(
@@ -682,7 +688,8 @@ data class AndroidDeviceHardwareProfile(
             hasBleGatt = true,
             hasNfcHardware = false,
             hasStrongBoxKeystore = false,
-            isEmulator = false
+            isEmulator = false,
+            isHardwareMeasured = true
         )
 
         val AVD_EMULATOR = AndroidDeviceHardwareProfile(
@@ -693,9 +700,15 @@ data class AndroidDeviceHardwareProfile(
             hasBleGatt = false,
             hasNfcHardware = false,
             hasStrongBoxKeystore = false,
-            isEmulator = true
+            isEmulator = true,
+            isHardwareMeasured = true
         )
 
+        /**
+         * Build an honest unmeasured profile from `android.os.Build` strings alone: NEVER
+         * fabricates `8 GB`, `StrongBox`, `NFC`, or `BLE` readiness before real OS / substrate
+         * measurement (`AGENTS.md` Rules 3 & 4). Use [fromContext] when an Android [Context] is available.
+         */
         fun fromBuildProperties(
             model: String?,
             manufacturer: String?,
@@ -703,7 +716,7 @@ data class AndroidDeviceHardwareProfile(
             sdkInt: Int,
             socModel: String? = null
         ): AndroidDeviceHardwareProfile {
-            val effectiveSdk = if (sdkInt > 0) sdkInt.coerceAtLeast(29) else 35
+            val effectiveSdk = if (sdkInt > 0) sdkInt.coerceAtLeast(29) else 29
             val cleanModel = model?.trim().orEmpty()
             val cleanManufacturer = manufacturer?.trim().orEmpty()
             val cleanFingerprint = fingerprint?.trim().orEmpty()
@@ -750,29 +763,76 @@ data class AndroidDeviceHardwareProfile(
                 return AVD_EMULATOR.copy(label = emuLabel, sdkInt = effectiveSdk)
             }
 
-            val isFoldable = cleanModel.contains("fold", ignoreCase = true)
-            return if (effectiveSdk < 31) {
-                val label = if (deviceName.isNotEmpty()) {
-                    "$deviceName (API $effectiveSdk)"
-                } else {
-                    BUDGET_4GB_API29.label
-                }
-                BUDGET_4GB_API29.copy(label = label, sdkInt = effectiveSdk)
-            } else if (isFoldable) {
-                val label = if (deviceName.isNotEmpty()) {
-                    "$deviceName (API $effectiveSdk)"
-                } else {
-                    FLAGSHIP_FOLDABLE.label
-                }
-                FLAGSHIP_FOLDABLE.copy(label = label, sdkInt = effectiveSdk)
+            val label = if (deviceName.isNotEmpty()) {
+                "$deviceName (API $effectiveSdk · unmeasured)"
             } else {
-                val label = if (deviceName.isNotEmpty()) {
-                    "$deviceName (API $effectiveSdk)"
-                } else {
-                    "Flagship Phone (API $effectiveSdk · 8 GB)"
-                }
-                FLAGSHIP_PHONE.copy(label = label, sdkInt = effectiveSdk)
+                "Android Device (API $effectiveSdk · RAM unmeasured)"
             }
+            return AndroidDeviceHardwareProfile(
+                label = label,
+                sdkInt = effectiveSdk,
+                ramGb = 0,
+                isFoldableDualPaneCapable = false,
+                hasBleGatt = false,
+                hasNfcHardware = false,
+                hasStrongBoxKeystore = false,
+                isEmulator = false,
+                isHardwareMeasured = false
+            )
+        }
+
+        /** Measure actual host RAM and hardware feature flags from Android OS services (`AGENTS.md` Rule 4). */
+        fun fromContext(context: Context): AndroidDeviceHardwareProfile {
+            val base = runtimeDefault()
+            val sdk = runCatching { Build.VERSION.SDK_INT }.getOrDefault(base.sdkInt).coerceAtLeast(29)
+            val memInfo = ActivityManager.MemoryInfo()
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val measuredRamGb = if (am != null) {
+                am.getMemoryInfo(memInfo)
+                if (memInfo.totalMem > 0L) {
+                    ((memInfo.totalMem + (512L * 1024L * 1024L)) / (1024L * 1024L * 1024L)).toInt().coerceAtLeast(1)
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+            val pm = context.packageManager
+            val hasBle = !base.isEmulator && runCatching {
+                pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE)
+            }.getOrDefault(false)
+            val hasNfc = !base.isEmulator && runCatching {
+                pm.hasSystemFeature(PackageManager.FEATURE_NFC)
+            }.getOrDefault(false)
+            val hasStrongBox = !base.isEmulator && runCatching {
+                sdk >= Build.VERSION_CODES.P && pm.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+            }.getOrDefault(false)
+            val isFoldable = !base.isEmulator && runCatching {
+                (sdk >= Build.VERSION_CODES.R && pm.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) ||
+                    (Build.MODEL?.contains("fold", ignoreCase = true) == true)
+            }.getOrDefault(false)
+            val modelName = runCatching {
+                val m = Build.MODEL?.trim().orEmpty()
+                val mfg = Build.MANUFACTURER?.trim().orEmpty()
+                when {
+                    m.isEmpty() -> "Android Device"
+                    mfg.isEmpty() || m.startsWith(mfg, ignoreCase = true) -> m
+                    else -> "${mfg.replaceFirstChar { it.titlecase(Locale.US) }} $m"
+                }
+            }.getOrDefault("Android Device")
+            val ramMeasured = measuredRamGb > 0
+            val ramTag = if (ramMeasured) "${measuredRamGb} GB" else "RAM unmeasured"
+            return AndroidDeviceHardwareProfile(
+                label = "$modelName (API $sdk · $ramTag)",
+                sdkInt = sdk,
+                ramGb = measuredRamGb,
+                isFoldableDualPaneCapable = isFoldable,
+                hasBleGatt = hasBle,
+                hasNfcHardware = hasNfc,
+                hasStrongBoxKeystore = hasStrongBox,
+                isEmulator = base.isEmulator,
+                isHardwareMeasured = ramMeasured
+            )
         }
 
         fun runtimeDefault(): AndroidDeviceHardwareProfile {
@@ -854,12 +914,19 @@ object AndroidDeviceCapabilityGate {
         }
 
         AndroidDeviceCapabilityChip.ML_KIT_BARCODE_OCR -> {
-            if (!profile.isEmulator) {
+            if (!profile.isHardwareMeasured) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "OCR Unmeasured",
+                    detail = "Probe device substrate before claiming local camera OCR readiness."
+                )
+            } else if (!profile.isEmulator) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
                     statusLabel = "On-Device Fast OCR",
-                    detail = "Local barcode & receipt text extraction with 0 B cloud egress."
+                    detail = "Local barcode & receipt text extraction (no cloud upload configured)."
                 )
             } else {
                 AndroidDeviceCapabilityEvaluation(
@@ -872,7 +939,14 @@ object AndroidDeviceCapabilityGate {
         }
 
         AndroidDeviceCapabilityChip.BLE_GATT_HEALTH -> {
-            if (profile.hasBleGatt && !profile.isEmulator) {
+            if (!profile.isHardwareMeasured) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "BLE Unmeasured",
+                    detail = "Probe Android PackageManager before claiming BLE GATT readiness."
+                )
+            } else if (profile.hasBleGatt && !profile.isEmulator) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
@@ -890,7 +964,14 @@ object AndroidDeviceCapabilityGate {
         }
 
         AndroidDeviceCapabilityChip.NFC_NDEF_TRIGGER -> {
-            if (profile.hasNfcHardware && !profile.isEmulator) {
+            if (!profile.isHardwareMeasured) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "NFC Unmeasured",
+                    detail = "Probe Android PackageManager before claiming NFC coil readiness."
+                )
+            } else if (profile.hasNfcHardware && !profile.isEmulator) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
@@ -908,7 +989,14 @@ object AndroidDeviceCapabilityGate {
         }
 
         AndroidDeviceCapabilityChip.STRONGBOX_KEYSTORE -> {
-            if (profile.hasStrongBoxKeystore && !profile.isEmulator) {
+            if (!profile.isHardwareMeasured) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "Keystore Unmeasured",
+                    detail = "Probe hardware keystore capability before claiming StrongBox HSM readiness."
+                )
+            } else if (profile.hasStrongBoxKeystore && !profile.isEmulator) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
@@ -926,7 +1014,14 @@ object AndroidDeviceCapabilityGate {
         }
 
         AndroidDeviceCapabilityChip.ON_DEVICE_STT -> {
-            if (profile.sdkInt >= 31 && !profile.isEmulator) {
+            if (!profile.isHardwareMeasured) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "STT Unmeasured",
+                    detail = "Probe OS speech recognition posture before claiming on-device STT readiness."
+                )
+            } else if (profile.sdkInt >= 31 && !profile.isEmulator) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
@@ -938,25 +1033,32 @@ object AndroidDeviceCapabilityGate {
                     capability = capability,
                     availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
                     statusLabel = "API ${profile.sdkInt} Local 16kHz PCM",
-                    detail = "API < 31 guards SpeechRecognizer; uses local 16 kHz PCM capture (0 B cloud)."
+                    detail = "API < 31 guards SpeechRecognizer; uses local 16 kHz PCM capture."
                 )
             } else {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
                     statusLabel = "AVD Local PCM Mode",
-                    detail = "Emulator uses deterministic local PCM / text prompt fallback (0 B cloud)."
+                    detail = "Emulator uses deterministic local PCM / text prompt fallback."
                 )
             }
         }
 
         AndroidDeviceCapabilityChip.BUDGET_RAM_TIER -> {
-            if (profile.ramGb >= 8) {
+            if (!profile.isHardwareMeasured || profile.ramGb <= 0) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "RAM Unmeasured",
+                    detail = "Run substrate memory probe before claiming 8 GB Dual-Model readiness."
+                )
+            } else if (profile.ramGb >= 8) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
                     statusLabel = "${profile.ramGb} GB Dual-Model Ready",
-                    detail = "Sufficient RAM for resident FunctionGemma + GSQ-4bit LFM3."
+                    detail = "Sufficient measured RAM for resident FunctionGemma + GSQ-4bit LFM3."
                 )
             } else {
                 AndroidDeviceCapabilityEvaluation(
@@ -1118,10 +1220,12 @@ data class JepaNextStepChip(
                 "Fallback: ${capEval.statusLabel}"
             }
 
+            // Honest staged draft labels until an actual Rust FFI sign/lock/DLP operation succeeds
+            // (AGENTS.md Rule 3 parity with iOS LiveUiSculptorView.swift).
             val shareCandidates = listOf(
-                ShareCandidate("share_export_swzip", "Export Signed .swzip", "ML-DSA-65 bundle · 0 B cloud", "SIGNED .SWZIP READY · 0 B"),
-                ShareCandidate("share_pq_vault_lock", "Lock PQ Vault", "StrongBox / Keystore · 0 B egress", "PQ VAULT LOCKED · 0 B"),
-                ShareCandidate("share_verify_dlp_clean", "Run DLP Receipt Check", "Zero secrets / PII verified", "DLP VERIFIED CLEAN · 0 B")
+                ShareCandidate("share_export_swzip", "Export Signed .swzip", "Stages ML-DSA-65 .swzip (unverified until signed)", "STAGED .SWZIP EXPORT · UNVERIFIED"),
+                ShareCandidate("share_pq_vault_lock", "Lock PQ Vault", "Stages StrongBox / Keystore lock (unverified)", "STAGED PQ VAULT LOCK · UNVERIFIED"),
+                ShareCandidate("share_verify_dlp_clean", "Run DLP Receipt Check", "Stages local DLP scan (unverified until run)", "STAGED DLP CHECK · UNVERIFIED")
             )
             val chosenShare = shareCandidates.firstOrNull { it.key !in appliedSuggestionKeys } ?: shareCandidates.last()
 
@@ -1214,6 +1318,7 @@ data class StudioSculptSnapshot(
     val addedObjects: List<String> = emptyList(),
     val boundCapabilities: Set<AndroidDeviceCapabilityChip> = emptySet(),
     val exportReceiptLabel: String? = null,
+    val exportReceiptVerified: Boolean = false,
     val appliedSuggestionKeys: Set<String> = emptySet(),
     val lastActionSummary: String = "Initial Canvas"
 ) {
@@ -1224,13 +1329,15 @@ data class StudioSculptSnapshot(
 data class LiveUiSculptorState(
     val current: StudioSculptSnapshot,
     val undoStack: List<StudioSculptSnapshot> = emptyList(),
-    val hardwareProfile: AndroidDeviceHardwareProfile = AndroidDeviceHardwareProfile.runtimeDefault()
+    val hardwareProfile: AndroidDeviceHardwareProfile = AndroidDeviceHardwareProfile.runtimeDefault(),
+    val measuredCloudEgressBytes: Long? = null
 ) {
     companion object {
         fun initial(
             archetypeId: String = "tiimo_visual_timeline",
             selectedSlot: SemanticObjectSlot = SemanticObjectSlot.HERO_KPI,
-            hardwareProfile: AndroidDeviceHardwareProfile = AndroidDeviceHardwareProfile.runtimeDefault()
+            hardwareProfile: AndroidDeviceHardwareProfile = AndroidDeviceHardwareProfile.runtimeDefault(),
+            measuredCloudEgressBytes: Long? = null
         ): LiveUiSculptorState {
             val arch = ArchetypeCatalogV47.archetypeById(archetypeId) ?: ArchetypeCatalogV47.catalog100.first()
             return LiveUiSculptorState(
@@ -1245,7 +1352,8 @@ data class LiveUiSculptorState(
                     lastActionSummary = "Loaded ${arch.referenceIconName}"
                 ),
                 undoStack = emptyList(),
-                hardwareProfile = hardwareProfile
+                hardwareProfile = hardwareProfile,
+                measuredCloudEgressBytes = measuredCloudEgressBytes
             )
         }
     }
@@ -1452,6 +1560,7 @@ data class LiveUiSculptorState(
                     version = current.version + 1,
                     selectedSlot = payload.focusSlot,
                     exportReceiptLabel = payload.receiptLabel,
+                    exportReceiptVerified = false,
                     appliedSuggestionKeys = nextKeys,
                     lastActionSummary = "1-Click #4: ${chip.title}"
                 )
@@ -1970,13 +2079,18 @@ private fun StudioHeaderSection(
                 level = HonestStatusLevel.INFO,
                 modifier = Modifier.testTag("sculptor_catalog_badge")
             )
+            val (egressLabel, egressLevel) = when (val bytes = studioState.measuredCloudEgressBytes) {
+                null -> "EGRESS UNMEASURED" to HonestStatusLevel.PARTIAL
+                0L -> "0 B CLOUD" to HonestStatusLevel.VERIFIED
+                else -> "$bytes B CLOUD" to HonestStatusLevel.BLOCKED
+            }
             HonestStatusBadge(
-                label = "0 B CLOUD",
-                level = HonestStatusLevel.VERIFIED,
+                label = egressLabel,
+                level = egressLevel,
                 modifier = Modifier.testTag("sculptor_egress_badge")
             )
             FoxWaxSealStamp(
-                state = if (studioState.current.exportReceiptLabel != null) {
+                state = if (studioState.current.exportReceiptVerified) {
                     FoxWaxSealState.SEALED_VERIFIED
                 } else {
                     FoxWaxSealState.IDLE_BREATHING
@@ -2019,7 +2133,11 @@ private fun StudioHeaderSection(
             studioState.current.exportReceiptLabel?.let { receipt ->
                 HonestStatusBadge(
                     label = receipt,
-                    level = HonestStatusLevel.VERIFIED,
+                    level = if (studioState.current.exportReceiptVerified) {
+                        HonestStatusLevel.VERIFIED
+                    } else {
+                        HonestStatusLevel.PARTIAL
+                    },
                     modifier = Modifier.testTag("sculptor_export_receipt_badge")
                 )
             }

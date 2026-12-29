@@ -7197,7 +7197,7 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
             )
         } else if !profile.thermal_measured
             || profile.total_ram_mb <= 6_144
-            || profile.available_ram_mb < 2_400
+            || profile.available_ram_mb < 3_584
         {
             (
                 ModelTier::Tier2Builder1Gb,

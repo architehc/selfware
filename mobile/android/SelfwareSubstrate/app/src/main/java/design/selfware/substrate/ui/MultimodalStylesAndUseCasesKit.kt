@@ -3001,7 +3001,7 @@ private fun OfflineVoiceCaptureUseCaseCard(
             Text("3. Offline Lecture & Voice Capture", color = tokens.primaryInk, fontWeight = FontWeight.Bold, fontSize = 14.sp)
         }
         Text(
-            text = "18-hr local ring buffer (1,080 min · 0 B cloud) · Expressive Captions",
+            text = "18-hr local ring buffer (1,080 min · local only) · Expressive Captions",
             color = tokens.secondaryInk,
             fontSize = 12.sp
         )
