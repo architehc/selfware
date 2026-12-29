@@ -15254,15 +15254,16 @@ fn classify_bounded_capability_policy(
         | "sculpt_ui_surface"
         | "vault_table_transform"
         | "optimize_inference_and_memory"
-        | "switch_model_tier"
-        | "switch_model"
         | "setup_inference"
         | "schedule_local_trigger"
         | "delegate_coder"
         | "delegate_local_thinker" => CapabilityPolicyClass::LocalStateMutation,
 
-        // Sensitive actions ALWAYS requiring deterministic user approval
-        "rollback_micro_app"
+        // Sensitive actions ALWAYS requiring deterministic single-use user approval
+        // (`switch_model_tier` / `switch_model` MUST NEVER silently substitute models or change privacy posture!)
+        "switch_model_tier"
+        | "switch_model"
+        | "rollback_micro_app"
         | "pair_lan_node"
         | "download_model"
         | "manage_model_download"
@@ -15274,6 +15275,25 @@ fn classify_bounded_capability_policy(
         | "export_encrypted_backup"
         | "package_and_share_workspace"
         | "os_personal_bridge" => CapabilityPolicyClass::SensitiveRequiresApproval,
+
+        // Explicit trust-boundary denials: model output must NEVER directly authorize
+        // Keychain/Keystore access, biometrics, arbitrary network traffic, protected files,
+        // payments, phone calls, SMS, or security-critical policy changes.
+        "keychain_access"
+        | "keystore_access"
+        | "biometric_authorize"
+        | "arbitrary_network_request"
+        | "http_request"
+        | "fetch_url"
+        | "write_protected_file"
+        | "authorize_payment"
+        | "make_payment"
+        | "send_payment"
+        | "place_phone_call"
+        | "make_call"
+        | "send_sms"
+        | "modify_security_policy"
+        | "disable_airgap" => CapabilityPolicyClass::ForbiddenTrustBoundary,
 
         _ => CapabilityPolicyClass::ForbiddenTrustBoundary,
     }
@@ -15375,7 +15395,9 @@ fn validate_bounded_domain_schema(
                     if crate::privacy::is_desktop_only_model(val) {
                         return Err((
                             "domain_gate_rejected",
-                            format!("desktop-only model '{val}' cannot be selected on mobile"),
+                            format!(
+                                "desktop-only model '{val}' cannot be selected on mobile: no production agent onboarding until original-model agent execution works"
+                            ),
                         ));
                     }
                 }

@@ -441,16 +441,17 @@ pub use model_compatibility::{
     RAM_TIGHT_MARGIN_MB, STORAGE_SAFETY_RESERVE_MB, STORAGE_TIGHT_MARGIN_MB,
 };
 pub use neural::{
-    acquire_model_writer_lock, benchmark_local_model_with_kv,
+    acquire_model_writer_lock, all_mobile_model_role_policies, benchmark_local_model_with_kv,
     evaluate_catalog_feasibility_with_thermal, evaluate_model_feasibility_with_kv,
-    evaluate_model_feasibility_with_thermal, neural_runtime_status_json, parse_mobile_kv_precision,
-    sanitize_lfm3_auto_kv_precision, validate_kv_precision_for_posture, InferenceMode,
-    LoadedModelsReport, MobileNeuralRuntime, ModelTierSwitchReport, NeuralBuildOutcome,
+    evaluate_model_feasibility_with_thermal, model_role_policy_for, neural_runtime_status_json,
+    parse_mobile_kv_precision, sanitize_lfm3_auto_kv_precision, validate_kv_precision_for_posture,
+    validate_model_fallback_proposal, InferenceMode, LoadedModelsReport, MobileModelRolePolicy,
+    MobileNeuralRuntime, ModelRoleClass, ModelTierSwitchReport, NeuralBuildOutcome,
     NeuralCodePatchOutput, NeuralError, NeuralLifecycleReport, NeuralRouteOutcome, NeuralTelemetry,
     ResidencyPolicy, Track4bResidencyDecision, Track4bResidencyTier, BUILDER_1GB_GGUF_FILENAME,
-    BUILDER_SLQ_GGUF_FILENAME, ROUTER_BUNDLED_GGUF_FILENAME, ROUTER_GGUF_FILENAME,
-    ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB, TRACK4B_MIN_UNPLUGGED_BATTERY_PCT,
-    TRACK4B_SLQ_MIN_RAM_MB, TRACK4B_SWAP_MIN_RAM_MB,
+    BUILDER_SLQ_GGUF_FILENAME, LFM3_OMNI_LOOPED_MODEL_ID, ROUTER_BUNDLED_GGUF_FILENAME,
+    ROUTER_GGUF_FILENAME, ROUTER_ONNX_GQA_FILENAME, TRACK4B_DUAL_RESIDENT_MIN_RAM_MB,
+    TRACK4B_MIN_UNPLUGGED_BATTERY_PCT, TRACK4B_SLQ_MIN_RAM_MB, TRACK4B_SWAP_MIN_RAM_MB,
 };
 pub use peripherals::{
     classify_usb_device, decode_ble_battery_2a19, decode_ble_characteristic_json,
@@ -570,11 +571,14 @@ pub use user_prefs::{
     USER_PREFS_FILENAME,
 };
 pub use vault::{
-    hkdf_expand_sha256, is_forbidden_weak_or_example_key, pbkdf2_hmac_sha256, EncryptedVault,
-    EnrolledHardwareBiometricRecord, MicroAppDataStore, MicroAppRollbackAttemptReport,
-    MicroAppRollbackWal, MicroAppRollbackWalStage, StoredBundleEnvelope, VaultError,
-    VaultPairedMeshSession, WipeReceipt, MICROAPP_ROLLBACK_WAL_FILENAME, RECOVERY_KDF_V2_ID,
-    RECOVERY_PBKDF2_ITERATIONS,
+    hkdf_expand_sha256, is_forbidden_weak_or_example_key, pbkdf2_hmac_sha256,
+    DurableOpGenerationRecord, EncryptedVault, EnrolledHardwareBiometricRecord, MicroAppDataStore,
+    MicroAppRollbackAttemptReport, MicroAppRollbackWal, MicroAppRollbackWalStage,
+    MutationCheckpointCommitReport, MutationCheckpointReconciliationReport,
+    MutationCheckpointStage, MutationCheckpointWalRecord, RuntimeContinuityRecord,
+    StoredBundleEnvelope, VaultError, VaultPairedMeshSession, WipeReceipt,
+    MICROAPP_ROLLBACK_WAL_FILENAME, MUTATION_CHECKPOINT_WAL_FILENAME, OP_GENERATION_STATE_FILENAME,
+    RECOVERY_KDF_V2_ID, RECOVERY_PBKDF2_ITERATIONS, RUNTIME_CONTINUITY_FILENAME,
 };
 pub use vault_backup::{
     compute_backup_intent_sha256, confirm_and_seal_swbk1_backup, derive_backup_recovery_key_v2,

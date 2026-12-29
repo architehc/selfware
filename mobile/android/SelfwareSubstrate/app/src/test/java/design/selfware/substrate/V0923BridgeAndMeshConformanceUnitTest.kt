@@ -104,15 +104,21 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         val jniExportCount = lines.count { it.contains("JNIEXPORT") }
         val javaSymbolCount = lines.count { it.trimStart().startsWith("Java_design_selfware_substrate_") }
-        // AGENTS.md Rule-2 sign-off (Ivo v0.9.33): ABI lock updated from 114 -> 115 JNI exports after adding
-        // nativeEvaluateBoundedFunctionGemmaProposalJson for P1-6 FunctionGemma trust-boundary isolation.
-        assertEquals("ABI lock requires exact 115 JNIEXPORT declarations", 115, jniExportCount)
-        assertEquals("ABI lock requires exact 115 Java_design_selfware_substrate_* symbols", 115, javaSymbolCount)
+        // AGENTS.md Rule-2 sign-off (Wave 44): ABI lock updated from 115 -> 120 JNI exports after adding
+        // guarded partial-mutation WAL commit/reconciliation, explicit model fallback consent,
+        // connectivity transition continuity, and role-specific model policy exports.
+        assertEquals("ABI lock requires exact 120 JNIEXPORT declarations", 120, jniExportCount)
+        assertEquals("ABI lock requires exact 120 Java_design_selfware_substrate_* symbols", 120, javaSymbolCount)
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeSetDebugTestSeamsJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessFromKernelJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativePollOsUidSocketWitnessInjectedDebugJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeRecoverPendingRollbacksJson"))
         assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEvaluateBoundedFunctionGemmaProposalJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeCommitGuardedMutationJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeReconcileMutationCheckpointsJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProposeModelFallbackJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeNotifyConnectivityTransitionJson"))
+        assertTrue(source.contains("Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeModelRolePolicyJson"))
 
         assertTrue(
             "selfware_jni.c must define append_snprintf_checked with negative & truncation clamping",

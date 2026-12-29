@@ -151,6 +151,9 @@ pub struct ModelCompatibilityEntry {
     pub cached_on_disk: bool,
     /// Whether on-disk artifact passed exact byte-size + streaming SHA-256 verification.
     pub sha256_verified: bool,
+    /// Enforced mobile role policy (`P1`: router-only, bounded-edit, parity-gated SLQ, or no agent onboarding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_policy: Option<crate::neural::MobileModelRolePolicy>,
 }
 
 /// Complete compatibility report returned by [`evaluate_model_compatibility`].
@@ -1220,6 +1223,11 @@ pub fn evaluate_model_compatibility(
             ));
         }
 
+        let role_policy = crate::neural::model_role_policy_for(spec.model_id);
+        if !role_policy.production_agent_onboarding_allowed {
+            reasons.push(format!("role_policy: {}", role_policy.rationale));
+        }
+
         if reasons.is_empty() {
             reasons.push(format!("evaluated status: {status:?}"));
         }
@@ -1235,6 +1243,7 @@ pub fn evaluate_model_compatibility(
             reasons,
             cached_on_disk: disk.cached_on_disk,
             sha256_verified: disk.sha256_verified,
+            role_policy: Some(role_policy),
         });
     }
 

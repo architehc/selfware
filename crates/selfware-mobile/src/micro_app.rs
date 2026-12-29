@@ -553,12 +553,97 @@ pub struct MicroAppBundle {
 }
 
 /// Column definition for [`UiNode::Table`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Accepts both structured `{"key": "date", "label": "Date"}` objects and compact
+/// string shorthand `"date"` (observed in live 1.7B neural edit outputs on Apple Silicon
+/// where the model emits `columns: ["date", "severity"]`), normalizing keys cleanly while
+/// serializing strictly in canonical `{key, label}` form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableColumn {
     /// Record field key bound to this column.
     pub key: String,
     /// Column header label rendered in the native table.
     pub label: String,
+}
+
+impl<'de> Deserialize<'de> for TableColumn {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum TableColumnWire {
+            Structured {
+                key: String,
+                #[serde(default)]
+                label: Option<String>,
+            },
+            Shorthand(String),
+        }
+
+        fn title_case_key(raw: &str) -> String {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return "Value".to_string();
+            }
+            trimmed
+                .split(['_', '-', ' '])
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| {
+                    let mut chars = seg.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut word = first.to_uppercase().to_string();
+                            word.push_str(chars.as_str());
+                            word
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        match TableColumnWire::deserialize(deserializer)? {
+            TableColumnWire::Structured { key, label } => {
+                let clean_key = key.trim().to_string();
+                let clean_label = label
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| title_case_key(&clean_key));
+                Ok(Self {
+                    key: clean_key,
+                    label: clean_label,
+                })
+            }
+            TableColumnWire::Shorthand(raw) => {
+                let clean = raw.trim();
+                let clean_key = clean
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+                    .trim_matches('_')
+                    .to_string();
+                let final_key = if clean_key.is_empty() {
+                    "value".to_string()
+                } else {
+                    clean_key
+                };
+                Ok(Self {
+                    key: final_key,
+                    label: title_case_key(clean),
+                })
+            }
+        }
+    }
 }
 
 /// Single tab entry inside a [`UiNode::TabGroup`].

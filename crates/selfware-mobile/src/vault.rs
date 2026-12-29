@@ -76,6 +76,15 @@ const MICROAPP_ROLLBACK_WAL_SCHEMA_VERSION: u32 = 1;
 /// App-scoped AES-256-GCM AAD artifact kind for [`MicroAppRollbackWal`].
 const MICROAPP_ROLLBACK_WAL_AAD_KIND: &str = "microapp_rollback_wal";
 
+/// Durable monotonic operation-generation counter file inside `<vault_root>/` (`P0/P1`).
+pub const OP_GENERATION_STATE_FILENAME: &str = "op_generation_state.enc";
+
+/// Durable partial-mutation checkpoint WAL inside `<vault_root>/` (Omni CPU fault-case gate).
+pub const MUTATION_CHECKPOINT_WAL_FILENAME: &str = "mutation_checkpoint_wal.enc";
+
+/// Durable model-selection & pending-task continuity file inside `<vault_root>/` (`P0` offline/online continuity).
+pub const RUNTIME_CONTINUITY_FILENAME: &str = "runtime_continuity.enc";
+
 #[cfg(test)]
 fn microapp_rollback_mid_pair_fault_slot() -> &'static Mutex<Option<String>> {
     static HOOK: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -395,6 +404,16 @@ pub enum VaultError {
         /// Micro-app ID with an unrecovered pair rollback WAL.
         app_id: String,
     },
+    /// Operation-generation or mutation checkpoint CAS conflict (`P0`/`P1` stale completion fence).
+    #[error("CAS conflict on '{artifact}': expected generation {expected}, actual {actual}")]
+    CasConflict {
+        /// Target artifact or WAL path.
+        artifact: String,
+        /// Caller-supplied expected generation.
+        expected: u64,
+        /// Authoritative durable generation on disk.
+        actual: u64,
+    },
     /// JSON serialization or deserialization failure.
     #[error("vault JSON codec error: {0}")]
     Json(#[from] serde_json::Error),
@@ -611,6 +630,144 @@ pub struct VaultPairedMeshSession {
     /// `true` when hardware-attested P-256 biometric enrollment succeeded during pairing.
     #[serde(default)]
     pub biometric_hardware_attested: bool,
+}
+
+/// Durable monotonic operation generation persisted across app suspension and process death (`P0`/`P1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableOpGenerationRecord {
+    /// Schema version (`1`).
+    pub schema_version: u32,
+    /// Monotonically non-decreasing operation generation (starts at `1`).
+    pub op_generation: u64,
+    /// Last update timestamp (Unix ms).
+    pub updated_at_ms: u64,
+}
+
+/// Durable commit stage of a guarded partial-mutation checkpoint WAL (Omni CPU fault-case gate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationCheckpointStage {
+    /// Pre-mutation WAL persisted before `bundle.enc` was overwritten.
+    Prepared,
+    /// `bundle.enc` committed, verified on disk, and durable `op_generation` advanced; final caller ack not yet sent.
+    CommittedUnacked,
+    /// Reconciled on relaunch: on-disk `bundle.enc` SHA-256 and `op_generation` match the committed mutation.
+    ReconciledCommitted,
+    /// Reconciled on relaunch: interrupted before commit; intact pre-mutation bytes restored and `op_generation` advanced.
+    ReconciledRolledBack,
+    /// Caller received final response and acknowledged completion.
+    Acknowledged,
+}
+
+/// Encrypted partial-mutation checkpoint WAL persisted at `<vault>/mutation_checkpoint_wal.enc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationCheckpointWalRecord {
+    /// Schema version (`1`).
+    pub schema_version: u32,
+    /// Unique caller/runtime mutation identifier.
+    pub mutation_id: String,
+    /// Target Micro-App ID.
+    pub app_id: String,
+    /// Operation generation verified prior to mutation.
+    pub expected_pre_op_generation: u64,
+    /// Durable operation generation committed for this mutation (`expected_pre_op_generation + 1`).
+    pub committed_op_generation: u64,
+    /// Current durable checkpoint stage.
+    pub stage: MutationCheckpointStage,
+    /// Pre-mutation raw encrypted `bundle.enc` ciphertext (if the app existed before this mutation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_bundle_ciphertext: Option<Vec<u8>>,
+    /// Lowercase hex SHA-256 of pre-mutation `bundle.enc` ciphertext.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_bundle_sha256: Option<String>,
+    /// Lowercase hex SHA-256 of committed `bundle.enc` ciphertext on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_bundle_sha256: Option<String>,
+    /// Committed bundle version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_bundle_version: Option<u64>,
+    /// Selected model tier recorded at mutation time (preserved across relaunch).
+    pub selected_model_tier: String,
+    /// Optional pending task identifier associated with this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_task_id: Option<String>,
+    /// Last update timestamp (Unix ms).
+    pub updated_at_ms: u64,
+}
+
+/// Structured result of committing a guarded Micro-App mutation with pre-commit WAL + durable `op_generation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationCheckpointCommitReport {
+    /// Unique mutation identifier.
+    pub mutation_id: String,
+    /// Mutated Micro-App ID.
+    pub app_id: String,
+    /// Operation generation before commit.
+    pub previous_op_generation: u64,
+    /// Durable operation generation after commit.
+    pub committed_op_generation: u64,
+    /// Exact lowercase hex SHA-256 of committed `bundle.enc` verified on disk.
+    pub post_bundle_sha256: String,
+    /// Committed bundle version.
+    pub post_bundle_version: u64,
+    /// Resulting WAL stage (`CommittedUnacked` when interrupted before ack, else `Acknowledged`).
+    pub stage: MutationCheckpointStage,
+    /// `true` when the mutation committed durably on disk while intentionally omitting final ack.
+    pub interrupted_before_ack: bool,
+}
+
+/// Result returned by startup / on-demand reconciliation of `<vault>/mutation_checkpoint_wal.enc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationCheckpointReconciliationReport {
+    /// `true` iff an interrupted WAL was found and reconciled.
+    pub reconciled: bool,
+    /// `true` iff checkpoint, durable `op_generation`, and on-disk `bundle.enc` SHA-256 agree 100%.
+    pub consistent: bool,
+    /// Reconciled stage (`None` if no pending WAL existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<MutationCheckpointStage>,
+    /// Reconciled mutation identifier (`None` if no pending WAL existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation_id: Option<String>,
+    /// Reconciled target app ID (`None` if no pending WAL existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    /// Verified on-disk `bundle.enc` SHA-256 after reconciliation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_disk_bundle_sha256: Option<String>,
+    /// Authoritative durable `op_generation` after reconciliation.
+    pub durable_op_generation: u64,
+    /// Human-readable reconciliation summary.
+    pub detail: String,
+}
+
+/// Durable model-selection and pending-task continuity persisted across offline/online transitions
+/// and process restarts (`P0`: preserve selected model and pending task after connectivity recovery).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeContinuityRecord {
+    /// Schema version (`1`).
+    pub schema_version: u32,
+    /// User-selected mobile model tier label (never silently substituted).
+    pub selected_model_tier: String,
+    /// User-selected canonical model identifier.
+    pub selected_model_id: String,
+    /// Active privacy posture (`sovereign_device_only` or `allow_private_lan_pairing`).
+    pub privacy_mode: String,
+    /// Last observed connectivity state (`offline` or `online`).
+    pub connectivity_state: String,
+    /// Optional pending task identifier preserved across connectivity loss/recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_task_id: Option<String>,
+    /// Optional pending task prompt preserved across connectivity loss/recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_task_prompt: Option<String>,
+    /// Optional pending task target app ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_task_target_app_id: Option<String>,
+    /// Operation generation at last continuity save.
+    pub op_generation: u64,
+    /// Last update timestamp (Unix ms).
+    pub updated_at_ms: u64,
 }
 
 /// AES-256-GCM encrypted Micro-App vault with immutable pre-mutation rollback snapshots.
@@ -1033,6 +1190,433 @@ impl EncryptedVault {
         wipe_single_path(&path)?;
         sync_dir_path_nofollow(&self.root_dir)?;
         Ok(true)
+    }
+
+    fn vault_now_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn load_durable_op_generation_unlocked(&self) -> Result<u64, VaultError> {
+        let path = self.root_dir.join(OP_GENERATION_STATE_FILENAME);
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(1);
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(
+            "_op_generation",
+            "state",
+            &blob,
+            OP_GENERATION_STATE_FILENAME,
+        )?);
+        let rec: DurableOpGenerationRecord =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: OP_GENERATION_STATE_FILENAME.to_string(),
+                reason: format!("corrupt durable op_generation JSON: {e}"),
+            })?;
+        Ok(rec.op_generation.max(1))
+    }
+
+    fn save_durable_op_generation_unlocked(&self, op_generation: u64) -> Result<u64, VaultError> {
+        let current = self.load_durable_op_generation_unlocked()?;
+        let next = current.max(op_generation).max(1);
+        let rec = DurableOpGenerationRecord {
+            schema_version: 1,
+            op_generation: next,
+            updated_at_ms: Self::vault_now_unix_ms(),
+        };
+        let path = self.root_dir.join(OP_GENERATION_STATE_FILENAME);
+        let plaintext = Zeroizing::new(serde_json::to_vec(&rec)?);
+        let ciphertext = self.encrypt_bytes("_op_generation", "state", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &path, &ciphertext)?;
+        Ok(next)
+    }
+
+    /// Load the durable monotonic `op_generation` counter persisted in `<vault>/op_generation_state.enc`
+    /// (`1` on a brand-new vault; never resets backwards across process death/relaunch).
+    pub fn load_durable_op_generation(&self) -> Result<u64, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        self.load_durable_op_generation_unlocked()
+    }
+
+    /// Durably advance the persisted `op_generation` to at least `min_next` (monotonic, atomic,
+    /// and flock-serialized) and return the committed durable value.
+    pub fn advance_durable_op_generation(&self, min_next: u64) -> Result<u64, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        self.save_durable_op_generation_unlocked(min_next)
+    }
+
+    /// Persist [`RuntimeContinuityRecord`] at `<vault>/runtime_continuity.enc` so offline/online
+    /// transitions and process restarts preserve the selected model and pending task.
+    pub fn save_runtime_continuity(
+        &self,
+        record: &RuntimeContinuityRecord,
+    ) -> Result<(), VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let path = self.root_dir.join(RUNTIME_CONTINUITY_FILENAME);
+        let plaintext = Zeroizing::new(serde_json::to_vec(record)?);
+        let ciphertext = self.encrypt_bytes("_runtime_continuity", "state", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &path, &ciphertext)
+    }
+
+    /// Load [`RuntimeContinuityRecord`] from `<vault>/runtime_continuity.enc` if present.
+    pub fn load_runtime_continuity(&self) -> Result<Option<RuntimeContinuityRecord>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        let path = self.root_dir.join(RUNTIME_CONTINUITY_FILENAME);
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(None);
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(
+            "_runtime_continuity",
+            "state",
+            &blob,
+            RUNTIME_CONTINUITY_FILENAME,
+        )?);
+        let rec: RuntimeContinuityRecord =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: RUNTIME_CONTINUITY_FILENAME.to_string(),
+                reason: format!("corrupt runtime continuity JSON: {e}"),
+            })?;
+        Ok(Some(rec))
+    }
+
+    fn write_mutation_checkpoint_wal_unlocked(
+        &self,
+        wal: &MutationCheckpointWalRecord,
+    ) -> Result<(), VaultError> {
+        let path = self.root_dir.join(MUTATION_CHECKPOINT_WAL_FILENAME);
+        let plaintext = Zeroizing::new(serde_json::to_vec(wal)?);
+        let ciphertext = self.encrypt_bytes("_mutation_checkpoint", "wal", &plaintext)?;
+        atomic_write_file_confined(&self.root_dir, &path, &ciphertext)
+    }
+
+    fn load_mutation_checkpoint_wal_unlocked(
+        &self,
+    ) -> Result<Option<MutationCheckpointWalRecord>, VaultError> {
+        let path = self.root_dir.join(MUTATION_CHECKPOINT_WAL_FILENAME);
+        if !confined_path_exists(&self.root_dir, &path)? {
+            return Ok(None);
+        }
+        let blob = read_regular_file_confined(&self.root_dir, &path)?;
+        let plaintext = Zeroizing::new(self.decrypt_bytes(
+            "_mutation_checkpoint",
+            "wal",
+            &blob,
+            MUTATION_CHECKPOINT_WAL_FILENAME,
+        )?);
+        let wal: MutationCheckpointWalRecord =
+            serde_json::from_slice(&plaintext).map_err(|e| VaultError::TamperDetected {
+                artifact: MUTATION_CHECKPOINT_WAL_FILENAME.to_string(),
+                reason: format!("corrupt mutation checkpoint WAL JSON: {e}"),
+            })?;
+        Ok(Some(wal))
+    }
+
+    /// Load the currently persisted [`MutationCheckpointWalRecord`], if any.
+    pub fn load_active_mutation_checkpoint_wal(
+        &self,
+    ) -> Result<Option<MutationCheckpointWalRecord>, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock_if_root_exists(VaultLockMode::Shared)?;
+        self.load_mutation_checkpoint_wal_unlocked()
+    }
+
+    /// Commit a guarded Micro-App mutation fenced by `expected_op_generation`, persisting an
+    /// encrypted pre-commit WAL, verifying on-disk `bundle.enc` SHA-256, and durably advancing
+    /// `op_generation` (`Omni CPU` partial-mutation & stale-completion fence).
+    ///
+    /// When `expected_op_generation != current_durable_op_generation`, returns
+    /// `Err(VaultError::CasConflict)` with ZERO filesystem mutations so stale completions can
+    /// NEVER overwrite newer work (even across full process death and relaunch).
+    pub fn commit_guarded_microapp_mutation_with_wal(
+        &self,
+        mutation_id: &str,
+        expected_op_generation: u64,
+        bundle: &MicroAppBundle,
+        selected_model_tier: &str,
+        pending_task_id: Option<&str>,
+        interrupt_before_ack: bool,
+    ) -> Result<MutationCheckpointCommitReport, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let clean_mutation_id = mutation_id.trim();
+        if clean_mutation_id.is_empty() || clean_mutation_id.len() > 128 {
+            return Err(VaultError::Io {
+                path: MUTATION_CHECKPOINT_WAL_FILENAME.to_string(),
+                reason: "mutation_id must be 1..=128 non-empty characters".to_string(),
+            });
+        }
+        validate_app_id(&bundle.id)?;
+        validate_micro_app_bundle(bundle, PrivacyMode::SovereignDeviceOnly)?;
+
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let current_gen = self.load_durable_op_generation_unlocked()?;
+        if expected_op_generation != current_gen {
+            return Err(VaultError::CasConflict {
+                artifact: format!("apps/{}/bundle.enc", bundle.id),
+                expected: expected_op_generation,
+                actual: current_gen,
+            });
+        }
+
+        if let Some(existing_wal) = self.load_mutation_checkpoint_wal_unlocked()? {
+            if existing_wal.mutation_id == clean_mutation_id
+                && existing_wal.stage != MutationCheckpointStage::Acknowledged
+            {
+                return Err(VaultError::CasConflict {
+                    artifact: MUTATION_CHECKPOINT_WAL_FILENAME.to_string(),
+                    expected: expected_op_generation,
+                    actual: current_gen,
+                });
+            }
+        }
+
+        let app_dir = self.app_dir(&bundle.id)?;
+        let bundle_path = app_dir.join("bundle.enc");
+        let (prev_bundle_ciphertext, prev_bundle_sha256) =
+            if confined_path_exists(&self.root_dir, &bundle_path)? {
+                let bytes = read_regular_file_confined(&self.root_dir, &bundle_path)?;
+                let sha = hex::encode(Sha256::digest(&bytes));
+                (Some(bytes), Some(sha))
+            } else {
+                (None, None)
+            };
+
+        let committed_gen = current_gen.saturating_add(1);
+        let mut wal = MutationCheckpointWalRecord {
+            schema_version: 1,
+            mutation_id: clean_mutation_id.to_string(),
+            app_id: bundle.id.clone(),
+            expected_pre_op_generation: current_gen,
+            committed_op_generation: committed_gen,
+            stage: MutationCheckpointStage::Prepared,
+            prev_bundle_ciphertext,
+            prev_bundle_sha256,
+            post_bundle_sha256: None,
+            post_bundle_version: None,
+            selected_model_tier: selected_model_tier.to_string(),
+            pending_task_id: pending_task_id.map(str::to_string),
+            updated_at_ms: Self::vault_now_unix_ms(),
+        };
+        // Step 1: Durably write Prepared WAL before mutating bundle.enc.
+        self.write_mutation_checkpoint_wal_unlocked(&wal)?;
+
+        // Step 2: Commit encrypted bundle.enc + snapshot cleanly under the held exclusive flock.
+        let (committed_version, _new_rev) =
+            self.save_bundle_unlocked(bundle, PrivacyMode::SovereignDeviceOnly, false)?;
+
+        // Step 3: Exact read-back SHA-256 verification of committed bundle.enc on disk.
+        let disk_bytes = read_regular_file_confined(&self.root_dir, &bundle_path)?;
+        let post_bundle_sha256 = hex::encode(Sha256::digest(&disk_bytes));
+
+        // Step 4: Durably advance monotonic op_generation and transition WAL to CommittedUnacked.
+        let final_gen = self.save_durable_op_generation_unlocked(committed_gen)?;
+        wal.committed_op_generation = final_gen;
+        wal.post_bundle_sha256 = Some(post_bundle_sha256.clone());
+        wal.post_bundle_version = Some(committed_version);
+        wal.stage = if interrupt_before_ack {
+            MutationCheckpointStage::CommittedUnacked
+        } else {
+            MutationCheckpointStage::Acknowledged
+        };
+        wal.updated_at_ms = Self::vault_now_unix_ms();
+        self.write_mutation_checkpoint_wal_unlocked(&wal)?;
+
+        Ok(MutationCheckpointCommitReport {
+            mutation_id: clean_mutation_id.to_string(),
+            app_id: bundle.id.clone(),
+            previous_op_generation: current_gen,
+            committed_op_generation: final_gen,
+            post_bundle_sha256,
+            post_bundle_version: committed_version,
+            stage: wal.stage,
+            interrupted_before_ack: interrupt_before_ack,
+        })
+    }
+
+    /// Acknowledge a previously committed mutation checkpoint once the caller has observed the response.
+    pub fn acknowledge_mutation_checkpoint(
+        &self,
+        mutation_id: &str,
+        committed_op_generation: u64,
+    ) -> Result<bool, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let Some(mut wal) = self.load_mutation_checkpoint_wal_unlocked()? else {
+            return Ok(false);
+        };
+        if wal.mutation_id != mutation_id || wal.committed_op_generation != committed_op_generation
+        {
+            return Ok(false);
+        }
+        wal.stage = MutationCheckpointStage::Acknowledged;
+        wal.updated_at_ms = Self::vault_now_unix_ms();
+        self.write_mutation_checkpoint_wal_unlocked(&wal)?;
+        Ok(true)
+    }
+
+    /// Reconcile any interrupted partial-mutation WAL at startup or on explicit recovery request
+    /// so checkpoint state, durable `op_generation`, and on-disk `bundle.enc` SHA-256 agree 100%.
+    pub fn reconcile_mutation_checkpoints_on_startup(
+        &self,
+    ) -> Result<MutationCheckpointReconciliationReport, VaultError> {
+        if self.is_key_zeroized() {
+            return Err(VaultError::WeakKey);
+        }
+        let _guard = self.acquire_flock(VaultLockMode::Exclusive)?;
+        let current_gen = self.load_durable_op_generation_unlocked()?;
+        let Some(mut wal) = self.load_mutation_checkpoint_wal_unlocked()? else {
+            return Ok(MutationCheckpointReconciliationReport {
+                reconciled: false,
+                consistent: true,
+                stage: None,
+                mutation_id: None,
+                app_id: None,
+                verified_disk_bundle_sha256: None,
+                durable_op_generation: current_gen,
+                detail: "no interrupted mutation checkpoint WAL present".to_string(),
+            });
+        };
+
+        let app_dir = self.app_dir(&wal.app_id)?;
+        let bundle_path = app_dir.join("bundle.enc");
+        let disk_sha = if confined_path_exists(&self.root_dir, &bundle_path)? {
+            let bytes = read_regular_file_confined(&self.root_dir, &bundle_path)?;
+            Some(hex::encode(Sha256::digest(&bytes)))
+        } else {
+            None
+        };
+
+        match wal.stage {
+            MutationCheckpointStage::Acknowledged
+            | MutationCheckpointStage::ReconciledCommitted
+            | MutationCheckpointStage::ReconciledRolledBack => {
+                let consistent = current_gen >= wal.committed_op_generation
+                    && (wal.stage == MutationCheckpointStage::ReconciledRolledBack
+                        || wal.post_bundle_sha256.is_none()
+                        || disk_sha.is_some());
+                Ok(MutationCheckpointReconciliationReport {
+                    reconciled: false,
+                    consistent,
+                    stage: Some(wal.stage),
+                    mutation_id: Some(wal.mutation_id),
+                    app_id: Some(wal.app_id),
+                    verified_disk_bundle_sha256: disk_sha,
+                    durable_op_generation: current_gen,
+                    detail: format!(
+                        "mutation checkpoint already settled in stage {:?}",
+                        wal.stage
+                    ),
+                })
+            }
+            MutationCheckpointStage::CommittedUnacked => {
+                let expected_post_sha = wal.post_bundle_sha256.as_deref();
+                let disk_matches_post = matches!(
+                    (disk_sha.as_deref(), expected_post_sha),
+                    (Some(actual), Some(expected))
+                        if crate::ed25519_mesh::ct_eq(actual.as_bytes(), expected.as_bytes())
+                );
+                let final_gen = self.save_durable_op_generation_unlocked(
+                    current_gen.max(wal.committed_op_generation),
+                )?;
+                if disk_matches_post {
+                    wal.stage = MutationCheckpointStage::ReconciledCommitted;
+                    wal.committed_op_generation = final_gen;
+                    wal.updated_at_ms = Self::vault_now_unix_ms();
+                    self.write_mutation_checkpoint_wal_unlocked(&wal)?;
+                    Ok(MutationCheckpointReconciliationReport {
+                        reconciled: true,
+                        consistent: true,
+                        stage: Some(MutationCheckpointStage::ReconciledCommitted),
+                        mutation_id: Some(wal.mutation_id),
+                        app_id: Some(wal.app_id),
+                        verified_disk_bundle_sha256: disk_sha,
+                        durable_op_generation: final_gen,
+                        detail: "reconciled committed-unacked mutation: checkpoint, durable op_generation, and disk bundle SHA-256 agree".to_string(),
+                    })
+                } else {
+                    let bumped_gen =
+                        self.save_durable_op_generation_unlocked(final_gen.saturating_add(1))?;
+                    if let Some(ref prev_bytes) = wal.prev_bundle_ciphertext {
+                        ensure_private_dir_confined(&self.root_dir, &app_dir)?;
+                        atomic_write_file_confined(&self.root_dir, &bundle_path, prev_bytes)?;
+                    }
+                    let restored_sha = if confined_path_exists(&self.root_dir, &bundle_path)? {
+                        let b = read_regular_file_confined(&self.root_dir, &bundle_path)?;
+                        Some(hex::encode(Sha256::digest(&b)))
+                    } else {
+                        None
+                    };
+                    wal.stage = MutationCheckpointStage::ReconciledRolledBack;
+                    wal.committed_op_generation = bumped_gen;
+                    wal.updated_at_ms = Self::vault_now_unix_ms();
+                    self.write_mutation_checkpoint_wal_unlocked(&wal)?;
+                    Ok(MutationCheckpointReconciliationReport {
+                        reconciled: true,
+                        consistent: restored_sha == wal.prev_bundle_sha256,
+                        stage: Some(MutationCheckpointStage::ReconciledRolledBack),
+                        mutation_id: Some(wal.mutation_id),
+                        app_id: Some(wal.app_id),
+                        verified_disk_bundle_sha256: restored_sha,
+                        durable_op_generation: bumped_gen,
+                        detail: "reconciled mismatched committed-unacked mutation by restoring intact pre-mutation bundle and advancing op_generation".to_string(),
+                    })
+                }
+            }
+            MutationCheckpointStage::Prepared => {
+                if let Some(ref prev_bytes) = wal.prev_bundle_ciphertext {
+                    ensure_private_dir_confined(&self.root_dir, &app_dir)?;
+                    atomic_write_file_confined(&self.root_dir, &bundle_path, prev_bytes)?;
+                } else if confined_path_exists(&self.root_dir, &bundle_path)? {
+                    wipe_single_path(&bundle_path)?;
+                }
+                let restored_sha = if confined_path_exists(&self.root_dir, &bundle_path)? {
+                    let b = read_regular_file_confined(&self.root_dir, &bundle_path)?;
+                    Some(hex::encode(Sha256::digest(&b)))
+                } else {
+                    None
+                };
+                let bumped_gen = self.save_durable_op_generation_unlocked(
+                    current_gen
+                        .max(wal.committed_op_generation)
+                        .saturating_add(1),
+                )?;
+                wal.stage = MutationCheckpointStage::ReconciledRolledBack;
+                wal.committed_op_generation = bumped_gen;
+                wal.updated_at_ms = Self::vault_now_unix_ms();
+                self.write_mutation_checkpoint_wal_unlocked(&wal)?;
+                Ok(MutationCheckpointReconciliationReport {
+                    reconciled: true,
+                    consistent: restored_sha == wal.prev_bundle_sha256,
+                    stage: Some(MutationCheckpointStage::ReconciledRolledBack),
+                    mutation_id: Some(wal.mutation_id),
+                    app_id: Some(wal.app_id),
+                    verified_disk_bundle_sha256: restored_sha,
+                    durable_op_generation: bumped_gen,
+                    detail: "reconciled interrupted prepared mutation: restored pre-mutation state and advanced durable op_generation".to_string(),
+                })
+            }
+        }
     }
 
     /// Atomically encrypt and persist the authoritative [`crate::privacy::PrivacyLedger`] under

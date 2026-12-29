@@ -3554,6 +3554,21 @@ fn collect_key_rotation_targets(vault: &EncryptedVault) -> Result<Vec<RotationTa
             "selfware-mobile:v1:_mesh_session:paired_ack",
             "mesh",
         ),
+        (
+            "op_generation_state.enc",
+            "selfware-mobile:v1:_op_generation:state",
+            "runtime",
+        ),
+        (
+            "mutation_checkpoint_wal.enc",
+            "selfware-mobile:v1:_mutation_checkpoint:wal",
+            "runtime",
+        ),
+        (
+            "runtime_continuity.enc",
+            "selfware-mobile:v1:_runtime_continuity:state",
+            "runtime",
+        ),
     ] {
         let p = root.join(rel_path);
         if confined_path_exists(root, &p)? {

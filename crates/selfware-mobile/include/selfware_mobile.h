@@ -1733,6 +1733,56 @@ char *sw_mobile_evaluate_bounded_functiongemma_proposal_json(
     bool active_app_present
 );
 
+/**
+ * Commit a guarded Micro-App mutation fenced by `expected_op_generation`, persisting an encrypted
+ * pre-commit WAL (`mutation_checkpoint_wal.enc`), verifying on-disk `bundle.enc` SHA-256, and
+ * durably advancing monotonic `op_generation` (Omni CPU partial-mutation & stale-completion fence).
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_commit_guarded_mutation_json(
+    SwMobileHandle *handle,
+    const char *req_json_utf8
+);
+
+/**
+ * Inspect and reconcile any interrupted partial-mutation checkpoint WAL (`mutation_checkpoint_wal.enc`)
+ * and verify checkpoint state, durable `op_generation`, and on-disk `bundle.enc` SHA-256 agreement.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_reconcile_mutation_checkpoints_json(
+    SwMobileHandle *handle
+);
+
+/**
+ * Propose a model fallback explicitly (never silently substituting models!), enforcing role-specific
+ * policy (FunctionGemma router-only, Bonsai/Inkling blocked, SLQ/Omni gated) and staging a single-use
+ * payload-and-`op_generation`-bound approval descriptor requiring user consent.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_propose_model_fallback_json(
+    SwMobileHandle *handle,
+    const char *req_json_utf8
+);
+
+/**
+ * Record an offline/online connectivity transition while preserving the selected model, privacy
+ * posture, and pending task across connectivity recovery and process restart.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_notify_connectivity_transition_json(
+    SwMobileHandle *handle,
+    const char *req_json_utf8
+);
+
+/**
+ * Return the authoritative mobile role-specific model policy table and active model policy.
+ * `handle` may be `NULL` or a valid handle from `sw_mobile_init`.
+ * Caller must free the returned string with `sw_mobile_free_string`.
+ */
+char *sw_mobile_model_role_policy_json(
+    SwMobileHandle *handle
+);
+
 #ifdef __cplusplus
 }
 #endif

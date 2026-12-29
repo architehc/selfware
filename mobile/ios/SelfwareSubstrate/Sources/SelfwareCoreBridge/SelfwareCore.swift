@@ -25260,6 +25260,101 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         }
     }
 
+    /// Commits a guarded Micro-App mutation fenced by durable `expected_op_generation` + encrypted WAL
+    /// (`sw_mobile_commit_guarded_mutation_json`, Omni CPU partial-mutation & stale-completion fence).
+    public func commitGuardedMutationJson(requestJson: String) throws -> String {
+        let json = try invokeStringOperation("sw_mobile_commit_guarded_mutation_json", ensureActiveVaultForWrite: true) { h in
+            requestJson.withCString { reqPtr in
+                sw_mobile_commit_guarded_mutation_json(h, reqPtr)
+            }
+        }
+        observeOpGenerationFromRawJson(json)
+        return json
+    }
+
+    /// Reconciles any interrupted partial-mutation checkpoint WAL and verifies checkpoint, durable
+    /// `op_generation`, and on-disk `bundle.enc` SHA-256 agreement (`sw_mobile_reconcile_mutation_checkpoints_json`).
+    public func reconcileMutationCheckpointsJson() throws -> String {
+        let json = try invokeStringOperation("sw_mobile_reconcile_mutation_checkpoints_json") { h in
+            sw_mobile_reconcile_mutation_checkpoints_json(h)
+        }
+        observeOpGenerationFromRawJson(json)
+        return json
+    }
+
+    /// Proposes a model fallback explicitly under role-specific policy and single-use consent
+    /// (`sw_mobile_propose_model_fallback_json`). Never silently substitutes models.
+    public func proposeModelFallbackJson(requestJson: String) throws -> String {
+        try invokeStringOperation("sw_mobile_propose_model_fallback_json") { h in
+            requestJson.withCString { reqPtr in
+                sw_mobile_propose_model_fallback_json(h, reqPtr)
+            }
+        }
+    }
+
+    /// Records an offline/online connectivity transition while preserving selected model and pending task
+    /// (`sw_mobile_notify_connectivity_transition_json`).
+    public func notifyConnectivityTransitionJson(requestJson: String) throws -> String {
+        try invokeStringOperation("sw_mobile_notify_connectivity_transition_json") { h in
+            requestJson.withCString { reqPtr in
+                sw_mobile_notify_connectivity_transition_json(h, reqPtr)
+            }
+        }
+    }
+
+    /// Returns the authoritative mobile role-specific model policy table and active policy
+    /// (`sw_mobile_model_role_policy_json`).
+    public func modelRolePolicyJson() throws -> String {
+        try invokeStringOperation("sw_mobile_model_role_policy_json") { h in
+            sw_mobile_model_role_policy_json(h)
+        }
+    }
+
+    /// Returns the raw JSON envelope from `sw_mobile_get_micro_app_json` without stripping fields.
+    public func getMicroAppRawJson(appId: String) throws -> String {
+        let json = try invokeStringOperation("sw_mobile_get_micro_app_json") { h in
+            appId.withCString { appIdPtr in
+                sw_mobile_get_micro_app_json(h, appIdPtr)
+            }
+        }
+        observeOpGenerationFromRawJson(json)
+        return json
+    }
+
+    /// Invokes `sw_mobile_voice_command_with_context_v2` and returns the raw JSON response string.
+    public func voiceCommandWithContextRawJson(
+        transcript: String,
+        activeAppId: String? = nil,
+        uxContextJson: String? = nil
+    ) throws -> String {
+        let json = try invokeStringOperation("sw_mobile_voice_command_with_context_v2", ensureActiveVaultForWrite: true) { h in
+            transcript.withCString { txPtr in
+                let invokeWithUx: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { appPtr, uxPtr in
+                    sw_mobile_voice_command_with_context_v2(h, txPtr, appPtr, nil, uxPtr, nil, nil, nil)
+                }
+                if let activeAppId, let uxContextJson {
+                    return activeAppId.withCString { appPtr in
+                        uxContextJson.withCString { uxPtr in
+                            invokeWithUx(appPtr, uxPtr)
+                        }
+                    }
+                } else if let activeAppId {
+                    return activeAppId.withCString { appPtr in
+                        invokeWithUx(appPtr, nil)
+                    }
+                } else if let uxContextJson {
+                    return uxContextJson.withCString { uxPtr in
+                        invokeWithUx(nil, uxPtr)
+                    }
+                } else {
+                    return invokeWithUx(nil, nil)
+                }
+            }
+        }
+        observeOpGenerationFromRawJson(json)
+        return json
+    }
+
     #if DEBUG
     /// Debug/test-only seam toggle (`sw_mobile_set_debug_test_seams_json`).
     /// Unavailable in Release builds, where `allow_debug_seams` remains strictly `false`.

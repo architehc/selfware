@@ -106,6 +106,213 @@ pub const INKLING_2_MINI_SHA256: &str =
 /// OS/Jetsam/LMK safety reserve (MiB) kept free above GGUF model + KV + scratch footprints.
 pub const MOBILE_SAFETY_RESERVE_MB: u64 = 384;
 
+/// Canonical model identifier for `LFM3-Omni-2B-Looped-Latent-v2.1` (direct-contract candidate).
+pub const LFM3_OMNI_LOOPED_MODEL_ID: &str = "lfm3-omni-2b-looped-latent";
+
+/// Role classification enforced across all mobile model routing, switching, fallback,
+/// and catalog onboarding paths (`P1` role-specific model policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRoleClass {
+    /// FunctionGemma 270M: bounded structured router ONLY; NEVER a general conversational fallback.
+    BoundedStructuredRouterOnly,
+    /// LFM3-1.7B GSQ-1GB: candidate for bounded edit workflows with independent post-edit verification.
+    BoundedEditWithPostEditVerification,
+    /// LFM3-Omni-2B-Looped: candidate for grounded composition ONLY after exact mobile GGUF direct-contract proof.
+    GroundedCompositionCandidate,
+    /// LFM3-1.7B GSQ-SLQ: parity-gated until exact-answer and backend-parity divergence is resolved.
+    ParityGatedSlqBuilder,
+    /// Bonsai 27B / Inkling-2-Mini: NO production agent onboarding until original-model agent execution works.
+    NoProductionAgentOnboarding,
+    /// Ephemeral clinical MedGemma 2 E4B health tier (read-only clinical reasoning under strict RAM/thermal gates).
+    EphemeralClinicalSidecar,
+}
+
+/// Authoritative per-model mobile role policy enforced by native Rust core (`AGENTS.md` Rule 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileModelRolePolicy {
+    /// Canonical model identifier.
+    pub model_id: String,
+    /// Enforced role class.
+    pub role_class: ModelRoleClass,
+    /// Whether this model may be used as a general conversational fallback (ALWAYS `false` for FunctionGemma!).
+    pub conversational_fallback_allowed: bool,
+    /// Whether this model is cleared for production mobile agent onboarding.
+    pub production_agent_onboarding_allowed: bool,
+    /// Whether edits produced by this model require independent post-edit verification.
+    pub requires_independent_post_edit_verification: bool,
+    /// Whether this model requires an exact-answer + backend-parity gate before broader rollout.
+    pub requires_backend_parity_gate: bool,
+    /// Whether this model requires exact mobile-GGUF direct-contract proof before composition promotion.
+    pub requires_mobile_direct_contract_proof: bool,
+    /// Human-readable rationale displayed honestly in UI/telemetry.
+    pub rationale: String,
+}
+
+/// Return the authoritative [`MobileModelRolePolicy`] for any model identifier or slug.
+pub fn model_role_policy_for(model_id_or_slug: &str) -> MobileModelRolePolicy {
+    let norm = model_id_or_slug.trim().to_ascii_lowercase();
+    if norm.contains("functiongemma")
+        || norm == "boot-assistant"
+        || norm == "tier1_router_only"
+        || norm == "gemma"
+    {
+        MobileModelRolePolicy {
+            model_id: TIER1_ROUTER_MODEL_ID.to_string(),
+            role_class: ModelRoleClass::BoundedStructuredRouterOnly,
+            conversational_fallback_allowed: false,
+            production_agent_onboarding_allowed: false,
+            requires_independent_post_edit_verification: false,
+            requires_backend_parity_gate: false,
+            requires_mobile_direct_contract_proof: false,
+            rationale: "FunctionGemma 270M is a bounded structured router only; never a general conversational fallback.".to_string(),
+        }
+    } else if norm.contains("omni") || norm.contains("looped") {
+        MobileModelRolePolicy {
+            model_id: LFM3_OMNI_LOOPED_MODEL_ID.to_string(),
+            role_class: ModelRoleClass::GroundedCompositionCandidate,
+            conversational_fallback_allowed: false,
+            production_agent_onboarding_allowed: false,
+            requires_independent_post_edit_verification: true,
+            requires_backend_parity_gate: false,
+            requires_mobile_direct_contract_proof: true,
+            rationale: "Omni is a candidate for grounded composition only after preserving direct-contract strengths on the exact mobile GGUF.".to_string(),
+        }
+    } else if norm.contains("slq") {
+        MobileModelRolePolicy {
+            model_id: TIER2_SLQ_BUILDER_MODEL_ID.to_string(),
+            role_class: ModelRoleClass::ParityGatedSlqBuilder,
+            conversational_fallback_allowed: false,
+            production_agent_onboarding_allowed: false,
+            requires_independent_post_edit_verification: true,
+            requires_backend_parity_gate: true,
+            requires_mobile_direct_contract_proof: false,
+            rationale: "SLQ requires exact-answer and backend-parity correction before broader production use.".to_string(),
+        }
+    } else if norm.contains("bonsai") || norm.contains("inkling") {
+        let canonical = if norm.contains("bonsai") {
+            BONSAI_27B_MODEL_ID
+        } else {
+            INKLING_2_MINI_MODEL_ID
+        };
+        MobileModelRolePolicy {
+            model_id: canonical.to_string(),
+            role_class: ModelRoleClass::NoProductionAgentOnboarding,
+            conversational_fallback_allowed: false,
+            production_agent_onboarding_allowed: false,
+            requires_independent_post_edit_verification: true,
+            requires_backend_parity_gate: true,
+            requires_mobile_direct_contract_proof: true,
+            rationale: "No production agent onboarding for Bonsai/Inkling until original-model agent execution works.".to_string(),
+        }
+    } else if norm.contains("medgemma") {
+        MobileModelRolePolicy {
+            model_id: model_id_or_slug.trim().to_string(),
+            role_class: ModelRoleClass::EphemeralClinicalSidecar,
+            conversational_fallback_allowed: false,
+            production_agent_onboarding_allowed: false,
+            requires_independent_post_edit_verification: false,
+            requires_backend_parity_gate: false,
+            requires_mobile_direct_contract_proof: false,
+            rationale: "Ephemeral MedGemma 2 E4B clinical sidecar gated by measured RAM/Jetsam and thermal provenance.".to_string(),
+        }
+    } else {
+        MobileModelRolePolicy {
+            model_id: TIER2_BUILDER_MODEL_ID.to_string(),
+            role_class: ModelRoleClass::BoundedEditWithPostEditVerification,
+            conversational_fallback_allowed: false,
+            production_agent_onboarding_allowed: true,
+            requires_independent_post_edit_verification: true,
+            requires_backend_parity_gate: false,
+            requires_mobile_direct_contract_proof: false,
+            rationale: "LFM3-1.7B GSQ-1GB is cleared for bounded edit workflows with independent post-edit verification.".to_string(),
+        }
+    }
+}
+
+/// Canonical role policy table for all mobile & desktop-adjacent Selfware cohorts.
+pub fn all_mobile_model_role_policies() -> Vec<MobileModelRolePolicy> {
+    vec![
+        model_role_policy_for(TIER1_ROUTER_MODEL_ID),
+        model_role_policy_for(TIER2_BUILDER_MODEL_ID),
+        model_role_policy_for(LFM3_OMNI_LOOPED_MODEL_ID),
+        model_role_policy_for(TIER2_SLQ_BUILDER_MODEL_ID),
+        model_role_policy_for(BONSAI_27B_MODEL_ID),
+        model_role_policy_for(INKLING_2_MINI_MODEL_ID),
+    ]
+}
+
+/// Validate a proposed model fallback against the role-specific policy (`P0`/`P1`).
+///
+/// Fails closed when:
+/// - `proposed_model` is FunctionGemma and `requested_purpose` is conversational fallback, OR
+/// - `proposed_model` is Bonsai/Inkling (`NoProductionAgentOnboarding`), OR
+/// - `proposed_model` is SLQ (`ParityGatedSlqBuilder`) without `allow_parity_gated_override`, OR
+/// - `proposed_model` is Omni (`GroundedCompositionCandidate`) without `allow_contract_candidate_override`.
+pub fn validate_model_fallback_proposal(
+    active_model_id: &str,
+    proposed_model_id: &str,
+    requested_purpose: &str,
+    reason: &str,
+    allow_parity_gated_override: bool,
+) -> Result<MobileModelRolePolicy, (&'static str, String)> {
+    if reason.trim().is_empty() {
+        return Err((
+            "fallback_reason_required",
+            "model fallback proposal must state a non-empty user-visible reason".to_string(),
+        ));
+    }
+    let policy = model_role_policy_for(proposed_model_id);
+    let purpose_norm = requested_purpose.trim().to_ascii_lowercase();
+    match policy.role_class {
+        ModelRoleClass::BoundedStructuredRouterOnly => {
+            if purpose_norm.contains("conversation")
+                || purpose_norm.contains("chat")
+                || purpose_norm.contains("assistant")
+                || purpose_norm.contains("edit")
+                || purpose_norm.contains("composition")
+            {
+                return Err((
+                    "functiongemma_router_only_not_conversational_fallback",
+                    format!(
+                        "Refused to fall back from '{active_model_id}' to '{}': {}",
+                        policy.model_id, policy.rationale
+                    ),
+                ));
+            }
+        }
+        ModelRoleClass::NoProductionAgentOnboarding => {
+            return Err((
+                "model_onboarding_blocked",
+                format!(
+                    "Refused to switch from '{active_model_id}' to '{}': {}",
+                    policy.model_id, policy.rationale
+                ),
+            ));
+        }
+        ModelRoleClass::ParityGatedSlqBuilder if !allow_parity_gated_override => {
+            return Err((
+                "slq_backend_parity_gate_required",
+                format!(
+                    "Refused automatic fallback from '{active_model_id}' to '{}': {}",
+                    policy.model_id, policy.rationale
+                ),
+            ));
+        }
+        ModelRoleClass::GroundedCompositionCandidate if !allow_parity_gated_override => {
+            return Err((
+                "omni_mobile_direct_contract_proof_required",
+                format!(
+                    "Refused unverified fallback from '{active_model_id}' to '{}': {}",
+                    policy.model_id, policy.rationale
+                ),
+            ));
+        }
+        _ => {}
+    }
+    Ok(policy)
+}
+
 /// Default maximum KV context window for the FunctionGemma 270M IT router.
 const ROUTER_MAX_CONTEXT: usize = 4_096;
 
@@ -2923,7 +3130,8 @@ impl MobileNeuralRuntime {
 
         // 2. Discover & FD-bound SHA-256-verify Tier 2 Builder (prefer Q6_K_SLQ only when live
         //    available RAM / Jetsam ceiling >= 3,800 MiB and thermals are nominal/fair, and
-        //    also verify any secondary builder variant present so `switch_model_tier` can switch).
+        //    also verify any secondary builder variant present so `switch_model_tier` can switch;
+        //    SLQ still surfaces `ParityGatedSlqBuilder` role policy in status & compatibility reports).
         let slq_candidate = models_dir.join(BUILDER_SLQ_GGUF_FILENAME);
         let gsq_1gb_candidate = models_dir.join(BUILDER_1GB_GGUF_FILENAME);
         let has_slq_file = slq_candidate.exists() || slq_candidate.symlink_metadata().is_ok();
@@ -4934,7 +5142,7 @@ impl MobileNeuralRuntime {
         if is_desktop_only_model(trimmed) {
             return Err(NeuralError::TierSwitchRejected {
                 reason: format!(
-                    "desktop-only model '{trimmed}' exceeds mobile RAM and cannot run locally on mobile"
+                    "desktop-only model '{trimmed}' exceeds mobile RAM and cannot run locally on mobile: no production agent onboarding until original-model agent execution works"
                 ),
             });
         }
@@ -10505,9 +10713,19 @@ fn compact_raw_preview(raw: &str, max_chars: usize) -> String {
 
 /// Build a small JSON summary of current neural runtime readiness for diagnostics.
 pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
+    let active_model_id = match rt.active_tier() {
+        ModelTier::Tier1RouterOnly => TIER1_ROUTER_MODEL_ID,
+        ModelTier::Tier2Builder1Gb => TIER2_BUILDER_MODEL_ID,
+        ModelTier::Tier2BuilderSlq1_6Gb => TIER2_SLQ_BUILDER_MODEL_ID,
+        ModelTier::PairedLanOffload => rt.builder_model_id().unwrap_or(TIER2_BUILDER_MODEL_ID),
+        ModelTier::MedGemma2E4b => "medgemma-2-e4b-it",
+    };
     json!({
         "residency_policy": rt.residency_policy(),
         "active_tier": rt.active_tier(),
+        "active_model_id": active_model_id,
+        "active_role_policy": model_role_policy_for(active_model_id),
+        "silent_substitution_blocked": true,
         "neural_live_ready": rt.is_neural_live_ready(),
         "neural_live_readiness": rt.neural_live_readiness(),
         "router_fd_verified": rt.is_router_fd_verified(),

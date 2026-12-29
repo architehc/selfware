@@ -63,6 +63,11 @@ func optionalRustArchiveForceSymbolFlags(rustLibDir: String) -> [String] {
         "_sw_mobile_record_network_outcome",
         "_sw_mobile_build_widget_action_json",
         "_sw_mobile_set_debug_test_seams_json",
+        "_sw_mobile_commit_guarded_mutation_json",
+        "_sw_mobile_reconcile_mutation_checkpoints_json",
+        "_sw_mobile_propose_model_fallback_json",
+        "_sw_mobile_notify_connectivity_transition_json",
+        "_sw_mobile_model_role_policy_json",
     ]
     var flags: [String] = ["-Xlinker", "-export_dynamic"]
     for sym in dynamicExports {
