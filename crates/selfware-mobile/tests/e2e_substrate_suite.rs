@@ -1207,8 +1207,19 @@ fn t2_f10_05_deterministic_routing_and_empty_vault_rollback_safety() {
             sw_mobile_voice_command(handle, undo_c.as_ptr(), ptr::null(), None, ptr::null_mut())
         },
     );
-    assert_eq!(voice_undo["ok"], false);
-    assert!(voice_undo["error"].as_str().is_some_and(|s| !s.is_empty()));
+    // Forgiving-UX voice rollback returns a safe zero-effect no-op when no prior snapshot exists.
+    assert_eq!(voice_undo["ok"], true, "{voice_undo}");
+    assert_eq!(voice_undo["noop"], true, "{voice_undo}");
+    assert_eq!(
+        voice_undo["decision"], "noop_already_at_initial_version",
+        "{voice_undo}"
+    );
+    assert_eq!(
+        voice_undo["status"], "already_at_initial_version",
+        "{voice_undo}"
+    );
+    assert_eq!(voice_undo["executed"], false, "{voice_undo}");
+    assert_eq!(voice_undo["side_effects_executed"], false, "{voice_undo}");
 
     let app_c = CString::new("nonexistent_app").unwrap();
     let ffi_rb = take_ffi_json(
@@ -2459,8 +2470,19 @@ fn t2_f04_01_to_05_radial_ring_corners_mid_edges_and_v1_undo() {
             )
         },
     );
-    assert_eq!(undo_voice["ok"], false);
-    assert!(undo_voice["error"].as_str().is_some_and(|s| !s.is_empty()));
+    // Forgiving-UX voice rollback returns a safe zero-effect no-op when already at v1.
+    assert_eq!(undo_voice["ok"], true, "{undo_voice}");
+    assert_eq!(undo_voice["noop"], true, "{undo_voice}");
+    assert_eq!(
+        undo_voice["decision"], "noop_already_at_initial_version",
+        "{undo_voice}"
+    );
+    assert_eq!(
+        undo_voice["status"], "already_at_initial_version",
+        "{undo_voice}"
+    );
+    assert_eq!(undo_voice["executed"], false, "{undo_voice}");
+    assert_eq!(undo_voice["side_effects_executed"], false, "{undo_voice}");
 
     let undo_rb = take_ffi_json(
         // SAFETY: Valid handle and CString.
