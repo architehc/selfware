@@ -22068,8 +22068,43 @@ public final class SelfwareSubstrateClient: SelfwareSubstrateManaging, @unchecke
         return try decode(DeviceProbeReport.self, from: json, operation: "sw_mobile_probe_device_json")
     }
 
+    /// Stages the pre-bundled pinned `functiongemma-270m-it-bundled.gguf` from `Bundle.main/Models`
+    /// into `modelsDir` via APFS Copy-on-Write (`FileManager.copyItem`, zero extra data blocks)
+    /// when no router GGUF is already present in `modelsDir` (Wave 47 Win 1D).
+    @discardableResult
+    public static func stageBundledRouterIfPresent(into modelsDir: URL) -> Bool {
+        let fm = FileManager.default
+        let stockDst = modelsDir.appendingPathComponent("functiongemma-270m-it-UD-Q6_K_XL.gguf")
+        let bundledDst = modelsDir.appendingPathComponent("functiongemma-270m-it-bundled.gguf")
+        if fm.fileExists(atPath: stockDst.path) || fm.fileExists(atPath: bundledDst.path) {
+            return true
+        }
+        guard let bundleUrl = Bundle.main.url(
+            forResource: "functiongemma-270m-it-bundled",
+            withExtension: "gguf",
+            subdirectory: "Models"
+        ) ?? Bundle.main.url(
+            forResource: "functiongemma-270m-it-bundled",
+            withExtension: "gguf"
+        ) else {
+            return false
+        }
+        try? fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        do {
+            try fm.copyItem(at: bundleUrl, to: bundledDst)
+            var excl = bundledDst
+            var vals = URLResourceValues()
+            vals.isExcludedFromBackup = true
+            try? excl.setResourceValues(vals)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Discovers, SHA-256 verifies, and loads on-device FunctionGemma 270M + LFM3-1.7B GSQ-RCO weights.
     public func loadModels(modelsDir: URL) throws -> LoadedModelsReport {
+        _ = Self.stageBundledRouterIfPresent(into: modelsDir)
         let json = try invokeStringOperation("sw_mobile_load_models") { h in
             modelsDir.path.withCString { dirPtr in
                 sw_mobile_load_models(h, dirPtr)

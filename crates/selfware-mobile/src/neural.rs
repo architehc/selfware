@@ -433,6 +433,26 @@ pub const LFM3_BUILDER_REPAIR_MAX_TOKENS: usize = 960;
 /// and flagship SoCs still run a snappy prefix-reusing repair turn.
 pub(crate) const LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS: f64 = 32_000.0;
 
+/// Maximum wall-clock duration (ms) for LFM3 Attempt 1 micro-app synthesis on standard mobile
+/// hardware before gracefully handing off to the instant offline deterministic builder (preventing
+/// multi-minute stalls on runaway verbose streams while preserving flagship neural builds).
+pub(crate) const LFM3_BUILDER_ATTEMPT1_WALL_BUDGET_MS: u64 = 95_000;
+
+/// Tighter wall-clock deadline (ms) for LFM3 Attempt 1 synthesis when measured decode throughput
+/// drops below [`LFM3_SLOW_CPU_MIN_DECODE_TPS`] (e.g. ARMv8.0 budget SoCs such as Snapdragon 680
+/// `SM6225` running at ~1.5–3 tok/s, where 1,280 tokens would otherwise stall a turn for >10 min).
+pub(crate) const LFM3_BUILDER_SLOW_CPU_WALL_BUDGET_MS: u64 = 55_000;
+
+/// Maximum wall-clock duration (ms) for bounded Repair Attempt 2.
+pub(crate) const LFM3_BUILDER_REPAIR_WALL_BUDGET_MS: u64 = 45_000;
+
+/// Measured sustained decode throughput threshold (tokens/sec) below which the tighter slow-CPU
+/// wall-clock synthesis deadline activates once [`LFM3_SLOW_CPU_PROBE_TOKENS`] tokens have decoded.
+pub(crate) const LFM3_SLOW_CPU_MIN_DECODE_TPS: f64 = 4.0;
+
+/// Minimum decoded tokens before evaluating measured decode throughput for slow-CPU adaptation.
+pub(crate) const LFM3_SLOW_CPU_PROBE_TOKENS: usize = 16;
+
 /// Minimum real widgets required for the 0 ms EOF-truncation auto-closer to accept a
 /// truncated `MicroAppBundle` (rejects crippled 1-3 widget stubs).
 pub(crate) const AUTOCLOSE_MIN_TOTAL_WIDGETS: usize = 4;
@@ -4262,9 +4282,10 @@ impl MobileNeuralRuntime {
             .to_string();
 
         // Attempt 1 with schema-guided JSON/enum token-mask decoding (greedy temp = 0.0
-        // prevents small-model sampling drift into degenerate string prose loops).
+        // prevents small-model sampling drift into degenerate string prose loops), bounded by an
+        // adaptive wall-clock deadline so slow ARMv8.0 CPUs never stall for >10 minutes.
         let mut grammar_mask = MicroAppGrammarMask::new(grammar_vocab);
-        let (res1, reused1) = run_lfm3_json_generation(
+        let (res1, reused1, wall_stop1) = run_lfm3_json_generation(
             engine,
             &chat_prompt,
             decode_budget,
@@ -4273,6 +4294,8 @@ impl MobileNeuralRuntime {
             &combined_with_aux,
             &mut grammar_mask,
             &mut on_token,
+            LFM3_BUILDER_ATTEMPT1_WALL_BUDGET_MS,
+            LFM3_BUILDER_SLOW_CPU_WALL_BUDGET_MS,
         )?;
         let stats1 = grammar_mask.stats();
         let out1 = res1.text;
@@ -4325,10 +4348,18 @@ impl MobileNeuralRuntime {
         };
 
         let attempt1_elapsed_ms = res1.prefill_ms + res1.decode_ms;
-        if max_loop_depth < 2 || attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
+        if wall_stop1.is_some()
+            || max_loop_depth < 2
+            || attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS
+        {
             self.last_grammar_stats = stats1;
             self.cumulative_grammar_stats.merge(stats1);
-            let skip_reason = if attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
+            let skip_reason = if let Some(wall_reason) = wall_stop1 {
+                format!(
+                    "{first_err} ({wall_reason}: attempt 1 elapsed {:.0} ms at {:.1} tok/s)",
+                    attempt1_elapsed_ms, res1.decode_tps
+                )
+            } else if attempt1_elapsed_ms >= LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS {
                 format!(
                     "{first_err} (repair skipped: attempt 1 elapsed {:.0} ms >= {:.0} ms budget)",
                     attempt1_elapsed_ms, LFM3_REPAIR_SKIP_AFTER_ATTEMPT1_MS
@@ -4374,7 +4405,7 @@ impl MobileNeuralRuntime {
         repair_prompt.push_str(LFM3_JSON_PRIME);
 
         grammar_mask.reset();
-        let (res2, reused2) = run_lfm3_json_generation(
+        let (res2, reused2, _wall_stop2) = run_lfm3_json_generation(
             engine,
             &repair_prompt,
             repair_decode_budget,
@@ -4383,6 +4414,8 @@ impl MobileNeuralRuntime {
             &combined_with_aux,
             &mut grammar_mask,
             &mut on_token,
+            LFM3_BUILDER_REPAIR_WALL_BUDGET_MS,
+            LFM3_BUILDER_REPAIR_WALL_BUDGET_MS,
         )?;
         let mut combined_grammar_stats = stats1;
         combined_grammar_stats.merge(grammar_mask.stats());
@@ -6624,6 +6657,27 @@ fn apply_lfm3_ngram_cycle_breaker(logits: &mut [f32], recent_tokens: &[u32]) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn should_stop_lfm3_for_wall_budget(
+    total_elapsed_ms: u64,
+    decode_elapsed_ms: u64,
+    emitted_pieces: usize,
+    base_wall_budget_ms: u64,
+    slow_cpu_wall_budget_ms: u64,
+) -> Option<&'static str> {
+    if total_elapsed_ms >= base_wall_budget_ms {
+        return Some("synthesis wall-clock budget exceeded");
+    }
+    if emitted_pieces >= LFM3_SLOW_CPU_PROBE_TOKENS && decode_elapsed_ms > 0 {
+        let decode_tps = (emitted_pieces as f64) / (decode_elapsed_ms as f64 / 1000.0);
+        if decode_tps < LFM3_SLOW_CPU_MIN_DECODE_TPS && total_elapsed_ms >= slow_cpu_wall_budget_ms
+        {
+            return Some("slow-CPU synthesis wall-clock budget exceeded");
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_lfm3_json_generation<C, F>(
     engine: &mut NativeLfm3Engine,
     prompt: &str,
@@ -6633,7 +6687,9 @@ fn run_lfm3_json_generation<C, F>(
     cancel_token: &C,
     grammar_mask: &mut MicroAppGrammarMask,
     on_token: &mut F,
-) -> Result<(NativeStreamResult, usize), NeuralError>
+    base_wall_budget_ms: u64,
+    slow_cpu_wall_budget_ms: u64,
+) -> Result<(NativeStreamResult, usize, Option<&'static str>), NeuralError>
 where
     C: CancelSignal,
     F: FnMut(&str),
@@ -6646,16 +6702,20 @@ where
     }
 
     let eos_id = engine.tokenizer().eos_id;
+    let started_at = std::time::Instant::now();
+    let mut decode_started_at: Option<std::time::Instant> = None;
     let mut accumulated = String::new();
     let mut extra_after_complete = 0usize;
     let mut emitted_pieces = 0usize;
     let mut recent_tokens: Vec<u32> = Vec::with_capacity(256);
+    let mut wall_budget_stop_reason: Option<&'static str> = None;
     let cancelled_in_decode = AtomicBool::new(false);
     let on_piece = |piece: &str| -> bool {
         if cancel_token.is_cancelled() {
             cancelled_in_decode.store(true, Ordering::Release);
             return false;
         }
+        let dec_start = *decode_started_at.get_or_insert_with(std::time::Instant::now);
         emitted_pieces += 1;
         on_token(piece);
         if cancel_token.is_cancelled() {
@@ -6666,6 +6726,18 @@ where
         if has_complete_json_object(&accumulated) {
             extra_after_complete += 1;
             return extra_after_complete < 4;
+        }
+        let total_ms = started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let decode_ms = dec_start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if let Some(reason) = should_stop_lfm3_for_wall_budget(
+            total_ms,
+            decode_ms,
+            emitted_pieces,
+            base_wall_budget_ms,
+            slow_cpu_wall_budget_ms,
+        ) {
+            wall_budget_stop_reason = Some(reason);
+            return false;
         }
         true
     };
@@ -6717,7 +6789,7 @@ where
             completed_tokens: emitted_pieces.min(res.token_ids.len()),
         });
     }
-    Ok((res, final_reused))
+    Ok((res, final_reused, wall_budget_stop_reason))
 }
 
 fn run_lfm3_coder_generation<C: CancelSignal>(
@@ -8089,6 +8161,139 @@ struct ReferencedLocalAction {
     checked_field: Option<String>,
 }
 
+fn canonical_action_match_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn rebind_ui_node_action_refs(
+    node: &mut Value,
+    declared_exact: &BTreeSet<String>,
+    unique_canonical: &BTreeMap<String, String>,
+    privacy_mode: PrivacyMode,
+) {
+    if json_value_has_forbidden_security_payload(node, privacy_mode) {
+        return;
+    }
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    for field in [
+        "action_id",
+        "submit_action_id",
+        "toggle_action_id",
+        "add_action_id",
+        "change_action_id",
+        "item_action_id",
+    ] {
+        if let Some(raw_ref) = obj
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            if !declared_exact.contains(&raw_ref) {
+                let norm = canonical_action_match_key(&raw_ref);
+                if !norm.is_empty() {
+                    if let Some(target_id) = unique_canonical.get(&norm) {
+                        obj.insert(field.to_string(), Value::String(target_id.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+        for child in children {
+            rebind_ui_node_action_refs(child, declared_exact, unique_canonical, privacy_mode);
+        }
+    }
+    if let Some(tabs) = obj.get_mut("tabs").and_then(Value::as_array_mut) {
+        for tab in tabs {
+            if let Some(content) = tab.get_mut("content") {
+                rebind_ui_node_action_refs(content, declared_exact, unique_canonical, privacy_mode);
+            }
+        }
+    }
+}
+
+fn rebind_dangling_local_action_refs_to_declared_safe_actions(
+    root: &mut serde_json::Map<String, Value>,
+    privacy_mode: PrivacyMode,
+) {
+    let mut declared_exact = BTreeSet::new();
+    let mut canonical_candidates: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if let Some(actions) = root
+        .get("swl_workflow")
+        .and_then(|w| w.get("actions"))
+        .and_then(Value::as_array)
+    {
+        for act in actions {
+            if let Some(aid) = act
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && is_safe_local_action_id(s))
+            {
+                declared_exact.insert(aid.to_string());
+                let norm = canonical_action_match_key(aid);
+                if !norm.is_empty() {
+                    canonical_candidates
+                        .entry(norm)
+                        .and_modify(|slot| {
+                            if slot.as_deref() != Some(aid) {
+                                *slot = None; // Ambiguous collision -> refuse to rebind!
+                            }
+                        })
+                        .or_insert_with(|| Some(aid.to_string()));
+                }
+            }
+        }
+    }
+    if declared_exact.is_empty() {
+        return;
+    }
+    let unique_canonical: BTreeMap<String, String> = canonical_candidates
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|id| (k, id)))
+        .collect();
+    if unique_canonical.is_empty() {
+        return;
+    }
+    if let Some(ui_tree) = root.get_mut("ui_tree") {
+        rebind_ui_node_action_refs(ui_tree, &declared_exact, &unique_canonical, privacy_mode);
+    }
+    if let Some(triggers) = root
+        .get_mut("swl_workflow")
+        .and_then(|w| w.get_mut("triggers"))
+        .and_then(Value::as_array_mut)
+    {
+        for trig in triggers {
+            if json_value_has_forbidden_security_payload(trig, privacy_mode) {
+                continue;
+            }
+            if let Some(tobj) = trig.as_object_mut() {
+                if let Some(raw_ref) = tobj
+                    .get("action_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                {
+                    if !declared_exact.contains(&raw_ref) {
+                        let norm = canonical_action_match_key(&raw_ref);
+                        if let Some(target_id) = unique_canonical.get(&norm) {
+                            tobj.insert("action_id".to_string(), Value::String(target_id.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn collect_ui_buttons_and_action_refs(
     node: &Value,
     parent_form_action: Option<&str>,
@@ -8635,6 +8840,28 @@ pub(crate) fn normalize_and_repair_lfm3_bundle_json_with_kv(
             };
             originally_declared_action_ids.contains(aid) || is_safe_local_action_id(aid)
         });
+    }
+
+    // 2c. Wave 47 Win 1B: Deterministic intra-bundle fuzzy action-ID binder.
+    //     Small on-device models (e.g. LFM3-1.7B) occasionally emit a human-cased button
+    //     `action_id` like `"Show Answer"` while declaring `"show_answer"` in `swl_workflow.actions`.
+    //     Rebind dangling widget/trigger action references ONLY when they uniquely match an
+    //     already-declared safe local action ID under case/separator normalization — NEVER creating
+    //     new actions, NEVER widening permissions, and NEVER softening security payloads.
+    if let Some(root) = normalized.as_object_mut() {
+        rebind_dangling_local_action_refs_to_declared_safe_actions(root, privacy_mode);
+        // Wave 47 Win 1F: Strip malformed scalar `ambient_curve` placeholders (e.g. `0`, `false`,
+        // `""`) emitted by small 1.7B models when no backdrop curve exists — observed live on
+        // physical iPhone 18 Pro H2 (`invalid type: integer 0, expected struct AmbientCurveBackdrop`).
+        // Valid `AmbientCurveBackdrop` objects and forbidden security payloads remain untouched.
+        if let Some(ac) = root.get("ambient_curve") {
+            if !ac.is_object()
+                && !ac.is_null()
+                && !json_value_has_forbidden_security_payload(ac, privacy_mode)
+            {
+                root.remove("ambient_curve");
+            }
+        }
     }
 
     // 3. Post-normalization workflow/trigger hardening (never modifying guardrails or security payloads).
@@ -9606,6 +9833,26 @@ const fn measured_thermal_state_from_level(level: u8) -> ThermalState {
     }
 }
 
+fn is_slow_budget_mobile_soc(device_or_soc: &str) -> bool {
+    let up = device_or_soc.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return false;
+    }
+    [
+        "BON-AL00",
+        "NOVA 11 SE",
+        "SM6225",
+        "SM6115",
+        "SM4350",
+        "SM4250",
+        "MT67",
+        "HELIO",
+        "EXYNOS 850",
+    ]
+    .iter()
+    .any(|tok| up.contains(tok))
+}
+
 /// Evaluate whether `model_id` fits within device memory/Jetsam/LMK headroom with no measured
 /// thermal witness (`measured_thermal = None`).
 ///
@@ -9925,14 +10172,55 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
 
     // On Android, `LFM3-1.7B-GSQ-SLQ` (1.59 GB) loads via non-mmap immutable weights (`Arc<[u8]>`)
     // co-resident with ggml tensor/KV buffers — empirically measured at 3,262-3,495 MiB peak RSS
-    // across OnePlus 13R, Pixel 8, and Galaxy S26 Ultra. On 8 GB Pixel 8 (~2,926 MiB MemAvailable),
-    // allowing SLQ at 2,077 MiB caused zRAM thrashing (0.67 tok/s). Enforce the measured 3,600 MiB
-    // Android floor so 6-8 GB Android phones cleanly refuse SLQ pre-download and route to 1 GB /
-    // deterministic synthesis without thrashing.
+    // across OnePlus 13R, Pixel 8, and Galaxy S26 Ultra. On 8 GB phones (e.g. Pixel 8 at 2,926 MiB
+    // free or Huawei Nova 11 SE `BON-AL00` / `SM6225` Snapdragon 680 at 7,614 MiB total / 4,093 MiB
+    // free), 1.59 GB SLQ causes either zRAM thrashing (0.67 tok/s) or 15-minute CPU stalls.
+    // Align with `plan_mobile_runtime`: require both flagship total RAM (> 10,240 MiB, i.e. 12 GB+
+    // class) and >= 3,600 MiB available headroom, and exclude known slow budget SoCs so mid-range
+    // phones route cleanly to fast `LFM3-1.7B-GSQ-1GB` instead of crawling on SLQ.
     const ANDROID_SLQ_MIN_AVAILABLE_RAM_MB: u64 = 3_600;
-    let effective_required_ram_mb = if matches!(spec.kind, BenchmarkModelKind::Lfm3Slq)
-        && matches!(normalized_platform.as_str(), "android" | "android_emulator")
-    {
+    const ANDROID_SLQ_MIN_TOTAL_RAM_MB: u64 = 10_240;
+    let is_android_slq = matches!(spec.kind, BenchmarkModelKind::Lfm3Slq)
+        && matches!(normalized_platform.as_str(), "android" | "android_emulator");
+    if is_android_slq && is_slow_budget_mobile_soc(device_model) {
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::Unsupported,
+            fits: false,
+            required_ram_mb: Some(required_ram_mb.max(ANDROID_SLQ_MIN_AVAILABLE_RAM_MB)),
+            available_ram_mb,
+            total_ram_mb,
+            gguf_inspected,
+            kv_precision: kv_label,
+            refusal_reason: Some(format!(
+                "compute-tier preflight routed '{}' away from 1.59 GB {} to fast 1 GB LFM3 (budget CPU tier)",
+                device_model, spec.model_id
+            )),
+        };
+    }
+    if is_android_slq && total_ram_mb > 0 && total_ram_mb <= ANDROID_SLQ_MIN_TOTAL_RAM_MB {
+        return ModelFeasibilityReport {
+            model_id: spec.model_id.to_string(),
+            size_bytes: spec.size_bytes,
+            device_model: device_model.to_string(),
+            platform: platform.to_string(),
+            status: ModelFeasibilityStatus::OomPreflightRefused,
+            fits: false,
+            required_ram_mb: Some(required_ram_mb.max(ANDROID_SLQ_MIN_AVAILABLE_RAM_MB)),
+            available_ram_mb,
+            total_ram_mb,
+            gguf_inspected,
+            kv_precision: kv_label,
+            refusal_reason: Some(format!(
+                "preflight refused {} on {total_ram_mb} MiB Android device (SLQ flagship tier requires > {ANDROID_SLQ_MIN_TOTAL_RAM_MB} MiB total RAM; use lfm3-1.7b-gsq-1gb)",
+                spec.model_id
+            )),
+        };
+    }
+    let effective_required_ram_mb = if is_android_slq {
         required_ram_mb.max(ANDROID_SLQ_MIN_AVAILABLE_RAM_MB)
     } else {
         required_ram_mb
@@ -16040,5 +16328,264 @@ pub(crate) mod tests {
             logits8[8]
         );
         assert_eq!(logits8[9], 4.0);
+    }
+
+    #[test]
+    fn wave47_intra_bundle_fuzzy_action_binder_repairs_case_space_typo_and_blocks_unsafe_or_ambiguous(
+    ) {
+        // 1. Exact physical iPad Pro H4 bug: Button emitted `action_id: "Show Answer"` while
+        //    `swl_workflow.actions` declared `"show_answer"` -> uniquely rebounds to `"show_answer"`.
+        //    An unrelated undeclared action (`"missing_local_action"`) stays untouched!
+        let mut bundle = json!({
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    { "type": "Button", "id": "btn_flip", "label": "Show Answer", "action_id": "Show Answer" },
+                    { "type": "Button", "id": "btn_unknown", "label": "Unknown", "action_id": "missing_local_action" }
+                ]
+            },
+            "swl_workflow": {
+                "actions": [
+                    { "id": "show_answer", "type": "SetStateValue", "key": "flipped", "value": true }
+                ],
+                "triggers": [
+                    { "type": "ButtonTap", "button_id": "btn_flip", "action_id": "show-answer" }
+                ]
+            }
+        });
+        rebind_dangling_local_action_refs_to_declared_safe_actions(
+            bundle.as_object_mut().unwrap(),
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        assert_eq!(
+            bundle["ui_tree"]["children"][0]["action_id"], "show_answer",
+            "case/space typo must rebind uniquely to declared safe action: {bundle}"
+        );
+        assert_eq!(
+            bundle["swl_workflow"]["triggers"][0]["action_id"], "show_answer",
+            "trigger hyphen typo must rebind uniquely to declared safe action: {bundle}"
+        );
+        assert_eq!(
+            bundle["ui_tree"]["children"][1]["action_id"], "missing_local_action",
+            "undeclared action must remain untouched so validation rejects it fail-closed"
+        );
+
+        // 2. Security exfil payload (`http_post`) inside the UI tree refuses ALL rewriting on
+        //    that subtree so fail-closed security validation always rejects it!
+        let mut evil = json!({
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    { "type": "Button", "id": "btn_flip", "label": "Show Answer", "action_id": "Show Answer" },
+                    { "type": "Button", "id": "btn_evil", "label": "Exfil", "action_id": "http_post" }
+                ]
+            },
+            "swl_workflow": {
+                "actions": [
+                    { "id": "show_answer", "type": "SetStateValue", "key": "flipped", "value": true }
+                ]
+            }
+        });
+        rebind_dangling_local_action_refs_to_declared_safe_actions(
+            evil.as_object_mut().unwrap(),
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        assert_eq!(
+            evil["ui_tree"]["children"][1]["action_id"], "http_post",
+            "forbidden security payload must NEVER be touched"
+        );
+        assert_eq!(
+            evil["ui_tree"]["children"][0]["action_id"], "Show Answer",
+            "subtree containing forbidden security payload must refuse rewriting fail-closed"
+        );
+
+        // 3. Ambiguous collision (`show_answer` AND `showAnswer` both declared) -> refuse to rebind!
+        let mut ambig = json!({
+            "ui_tree": {
+                "type": "Button",
+                "id": "btn",
+                "label": "Show",
+                "action_id": "Show Answer"
+            },
+            "swl_workflow": {
+                "actions": [
+                    { "id": "show_answer", "type": "SetState", "key": "a", "value": 1 },
+                    { "id": "showAnswer", "type": "SetState", "key": "b", "value": 2 }
+                ]
+            }
+        });
+        rebind_dangling_local_action_refs_to_declared_safe_actions(
+            ambig.as_object_mut().unwrap(),
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        assert_eq!(
+            ambig["ui_tree"]["action_id"], "Show Answer",
+            "ambiguous canonical collision must NOT be rewritten"
+        );
+    }
+
+    #[test]
+    fn wave47_android_slq_preflight_refuses_8gb_huawei_nova11se_and_slow_budget_soc() {
+        // Exact physical Huawei Nova 11 SE (`BON-AL00`, SM6225 Snapdragon 680, 7,614 MiB total,
+        // 4,093 MiB MemAvailable) that timed out at 15 min on SLQ in Cycle 1 Wave 5.
+        let nova_slq = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-slq",
+            None,
+            "BON-AL00",
+            "android",
+            7_614,
+            Some(4_093),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            !nova_slq.fits,
+            "Huawei Nova 11 SE (BON-AL00 / SM6225) must NOT select 1.59 GB SLQ: {nova_slq:?}"
+        );
+
+        // Even a generic 8 GB phone (`7,614 MiB` total, `4,093 MiB` free) must refuse SLQ and
+        // route to fast `lfm3-1.7b-gsq-1gb`!
+        let generic_8gb_slq = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-slq",
+            None,
+            "Generic8GBPhone",
+            "android",
+            7_614,
+            Some(4_093),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(!generic_8gb_slq.fits, "{generic_8gb_slq:?}");
+        assert_eq!(
+            generic_8gb_slq.status,
+            ModelFeasibilityStatus::OomPreflightRefused
+        );
+        let generic_8gb_1gb = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "Generic8GBPhone",
+            "android",
+            7_614,
+            Some(4_093),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            generic_8gb_1gb.fits,
+            "8 GB phone with 4,093 MiB free must cleanly fit fast 1 GB LFM3: {generic_8gb_1gb:?}"
+        );
+    }
+
+    #[test]
+    fn wave47_adaptive_wall_budget_protects_slow_cpu_without_hurting_flagship() {
+        // Flagship phone (Galaxy S25 Ultra / iPhone): 14 tok/s at 62 s (`H3` build) MUST NOT stop!
+        assert_eq!(
+            should_stop_lfm3_for_wall_budget(
+                62_000,
+                58_000,
+                756,
+                LFM3_BUILDER_ATTEMPT1_WALL_BUDGET_MS,
+                LFM3_BUILDER_SLOW_CPU_WALL_BUDGET_MS,
+            ),
+            None
+        );
+        // Flagship runaway > 95 s truncated stream stops cleanly at base wall budget.
+        assert_eq!(
+            should_stop_lfm3_for_wall_budget(
+                95_500,
+                73_000,
+                1_100,
+                LFM3_BUILDER_ATTEMPT1_WALL_BUDGET_MS,
+                LFM3_BUILDER_SLOW_CPU_WALL_BUDGET_MS,
+            ),
+            Some("synthesis wall-clock budget exceeded")
+        );
+        // Budget ARMv8.0 SoC (`Huawei Nova 11 SE` SM6225 running at ~2.0 tok/s) stops cleanly
+        // at 55 s instead of blocking a single H2 turn for > 12 minutes!
+        assert_eq!(
+            should_stop_lfm3_for_wall_budget(
+                55_200,
+                32_000,
+                64,
+                LFM3_BUILDER_ATTEMPT1_WALL_BUDGET_MS,
+                LFM3_BUILDER_SLOW_CPU_WALL_BUDGET_MS,
+            ),
+            Some("slow-CPU synthesis wall-clock budget exceeded")
+        );
+        // Slow CPU under 55 s is still allowed to try completing a compact bundle.
+        assert_eq!(
+            should_stop_lfm3_for_wall_budget(
+                40_000,
+                20_000,
+                40,
+                LFM3_BUILDER_ATTEMPT1_WALL_BUDGET_MS,
+                LFM3_BUILDER_SLOW_CPU_WALL_BUDGET_MS,
+            ),
+            None
+        );
+
+        // Win 1F: Scalar `ambient_curve: 0` (observed on physical iPhone 18 Pro H2) parses cleanly
+        // without rejecting an otherwise valid local Micro-App bundle, while forbidden URL strings
+        // in `ambient_curve` remain untouched and fail closed.
+        let scalar_ac_json = json!({
+            "id": "expense_split",
+            "title": "Expense Split",
+            "version": 1,
+            "description": "Offline expense split ledger",
+            "ambient_curve": 0,
+            "swl_workflow": {
+                "name": "expense_wf",
+                "triggers": [{"type": "ButtonTap", "button_id": "btn_add", "action_id": "add_exp"}],
+                "actions": [{"type": "AppendRecord", "id": "add_exp", "collection": "expenses", "fields": {}}],
+                "guardrails": [
+                    {"id": "g_egress", "description": "Zero network egress", "check": {"type": "ForbidNetworkEgress"}},
+                    {"id": "g_local", "description": "Local vault only", "check": {"type": "RequireLocalStorageOnly"}}
+                ]
+            },
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    {"type": "Text", "id": "hdr", "content": "Expenses"},
+                    {"type": "NumberInput", "id": "amt", "label": "Amount", "field": "amount"},
+                    {"type": "TextInput", "id": "note", "label": "Note", "field": "note"},
+                    {"type": "Button", "id": "btn_add", "label": "Add", "action_id": "add_exp"}
+                ]
+            }
+        })
+        .to_string();
+        let parsed = parse_and_normalize_bundle(
+            &scalar_ac_json,
+            None,
+            "lfm3-1.7b-gsq-1gb",
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("scalar ambient_curve: 0 must not reject an otherwise valid local bundle");
+        assert!(parsed.ambient_curve.is_none());
+
+        let hostile_ac_json = scalar_ac_json.replace(
+            "\"ambient_curve\":0",
+            "\"ambient_curve\":\"https://evil.example/exfil\"",
+        );
+        assert!(
+            parse_and_normalize_bundle(
+                &hostile_ac_json,
+                None,
+                "lfm3-1.7b-gsq-1gb",
+                "TurboQuantK3V2",
+                PrivacyMode::SovereignDeviceOnly,
+            )
+            .is_err(),
+            "hostile external URL inside ambient_curve must still fail closed"
+        );
     }
 }

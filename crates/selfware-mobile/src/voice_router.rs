@@ -9682,7 +9682,10 @@ fn word_bounded_contains(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn find_mentioned_app_id(lower_transcript: &str, existing_app_ids: &[String]) -> Option<String> {
+pub(crate) fn find_mentioned_app_id(
+    lower_transcript: &str,
+    existing_app_ids: &[String],
+) -> Option<String> {
     let norm_transcript = lower_transcript.replace(['_', '-'], " ");
     let mut best: Option<(usize, String)> = None;
     for app_id in existing_app_ids {

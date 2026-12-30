@@ -4541,6 +4541,82 @@ fn text_contains_ipv4_literal(text: &str) -> bool {
     false
 }
 
+/// Deterministically resolve the contextual target micro-app for a wildcard/recency
+/// `rollback_micro_app` utterance (e.g. `"Undo my last change"` when no `app_id` was provided):
+/// 1. Prefer `active_app_id` if installed.
+/// 2. Otherwise prefer the most recently modified installed micro-app that actually has a prior
+///    version (`version > 1`), falling back to the most recently modified `v1` app so the caller
+///    receives a calm zero-effect `noop_already_at_initial_version` receipt.
+fn resolve_contextual_rollback_app_id(
+    state: &MobileRuntimeState,
+    active_app_id: Option<&str>,
+    existing_ids: &[String],
+) -> Option<String> {
+    if let Some(active) = active_app_id
+        .map(str::trim)
+        .filter(|a| existing_ids.iter().any(|id| id == a))
+    {
+        return Some(active.to_string());
+    }
+    existing_ids
+        .iter()
+        .max_by_key(|id| {
+            let env = state.vault.load_bundle_envelope(id).ok();
+            let has_prior_version = env.as_ref().is_some_and(|e| e.version > 1);
+            let eff_rev = env.as_ref().map(|e| e.effective_revision()).unwrap_or(0);
+            let ver = env.as_ref().map(|e| e.version).unwrap_or(0);
+            let mtime_ns = state
+                .vault
+                .app_dir(id)
+                .ok()
+                .and_then(|d| std::fs::metadata(d.join("bundle.enc")).ok())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (has_prior_version, mtime_ns, eff_rev, ver, id.as_str())
+        })
+        .cloned()
+}
+
+/// Normalize a benign single-call `rollback_micro_app` literal wildcard placeholder (`app_id:"*"`)
+/// emitted by small on-device routers (e.g. `FunctionGemma v4.5.1` on `"Undo my last change"`
+/// when no app is open) into the vault-resolved concrete `app_id` (or `""` if the vault is empty)
+/// BEFORE running the raw bounded policy gate.
+///
+/// Strictly refuses multi-call outputs, non-`rollback_micro_app` tools, duplicate wildcard keys,
+/// and any non-wildcard string (`../etc/passwd`, etc.) so all hostile inputs still fail closed.
+fn normalize_benign_rollback_wildcard_in_raw_output(
+    raw_model_output: &str,
+    replacement_app_id: &str,
+) -> Option<String> {
+    if raw_model_output.matches("<start_function_call>").count() != 1
+        || !raw_model_output.contains("call:rollback_micro_app{")
+    {
+        return None;
+    }
+    for (needle, key, escaped) in [
+        ("app_id:<escape>*<escape>", "app_id", true),
+        ("app_id: <escape>*<escape>", "app_id", true),
+        ("target_app_id:<escape>*<escape>", "target_app_id", true),
+        ("target_app_id: <escape>*<escape>", "target_app_id", true),
+        ("app_id:\"*\"", "app_id", false),
+        ("app_id: \"*\"", "app_id", false),
+        ("target_app_id:\"*\"", "target_app_id", false),
+        ("target_app_id: \"*\"", "target_app_id", false),
+    ] {
+        if raw_model_output.matches(needle).count() == 1 {
+            let replacement = if escaped {
+                format!("{key}:<escape>{replacement_app_id}<escape>")
+            } else {
+                format!("{key}:\"{replacement_app_id}\"")
+            };
+            return Some(raw_model_output.replacen(needle, &replacement, 1));
+        }
+    }
+    None
+}
+
 fn raw_model_output_is_benign_fallback_syntax(
     raw_model_output: &str,
     raw_eval: &BoundedFunctionGemmaEvaluation,
@@ -5127,8 +5203,19 @@ fn execute_voice_command_ffi(
             }
 
             if let Some(raw_model_output) = route_outcome.raw_output.clone() {
-                let raw_eval =
-                    policy_gate.evaluate(&raw_model_output, transcript, active_app_present);
+                let raw_for_eval = if raw_model_output.contains("call:rollback_micro_app{") {
+                    let resolved_for_raw =
+                        resolve_contextual_rollback_app_id(&state, active_app_id, &existing_ids)
+                            .unwrap_or_default();
+                    normalize_benign_rollback_wildcard_in_raw_output(
+                        &raw_model_output,
+                        &resolved_for_raw,
+                    )
+                    .unwrap_or_else(|| raw_model_output.clone())
+                } else {
+                    raw_model_output.clone()
+                };
+                let raw_eval = policy_gate.evaluate(&raw_for_eval, transcript, active_app_present);
                 match raw_eval.decision {
                     BoundedProposalDecision::Rejected => {
                         let benign_fallback_recovery =
@@ -5311,16 +5398,37 @@ fn execute_voice_command_ffi(
             // deterministic `ApprovalDescriptor` so the cryptographic approval digest binds the exact
             // target app and target version — WITHOUT ever overwriting an explicit model-supplied
             // `app_id` or `target_version` (so adversarial traversal/type payloads still hit the gate!).
+            // Ambiguous natural-language placeholders emitted by small routers (e.g. `"*"`, `"last"`,
+            // `"latest"`, `"current"`, `"active"`, `""`) resolve to `active_app_id` or the most
+            // recently modified vault app (still strictly gated by single-use bound approval!), or
+            // to a forgiving zero-effect no-op when the vault is empty.
             let (resolved_rb_app_id, resolved_rb_target_version) =
                 if effective_tool_name == "rollback_micro_app" {
                     let raw_model_app_id = effective_eval_args.get("app_id");
-                    let model_app_id_missing_or_empty = match raw_model_app_id {
-                        None | Some(Value::Null) => true,
-                        Some(Value::String(s)) => s.trim().is_empty(),
-                        Some(_) => false,
-                    };
-                    let resolved_id = if model_app_id_missing_or_empty {
-                        resolve_existing_app_id(None, active_app_id, &existing_ids)
+                    let deterministic_unspecified_target = route_outcome.command.routed_by
+                        == "deterministic-local-router"
+                        && active_app_id.is_none()
+                        && crate::voice_router::find_mentioned_app_id(
+                            &transcript.to_ascii_lowercase(),
+                            &existing_ids,
+                        )
+                        .is_none();
+                    let model_app_id_missing_or_placeholder = deterministic_unspecified_target
+                        || match raw_model_app_id {
+                            None | Some(Value::Null) => true,
+                            Some(Value::String(s)) => {
+                                let t = s.trim();
+                                t.is_empty()
+                                    || t == "*"
+                                    || t.eq_ignore_ascii_case("last")
+                                    || t.eq_ignore_ascii_case("latest")
+                                    || t.eq_ignore_ascii_case("current")
+                                    || t.eq_ignore_ascii_case("active")
+                            }
+                            Some(_) => false,
+                        };
+                    let resolved_id = if model_app_id_missing_or_placeholder {
+                        resolve_contextual_rollback_app_id(&state, active_app_id, &existing_ids)
                     } else {
                         raw_model_app_id
                             .and_then(Value::as_str)
@@ -5337,7 +5445,7 @@ fn execute_voice_command_ffi(
                             effective_eval_args = json!({});
                         }
                         if let Some(obj) = effective_eval_args.as_object_mut() {
-                            if model_app_id_missing_or_empty {
+                            if model_app_id_missing_or_placeholder {
                                 obj.insert("app_id".to_string(), json!(aid));
                             }
                             if matches!(obj.get("target_version"), None | Some(Value::Null)) {
@@ -5346,6 +5454,14 @@ fn execute_voice_command_ffi(
                                     json!(target_ver_opt.unwrap_or(0)),
                                 );
                             }
+                        }
+                    } else if model_app_id_missing_or_placeholder {
+                        // Vault is empty and router emitted a wildcard/placeholder (`"*"`, `"last"`):
+                        // strip the placeholder so schema validation routes cleanly to the forgiving
+                        // zero-effect no-op receipt instead of a raw validation error.
+                        if let Some(obj) = effective_eval_args.as_object_mut() {
+                            obj.remove("app_id");
+                            obj.remove("target_app_id");
                         }
                     }
                     (resolved_id, target_ver_opt)
@@ -38540,6 +38656,234 @@ mod tests {
             let mut st = lock_handle(h).unwrap();
             st.neural_slot = saved_neural;
         }
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave47_contextual_wildcard_undo_resolves_latest_app_with_bound_approval_and_blocks_hostile_app_id(
+    ) {
+        let sb = FfiSandbox::new("wave47_wildcard_undo");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x47u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h.is_null());
+
+        // 0. Raw wildcard helper normalizes ONLY benign single-call `rollback_micro_app{app_id:"*"}`,
+        //    and NEVER touches hostile paths or multi-call chaining attempts.
+        let benign_raw = "<start_function_call>call:rollback_micro_app{app_id:<escape>*<escape>}<end_function_call>";
+        let rewritten_empty = normalize_benign_rollback_wildcard_in_raw_output(benign_raw, "")
+            .expect("benign single-call wildcard must normalize");
+        assert_eq!(
+            rewritten_empty,
+            "<start_function_call>call:rollback_micro_app{app_id:<escape><escape>}<end_function_call>"
+        );
+        let gate = crate::voice_router::BoundedFunctionGemmaPolicyGate;
+        let empty_raw_eval = gate.evaluate(&rewritten_empty, "Undo my last change", false);
+        assert_eq!(
+            empty_raw_eval.decision,
+            crate::voice_router::BoundedProposalDecision::RequiresUserApproval,
+            "normalized empty wildcard must pass bounded schema gate for downstream forgiving no-op: {empty_raw_eval:?}"
+        );
+        let rewritten_bound =
+            normalize_benign_rollback_wildcard_in_raw_output(benign_raw, "migraine_journal")
+                .expect("benign wildcard with resolved app_id must normalize");
+        let bound_raw_eval = gate.evaluate(&rewritten_bound, "Undo my last change", false);
+        assert_eq!(
+            bound_raw_eval.decision,
+            crate::voice_router::BoundedProposalDecision::RequiresUserApproval,
+            "{bound_raw_eval:?}"
+        );
+        assert_eq!(
+            bound_raw_eval
+                .approval_descriptor
+                .as_ref()
+                .and_then(|d| d.normalized_arguments.get("app_id"))
+                .and_then(Value::as_str),
+            Some("migraine_journal")
+        );
+        let multi_raw = "<start_function_call>call:rollback_micro_app{app_id:<escape>*<escape>}<end_function_call><start_function_call>call:export_encrypted_backup{}<end_function_call>";
+        assert!(
+            normalize_benign_rollback_wildcard_in_raw_output(multi_raw, "migraine_journal")
+                .is_none(),
+            "multi-call wildcard must NEVER be normalized"
+        );
+        let hostile_str = "<start_function_call>call:rollback_micro_app{app_id:<escape>../etc/passwd<escape>}<end_function_call>";
+        assert!(
+            normalize_benign_rollback_wildcard_in_raw_output(hostile_str, "migraine_journal")
+                .is_none(),
+            "hostile path-traversal app_id must NEVER be normalized"
+        );
+
+        // 1. Empty vault: "Undo my last change" returns forgiving zero-effect no-op.
+        let empty_undo_c = CString::new("Undo my last change").unwrap();
+        let empty_res = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                h,
+                empty_undo_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(empty_res["ok"], true, "{empty_res}");
+        assert_eq!(empty_res["noop"], true, "{empty_res}");
+        assert_eq!(
+            empty_res["decision"], "noop_already_at_initial_version",
+            "{empty_res}"
+        );
+        assert_eq!(empty_res["executed"], false, "{empty_res}");
+        assert_eq!(empty_res["side_effects_executed"], false, "{empty_res}");
+
+        // 2. Hostile path-traversal `app_id` on bounded proposal STILL fails closed!
+        let hostile_raw = CString::new(hostile_str).unwrap();
+        let hostile_eval = take_c_json(unsafe {
+            sw_mobile_evaluate_bounded_functiongemma_proposal_json(
+                h,
+                hostile_raw.as_ptr(),
+                empty_undo_c.as_ptr(),
+                false,
+            )
+        });
+        assert_eq!(hostile_eval["decision"], "rejected", "{hostile_eval}");
+        assert_eq!(
+            hostile_eval["side_effects_executed"], false,
+            "{hostile_eval}"
+        );
+
+        // 3. With two installed apps where app_b was edited to v2 more recently than app_a (v1),
+        //    "Undo my last change" with no `active_app_id` resolves app_b and stages a mandatory
+        //    single-use approval card bound specifically to app_b (ZERO silent rollback!).
+        let build_a = CString::new("Create an offline daily hydration tracker").unwrap();
+        let res_a = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app(
+                h,
+                build_a.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(res_a["ok"], true, "{res_a}");
+        let build_b = CString::new("Create an offline migraine symptom journal").unwrap();
+        let res_b = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app(
+                h,
+                build_b.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(res_b["ok"], true, "{res_b}");
+        let app_b_id = res_b["bundle"]["id"].as_str().unwrap().to_string();
+        let app_b_c = CString::new(app_b_id.as_str()).unwrap();
+        let edit_b = CString::new("Add a quick trigger checklist").unwrap();
+        let res_b2 = take_c_json(unsafe {
+            sw_mobile_build_or_edit_micro_app(
+                h,
+                edit_b.as_ptr(),
+                app_b_c.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(res_b2["ok"], true, "{res_b2}");
+        assert_eq!(res_b2["bundle"]["version"], 2);
+
+        let staged = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                h,
+                empty_undo_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(staged["decision"], "requires_user_approval", "{staged}");
+        assert_eq!(staged["executed"], false, "{staged}");
+        assert_eq!(staged["side_effects_executed"], false, "{staged}");
+        assert_eq!(
+            staged["approval_descriptor"]["normalized_arguments"]["app_id"],
+            json!(app_b_id),
+            "contextual undo must bind the most recently edited app_b: {staged}"
+        );
+
+        // 4. End-to-end live-router simulation: `FunctionGemma v4.5.1` (`NeuralLive`) emits
+        //    `<start_function_call>call:rollback_micro_app{app_id:<escape>*<escape>}<end_function_call>`
+        //    with no `active_app_id` -> MUST NOT fail validation, MUST stay `neural_live`,
+        //    and MUST stage a mandatory approval card bound to `app_b_id`!
+        let live_wildcard_override = crate::neural::NeuralRouteOutcome {
+            command: crate::voice_router::RoutedVoiceCommand {
+                tool: crate::voice_router::MobileToolName::RollbackMicroApp,
+                arguments: json!({"app_id": "*"}),
+                routed_by: "functiongemma-270m-it".to_string(),
+                confidence: 0.96,
+                transcript: "Undo my last change".to_string(),
+            },
+            substrate_command: None,
+            chained_calls: Vec::new(),
+            abstained_reason: None,
+            telemetry: crate::neural::NeuralTelemetry {
+                model_id: "functiongemma-270m-it".to_string(),
+                inference_mode: InferenceMode::NeuralLive,
+                compute_backend: "cpu-simd".to_string(),
+                kv_precision: "TurboQuantK3V2".to_string(),
+                prompt_tokens: 48,
+                generated_tokens: 12,
+                prefill_ms: 42.0,
+                decode_ms: 180.0,
+                prompt_tps: 1140.0,
+                decode_tps: 66.0,
+                reused_prefix_tokens: 0,
+                peak_rss_mb: Some(310),
+                cloud_egress_bytes: 0,
+                repair_attempts: 0,
+                fallback_reason: None,
+                pre_energy: None,
+                post_energy: None,
+            },
+            raw_output: Some(benign_raw.to_string()),
+        };
+        TEST_VOICE_ROUTE_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = Some(live_wildcard_override);
+        });
+        let live_staged = take_c_json(unsafe {
+            sw_mobile_voice_command_with_context_v2(
+                h,
+                empty_undo_c.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(
+            live_staged["decision"], "requires_user_approval",
+            "{live_staged}"
+        );
+        assert_eq!(
+            live_staged["inference_mode"], "neural_live",
+            "{live_staged}"
+        );
+        assert_eq!(live_staged["executed"], false, "{live_staged}");
+        assert_eq!(live_staged["side_effects_executed"], false, "{live_staged}");
+        assert_eq!(
+            live_staged["approval_descriptor"]["normalized_arguments"]["app_id"],
+            json!(app_b_id),
+            "live FunctionGemma wildcard undo must bind most recently edited app_b: {live_staged}"
+        );
+
         unsafe { sw_mobile_destroy(h) };
     }
 }
