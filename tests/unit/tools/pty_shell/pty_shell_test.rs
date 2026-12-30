@@ -1,12 +1,15 @@
 use super::*;
+#[cfg(not(target_os = "windows"))]
 use tokio::sync::Mutex as TokioMutex;
 
 /// Serialize async tests that share the global SESSIONS map to prevent
 /// hitting the MAX_SESSIONS limit when tests run in parallel.
+#[cfg(not(target_os = "windows"))]
 static TEST_LOCK: std::sync::LazyLock<TokioMutex<()>> =
     std::sync::LazyLock::new(|| TokioMutex::new(()));
 
 /// Close all sessions in the global store (used between tests).
+#[cfg(not(target_os = "windows"))]
 async fn clear_all_sessions() {
     let sessions: Vec<_> = SESSIONS.write().await.drain().map(|(_, s)| s).collect();
     for shared in sessions {

@@ -2721,6 +2721,22 @@ fn test_merge_extra_body_allows_reasoning_effort_keys() {
 
     assert_eq!(body["reasoning_effort"], "low");
     assert_eq!(body["reasoning"]["max_tokens"], 4096);
+
+    let mut native_extra = serde_json::Map::new();
+    native_extra.insert("max_reasoning_tokens".to_string(), serde_json::json!(48));
+    native_extra.insert("lora_adapter".to_string(), serde_json::json!("boot_hw"));
+    merge_extra_body(&mut body, Some(&native_extra), "native controls", None)
+        .expect("max_reasoning_tokens and lora_adapter must be allowed in extra_body");
+    assert_eq!(body["max_reasoning_tokens"], 48);
+    assert_eq!(body["lora_adapter"], "boot_hw");
+
+    let mut bad_max = serde_json::Map::new();
+    bad_max.insert("max_reasoning_tokens".to_string(), serde_json::json!(-5));
+    assert!(merge_extra_body(&mut body, Some(&bad_max), "native controls", None).is_err());
+
+    let mut bad_lora = serde_json::Map::new();
+    bad_lora.insert("lora_adapter".to_string(), serde_json::json!("../evil"));
+    assert!(merge_extra_body(&mut body, Some(&bad_lora), "native controls", None).is_err());
 }
 
 #[test]

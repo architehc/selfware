@@ -2387,6 +2387,9 @@ impl Agent {
         });
 
         let suppress_tools_this_turn = self.force_tool_free_answer_next_turn;
+        if !use_last_message {
+            self.sync_task_adaptive_reasoning_for_turn(suppress_tools_this_turn);
+        }
         let response = self
             .get_assistant_step_response_boxed(use_last_message)
             .await?;
@@ -2973,10 +2976,14 @@ impl Agent {
         // (for a mutation task: edits made + verification passed) and the model
         // returns a substantial, non-confused tool-less answer, accept it now.
         if !truncated_by_length {
-            let clean = super::recovery::strip_think_blocks(content)
+            let mut clean = super::recovery::strip_think_blocks(content)
                 .trim()
                 .to_string();
-            if clean.len() >= 40
+            let post_mut_exact_lit = self.post_mutation_exact_reply_literal();
+            let matches_post_mut_lit = post_mut_exact_lit
+                .as_deref()
+                .is_some_and(|lit| super::verification::matches_exact_response_target(&clean, lit));
+            if (clean.len() >= 40 || matches_post_mut_lit)
                 && !super::verification::is_confused_response(&clean)
                 && !super::verification::is_incomplete_action_response(&clean)
             {
@@ -3004,6 +3011,12 @@ impl Agent {
                     }
                     if self.is_cancelled() {
                         return Err(AgentError::for_current_shutdown().into());
+                    }
+                    if let Some(ref expected_lit) = post_mut_exact_lit {
+                        clean = self
+                            .finalize_verified_mutation_exact_reply(&clean, expected_lit)
+                            .await?;
+                        self.sync_normalized_last_assistant_message(&clean);
                     }
                     info!("Completion gate satisfied — accepting substantial final answer");
                     output::final_answer(&clean);
@@ -3544,6 +3557,11 @@ impl Agent {
                  reasoning block closed — the text below may be reasoning, not a finished \
                  answer.]\n\n{clean_content}"
             );
+        } else if let Some(expected_lit) = self.post_mutation_exact_reply_literal() {
+            clean_content = self
+                .finalize_verified_mutation_exact_reply(&clean_content, &expected_lit)
+                .await?;
+            self.sync_normalized_last_assistant_message(&clean_content);
         }
         output::final_answer(&clean_content);
         self.record_final_answer(artifact_ctx, &clean_content).await;
@@ -4088,16 +4106,73 @@ impl Agent {
         self.write_post_execution_evidence_boxed().await;
         batch_result?;
 
-        // P0.B #3: On an exact-output read-only task where all required tools (e.g. `file_read`)
-        // have now succeeded, force a tool-free grounded final answer on the very next turn
-        // so the model produces the exact answer and stops without extra exploratory calls.
+        // P0.3: Once `exact_output_readonly_contract_ready()` holds on a 0-mutation
+        // exact-output read-only task, immediately arm tool-free exact finalization and
+        // append a crisp 1-line exact-output finalization directive if not already present.
         if !self.is_reflex_or_offline_fallback_active()
+            && self.exact_output_readonly_contract_ready()
+        {
+            self.force_tool_free_answer_next_turn = true;
+            const EXACT_RO_FINALIZE_MARKER: &str =
+                "All required file_read evidence is in context. Do not call any more tools";
+            let already_injected = self.messages.last().is_some_and(|m| {
+                m.role == "user" && m.content.text().contains(EXACT_RO_FINALIZE_MARKER)
+            });
+            if !already_injected {
+                let active_task = self.active_readonly_task_text();
+                let directive = if let Some(lit) =
+                    super::verification::exact_response_target(&active_task).or_else(|| {
+                        super::task_runner::extract_explicit_exact_literal(&active_task)
+                    }) {
+                    format!(
+                        "<selfware_system_directive>\n{EXACT_RO_FINALIZE_MARKER} — reply now with ONLY `{lit}` and no markdown fences, `<file> contents:` labels, duplicate lines, or prose.\n</selfware_system_directive>"
+                    )
+                } else {
+                    format!(
+                        "<selfware_system_directive>\n{EXACT_RO_FINALIZE_MARKER} — reply now with ONLY the exact requested raw text from file_read and no markdown fences, `<file> contents:` labels, duplicate lines, or prose.\n</selfware_system_directive>"
+                    )
+                };
+                self.messages
+                    .push(crate::api::types::Message::user(directive));
+            }
+        } else if !self.is_reflex_or_offline_fallback_active()
             && (self.current_task_is_read_only() || !self.current_task_requires_mutation())
             && super::task_runner::task_requests_exact_output(&self.current_task_context)
             && self.last_read_file.is_some()
             && self.missing_required_task_tools().is_empty()
         {
             self.force_tool_free_answer_next_turn = true;
+        } else if self.should_arm_post_verification_tool_free_finalization() {
+            // P0.4c: All requested edits and post-write `file_read` verifications are
+            // complete — immediately arm tool-free finalization (`tools = None` on the next
+            // turn) and push a concise 1-line stop directive so Bonsai/Inkling emit
+            // `EDIT_OK` immediately instead of re-reading or exhausting budget.
+            self.force_tool_free_answer_next_turn = true;
+            const POST_VERIFY_STOP_MARKER: &str =
+                "All requested edits and file_read verifications are complete.";
+            let already_injected = self.messages.last().is_some_and(|m| {
+                m.role == "user" && m.content.text().contains(POST_VERIFY_STOP_MARKER)
+            });
+            if !already_injected {
+                let active_task = self.active_readonly_task_text();
+                let directive = if let Some(lit) =
+                    super::verification::exact_response_target(&active_task)
+                        .or_else(|| {
+                            super::task_runner::extract_explicit_exact_literal(&active_task)
+                        })
+                        .or_else(|| self.post_mutation_exact_reply_literal())
+                {
+                    format!(
+                        "<selfware_system_directive>\n{POST_VERIFY_STOP_MARKER} Do not call any more tools — reply now with exact final output: {lit}\n</selfware_system_directive>"
+                    )
+                } else {
+                    format!(
+                        "<selfware_system_directive>\n{POST_VERIFY_STOP_MARKER} Do not call any more tools — reply now with exact final output.\n</selfware_system_directive>"
+                    )
+                };
+                self.messages
+                    .push(crate::api::types::Message::user(directive));
+            }
         }
 
         self.apply_phi_turn_mediation(content);

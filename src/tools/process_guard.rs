@@ -635,7 +635,7 @@ mod win_job {
         } else if wait_rc == WAIT_TIMEOUT {
             true
         } else {
-            fallback_pid.map_or(true, is_pid_alive_windows)
+            fallback_pid.is_none_or(is_pid_alive_windows)
         }
     }
 
@@ -1671,7 +1671,7 @@ pub fn spawn_std_command_in_job_suspended(
                 "failed to resume CREATE_SUSPENDED child pid={pid} after job attach: {err}"
             )));
         }
-        return Ok((child, guard));
+        Ok((child, guard))
     }
 
     #[cfg(not(windows))]
@@ -1766,7 +1766,7 @@ pub async fn spawn_tokio_command_in_job_suspended_opts(
                 "failed to resume CREATE_SUSPENDED child pid={pid} after job attach: {err}"
             )));
         }
-        return Ok((child, guard));
+        Ok((child, guard))
     }
 
     #[cfg(not(windows))]
@@ -1853,6 +1853,7 @@ pub fn std_output_bounded_in_process_group_cancellable(
         cmd.stderr(std::process::Stdio::piped());
 
         let (mut child, mut guard) = spawn_std_command_in_job_suspended(cmd)?;
+        #[cfg(unix)]
         let pgid = child.id();
         let aborted = Arc::new(AtomicBool::new(false));
         let reaped_lock = Arc::new(Mutex::new(false));
@@ -1944,7 +1945,7 @@ pub fn std_output_bounded_in_process_group_cancellable(
 
         let deadline = std::time::Instant::now() + timeout;
         #[cfg(not(unix))]
-        let mut non_unix_status: Option<std::process::ExitStatus> = None;
+        let mut non_unix_status: Option<std::process::ExitStatus>;
         loop {
             if aborted.load(Ordering::Acquire) {
                 let _ = terminate_pg_and_reap(&mut guard, &mut child, &reaped_lock, true);

@@ -1036,20 +1036,19 @@ pub(crate) fn with_verification_and_readback_verdict(
             };
         }
         None if base.kind == FailureKind::Success => {
-            if readback_verified {
-                if readback_satisfies_contract {
-                    return FailureMode {
-                        evidence: format!("{}; {READBACK_VERIFIED_NOTE}", base.evidence),
-                        ..base
-                    };
-                }
+            if readback_verified && readback_satisfies_contract {
                 return FailureMode {
                     evidence: format!("{}; {READBACK_VERIFIED_NOTE}", base.evidence),
                     ..base
                 };
             }
+            let suffix = if readback_verified {
+                format!("readback_verified=true; {VERIFICATION_NOT_PERFORMED_NOTE}")
+            } else {
+                VERIFICATION_NOT_PERFORMED_NOTE.to_string()
+            };
             return FailureMode {
-                evidence: format!("{}; {VERIFICATION_NOT_PERFORMED_NOTE}", base.evidence),
+                evidence: format!("{}; {suffix}", base.evidence),
                 ..base
             };
         }

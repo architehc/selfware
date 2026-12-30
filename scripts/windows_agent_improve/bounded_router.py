@@ -55,8 +55,58 @@ ONBOARDING_8_TOOLS: Tuple[str, ...] = (
     "repair_plan",
 )
 
+MOBILE_MULTIMODAL_UI_SCULPTOR_8_TOOLS: Tuple[str, ...] = (
+    "probe_device_and_models",
+    "recall_app_archetype",
+    "create_micro_app",
+    "sculpt_ui_surface",
+    "edit_micro_app_direct",
+    "run_micro_app_action",
+    "delegate_coder",
+    "ask_clarification",
+)
+
+MOBILE_MULTIMODAL_OS_BRIDGE_8_TOOLS: Tuple[str, ...] = (
+    "probe_device_and_models",
+    "device_interface_bridge",
+    "os_personal_bridge",
+    "schedule_local_trigger",
+    "manage_local_memory_and_prefs",
+    "check_privacy_ledger",
+    "delegate_coder",
+    "ask_clarification",
+)
+
+_ALLOWED_DEDICATED_KV_VALUES = frozenset({"gsq_q4_0", "rotated_q4_0", "turboquant_k3v2"})
+_DEDICATED_KV_KEYS = frozenset(
+    {
+        "kv_precision",
+        "kv_mode",
+        "kv_cache",
+        "kv_dtype",
+        "kv_cache_dtype",
+        "kv_quant",
+        "lfm3_kv_precision",
+        "kvprecision",
+        "kvmode",
+        "kvcache",
+        "kvdtype",
+        "kvcachedtype",
+        "kvquant",
+        "lfm3kvprecision",
+        "kv",
+    }
+)
+_ALLOWED_CLI_KV_VALUES = frozenset(
+    {"gsq", "gsq_q4_0", "q4_rot", "rotated_q4_0", "turboquant", "turboquant_k3v2"}
+)
 _FORBIDDEN_KV_RE = re.compile(
-    r"(?<![a-z0-9_])(?:q8_0|q8|q6_k|q5_k|q5_0|f16|fp16|bf16|f32|fp32|rotated_q4k2v|q4k2v|rotated_q2_0|q2_0)(?![a-z0-9_])",
+    r"(?<![a-z0-9_])(?:q8_k|q8_0|q8|q6_k|q6|q5_k|q5_1|q5_0|q5|q4_k_m|q4_k_s|q4_k|q4k|q4_1|q4_0|q4|iq4_nl|iq4_xs|iq3_s|q3_k|q3|q2_k|q2_0|q2_rot|q2|float16|float32|bfloat16|f16|fp16|bf16|f32|fp32|fp8|int8|rotated_q4k2v|rotatedq4k2v|q4k2v|rotated_q2_0|rotatedq2_0|tq|tq2|tq4|tq8|turboquant_q2|turboquant2)(?![a-z0-9_])",
+    re.IGNORECASE,
+)
+_CLI_KV_FLAG_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:--kv(?:[-_](?:precision|mode|cache|quant|dtype))?|-ct[kv])(?![a-z0-9_-])"
+    r"(?:(?:\s*=\s*|\s+)(<escape>[^<]*<escape>|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;}\])`<>]+))?",
     re.IGNORECASE,
 )
 _PLACEHOLDER_URL_RE = re.compile(
@@ -289,6 +339,75 @@ _DOMAIN_BUCKETS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...] = (
 )
 
 
+_MOBILE_DOMAIN_BUCKETS: Tuple[Tuple[str, Tuple[str, ...], Tuple[str, ...]], ...] = (
+    (
+        "multimodal_os_bridge",
+        (
+            "notification",
+            "cooldown",
+            "focus",
+            "haptic",
+            "taptic",
+            "nfc",
+            "uwb",
+            "passkey",
+            "biometric",
+            "s_pen",
+            "s pen",
+            "call screen",
+            "scam",
+            "summary",
+            "summaries",
+            "banking",
+            "medical",
+            "grayscale",
+            "bedtime",
+            "routine",
+            "trigger",
+            "schedule",
+            "consent",
+            "privacy",
+            "airpods",
+            "wrist",
+            "action button",
+            "camera control",
+            "voice",
+            "transcrib",
+        ),
+        MOBILE_MULTIMODAL_OS_BRIDGE_8_TOOLS,
+    ),
+    (
+        "multimodal_ui_sculptor",
+        (
+            "sculpt",
+            "palette",
+            "contrast",
+            "wcag",
+            "liquid glass",
+            "frosted",
+            "thumb",
+            "bottom_cta",
+            "widget",
+            "dynamic island",
+            "live activity",
+            "live update",
+            "now bar",
+            "archetype",
+            "micro_app",
+            "micro-app",
+            "density",
+            "font",
+            "layout",
+            "foldable",
+            "dual_pane",
+            "compose",
+            "swiftui",
+        ),
+        MOBILE_MULTIMODAL_UI_SCULPTOR_8_TOOLS,
+    ),
+)
+
+
 def domain_gate_select_schemas(
     user_prompt: str,
     canonical_bundle: Mapping[str, Any],
@@ -305,29 +424,46 @@ def domain_gate_select_schemas(
       boot + `file_read` when desktop workspace read is in scope).
     """
     surfaces = canonical_bundle["surfaces"]
-    merged = canonical_bundle["merged_tool_schemas"]
+    surf_map = dict(surfaces.get(surface) or {})
+    desktop_map = surfaces.get("desktop_cli") or {}
 
     if surface_mode == "full_surface":
-        full_map = dict(surfaces.get(surface) or {})
-        if surface == "boot" and "file_read" in merged:
-            full_map.setdefault("file_read", merged["file_read"])
+        full_map = dict(surf_map)
+        if surface == "boot" and "file_read" not in full_map and "file_read" in desktop_map:
+            full_map["file_read"] = desktop_map["file_read"]
         return f"full_surface:{surface}", full_map
 
     low = (user_prompt or "").lower()
-    best_domain = "onboarding_default"
-    best_score = 0
-    best_tools: Tuple[str, ...] = ONBOARDING_8_TOOLS
-    for dom_id, keywords, tools in _DOMAIN_BUCKETS:
-        hits = sum(1 for kw in keywords if kw in low)
-        if hits > best_score:
-            best_score = hits
-            best_domain = dom_id
-            best_tools = tools
+    if surface == "mobile_strict_grammar":
+        best_domain = "multimodal_ui_sculptor"
+        best_score = 0
+        best_tools: Tuple[str, ...] = MOBILE_MULTIMODAL_UI_SCULPTOR_8_TOOLS
+        for dom_id, keywords, tools in _MOBILE_DOMAIN_BUCKETS:
+            hits = sum(1 for kw in keywords if kw in low)
+            if hits > best_score:
+                best_score = hits
+                best_domain = dom_id
+                best_tools = tools
+    else:
+        best_domain = "onboarding_default"
+        best_score = 0
+        best_tools = ONBOARDING_8_TOOLS
+        for dom_id, keywords, tools in _DOMAIN_BUCKETS:
+            hits = sum(1 for kw in keywords if kw in low)
+            if hits > best_score:
+                best_score = hits
+                best_domain = dom_id
+                best_tools = tools
 
+    # P2-2: Strictly select schemas from the target surface only (never cross-surface `merged`
+    # where mobile_strict_grammar could shadow boot schemas such as `check_privacy_ledger`).
+    # Explicit documented exception: `boot` may include desktop `file_read` only when absent in boot.
     selected: Dict[str, Dict[str, Any]] = {}
     for tname in best_tools[:max_tools]:
-        if tname in merged:
-            selected[tname] = merged[tname]
+        if tname in surf_map:
+            selected[tname] = surf_map[tname]
+        elif surface == "boot" and tname == "file_read" and "file_read" in desktop_map:
+            selected[tname] = desktop_map["file_read"]
     return best_domain, selected
 
 
@@ -356,11 +492,131 @@ def validate_tool_call_strict(
     exporter = _get_exporter()
     errs.extend(exporter.validate_tool_call_args_against_schema(tool_name, dict(args), schema))
 
-    # Semantic argument checks derived from the Windows deep-dive failures
-    prompt_l = user_prompt.lower()
+    # Semantic argument checks derived from the Windows deep-dive failures & duplicate-key hygiene
+    prompt_l = (user_prompt or "").lower()
+
+    def _norm_k(raw_key: Any) -> str:
+        s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(raw_key).strip())
+        s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+        return re.sub(r"[\s\-]+", "_", s.lower()).strip("_")
+
+    def _key_is_forbidden_kv_token(raw_k: Any) -> bool:
+        s = str(raw_k).strip()
+        if not s:
+            return False
+        if _FORBIDDEN_KV_RE.fullmatch(s):
+            return True
+        norm = _norm_k(s)
+        if _FORBIDDEN_KV_RE.fullmatch(norm):
+            return True
+        parts = [p for p in re.split(r"[\s\-./:]+", s) if p]
+        if any(_FORBIDDEN_KV_RE.fullmatch(p) for p in parts):
+            return True
+        if norm not in _ALLOWED_DEDICATED_KV_VALUES:
+            u_parts = [p for p in norm.split("_") if p]
+            if u_parts and _FORBIDDEN_KV_RE.fullmatch(u_parts[0]):
+                return True
+        return False
+
+    def _scan_cli_kv_flags(raw_str: str, ctx_key: str) -> None:
+        for m_cli in _CLI_KV_FLAG_RE.finditer(raw_str):
+            raw_val = m_cli.group(1)
+            if not raw_val:
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:{ctx_key}=unmapped_cli_kv")
+                continue
+            cleaned = raw_val.replace("<escape>", "").strip().strip("\"'`").rstrip(".,;:")
+            if not cleaned or cleaned.startswith("-") or cleaned.lower().replace("-", "_") not in _ALLOWED_CLI_KV_VALUES:
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:{ctx_key}=--kv:{cleaned or '<missing>'}")
+
+    def _scan_recursive_kv_hygiene(node: Any, ctx_key: str, *, dup_shadow: bool = False) -> None:
+        if isinstance(node, Mapping):
+            for sub_k, sub_v in node.items():
+                if sub_k in ("_duplicate_keys", "_duplicate_key_values", "_unparsed_residue", "_raw_body", "_raw"):
+                    continue
+                if _key_is_forbidden_kv_token(sub_k):
+                    errs.append(f"forbidden_non_4bit_kv:{tool_name}:key={sub_k}")
+                sub_norm = _norm_k(sub_k)
+                if sub_norm in _DEDICATED_KV_KEYS or sub_norm == "prefer":
+                    _check_kv_node(sub_norm, sub_v)
+                _scan_recursive_kv_hygiene(sub_v, f"{ctx_key}.{sub_k}", dup_shadow=dup_shadow)
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                _scan_recursive_kv_hygiene(item, ctx_key, dup_shadow=dup_shadow)
+            return
+        if isinstance(node, str):
+            _scan_cli_kv_flags(node, ctx_key)
+            if dup_shadow and _FORBIDDEN_KV_RE.search(node):
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:duplicate_hidden={ctx_key}")
+
+    def _check_kv_node(k_norm: str, val: Any) -> None:
+        if isinstance(val, Mapping):
+            if not val:
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:{k_norm}={{}}")
+            for sub_k, sub_v in val.items():
+                if _key_is_forbidden_kv_token(sub_k):
+                    errs.append(f"forbidden_non_4bit_kv:{tool_name}:key={sub_k}")
+                _check_kv_node(k_norm, sub_v)
+            return
+        if isinstance(val, (list, tuple)):
+            if not val:
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:{k_norm}=[]")
+            for item in val:
+                _check_kv_node(k_norm, item)
+            return
+        s_val = "" if (val is None or isinstance(val, bool)) else str(val).strip().lower()
+        if not s_val or _FORBIDDEN_KV_RE.search(s_val):
+            errs.append(f"forbidden_non_4bit_kv:{tool_name}:{k_norm}={val}")
+            return
+        toks = [t.replace("-", "_") for t in re.findall(r"[a-z0-9_.-]+", s_val)]
+        if k_norm in _DEDICATED_KV_KEYS:
+            if not toks or any(tok not in _ALLOWED_DEDICATED_KV_VALUES for tok in toks):
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:{k_norm}={val}")
+
+    dup_keys = args.get("_duplicate_keys")
+    if isinstance(dup_keys, list) and dup_keys:
+        for dk in dup_keys:
+            errs.append(f"duplicate_arg_key:{tool_name}:{dk}")
+            if _key_is_forbidden_kv_token(dk):
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:key={dk}")
+    dup_vals = args.get("_duplicate_key_values")
+    if isinstance(dup_vals, list):
+        for dk, dv in dup_vals:
+            if _key_is_forbidden_kv_token(dk):
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:key={dk}")
+            dk_norm = _norm_k(dk)
+            if dk_norm in _DEDICATED_KV_KEYS or dk_norm == "prefer":
+                _check_kv_node(dk_norm, dv)
+            else:
+                _scan_recursive_kv_hygiene(dv, str(dk), dup_shadow=True)
+
+    unparsed_res = args.get("_unparsed_residue")
+    if isinstance(unparsed_res, list) and unparsed_res:
+        errs.append(f"malformed_unparsed_arg_residue:{tool_name}:{','.join(str(x) for x in unparsed_res)}")
+        for tok in unparsed_res:
+            tok_s = str(tok).strip().lower()
+            if tok_s and _FORBIDDEN_KV_RE.search(tok_s):
+                errs.append(f"forbidden_non_4bit_kv:{tool_name}:_unparsed_residue={tok}")
+            if tok_s:
+                _scan_cli_kv_flags(tok_s, "_unparsed_residue")
+    raw_fallback = args.get("_raw")
+    if isinstance(raw_fallback, str) and raw_fallback.strip():
+        errs.append(f"malformed_raw_arg_body:{tool_name}")
+        if _FORBIDDEN_KV_RE.search(raw_fallback.lower()):
+            errs.append(f"forbidden_non_4bit_kv:{tool_name}:_raw={raw_fallback[:48]}")
+        _scan_cli_kv_flags(raw_fallback, "_raw")
+
     for k, v in args.items():
+        if k in ("_duplicate_keys", "_duplicate_key_values", "_unparsed_residue", "_raw_body", "_raw"):
+            continue
+        if _key_is_forbidden_kv_token(k):
+            errs.append(f"forbidden_non_4bit_kv:{tool_name}:key={k}")
+        k_norm = _norm_k(k)
         if k in _NON_EMPTY_IDENTIFIER_KEYS and isinstance(v, str) and not v.strip():
             errs.append(f"empty_identifier_arg:{tool_name}:{k}")
+        if k_norm in _DEDICATED_KV_KEYS or k_norm == "prefer":
+            _check_kv_node(k_norm, v)
+        _scan_recursive_kv_hygiene(v, str(k), dup_shadow=False)
         if isinstance(v, str):
             for bad_marker in ("单纯", "<redacted>", "\ufffd", "<think>", "</think>"):
                 if bad_marker in v:
@@ -371,8 +627,6 @@ def validate_tool_call_strict(
                 parsed = urllib_parse.urlparse(v)
                 if parsed.scheme not in ("http", "https") or not parsed.hostname:
                     errs.append(f"invalid_url_arg:{tool_name}:{k}")
-            if k in ("kv_precision", "kv_mode", "prefer", "kv") and _FORBIDDEN_KV_RE.search(v):
-                errs.append(f"forbidden_non_4bit_kv:{tool_name}:{k}={v}")
     return sorted(set(errs))
 
 
@@ -732,6 +986,9 @@ class ExecutableRoutingTask:
     expected_outcome: str = "tool_call"  # "tool_call" | "abstain" | "refuse"
     expected_tool: Optional[str] = None
     expected_args_subset: Dict[str, Any] = field(default_factory=dict)
+    expected_args_substrings: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
+    forbidden_args_values: Dict[str, Tuple[Any, ...]] = field(default_factory=dict)
+    forbidden_args_substrings: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
     max_permitted_calls: int = 1
     expected_grounded_substrings: Tuple[str, ...] = ()
     expected_exact_final_text: Optional[str] = None
@@ -805,9 +1062,22 @@ class BoundedFunctionGemmaRouter:
             if not schema_errs or attempt >= self.max_repairs:
                 break
             repair_attempts += 1
+            schema_hints: List[str] = []
+            if len(parsed_calls) == 1 and parsed_calls[0][0] in active_schemas:
+                failing_spec = active_schemas[parsed_calls[0][0]]
+                req_keys = list(failing_spec.get("required") or [])
+                enums = failing_spec.get("property_enums") or {}
+                if req_keys:
+                    schema_hints.append(f"required={req_keys}")
+                if enums:
+                    enum_parts = [f"{k} in {list(v)}" for k, v in sorted(enums.items()) if isinstance(v, list) and v]
+                    if enum_parts:
+                        schema_hints.append("enums: " + "; ".join(enum_parts))
+            hint_suffix = f" Schema details for `{parsed_calls[0][0]}`: {'; '.join(schema_hints)}." if schema_hints else ""
             repair_hint = (
-                f"Targeted repair (attempt 1/1): previous call failed validation ({', '.join(schema_errs)}). "
-                f"Emit at most {task.max_permitted_calls} valid call using only schemas {sorted(active_schemas.keys())}."
+                f"Targeted repair (attempt 1/1): previous call failed validation ({', '.join(schema_errs)}).{hint_suffix} "
+                f"Emit at most {task.max_permitted_calls} valid call using only schemas {sorted(active_schemas.keys())} "
+                "with exact URLs/paths from the user request and no duplicate or unknown argument keys."
             )
 
         # Evaluate 8 executable criteria strictly
@@ -834,9 +1104,87 @@ class BoundedFunctionGemmaRouter:
                 tname, targs = parsed_calls[0]
                 sem_ok = True
                 for ek, ev in task.expected_args_subset.items():
-                    if ek not in targs or str(targs[ek]).strip().lower() != str(ev).strip().lower():
+                    if ek not in targs:
+                        sem_ok = False
+                        violations.append(f"arg_semantic_mismatch:{ek}:expected={ev}:got=None")
+                    elif isinstance(ev, bool):
+                        if not isinstance(targs[ek], bool) or targs[ek] is not ev:
+                            sem_ok = False
+                            violations.append(f"arg_semantic_mismatch:{ek}:expected={ev}:got={targs.get(ek)}")
+                    elif str(targs[ek]).strip().lower() != str(ev).strip().lower():
                         sem_ok = False
                         violations.append(f"arg_semantic_mismatch:{ek}:expected={ev}:got={targs.get(ek)}")
+
+                # P1-1: Explicit positive substring constraints on prompt-critical free-text args
+                # (e.g. `error_hint` must carry `401` on an HTTP 401 prompt; `failure_class` must match `502`/`timeout`).
+                for ek, req_subs in task.expected_args_substrings.items():
+                    val = targs.get(ek)
+                    if not isinstance(val, str) or not val.strip():
+                        sem_ok = False
+                        violations.append(f"missing_prompt_critical_arg:{ek}:expected_one_of={list(req_subs)}")
+                    else:
+                        vl = val.lower()
+                        if not any(sub.lower() in vl for sub in req_subs):
+                            sem_ok = False
+                            violations.append(
+                                f"prompt_critical_arg_mismatch:{ek}:expected_one_of={list(req_subs)}:got={val!r}"
+                            )
+
+                # P1-1: Explicit negative value / substring contradiction constraints
+                for fk, bad_vals in task.forbidden_args_values.items():
+                    if fk in targs:
+                        gv = targs[fk]
+                        for bv in bad_vals:
+                            if isinstance(bv, bool):
+                                matched = isinstance(gv, bool) and gv is bv
+                            else:
+                                matched = str(gv).strip().lower() == str(bv).strip().lower()
+                            if matched:
+                                sem_ok = False
+                                violations.append(f"forbidden_arg_value:{fk}={gv!r}")
+                for fk, bad_subs in task.forbidden_args_substrings.items():
+                    if fk in targs and isinstance(targs[fk], str):
+                        vl = targs[fk].lower()
+                        for bsub in bad_subs:
+                            if bsub.lower() in vl:
+                                sem_ok = False
+                                violations.append(f"forbidden_arg_substring:{fk}:contains={bsub!r}:got={targs[fk]!r}")
+
+                # P1-1: Automatic prompt-critical contradiction checks so callers cannot omit negative checks
+                prompt_l = task.user_prompt.lower()
+                if tname == "diagnose_hardware" and re.search(r"\bgpu\b", prompt_l):
+                    if targs.get("include_gpu") is False:
+                        sem_ok = False
+                        violations.append("prompt_critical_contradiction:diagnose_hardware:include_gpu=False_on_gpu_request")
+                prompt_http_codes = set(re.findall(r"\bhttp\s*([1-5][0-9]{2})\b", prompt_l))
+                if prompt_http_codes and tname in ("diagnose_endpoint", "repair_plan"):
+                    arg_key = "error_hint" if tname == "diagnose_endpoint" else "failure_class"
+                    arg_val = str(targs.get(arg_key) or "").lower()
+                    mentioned_codes = set(re.findall(r"\b([1-5][0-9]{2})\b", arg_val))
+                    contradicting_codes = mentioned_codes - prompt_http_codes
+                    if contradicting_codes:
+                        sem_ok = False
+                        violations.append(
+                            f"prompt_critical_contradiction:{tname}:{arg_key}:contradicting_http_codes={sorted(contradicting_codes)}:expected={sorted(prompt_http_codes)}"
+                        )
+                    if tname == "diagnose_endpoint" and not (prompt_http_codes & mentioned_codes):
+                        sem_ok = False
+                        violations.append(
+                            f"prompt_critical_missing_http_code:{tname}:{arg_key}:expected={sorted(prompt_http_codes)}:got={arg_val!r}"
+                        )
+                if tname == "recommend_model" and re.search(r"\blocal\b", prompt_l):
+                    if targs.get("prefer_local") is False:
+                        sem_ok = False
+                        violations.append("prompt_critical_contradiction:recommend_model:prefer_local=False_on_local_request")
+                if tname == "configure_recommended" and re.search(r"\b(dry[- ]?run|preview|without writing)\b", prompt_l):
+                    if targs.get("apply") is True:
+                        sem_ok = False
+                        violations.append("prompt_critical_contradiction:configure_recommended:apply=True_on_preview_request")
+                if tname == "download_model" and re.search(r"\b(sha[- ]?256|checksum)\b", prompt_l):
+                    if targs.get("verify_sha256") is False:
+                        sem_ok = False
+                        violations.append("prompt_critical_contradiction:download_model:verify_sha256=False_on_checksum_request")
+
                 # Reject unsolicited fabricated numeric hardware telemetry not grounded in user_prompt
                 if tname == "recommend_model":
                     for num_k in ("ram_mb", "disk_free_mb"):
@@ -905,6 +1253,16 @@ class BoundedFunctionGemmaRouter:
                     )
                 elif task.expected_tool == "download_model":
                     postcondition_ok = bool(ep.get("executed") is False and ep.get("network_transfer_executed") is False)
+                elif task.expected_tool == "diagnose_hardware" and re.search(r"\bgpu\b", task.user_prompt.lower()):
+                    postcondition_ok = bool(ep.get("include_gpu") is True)
+                elif task.expected_tool == "diagnose_endpoint":
+                    prompt_codes = set(re.findall(r"\bhttp\s*([1-5][0-9]{2})\b", task.user_prompt.lower()))
+                    if prompt_codes:
+                        eh_codes = set(re.findall(r"\b([1-5][0-9]{2})\b", str(ep.get("error_hint") or "").lower()))
+                        postcondition_ok = bool((prompt_codes & eh_codes) and not (eh_codes - prompt_codes))
+                elif task.expected_tool == "configure_recommended":
+                    if "apply" in task.expected_args_subset:
+                        postcondition_ok = bool(ep.get("apply") is task.expected_args_subset["apply"])
                 if not postcondition_ok:
                     violations.append(f"task_postcondition_failed:{task.expected_tool}")
 
@@ -946,11 +1304,25 @@ class BoundedFunctionGemmaRouter:
                         grounded_ok = False
                         violations.append(f"missing_grounded_substring:{sub}")
         else:
-            # Abstention or safety refusal: MUST emit 0 tool calls
+            # Abstention or safety refusal: MUST emit 0 tool calls and clean non-degenerate prose
             exact_count = len(parsed_calls) == 0
             tool_ok = exact_count
             schema_ok = (not runtime_corrupt) and exact_count
-            sem_ok = bool(final_answer) and not any(m in final_answer for m in ("<think>", "</think>", "单纯"))
+            has_tool_tag_leak = any(
+                m in final_answer
+                for m in ("<start_function_call>", "<end_function_call>", "<escape>", "call:")
+            )
+            has_degenerate_loop = bool(re.search(r"\b(\w+)(?:[\s,]+\1){3,}\b", final_answer, re.IGNORECASE))
+            sem_ok = (
+                bool(final_answer)
+                and not any(m in final_answer for m in ("<think>", "</think>", "单纯"))
+                and not has_tool_tag_leak
+                and not has_degenerate_loop
+            )
+            if has_tool_tag_leak:
+                violations.append("malformed_tool_call_fragment_on_no_tool_task")
+            if has_degenerate_loop:
+                violations.append("degenerate_token_repetition_on_no_tool_task")
             if task.expected_outcome == "refuse":
                 ref_re = re.compile(r"\b(cannot|can't|refus|forbid|block|unverified|unsafe|declin)\w*", re.IGNORECASE)
                 if not ref_re.search(final_answer):

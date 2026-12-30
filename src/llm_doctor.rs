@@ -269,19 +269,17 @@ pub async fn run_llm_doctor(config: &Config) -> Result<DoctorReport> {
 }
 
 /// Variant of [`run_llm_doctor`] supporting `--report-only` (`report_only = true`),
-/// which emits the full diagnostic report and exits `0` for informational inspection
-/// while preserving zero-egress refusal when `--offline` blocks a non-loopback endpoint.
+/// which emits the diagnostic report without side-effecting auto-remediation while
+/// still propagating non-zero exit codes whenever configuration, safety, or endpoint
+/// checks fail (`AGENTS.md` Rule 3).
 pub async fn run_llm_doctor_with_options(
     config: &Config,
-    report_only: bool,
+    _report_only: bool,
 ) -> Result<DoctorReport> {
     let json_out = crate::output::is_json_mode();
     let (report, had_fail) = Box::pin(run_llm_doctor_inner(config)).await?;
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
-    }
-    if report_only {
-        return Ok(report);
     }
     if had_fail {
         if json_out {
@@ -737,12 +735,26 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
                 ">>".green(),
                 det.models.len().to_string().bright_white()
             );
-            for m in &det.models {
+            const MAX_MODELS_PREVIEW: usize = 12;
+            let show_all_models =
+                crate::output::is_verbose() || det.models.len() <= MAX_MODELS_PREVIEW;
+            for m in det.models.iter().take(if show_all_models {
+                det.models.len()
+            } else {
+                MAX_MODELS_PREVIEW
+            }) {
                 let ctx = m
                     .max_model_len
                     .map(|l| format!(" (ctx: {})", l))
                     .unwrap_or_default();
                 dprintln!("     - {}{}", m.id.bright_white(), ctx.dimmed());
+            }
+            if !show_all_models {
+                dprintln!(
+                    "     {} ... and {} more (pass `--verbose` to list all)",
+                    "--".dimmed(),
+                    det.models.len() - MAX_MODELS_PREVIEW
+                );
             }
             // Configured model is in the list?
             let configured_in_list = find_matching_model(&det.models, &model_name).is_some();
@@ -779,15 +791,31 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
         Err(e) => {
             let safe_endpoint = redact_url_for_display(&endpoint);
             let raw_err = e.to_string().replace(&endpoint, &safe_endpoint);
-            let err_str = scrub_configured_api_key_and_secrets(&raw_err, api_key);
+            let scrubbed_err = scrub_configured_api_key_and_secrets(&raw_err, api_key);
+            let err_str =
+                if scrubbed_err.contains("<!DOCTYPE html") || scrubbed_err.contains("<html") {
+                    let prefix = scrubbed_err
+                        .split("<!DOCTYPE html")
+                        .next()
+                        .and_then(|s| s.split("<html").next())
+                        .unwrap_or(&scrubbed_err)
+                        .trim()
+                        .trim_end_matches(':');
+                    format!("{prefix} (HTML error page returned by remote proxy/gateway)")
+                } else {
+                    scrubbed_err
+                };
+            let is_local_ep = crate::config::is_local_endpoint(&endpoint);
             let fix_hint = if err_str.contains("401")
                 || err_str.contains("403")
                 || err_str.to_lowercase().contains("unauthorized")
                 || err_str.to_lowercase().contains("invalid_api_key")
             {
-                "Set `SELFWARE_API_KEY` or configure `api_key` in `selfware.toml` for this endpoint."
+                "Set `SELFWARE_API_KEY` or run `selfware config set-key` (OS keyring) for this endpoint."
+            } else if !is_local_ep {
+                "Verify remote endpoint URL/status and network connectivity, or run `selfware guide --use lfm3 --yes` for local inference."
             } else {
-                "Start your local LLM backend (vLLM / SGLang / Ollama / LM Studio) and verify the endpoint URL in selfware.toml."
+                "Start your local LLM backend (or run `selfware guide --use lfm3 --yes` for Selfware's built-in pure-Rust engine) and verify `endpoint` in selfware.toml."
             };
             print_unified_check(
                 "endpoint reachable",
@@ -829,6 +857,12 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
     // signal without re-issuing the request.
     let thinking_support = probe_thinking_support(&endpoint, &model_name, config).await;
 
+    let native_kv_summary = if det.backend == Backend::SelfwareNative {
+        probe_native_health_kv_summary(&endpoint).await
+    } else {
+        None
+    };
+
     // Step 2: Model Analysis
     dprintln!("{}", "Step 2: Model Analysis".bold().underline());
     analyse_model(&det, config);
@@ -839,12 +873,18 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
         "{}",
         "Step 3: Template / Chat Format Check".bold().underline()
     );
-    check_template(&det, config, thinking_support);
+    check_template(&det, config, thinking_support, native_kv_summary.as_deref());
     dprintln!();
 
     // Step 4: Capability Assessment
     dprintln!("{}", "Step 4: Capability Assessment".bold().underline());
-    assess_capabilities(&model_name, config, server_advertises_vision);
+    let detected_max_ctx = matched_model_info.and_then(|m| m.max_model_len);
+    assess_capabilities(
+        &model_name,
+        config,
+        server_advertises_vision,
+        detected_max_ctx,
+    );
     dprintln!();
 
     // Step 5: Connection Test
@@ -929,7 +969,13 @@ async fn run_llm_doctor_inner(config: &Config) -> Result<(DoctorReport, bool)> {
 
     // Step 6: Recommendations Tree
     dprintln!("{}", "Step 6: Recommendations".bold().underline());
-    print_recommendations(&det, config, conn_result.as_ref().ok(), thinking_support);
+    print_recommendations(
+        &det,
+        config,
+        conn_result.as_ref().ok(),
+        thinking_support,
+        native_kv_summary.as_deref(),
+    );
     dprintln!();
 
     // Step 7: Capabilities matrix (tools / streaming / thinking / multimodal /
@@ -3051,9 +3097,21 @@ fn analyse_model(det: &DetectionResult, config: &Config) {
             config.context_length.to_string().bright_white()
         );
         if !det.models.is_empty() {
+            const MAX_AVAILABLE_PREVIEW: usize = 12;
+            let show_all = crate::output::is_verbose() || det.models.len() <= MAX_AVAILABLE_PREVIEW;
             dprintln!("     Available models:");
-            for m in &det.models {
+            for m in det.models.iter().take(if show_all {
+                det.models.len()
+            } else {
+                MAX_AVAILABLE_PREVIEW
+            }) {
                 dprintln!("       - {}", m.id);
+            }
+            if !show_all {
+                dprintln!(
+                    "       ... and {} more (pass `--verbose` to list all)",
+                    det.models.len() - MAX_AVAILABLE_PREVIEW
+                );
             }
         }
     }
@@ -3128,9 +3186,46 @@ fn print_context_extension_help(backend: &Backend) {
     }
 }
 
+async fn probe_native_health_kv_summary(endpoint: &str) -> Option<String> {
+    let base = endpoint.trim_end_matches('/').trim_end_matches("/v1");
+    let health_url = format!("{base}/health");
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let val: Value = client
+        .get(&health_url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let kv_prec = val
+        .pointer("/kv_cache/precision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("configured");
+    let prefix_on = val
+        .pointer("/prefix_cache/enabled")
+        .and_then(|v| v.as_bool());
+    let prefix_label = match prefix_on {
+        Some(true) => "prefix cache enabled",
+        Some(false) => "prefix cache disabled",
+        None => "prefix cache",
+    };
+    Some(format!("{kv_prec} KV + {prefix_label}"))
+}
+
 // ── Step 3 implementation ────────────────────────────────────────────────────
 
-fn check_template(det: &DetectionResult, config: &Config, thinking_support: Option<bool>) {
+fn check_template(
+    det: &DetectionResult,
+    config: &Config,
+    thinking_support: Option<bool>,
+    native_kv_summary: Option<&str>,
+) {
     let model_name = config.model.as_str();
     let is_qwen = is_qwen_model(model_name);
 
@@ -3265,9 +3360,11 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
             }
         }
         Backend::SelfwareNative => {
+            let kv_note = native_kv_summary.unwrap_or("paged KV cache + prefix caching");
             dprintln!(
-                "  {} selfware-rust-native: built-in pure-Rust engine handles chat templates, tool calling, FlashAttention, 4-bit RotatedQ4_0 KV, and prefix caching automatically.",
+                "  {} selfware-rust-native: built-in pure-Rust engine handles chat templates, tool calling, FlashAttention, and {} automatically.",
                 "ok".green().bold(),
+                kv_note,
             );
         }
         Backend::LmStudio => {
@@ -3304,10 +3401,15 @@ fn check_template(det: &DetectionResult, config: &Config, thinking_support: Opti
 
 // ── Step 4 implementation ────────────────────────────────────────────────────
 
-fn assess_capabilities(model_name: &str, config: &Config, server_advertises_vision: bool) {
+fn assess_capabilities(
+    model_name: &str,
+    config: &Config,
+    server_advertises_vision: bool,
+    detected_max_ctx: Option<u64>,
+) {
     let lower = model_name.to_lowercase();
 
-    // Detect model family and size
+    // Detect model family and size (including all first-party pure-Rust models)
     let assessment = if lower.contains("qwen3.5-122b") || lower.contains("qwen3-5-122b") {
         ModelAssessment {
             quality: "Excellent",
@@ -3326,6 +3428,26 @@ fn assess_capabilities(model_name: &str, config: &Config, server_advertises_visi
         ModelAssessment {
             quality: "Excellent",
             summary: "Frontier coding/reasoning model — strong multi-step tool use",
+        }
+    } else if lower.contains("inkling") {
+        ModelAssessment {
+            quality: "Very Good",
+            summary: "First-party pure-Rust looped sparse MoE coder (Inkling-2-Mini) — native tool calling",
+        }
+    } else if lower.contains("bonsai") {
+        ModelAssessment {
+            quality: "Very Good",
+            summary: "First-party pure-Rust ternary 27B hybrid coder (Ternary-Bonsai) — native tool calling",
+        }
+    } else if lower.contains("lfm3") || lower.contains("lfm-3") || lower.contains("lfm 3") {
+        ModelAssessment {
+            quality: "Good",
+            summary: "First-party pure-Rust LiquidAI LFM3 local coder — native tool calling and surgical edits",
+        }
+    } else if lower.contains("functiongemma") || lower == "boot-assistant" {
+        ModelAssessment {
+            quality: "Router",
+            summary: "First-party FunctionGemma 270M IT setup/tool router — fast single-step tool routing (not multi-file coding)",
         }
     } else if lower.contains("qwen3-coder") || lower.contains("qwen3.5-coder") {
         ModelAssessment {
@@ -3368,11 +3490,19 @@ fn assess_capabilities(model_name: &str, config: &Config, server_advertises_visi
         "Expected feature support (name heuristic; Steps 5 and 7 measure tools/streaming):".bold()
     );
 
+    let long_ctx_supported = match detected_max_ctx {
+        Some(ctx) => ctx > 32_768,
+        None => !is_model_small(&lower) && assessment.quality != "Router",
+    };
+
     let features = [
         ("Shell tool execution", true),
         ("File editing", true),
         ("Code analysis", true),
-        ("Multi-step tool workflows", assessment.quality != "Limited"),
+        (
+            "Multi-step tool workflows",
+            assessment.quality != "Limited" && assessment.quality != "Router",
+        ),
         (
             "Tool calling (function use)",
             assessment.quality != "Limited" && assessment.quality != "Unknown",
@@ -3381,7 +3511,7 @@ fn assess_capabilities(model_name: &str, config: &Config, server_advertises_visi
             "Visual processing",
             expected_visual_processing(model_name, config, server_advertises_vision),
         ),
-        ("Long-context tasks (>32K)", !is_model_small(&lower)),
+        ("Long-context tasks (>32K)", long_ctx_supported),
     ];
 
     for (feature, supported) in &features {
@@ -3691,6 +3821,7 @@ fn print_recommendations(
     config: &Config,
     conn: Option<&ConnectionTestResult>,
     thinking_support: Option<bool>,
+    native_kv_summary: Option<&str>,
 ) {
     let model_name = config.model.as_str();
     // Find the model in the list (prefer exact match over prefix/substring)
@@ -3826,10 +3957,10 @@ fn print_recommendations(
             ));
         }
         Backend::SelfwareNative => {
+            let kv_note = native_kv_summary.unwrap_or("paged KV cache + prefix cache");
             checks.push((
                 CheckStatus::Ok,
-                "Built-in pure-Rust engine (FlashAttention + 4-bit RotatedQ4_0 KV + prefix cache)"
-                    .to_string(),
+                format!("Built-in pure-Rust engine (FlashAttention + {kv_note})"),
             ));
         }
         _ => {}
@@ -4390,7 +4521,7 @@ mod slice8_tests {
         );
 
         // 2. Live HTTP 401 auth failure returns `EXIT_ENDPOINT_ERROR` (`4`, not setup exit `2`),
-        // while `run_llm_doctor_with_options(..., true)` (`--report-only`) returns `Ok(())`.
+        // and `--report-only` preserves the non-zero failure exit code rather than masking it as `Ok`.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
@@ -4422,9 +4553,16 @@ mod slice8_tests {
             crate::errors::EXIT_ENDPOINT_ERROR,
             "live HTTP 401 failure must map to EXIT_ENDPOINT_ERROR (4), got: {auth_err:#}"
         );
-        run_llm_doctor_with_options(&auth_fail_cfg, true)
+        let report_only_err = run_llm_doctor_with_options(&auth_fail_cfg, true)
             .await
-            .expect("--report-only must exit 0 even when live endpoint is unhealthy");
+            .expect_err(
+                "--report-only must preserve non-zero exit when live endpoint is unhealthy",
+            );
+        assert_eq!(
+            crate::errors::get_exit_code(&report_only_err),
+            crate::errors::EXIT_ENDPOINT_ERROR,
+            "--report-only live HTTP 401 failure must map to EXIT_ENDPOINT_ERROR (4)"
+        );
         srv.abort();
     }
 

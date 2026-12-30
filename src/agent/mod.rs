@@ -94,7 +94,7 @@ macro_rules! cli_prompt {
 mod assistant_response;
 pub mod best_snapshot;
 pub mod call_forecast;
-mod chat_turn;
+pub(crate) mod chat_turn;
 mod checkpointing;
 pub mod citation_check;
 pub mod compression;
@@ -1752,6 +1752,12 @@ pub struct Agent {
     /// at the end of `run_task` / `continue_execution` so CLI telemetry reports
     /// accurate non-Git `files_changed` without claiming an unavailable Git baseline.
     pub(crate) last_task_outcome: Option<crate::errors::TaskEffectsTelemetry>,
+    /// True when host-side deterministic recovery (e.g. FunctionGemma bounded surgical
+    /// edit) executed tool calls or synthesized final replies on behalf of the model.
+    /// Prevents host assistance from being reported as independent model capability.
+    pub(crate) host_assisted: bool,
+    /// Machine-readable host-assistance reason tags recorded during the current task.
+    pub(crate) host_assistance_reasons: Vec<String>,
     /// Monotonic sequence incremented after every successful state-changing tool.
     mutation_sequence: usize,
     /// Mutation sequence number covered by the most recent successful verification.
@@ -3605,6 +3611,8 @@ impl Agent {
             explicit_mutation_prohibited: Arc::new(AtomicBool::new(false)),
             workspace_baseline_slot: WorkspaceBaselineSlot::new(),
             last_task_outcome: None,
+            host_assisted: false,
+            host_assistance_reasons: Vec::new(),
             mutation_sequence: 0,
             last_successful_verification_mutation_sequence: 0,
             last_failed_verification_summary: None,
@@ -6104,8 +6112,8 @@ impl Agent {
             Ok(out) => out,
             Err(e) => return format!("$ {cmd} — failed to start: {e}"),
         };
-        let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let mut text = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+        let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
         if !stderr.trim().is_empty() {
             text.push_str(&format!("\n[stderr]\n{stderr}"));
         }
@@ -8197,7 +8205,16 @@ impl Agent {
             },
         );
 
-        let backend_change = crate::boot::offline_fallback::BackendChangeEvent::new(
+        let target_identity_digest = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(b"approved-provider:");
+            h.update(crate::config::redact_endpoint(&self.config.endpoint).as_bytes());
+            h.update(b":");
+            h.update(self.config.model.as_bytes());
+            format!("{:x}", h.finalize())
+        };
+        let raw_backend_change = crate::boot::offline_fallback::BackendChangeEvent::new(
             &prev_endpoint,
             prev_model,
             &self.config.endpoint,
@@ -8208,6 +8225,21 @@ impl Agent {
             resumed_cp,
             self.offline_fallback.queued_deep_synthesis_tasks().len(),
         );
+        let session_id = self.session_id().to_string();
+        let backend_change =
+            match crate::boot::offline_fallback::HostFallbackApprovalStore::active_host_store()
+                .and_then(|store| {
+                    raw_backend_change
+                        .clone()
+                        .with_issued_single_use_host_approval(
+                            &store,
+                            &session_id,
+                            target_identity_digest,
+                        )
+                }) {
+                Ok(approved) => approved,
+                Err(_) => raw_backend_change,
+            };
         self.offline_fallback
             .record_backend_change(backend_change.clone());
         if let Ok(detail) = serde_json::to_string(&backend_change) {
@@ -8251,7 +8283,7 @@ impl Agent {
                     offer.interrupted_task.as_deref(),
                 )
                 .await?;
-            let backend_change = self.backend_changes().last().cloned().unwrap_or_else(|| {
+            let mut backend_change = self.backend_changes().last().cloned().unwrap_or_else(|| {
                 crate::boot::offline_fallback::BackendChangeEvent::new(
                     &offer.report.failed_endpoint,
                     "primary",
@@ -8259,11 +8291,28 @@ impl Agent {
                     self.config.model.clone(),
                     reason,
                     crate::boot::endpoint_scout::RecoveryLocalityTier::LocalLoopback,
-                    true,
+                    false,
                     offer.interrupted_checkpoint_id.clone(),
                     self.offline_fallback.queued_deep_synthesis_tasks().len(),
                 )
             });
+            if let Some(sha) = self.offline_fallback.status().model_sha256 {
+                let session_id = self.session_id().to_string();
+                if let Ok(approved) =
+                    crate::boot::offline_fallback::HostFallbackApprovalStore::active_host_store()
+                        .and_then(|store| {
+                            backend_change.clone().with_issued_single_use_host_approval(
+                                &store,
+                                &session_id,
+                                sha,
+                            )
+                        })
+                {
+                    backend_change = approved;
+                    self.offline_fallback
+                        .replace_last_backend_change(backend_change.clone());
+                }
+            }
             self.pending_recovery_offer = None;
             return Ok((
                 ApprovedRecoveryDecision::ActivatedOfflineFallback {
@@ -8929,6 +8978,13 @@ impl Agent {
             .unwrap_or_else(|| self.model().to_string())
     }
 
+    pub fn session_id(&self) -> &str {
+        self.current_checkpoint
+            .as_ref()
+            .map(|c| c.task_id.as_str())
+            .unwrap_or("")
+    }
+
     pub fn requested_model_turns_completed(&self) -> usize {
         self.requested_model_turns_completed
     }
@@ -9221,6 +9277,26 @@ impl Agent {
         self.last_task_outcome.as_ref()
     }
 
+    /// True when host-side deterministic recovery performed tool execution or reply
+    /// synthesis during the task, so callers never mistake host assistance for
+    /// independent model capability.
+    pub fn is_host_assisted(&self) -> bool {
+        self.host_assisted
+    }
+
+    /// Machine-readable host-assistance reason tags recorded during the task.
+    pub fn host_assistance_reasons(&self) -> &[String] {
+        &self.host_assistance_reasons
+    }
+
+    /// Record a deterministic host-assistance intervention tag on the current task.
+    pub(crate) fn record_host_assistance(&mut self, tag: &str) {
+        self.host_assisted = true;
+        if !self.host_assistance_reasons.iter().any(|r| r == tag) {
+            self.host_assistance_reasons.push(tag.to_string());
+        }
+    }
+
     /// True when the current task was classified read-only (review /
     /// analysis / report deliverable, no mutation required) at task start.
     /// All mutation-demanding machinery (force-mutation directives,
@@ -9264,6 +9340,8 @@ impl Agent {
     pub(super) fn reset_failure_mode_counters(&mut self) {
         self.set_explicit_mutation_prohibited(false);
         self.last_task_outcome = None;
+        self.host_assisted = false;
+        self.host_assistance_reasons.clear();
         self.has_written_any_file = false;
         self.files_checklist_seen = false;
         self.force_mutation_pending = false;

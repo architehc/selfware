@@ -927,7 +927,7 @@ fn extract_root_uri(params: Option<&Value>) -> Option<&str> {
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(any(not(test), target_os = "windows"), allow(dead_code))]
 fn extract_root(params: Option<&Value>) -> Option<PathBuf> {
     extract_root_uri(params).and_then(uri_to_path)
 }

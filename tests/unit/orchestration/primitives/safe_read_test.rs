@@ -1,5 +1,7 @@
+#[cfg(unix)]
 use super::*;
 
+#[cfg(unix)]
 fn permissive_safety() -> SafetyConfig {
     SafetyConfig {
         allowed_paths: vec!["/**".to_string()],

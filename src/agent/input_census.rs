@@ -199,7 +199,7 @@ pub(crate) fn census_task_inputs(root: &Path) -> InputCensus {
             .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
-            .to_string();
+            .replace('\\', "/");
         // Package-manifest metadata (name/version/edition-class fields) is
         // project scaffolding, not a task input — pruned before extraction.
         let manifest_name = package_manifest_name(path);

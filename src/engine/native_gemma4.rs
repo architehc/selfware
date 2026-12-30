@@ -1679,6 +1679,8 @@ pub struct NativeGemma4Engine {
     scratch: ScratchBuffers,
     prefill_scratch: PrefillBatchScratch,
     pool: MatvecPool,
+    max_reasoning_tokens_override: Option<usize>,
+    last_reasoning_telemetry: Option<super::native_server::NativeReasoningTelemetry>,
     last_prefill_batches_executed: usize,
     #[cfg(test)]
     on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
@@ -2109,6 +2111,8 @@ impl NativeGemma4Engine {
             scratch,
             prefill_scratch,
             pool,
+            max_reasoning_tokens_override: None,
+            last_reasoning_telemetry: None,
             last_prefill_batches_executed: 0,
             #[cfg(test)]
             on_prefill_batch_complete: None,
@@ -4879,32 +4883,123 @@ impl NativeGemma4Engine {
         let mut callback_stopped = false;
         let mut hit_stop_token = false;
 
+        const GEMMA4_DEFAULT_REASONING_BUDGET_TOKENS: usize = 320;
+        let reasoning_hard_budget = self
+            .max_reasoning_tokens_override
+            .unwrap_or(GEMMA4_DEFAULT_REASONING_BUDGET_TOKENS);
+        let early_gate_active = temperature <= 0.2;
+        let mut in_thinking = false;
+        let mut reasoning_tokens_used = 0usize;
+        let mut visible_tokens_used = 0usize;
+        let mut reasoning_budget_forced_close = false;
+        let mut early_answer_terminated = false;
+        let mut length_stop_budget: Option<&'static str> = Some("visible_max_tokens");
+
         let decode_start = Instant::now();
         let mut decode_steps = 0usize;
 
-        while generated_ids.len() < max_tokens {
+        'decode_loop: while visible_tokens_used < max_tokens {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
             if self.tokenizer.is_eog(next_tok) || self.extra_stop_ids.contains(&next_tok) {
+                if early_gate_active && !in_thinking {
+                    if let super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } = super::native_server::inspect_visible_early_answer_gate(
+                        &decoded_bytes,
+                        false,
+                        true,
+                    ) {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                    }
+                }
                 hit_stop_token = true;
+                length_stop_budget = None;
                 break;
             }
             generated_ids.push(next_tok);
             self.tokenizer
                 .decode_token_bytes(next_tok, false, &mut decoded_bytes);
-            if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, &mut on_token) {
+            let cur_str = String::from_utf8_lossy(&decoded_bytes);
+            if !in_thinking
+                && cur_str.contains("<|channel>thought")
+                && cur_str.rfind("<|channel>thought") > cur_str.rfind("<channel|>")
+            {
+                in_thinking = true;
+            } else if in_thinking
+                && cur_str.rfind("<channel|>") > cur_str.rfind("<|channel>thought")
+            {
+                in_thinking = false;
+                reasoning_tokens_used += 1;
+            }
+            if in_thinking {
+                reasoning_tokens_used += 1;
+            } else if cur_str.ends_with("<channel|>") {
+                // Closing `<channel|>` already accounted above.
+            } else {
+                visible_tokens_used += 1;
+            }
+            let mut safe_emit_end = decoded_bytes.len();
+            if early_gate_active && !in_thinking {
+                match super::native_server::inspect_visible_early_answer_gate(
+                    &decoded_bytes,
+                    false,
+                    false,
+                ) {
+                    super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } => {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                        hit_stop_token = true;
+                        length_stop_budget = None;
+                        break;
+                    }
+                    super::native_server::VisibleEarlyAnswerAction::Continue {
+                        safe_emit_bytes,
+                    } => {
+                        safe_emit_end = safe_emit_bytes;
+                    }
+                }
+            }
+            if !emit_utf8_chunks(
+                &decoded_bytes[..safe_emit_end],
+                &mut emitted_bytes,
+                false,
+                &mut on_token,
+            ) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
-            if generated_ids.len() >= max_tokens || pos >= self.config.max_context {
+            if !in_thinking && visible_tokens_used >= max_tokens {
+                length_stop_budget = Some("visible_max_tokens");
                 break;
             }
+            if pos >= self.config.max_context {
+                length_stop_budget = Some("context_window");
+                break;
+            }
+            let rumination_close = early_gate_active
+                && in_thinking
+                && super::native_server::should_early_close_reasoning_rumination(
+                    &decoded_bytes,
+                    false,
+                    reasoning_tokens_used,
+                );
+            let should_force_close =
+                in_thinking && (reasoning_tokens_used >= reasoning_hard_budget || rumination_close);
             if let Err(err) = self.forward_step(next_tok, pos, true) {
                 self.reset_kv();
                 return Err(err);
@@ -4914,6 +5009,53 @@ impl NativeGemma4Engine {
             }
             decode_steps += 1;
             pos += 1;
+
+            if should_force_close {
+                let close_ids = super::native_server::encode_exact_reasoning_close_sequence(
+                    &self.tokenizer,
+                    &["<channel|>"],
+                );
+                if close_ids.is_empty() {
+                    length_stop_budget = Some("max_total_tokens");
+                    break;
+                }
+                if pos.saturating_add(close_ids.len()) > self.config.max_context {
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+                for ctok in close_ids {
+                    generated_ids.push(ctok);
+                    reasoning_tokens_used += 1;
+                    self.tokenizer
+                        .decode_token_bytes(ctok, false, &mut decoded_bytes);
+                    if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, &mut on_token) {
+                        callback_stopped = true;
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        callback_stopped = true;
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if let Err(err) = self.forward_step(ctok, pos, true) {
+                        self.reset_kv();
+                        return Err(err);
+                    }
+                    if record_cached_tokens {
+                        self.cached_prompt_tokens.push(ctok);
+                    }
+                    decode_steps += 1;
+                    pos += 1;
+                }
+                in_thinking = false;
+                reasoning_budget_forced_close = true;
+                if pos >= self.config.max_context {
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+            }
+
             next_tok = sample_logits(&self.scratch.logits, temperature, top_k, top_p, &mut rng);
             if super::gguf_loader::is_non_finite_logits_halt(next_tok) {
                 let vocab_size = self.scratch.logits.len();
@@ -4924,6 +5066,17 @@ impl NativeGemma4Engine {
                 ));
             }
         }
+
+        let is_len_stop = !callback_stopped && !hit_stop_token;
+        self.last_reasoning_telemetry = Some(super::native_server::NativeReasoningTelemetry {
+            reasoning_tokens: reasoning_tokens_used,
+            visible_completion_tokens: visible_tokens_used,
+            reasoning_budget_forced_close,
+            length_stop_budget: is_len_stop.then_some(length_stop_budget).flatten(),
+            reasoning_token_budget: Some(reasoning_hard_budget),
+            visible_token_budget: max_tokens,
+            early_answer_terminated,
+        });
 
         if !callback_stopped
             && emitted_bytes < decoded_bytes.len()
@@ -4981,6 +5134,31 @@ impl NativeCausalModel for NativeGemma4Engine {
 
     fn tokenizer(&self) -> Option<&GgufTokenizer> {
         Some(&self.tokenizer)
+    }
+
+    fn set_max_reasoning_tokens(&mut self, max_reasoning_tokens: Option<usize>) {
+        self.max_reasoning_tokens_override = max_reasoning_tokens;
+    }
+
+    fn take_last_reasoning_telemetry(
+        &mut self,
+    ) -> Option<super::native_server::NativeReasoningTelemetry> {
+        self.last_reasoning_telemetry.take()
+    }
+
+    fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
+        let native_ctx = self
+            .config
+            .context_length_train
+            .max(self.config.max_context);
+        Some(
+            super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
+                self.kv_cache.layer_specs(),
+                self.gguf.file_len() as u64,
+                native_ctx,
+                &super::hardware_probe::probe_hardware(),
+            ),
+        )
     }
 
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {
@@ -5578,6 +5756,7 @@ fn record_gpu_fallback(
         gpu.latch_runtime_fallback();
     }
     runtime_fallback.store(true, Ordering::Release);
+    super::compute_backend::notify_runtime_cpu_fallback_observer();
     if !*warned {
         tracing::warn!(
             backend = %backend,

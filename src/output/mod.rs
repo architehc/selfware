@@ -421,6 +421,77 @@ pub(crate) fn print_token_usage(prompt: u64, completion: u64) {
     }
 }
 
+/// Format separated LLM timing metrics (`P1.4`): warm prefix reuse, cold prefill
+/// evaluated tokens & cold prefill throughput, TTFT, decode throughput, and any
+/// prefix-cache eviction reason. Never reports `total_prompt_tokens / warm_ms`
+/// as cold prefill throughput.
+pub fn format_llm_timing_breakdown_for_profile(
+    stats: &crate::agent::llm_wait::LlmTimingBreakdown,
+    compact: bool,
+    profile: &crate::ui::theme::TerminalAccessibilityProfile,
+) -> String {
+    let mut parts = Vec::with_capacity(5);
+    parts.push(format!(
+        "warm_prefix_reused={} tok",
+        stats.warm_prefix_reused_tokens
+    ));
+    match stats.cold_prefill_tok_s {
+        Some(rate) => parts.push(format!(
+            "cold_prefill={} tok ({rate:.1} tok/s)",
+            stats.cold_prefill_evaluated_tokens
+        )),
+        None => parts.push(format!(
+            "cold_prefill={} tok",
+            stats.cold_prefill_evaluated_tokens
+        )),
+    }
+    if let Some(ttft_ms) = stats.ttft_ms {
+        parts.push(format!("ttft={ttft_ms}ms"));
+    }
+    if let Some(decode_rate) = stats.decode_tok_s {
+        parts.push(format!("decode={decode_rate:.1} tok/s"));
+    }
+    if let Some(reason) = stats.prefix_cache_eviction_reason.as_deref() {
+        if !reason.is_empty() {
+            parts.push(format!("prefix_eviction={reason}"));
+        }
+    }
+    let sep = if compact || profile.ascii_only {
+        " | "
+    } else {
+        " · "
+    };
+    let joined = parts.join(sep);
+    if compact {
+        let raw = format!("[llm {joined}]");
+        return if profile.no_color {
+            render_output_for_profile(&raw, profile)
+        } else {
+            raw.dimmed().to_string()
+        };
+    }
+    if profile.no_color || profile.ascii_only {
+        render_output_for_profile(&format!("[LLM Timing] {joined}"), profile)
+    } else {
+        format!("{} {}", "⏱ LLM Timing:".bright_blue(), joined.cyan())
+    }
+}
+
+/// Print separated per-turn LLM timing stats when `--show-tokens` or `-v` is enabled (`P1.4`).
+/// Routed through [`chrome_line`] so structured JSON modes stay machine-readable on stdout.
+pub(crate) fn print_llm_timing_breakdown(stats: &crate::agent::llm_wait::LlmTimingBreakdown) {
+    if is_quiet() || is_tui_active() || (!should_show_tokens() && !is_verbose()) {
+        return;
+    }
+    let _lock = OUTPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = output_accessibility_profile();
+    chrome_line(&format_llm_timing_breakdown_for_profile(
+        stats,
+        is_compact(),
+        &profile,
+    ));
+}
+
 // ============================================================================
 // Semantic Tool Call Summaries
 // ============================================================================
@@ -1857,6 +1928,24 @@ pub fn format_file_diff_for_profile(
             continue;
         }
 
+        // Prefer direct 1-to-1 line replacement when the immediately following
+        // lines already match (or both files reach EOF together), so changing a
+        // line like `return high` -> `return low` never greedily matches another
+        // identical `return high` several lines below.
+        let is_direct_one_line_replacement = i < old_lines.len()
+            && j < new_lines.len()
+            && ((i + 1 == old_lines.len() && j + 1 == new_lines.len())
+                || (i + 1 < old_lines.len()
+                    && j + 1 < new_lines.len()
+                    && old_lines[i + 1] == new_lines[j + 1]));
+        if is_direct_one_line_replacement {
+            diff_lines.push(fmt_deleted(old_lines[i]));
+            diff_lines.push(fmt_added(new_lines[j]));
+            i += 1;
+            j += 1;
+            continue;
+        }
+
         let mut found_sync = false;
         for lookahead in 1..10 {
             if j + lookahead < new_lines.len()
@@ -2873,5 +2962,24 @@ Repository inventory — /tmp/🦊_café_仓库
                 "gate blocked line must use ASCII `--` chrome and preserve UTF-8 filename: {gate_line:?}"
             );
         }
+    }
+
+    #[test]
+    fn format_file_diff_renders_clean_one_line_replacement_even_with_duplicate_nearby_line() {
+        let profile = TerminalAccessibilityProfile::for_test(true, true, true, 48);
+        let old = "def clamp_value(value, low, high):\n    if value < low:\n        return high\n    if value > high:\n        return high\n    return value\n";
+        let new = "def clamp_value(value, low, high):\n    if value < low:\n        return low\n    if value > high:\n        return high\n    return value\n";
+        let diff = format_file_diff_for_profile("calc.py", old, new, &profile).expect("diff");
+        let body_lines: Vec<&str> = diff.lines().collect();
+        assert_eq!(
+            body_lines,
+            vec![
+                "  --- calc.py",
+                "  -         return high",
+                "  +         return low",
+                "  ---",
+            ],
+            "1-line edit must render `- old` then `+ new` with zero phantom deletions:\n{diff}"
+        );
     }
 }

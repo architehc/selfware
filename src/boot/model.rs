@@ -260,24 +260,26 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
     {
         return Some(exact);
     }
-    let lower = needle.to_ascii_lowercase();
+    let lower = needle
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
     let canonical_id = match lower.as_str() {
         "boot-assistant"
         | "functiongemma"
         | "functiongemma-270m"
         | "functiongemma-270m-it"
-        | "functiongemma 270m it"
         | "unsloth/functiongemma-270m-it" => Some("boot-assistant"),
         s if !s.contains('/') && !s.contains(':') && s.starts_with("functiongemma-270m") => {
             Some("boot-assistant")
         }
         "lfm3-1.7b-gsq" | "lfm3-1.7b-gsq-1gb" | "lfm3-1.7b-gsq-64k" | "lfm3-1.7b-gsq-128k"
-        | "lfm3-1.7b-gsq-256k" | "lfm3 1.7b" | "lfm3-1.7b" => Some("lfm3-1.7b-gsq-1gb"),
+        | "lfm3-1.7b-gsq-256k" | "lfm3-1.7b" => Some("lfm3-1.7b-gsq-1gb"),
         "lfm3-1.7b-gsq-slq"
         | "lfm3-1.7b-gsq-slq-64k"
         | "lfm3-1.7b-gsq-slq-128k"
         | "lfm3-1.7b-gsq-slq-256k"
-        | "lfm3 1.7b slq"
         | "lfm3-1.7b-slq" => Some("lfm3-1.7b-gsq-slq"),
         "lfm3-looped"
         | "lfm3-omni"
@@ -299,7 +301,7 @@ pub fn find_boot_model_spec(id_or_file: &str) -> Option<&'static BootModelSpec> 
         | "inkling-2-mini-gsq-rco-q2k-xl-32k"
         | "inkling-2-mini-gsq-rco-q2k-xl-64k"
         | "inkling-2-mini-gsq-rco-q2k-xl-128k"
-        | "inkling 2 mini gsq-rco"
+        | "inkling-2-mini-gsq-rco"
         | "inkling-2-mini"
         | "inkling-2"
         | "inkling" => Some(INKLING_2_MINI_MODEL_ID),
@@ -406,7 +408,7 @@ pub fn verify_model_file_spec(path: &Path, spec: &BootModelSpec) -> Result<bool>
     if meta.len() != spec.size_bytes {
         return Ok(false);
     }
-    Ok(sha256_file(path)?.eq_ignore_ascii_case(expected_sha))
+    Ok(crate::boot::hf_hub::sha256_regular_file_cached(path)?.eq_ignore_ascii_case(expected_sha))
 }
 
 /// Whether `path` is a regular non-symlink catalog GGUF matching `spec.size_bytes`
@@ -430,6 +432,35 @@ pub fn verify_catalog_model_file_cached(path: &Path, spec: &BootModelSpec) -> bo
     crate::boot::hf_hub::check_verified_catalog_spec_cached(path, spec)
 }
 
+/// Whether `model_id` maps to a catalog [`BootModelSpec`] whose SHA-256-verified
+/// regular GGUF file is already cached on disk (under `dir` or bundled beside the
+/// executable) without opening any network connections.
+pub fn has_verified_cached_boot_model(model_id: &str, dir: &Path) -> bool {
+    if let Ok(raw_override) = std::env::var("SELFWARE_BOOT_MODEL") {
+        let trimmed = raw_override.trim();
+        if is_explicit_custom_boot_gguf_override(trimmed)
+            && (model_id.eq_ignore_ascii_case("boot-assistant")
+                || model_id.to_ascii_lowercase().contains("functiongemma"))
+        {
+            return validate_custom_boot_gemma3_gguf(Path::new(trimmed)).is_ok();
+        }
+    }
+    let Some(spec) = find_boot_model_spec(model_id) else {
+        return false;
+    };
+    let primary = dir.join(spec.file_name);
+    if verify_catalog_model_file_cached(&primary, spec) {
+        return true;
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let env_override = std::env::var("SELFWARE_BOOT_MODEL").ok();
+    bundled_model_candidates(exe_dir.as_deref(), env_override.as_deref())
+        .into_iter()
+        .any(|cand| verify_catalog_model_file_cached(&cand, spec))
+}
+
 /// Whether the file at `path` matches any pinned model in [`BOOT_MODELS`].
 pub fn verify_any_boot_model_file(path: &Path) -> Result<Option<&'static BootModelSpec>> {
     let meta =
@@ -445,7 +476,7 @@ pub fn verify_any_boot_model_file(path: &Path) -> Result<Option<&'static BootMod
     if candidates.peek().is_none() {
         return Ok(None);
     }
-    let actual_sha = sha256_file(path)?;
+    let actual_sha = crate::boot::hf_hub::sha256_regular_file_cached(path)?;
     Ok(candidates.find(|s| actual_sha.eq_ignore_ascii_case(s.sha256.trim())))
 }
 
@@ -5277,12 +5308,30 @@ pub(crate) async fn is_boot_server_healthy_for_model(
 }
 
 pub(crate) async fn find_healthy_boot_server_port(expected_model: Option<&str>) -> Option<u16> {
-    for port in BOOT_PORT_RANGE {
-        if is_boot_server_healthy_for_model(port, expected_model).await {
-            return Some(port);
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(350))
+        .build()
+    else {
+        return None;
+    };
+    let ports: Vec<u16> = BOOT_PORT_RANGE.collect();
+    let probes = ports.iter().copied().map(|port| {
+        let client = client.clone();
+        async move {
+            if verify_boot_server_ready(&client, port, expected_model).await {
+                Some(port)
+            } else {
+                None
+            }
         }
-    }
-    None
+    });
+    futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+        .next()
 }
 
 /// Fast health probe against a running local neural `llama-server` or
@@ -7769,6 +7818,7 @@ fn terminate_and_reap_llama_child_with_counter(
 
     #[cfg(not(unix))]
     {
+        let _ = killpg_counter;
         let _ = child.kill();
     }
 
@@ -7805,7 +7855,7 @@ fn terminate_and_reap_llama_child_with_counter(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn terminate_and_reap_llama_child(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -7825,7 +7875,7 @@ impl LlamaServerGuard {
         self.leader_reaped
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn killpg_signal_count(&self) -> usize {
         self.killpg_signals_sent
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -10080,5 +10130,54 @@ while True:
                 "host model cache validator must still block `{blocked}`"
             );
         }
+    }
+
+    #[test]
+    fn find_boot_model_spec_matches_spaced_gguf_names_and_cached_sha256_invalidates_on_tamper() {
+        for (spaced, expected_id) in [
+            ("LFM3 Omni 2B Looped Latent v2.1", LFM3_LOOPED_MODEL_ID),
+            ("Inkling 2 Mini GSQ-RCO", INKLING_2_MINI_MODEL_ID),
+            ("Ternary Bonsai 2.5 27B", BONSAI_27B_MODEL_ID),
+            ("LFM3 1.7B", "lfm3-1.7b-gsq-1gb"),
+            ("Functiongemma 270M It", SHIPPED_BOOT_MODEL_ID),
+        ] {
+            let found = find_boot_model_spec(spaced)
+                .unwrap_or_else(|| panic!("expected find_boot_model_spec to resolve `{spaced}`"));
+            assert_eq!(found.id, expected_id);
+            assert!(
+                crate::boot::endpoint_scout::boot_model_ids_agree(spaced, expected_id),
+                "boot_model_ids_agree must agree on `{spaced}` <-> `{expected_id}`"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf_path = tmp.path().join("fast_boot_cache.gguf");
+        write_test_gguf(&gguf_path, "gemma3", 1);
+        let len = std::fs::metadata(&gguf_path).unwrap().len();
+        let real_sha: &'static str = Box::leak(sha256_file(&gguf_path).unwrap().into_boxed_str());
+        let spec = BootModelSpec {
+            id: "test-fast-cache",
+            file_name: "fast_boot_cache.gguf",
+            url: "https://127.0.0.1/fast_boot_cache.gguf",
+            sha256: real_sha,
+            size_bytes: len,
+            description: "Fast stat-cached GGUF test",
+        };
+
+        assert!(verify_model_file_spec(&gguf_path, &spec).unwrap());
+        let loaded = crate::engine::gguf_loader::GgufModelFile::open(&gguf_path).unwrap();
+        assert_eq!(loaded.sha256_hex(), real_sha);
+        drop(loaded);
+
+        // Mutating file bytes (updating mtime/inode) must invalidate cached digest and reject!
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut tampered = std::fs::read(&gguf_path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        std::fs::write(&gguf_path, &tampered).unwrap();
+        assert!(
+            !verify_model_file_spec(&gguf_path, &spec).unwrap(),
+            "tampered GGUF bytes must invalidate stat-fingerprint digest cache and fail closed"
+        );
     }
 }

@@ -2352,12 +2352,11 @@ impl Agent {
             "path": path,
             super::context::UNCHANGED_REREAD_NOTE_KEY: record.turn,
             "note": format!(
-                "Unchanged since turn {turn}: this read of {what} returned exactly the same \
-                 content as your earlier read of the same path and range, and that earlier \
-                 result is still in your context above — use it. The content is not repeated \
-                 here. If the earlier result leaves your context, reading again returns the \
-                 content (a whole file too large for the room left: its outline — read \
-                 line ranges then).",
+                "Unchanged since turn {turn}: this read of {what} returned the exact same \
+                 content as your earlier read, and that earlier result is still in your \
+                 context above — do NOT call `file_read` on {what} again; use the content \
+                 above and proceed directly with `file_edit` / `file_write` or your final \
+                 answer.",
                 turn = record.turn
             ),
         });
@@ -12066,7 +12065,10 @@ mod taint_airlock_dispatch_tests {
             .await
             .unwrap();
 
-        resolver.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), resolver)
+            .await
+            .expect("resolver timed out waiting for approval prompts")
+            .unwrap();
         let _ = fim_srv.await;
 
         assert_eq!(
@@ -12188,7 +12190,10 @@ mod taint_airlock_dispatch_tests {
             .await
             .unwrap();
 
-        resolver.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), resolver)
+            .await
+            .expect("resolver timed out waiting for approval prompts")
+            .unwrap();
 
         assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "persisted_a\n");
         assert!(!file_b.exists());
@@ -12263,7 +12268,10 @@ mod taint_airlock_dispatch_tests {
             .await
             .unwrap();
 
-        resolver.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), resolver)
+            .await
+            .expect("resolver timed out waiting for approval prompts")
+            .unwrap();
 
         assert_eq!(agent.safety.working_dir(), proj_canon);
         assert_eq!(agent.tools.workspace_root().path(), proj_canon);
@@ -12343,7 +12351,10 @@ mod taint_airlock_dispatch_tests {
             .unwrap();
 
         done_notify.notify_one();
-        resolver.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), resolver)
+            .await
+            .expect("resolver timed out waiting for approval prompts")
+            .unwrap();
 
         assert_eq!(
             prompt_count.load(std::sync::atomic::Ordering::SeqCst),
@@ -12434,7 +12445,10 @@ mod taint_airlock_dispatch_tests {
             _ = req_arrived_rx => {}
         }
 
-        resolver.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), resolver)
+            .await
+            .expect("resolver timed out waiting for approval prompts")
+            .unwrap();
         srv.abort();
 
         // After cancelling mid-`.await`, Agent, SafetyChecker, ToolRegistry, FileFimEdit, and read_only_mode
@@ -12523,7 +12537,10 @@ mod taint_airlock_dispatch_tests {
             .await
             .unwrap();
 
-        resolver.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), resolver)
+            .await
+            .expect("resolver timed out waiting for approval prompts")
+            .unwrap();
 
         assert!(std::fs::read_to_string(&target)
             .unwrap()

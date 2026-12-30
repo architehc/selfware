@@ -519,6 +519,7 @@ pub fn is_protected_path(path: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod protected_path_tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

@@ -1156,19 +1156,17 @@ impl TasksPane {
                     );
                 }
             }
-            KeyCode::PageDown => {
-                if count > 0 {
-                    let max_idx = count - 1;
-                    self.nav.current.selected = (self.nav.current.selected + 5).min(max_idx);
-                    self.nav.current.scroll = (self.nav.current.scroll + 5).min(max_idx);
-                    if self.viewport_height > 0 {
-                        self.nav.current.scroll = compute_list_offset(
-                            count,
-                            self.viewport_height,
-                            self.nav.current.selected,
-                            self.nav.current.scroll,
-                        );
-                    }
+            KeyCode::PageDown if count > 0 => {
+                let max_idx = count - 1;
+                self.nav.current.selected = (self.nav.current.selected + 5).min(max_idx);
+                self.nav.current.scroll = (self.nav.current.scroll + 5).min(max_idx);
+                if self.viewport_height > 0 {
+                    self.nav.current.scroll = compute_list_offset(
+                        count,
+                        self.viewport_height,
+                        self.nav.current.selected,
+                        self.nav.current.scroll,
+                    );
                 }
             }
             KeyCode::Home => {

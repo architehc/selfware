@@ -5,7 +5,9 @@
 //! can script answers headlessly ([`ScriptedIo`]). The doctor invocation is
 //! injected as a closure for the same reason.
 
-use std::io::{BufRead, IsTerminal, Write};
+#[cfg(not(unix))]
+use std::io::BufRead;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -22,6 +24,164 @@ pub trait BootIo {
     /// Show `prompt` and return the user's answer (trimmed; empty on EOF,
     /// mirroring `read_line` behaviour so defaults apply).
     fn ask(&mut self, prompt: &str) -> Result<String>;
+    /// Show `prompt` and return `Ok(None)` on EOF (`Ctrl-D`), `Ok(Some(trimmed))`
+    /// on a line (even empty Enter), or `Err(SelfwareError::Interrupted)` when
+    /// a shutdown signal (`Ctrl-C` / `SIGTERM`) arrives while waiting.
+    fn ask_optional(&mut self, prompt: &str) -> Result<Option<String>> {
+        self.ask(prompt).map(Some)
+    }
+    /// Show `prompt` and read a secret value without echoing characters to a
+    /// TTY terminal (falling back to [`Self::ask_optional`] in scripted tests).
+    fn ask_secret(&mut self, prompt: &str) -> Result<Option<String>> {
+        self.ask_optional(prompt)
+    }
+}
+
+/// Interruptible stdin line reader that polls for `Ctrl-C` / shutdown signals
+/// every 50ms instead of blocking inside `SA_RESTART` `read_line` for the 10s
+/// shutdown grace window, and optionally disables terminal `ECHO` for secrets.
+pub fn read_stdin_line_interruptible(prompt: &str, echo: bool) -> Result<Option<String>> {
+    if crate::is_shutdown_requested() {
+        return Err(anyhow::Error::new(
+            crate::errors::SelfwareError::Interrupted,
+        ));
+    }
+    if !prompt.is_empty() {
+        print!("{}", prompt);
+        std::io::stdout().flush()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        struct NoEchoGuard {
+            fd: i32,
+            orig: libc::termios,
+            active: bool,
+        }
+        impl NoEchoGuard {
+            fn enter(fd: i32, disable_echo: bool) -> Self {
+                if !disable_echo {
+                    // Safety: zeroed termios is unused when `active == false`.
+                    return Self {
+                        fd,
+                        orig: unsafe { std::mem::zeroed() },
+                        active: false,
+                    };
+                }
+                let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+                if unsafe { libc::isatty(fd) } == 1
+                    && unsafe { libc::tcgetattr(fd, &mut orig) } == 0
+                {
+                    let mut no_echo = orig;
+                    no_echo.c_lflag &= !libc::ECHO;
+                    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } == 0 {
+                        return Self {
+                            fd,
+                            orig,
+                            active: true,
+                        };
+                    }
+                }
+                Self {
+                    fd,
+                    orig,
+                    active: false,
+                }
+            }
+        }
+        impl Drop for NoEchoGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    unsafe {
+                        let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                    }
+                    println!();
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        }
+
+        let stdin = std::io::stdin();
+        let fd = stdin.as_raw_fd();
+        let _wait_guard = crate::ReplInputWaitGuard::enter();
+        let _echo_guard = NoEchoGuard::enter(fd, !echo);
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            if crate::is_shutdown_requested() {
+                return Err(anyhow::Error::new(
+                    crate::errors::SelfwareError::Interrupted,
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    if crate::is_shutdown_requested() {
+                        return Err(anyhow::Error::new(
+                            crate::errors::SelfwareError::Interrupted,
+                        ));
+                    }
+                    continue;
+                }
+                return Err(err.into());
+            }
+            if rc == 0 {
+                continue;
+            }
+            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                let mut ch = [0u8; 1];
+                let n = unsafe { libc::read(fd, ch.as_mut_ptr().cast(), 1) };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        if crate::is_shutdown_requested() {
+                            return Err(anyhow::Error::new(
+                                crate::errors::SelfwareError::Interrupted,
+                            ));
+                        }
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                if n == 0 {
+                    if bytes.is_empty() {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                if ch[0] == b'\n' {
+                    break;
+                }
+                bytes.push(ch[0]);
+            }
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        Ok(Some(line.trim().to_string()))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = echo;
+        let _wait_guard = crate::ReplInputWaitGuard::enter();
+        let mut line = String::new();
+        let n = std::io::stdin().lock().read_line(&mut line)?;
+        if crate::is_shutdown_requested() {
+            return Err(anyhow::Error::new(
+                crate::errors::SelfwareError::Interrupted,
+            ));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line.trim().to_string()))
+    }
 }
 
 /// Real stdin/stdout implementation.
@@ -33,11 +193,15 @@ impl BootIo for StdinIo {
     }
 
     fn ask(&mut self, prompt: &str) -> Result<String> {
-        print!("{}", prompt);
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line)?;
-        Ok(line.trim().to_string())
+        Ok(self.ask_optional(prompt)?.unwrap_or_default())
+    }
+
+    fn ask_optional(&mut self, prompt: &str) -> Result<Option<String>> {
+        read_stdin_line_interruptible(prompt, true)
+    }
+
+    fn ask_secret(&mut self, prompt: &str) -> Result<Option<String>> {
+        read_stdin_line_interruptible(prompt, false)
     }
 }
 
@@ -250,25 +414,136 @@ pub(crate) fn interview_with_readiness(
     io.say(
         "  [4] Selfware Cloud (https://llm.selfware.design/v1 — deepseek-v4.1-flash, 1M context)",
     );
-    let choice = io.ask("  > ")?;
+    let mut choice = String::new();
+    for attempt in 0..3 {
+        let Some(raw_choice) = io.ask_optional("  > ")? else {
+            io.say("  Cancelled.");
+            return Ok(None);
+        };
+        let trimmed = raw_choice.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "q" | "quit" | "cancel" | "exit"
+        ) {
+            io.say("  Cancelled.");
+            return Ok(None);
+        }
+        if matches!(trimmed, "" | "0" | "1" | "2" | "3" | "4") {
+            choice = if trimmed.is_empty() {
+                "3".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            break;
+        }
+        io.say(&format!(
+            "  Invalid selection `{trimmed}` — enter 0-4 (or `q` to quit)."
+        ));
+        if attempt == 2 {
+            io.say("  Too many invalid selections; aborting setup.");
+            return Ok(None);
+        }
+    }
+
+    let sanitize_entered_api_key = |raw: Option<String>| -> Result<Option<String>> {
+        let Some(k) = raw else {
+            return Ok(None);
+        };
+        let t = k.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        if matches!(
+            t.to_ascii_lowercase().as_str(),
+            "q" | "quit" | "cancel" | "exit" | "n" | "no"
+        ) {
+            return Err(anyhow::anyhow!("__wizard_cancelled__"));
+        }
+        Ok(Some(t.to_string()))
+    };
 
     let (card, model_override, context_override, api_key) = match choice.trim() {
         "0" => (rec_card, None, None, None),
         "1" => {
             io.say("Which OpenRouter recipe?");
             io.say("  [1] openrouter-free  — nemotron-3-ultra free slug, 1M context (recommended)");
-            io.say("  [2] openrouter-inkling — inkling free slug, 256k output budget");
-            let pick = io.ask("  > ")?;
-            let card = if pick.trim() == "2" {
-                find_card("openrouter-inkling").unwrap()
+            io.say("  [2] openrouter-inkling — large-output OpenRouter preset (256k max_tokens)");
+            io.say("  [3] Custom / paid OpenRouter slug — enter any OpenRouter model id (131,072 default ctx)");
+            let mut pick = String::from("1");
+            for attempt in 0..3 {
+                let Some(raw_pick) = io.ask_optional("  > ")? else {
+                    io.say("  Cancelled.");
+                    return Ok(None);
+                };
+                let t = raw_pick.trim();
+                if matches!(t.to_ascii_lowercase().as_str(), "q" | "quit" | "cancel") {
+                    io.say("  Cancelled.");
+                    return Ok(None);
+                }
+                if matches!(t, "" | "1" | "2" | "3") {
+                    pick = if t.is_empty() {
+                        "1".to_string()
+                    } else {
+                        t.to_string()
+                    };
+                    break;
+                }
+                io.say(&format!(
+                    "  Invalid selection `{t}` — enter 1-3 (or `q` to quit)."
+                ));
+                if attempt == 2 {
+                    io.say("  Too many invalid selections; aborting setup.");
+                    return Ok(None);
+                }
+            }
+            let (card, custom_model, custom_ctx) = if pick == "2" {
+                (find_card("openrouter-inkling").unwrap(), None, None)
+            } else if pick == "3" {
+                let mut slug = String::new();
+                for _ in 0..3 {
+                    let Some(entered) = io.ask_optional(
+                        "  OpenRouter model slug (e.g. anthropic/claude-sonnet-4.6, deepseek/deepseek-chat): ",
+                    )?
+                    else {
+                        io.say("  Cancelled.");
+                        return Ok(None);
+                    };
+                    let trimmed = entered.trim();
+                    if matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "q" | "quit" | "cancel"
+                    ) {
+                        io.say("  Cancelled.");
+                        return Ok(None);
+                    }
+                    if !trimmed.is_empty() {
+                        slug = trimmed.to_string();
+                        break;
+                    }
+                    io.say("  An OpenRouter model slug is required for option [3].");
+                }
+                if slug.is_empty() {
+                    bail!("OpenRouter custom option [3] requires a non-empty model slug");
+                }
+                (
+                    find_card("openrouter-free").unwrap(),
+                    Some(slug),
+                    Some(131_072),
+                )
             } else {
-                find_card("openrouter-free").unwrap()
+                (find_card("openrouter-free").unwrap(), None, None)
             };
-            let key = io.ask(
-                "  Paste your OpenRouter API key (stored in your OS keyring, blank to skip): ",
+            let raw_key = io.ask_secret(
+                "  Paste your OpenRouter API key (input hidden; stored in OS keyring, blank to skip, 'q' to cancel): ",
             )?;
-            let api_key = (!key.is_empty()).then_some(key);
-            (card, None, None, api_key)
+            let api_key = match sanitize_entered_api_key(raw_key) {
+                Ok(k) => k,
+                Err(_) => {
+                    io.say("  Cancelled.");
+                    return Ok(None);
+                }
+            };
+            (card, custom_model, custom_ctx, api_key)
         }
         "2" => {
             let readiness = readiness_override.clone().unwrap_or_else(|| {
@@ -317,7 +592,33 @@ pub(crate) fn interview_with_readiness(
                 "  [12] FunctionGemma 270M IT (explicit 32k GGUF card on http://127.0.0.1:8787/v1)",
             );
             io.say("  [13] Apple Silicon MLX server (mlx_lm.server on http://127.0.0.1:8080/v1)");
-            let pick = io.ask("  > ")?;
+            let mut pick = String::from("1");
+            for attempt in 0..3 {
+                let Some(raw_pick) = io.ask_optional("  > ")? else {
+                    io.say("  Cancelled.");
+                    return Ok(None);
+                };
+                let t = raw_pick.trim();
+                if matches!(t.to_ascii_lowercase().as_str(), "q" | "quit" | "cancel") {
+                    io.say("  Cancelled.");
+                    return Ok(None);
+                }
+                if t.is_empty() || t.parse::<u8>().ok().is_some_and(|n| (1..=13).contains(&n)) {
+                    pick = if t.is_empty() {
+                        "1".to_string()
+                    } else {
+                        t.to_string()
+                    };
+                    break;
+                }
+                io.say(&format!(
+                    "  Invalid selection `{t}` — enter 1-13 (or `q` to quit)."
+                ));
+                if attempt == 2 {
+                    io.say("  Too many invalid selections; aborting setup.");
+                    return Ok(None);
+                }
+            }
             match pick.trim() {
                 "4" => (find_card("local-bundled").unwrap(), None, None, None),
                 "5" | "6" => {
@@ -462,10 +763,16 @@ pub(crate) fn interview_with_readiness(
             let go = io.ask(prompt)?;
             match go.trim().to_ascii_lowercase().as_str() {
                 "y" | "yes" | "openrouter" => {
-                    let key = io.ask(
-                        "  Paste your OpenRouter API key (stored in your OS keyring, blank to skip): ",
+                    let raw_key = io.ask_secret(
+                        "  Paste your OpenRouter API key (input hidden; stored in OS keyring, blank to skip, 'q' to cancel): ",
                     )?;
-                    let api_key = (!key.is_empty()).then_some(key);
+                    let api_key = match sanitize_entered_api_key(raw_key) {
+                        Ok(k) => k,
+                        Err(_) => {
+                            io.say("  Cancelled.");
+                            return Ok(None);
+                        }
+                    };
                     (find_card("openrouter-free").unwrap(), None, None, api_key)
                 }
                 "l" | "local" | "bundled" if local_card_name.is_some() => (
@@ -1760,6 +2067,8 @@ pub(crate) async fn verify_tool_and_first_task_stages_in_workspace_with_client(
         "tool_choice": "auto",
         "max_tokens": 160,
         "temperature": 0.0,
+        "enable_thinking": false,
+        "chat_template_kwargs": {"enable_thinking": false},
         "stream": false
     });
 
@@ -1919,7 +2228,7 @@ pub(crate) async fn verify_tool_and_first_task_stages_in_workspace_with_client(
         crate::safety::redact::RedactionContext::Generic,
     )
     .content;
-    let task_sys_prompt = "Summarize the workspace tool result concisely in plain text, naming at least one real file or directory entry discovered in the tool output, without calling any more tools.";
+    let task_sys_prompt = "State in one plain-text sentence at least one real file or directory entry discovered in the workspace tool output, without calling any more tools.";
 
     let stage3_messages = match extracted_call {
         ExtractedProbeToolCall::Native {
@@ -1959,7 +2268,7 @@ pub(crate) async fn verify_tool_and_first_task_stages_in_workspace_with_client(
             {
                 "role": "user",
                 "content": format!(
-                    "<tool_result name=\"{tool_name}\">{real_tool_result_json}</tool_result>\nSummarize the workspace output concisely in plain text, naming at least one real file or directory entry from the result, without calling more tools."
+                    "<tool_result name=\"{tool_name}\">{real_tool_result_json}</tool_result>\nState in one plain-text sentence at least one real file or directory entry from the result above, without calling more tools."
                 )
             }
         ]),
@@ -1970,6 +2279,8 @@ pub(crate) async fn verify_tool_and_first_task_stages_in_workspace_with_client(
         "messages": stage3_messages,
         "max_tokens": 192,
         "temperature": 0.0,
+        "enable_thinking": false,
+        "chat_template_kwargs": {"enable_thinking": false},
         "stream": false
     });
 
@@ -2371,6 +2682,8 @@ pub async fn verify_coding_readiness_evidence_in_workspace_with_offline(
         "messages": [{"role": "user", "content": "Reply with OK"}],
         "max_tokens": 16,
         "temperature": 0.0,
+        "enable_thinking": false,
+        "chat_template_kwargs": {"enable_thinking": false},
         "stream": false
     });
     let mut cmpl_req = client.post(&chat_url).json(&cmpl_body);
@@ -2605,11 +2918,13 @@ where
         }
         io.say(&format!("  Hint: {}", plan.card.hint));
         if attempt == MAX_VERIFY_ATTEMPTS {
-            io.say("  Out of retries. The config stays on disk — fix the backend and run");
-            io.say("  `selfware llm-doctor` to re-verify, or `selfware boot` to start over.");
+            io.say(
+                "  Out of retries — unverified candidate config will be rolled back; start/fix the backend and re-run `selfware boot`.",
+            );
             return Ok(false);
         }
-        let action = io.ask("  [r]etry, [e]dit model/context, [q]uit: ")?;
+        let action =
+            io.ask("  [r]etry, [e]dit model/context, [q]uit (rolls back unverified config): ")?;
         match action.to_ascii_lowercase().as_str() {
             "e" => {
                 let current_model = plan
@@ -2621,12 +2936,23 @@ where
                     plan.model_override = Some(model);
                 }
                 let current_ctx = plan.context_override.unwrap_or(plan.card.context_length);
-                let ctx = io.ask(&format!("  Context length [{}]: ", current_ctx))?;
-                if !ctx.is_empty() {
-                    let parsed: usize = ctx
-                        .parse()
-                        .context("context length must be a positive integer")?;
-                    plan.context_override = Some(parsed);
+                for ctx_try in 0..3 {
+                    let ctx = io.ask(&format!("  Context length [{}]: ", current_ctx))?;
+                    if ctx.is_empty() {
+                        break;
+                    }
+                    match ctx.parse::<usize>().ok().filter(|&n| n > 0) {
+                        Some(parsed) => {
+                            plan.context_override = Some(parsed);
+                            break;
+                        }
+                        None => {
+                            io.say("  Context length must be a positive integer (e.g. 32768).");
+                            if ctx_try == 2 {
+                                bail!("context length must be a positive integer");
+                            }
+                        }
+                    }
                 }
                 emit_config(plan)?;
                 io.say("  Config updated; re-running doctor.");
@@ -2634,7 +2960,7 @@ where
             "r" => {}
             _ => {
                 io.say(
-                    "  Stopping. The config stays on disk; `selfware llm-doctor` re-verifies it.",
+                    "  Stopping — rolling back unverified candidate config; fix the backend and re-run `selfware boot`.",
                 );
                 return Ok(false);
             }
@@ -3282,6 +3608,11 @@ pub(crate) async fn run_boot_auto_for_plan(
     )?;
 
     prevalidate_wizard_plan_without_writing(&plan)?;
+    if crate::is_shutdown_requested() {
+        return Err(anyhow::Error::new(
+            crate::errors::SelfwareError::Interrupted,
+        ));
+    }
 
     auto_say!("selfware boot --auto — autonomous pure-Rust PC discovery & setup");
     auto_say!();
@@ -3360,80 +3691,99 @@ pub(crate) async fn run_boot_auto_for_plan(
                     crate::boot::model::SHIPPED_BOOT_MODEL_ID,
                     ONBOARDING_ADVISORY_CTX,
                 )));
-    let mut started_fg_server = false;
-    if fg_can_boot {
-        auto_say!();
-        auto_say!(
-            "  Consulting local FunctionGemma 270M in-process (pure-Rust backend: {})...",
-            env.capabilities.selected_compute_backend.as_str()
-        );
-        let already_healthy = crate::boot::model::find_healthy_boot_server_port(Some(
-            crate::boot::model::SHIPPED_BOOT_MODEL_ID,
-        ))
-        .await
-        .is_some();
-        let boot_dir_prep = boot_dir.to_path_buf();
-        match run_bounded_onboarding_advisory_with(
-            std::time::Duration::from_secs(20),
-            already_healthy,
-            move || async move {
-                crate::boot::model::ensure_pinned_model_spec(&boot_dir_prep, fg_spec)
-                    .await
-                    .map(|_| ())
-            },
-            || async move {
-                crate::boot::model::ensure_background_boot_server_for_model_with_context(
-                    Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
-                    Some(ONBOARDING_ADVISORY_CTX),
-                )
-                .await
-            },
-        )
-        .await
-        {
-            Ok(base_url)
-                if crate::boot::model::active_boot_server_kind()
-                    != Some(crate::engine::EngineKind::StubHarness) =>
-            {
-                started_fg_server = !already_healthy;
-                if let Some(advisory) =
-                    crate::boot::chat::consult_functiongemma_onboarding_advisory(env, &base_url)
-                        .await
-                {
-                    auto_say!();
-                    auto_say!("FunctionGemma 270M Onboarding Advisory:");
-                    for line in advisory.lines() {
-                        auto_say!("  {line}");
-                    }
-                } else {
-                    auto_say!(
-                        "  FunctionGemma 270M advisory skipped; proceeding with deterministic hardware profile."
-                    );
-                }
-            }
-            Ok(_) => {
-                auto_say!(
-                    "  FunctionGemma 270M server resolved to non-neural StubHarness; proceeding with deterministic hardware profile."
-                );
-            }
-            Err(("prepare", err)) => {
-                auto_say!(
-                    "  FunctionGemma 270M model preparation failed ({err}); proceeding with deterministic hardware profile."
-                );
-            }
-            Err((_, err)) => {
-                auto_say!(
-                    "  FunctionGemma 270M unavailable ({err}); proceeding with deterministic hardware profile."
-                );
-            }
-        }
-    }
-
     let resolved_model = plan
         .model_override
         .clone()
         .unwrap_or_else(|| plan.card.model.to_string());
     let resolved_ctx = plan.context_override.unwrap_or(plan.card.context_length);
+
+    let mut started_fg_server = false;
+    if fg_can_boot {
+        let already_healthy = crate::boot::model::find_healthy_boot_server_port(Some(
+            crate::boot::model::SHIPPED_BOOT_MODEL_ID,
+        ))
+        .await
+        .is_some();
+        let should_boot_fg_server =
+            already_healthy || resolved_model == crate::boot::model::SHIPPED_BOOT_MODEL_ID;
+        if !should_boot_fg_server {
+            let det_report = crate::boot::chat::execute_boot_chat_action(
+                crate::boot::chat::BootChatAction::DiagnoseEnvironment,
+                env,
+            );
+            auto_say!();
+            auto_say!("Environment Preflight Advisory:");
+            for line in det_report.lines() {
+                auto_say!("  {line}");
+            }
+        } else {
+            if crate::is_shutdown_requested() {
+                return Err(anyhow::Error::new(
+                    crate::errors::SelfwareError::Interrupted,
+                ));
+            }
+            auto_say!();
+            auto_say!(
+                "  Consulting local FunctionGemma 270M in-process (pure-Rust backend: {})...",
+                env.capabilities.selected_compute_backend.as_str()
+            );
+            let boot_dir_prep = boot_dir.to_path_buf();
+            match run_bounded_onboarding_advisory_with(
+                std::time::Duration::from_secs(20),
+                already_healthy,
+                move || async move {
+                    crate::boot::model::ensure_pinned_model_spec(&boot_dir_prep, fg_spec)
+                        .await
+                        .map(|_| ())
+                },
+                || async move {
+                    crate::boot::model::ensure_background_boot_server_for_model_with_context(
+                        Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
+                        Some(ONBOARDING_ADVISORY_CTX),
+                    )
+                    .await
+                },
+            )
+            .await
+            {
+                Ok(base_url)
+                    if crate::boot::model::active_boot_server_kind()
+                        != Some(crate::engine::EngineKind::StubHarness) =>
+                {
+                    started_fg_server = !already_healthy;
+                    if let Some(advisory) =
+                        crate::boot::chat::consult_functiongemma_onboarding_advisory(env, &base_url)
+                            .await
+                    {
+                        auto_say!();
+                        auto_say!("FunctionGemma 270M Onboarding Advisory:");
+                        for line in advisory.lines() {
+                            auto_say!("  {line}");
+                        }
+                    } else {
+                        auto_say!(
+                            "  FunctionGemma 270M advisory skipped; proceeding with deterministic hardware profile."
+                        );
+                    }
+                }
+                Ok(_) => {
+                    auto_say!(
+                        "  FunctionGemma 270M server resolved to non-neural StubHarness; proceeding with deterministic hardware profile."
+                    );
+                }
+                Err(("prepare", err)) => {
+                    auto_say!(
+                        "  FunctionGemma 270M model preparation failed ({err}); proceeding with deterministic hardware profile."
+                    );
+                }
+                Err((_, err)) => {
+                    auto_say!(
+                        "  FunctionGemma 270M unavailable ({err}); proceeding with deterministic hardware profile."
+                    );
+                }
+            }
+        }
+    }
 
     if env.hw.simulated {
         if started_fg_server {
@@ -3606,9 +3956,12 @@ async fn probe_cached_local_boot_candidate(
             .await,
         )
     } else if let Some((spec, pf)) = preflight_ok {
+        if crate::is_shutdown_requested() {
+            return None;
+        }
         if !suppress_stdout {
             println!(
-                "  Cached GGUF preflight verified (`{}`, arch `{}`, {:.1} MiB) — starting local server for live coding-readiness verification...",
+                "  [1/3] Cached GGUF verified (`{}`, arch `{}`, {:.1} MiB) — booting pure-Rust local server...",
                 spec.file_name,
                 pf.architecture,
                 spec.size_bytes as f64 / (1024.0 * 1024.0)
@@ -3625,6 +3978,11 @@ async fn probe_cached_local_boot_candidate(
         {
             Ok(Ok(live_url)) => {
                 let res = if crate::agent::is_heavy_local_native_model(resolved_model) {
+                    if !suppress_stdout {
+                        println!(
+                            "  [2/3] Server ready at `{live_url}` — running direct exact-output canary..."
+                        );
+                    }
                     match verify_heavy_model_direct_canary(
                         &live_url,
                         resolved_model,
@@ -3633,12 +3991,17 @@ async fn probe_cached_local_boot_candidate(
                     .await
                     {
                         Ok(()) => {
+                            if !suppress_stdout {
+                                println!(
+                                    "  [3/3] Direct canary passed — verifying live ToolRegistry & grounded workspace task..."
+                                );
+                            }
                             verify_coding_readiness_evidence_in_workspace_with_offline(
                                 &live_url,
                                 resolved_model,
                                 None,
                                 Some(cwd),
-                                std::time::Duration::from_secs(30),
+                                std::time::Duration::from_secs(60),
                                 offline_active,
                             )
                             .await
@@ -3658,12 +4021,17 @@ async fn probe_cached_local_boot_candidate(
                         },
                     }
                 } else {
+                    if !suppress_stdout {
+                        println!(
+                            "  [2/3] Server ready at `{live_url}` — verifying live ToolRegistry & grounded workspace task..."
+                        );
+                    }
                     verify_coding_readiness_evidence_in_workspace_with_offline(
                         &live_url,
                         resolved_model,
                         None,
                         Some(cwd),
-                        std::time::Duration::from_secs(15),
+                        std::time::Duration::from_secs(30),
                         offline_active,
                     )
                     .await
@@ -3740,6 +4108,8 @@ async fn verify_heavy_model_direct_canary(
             "messages": [{"role": "user", "content": "Reply with exactly OK."}],
             "max_tokens": 64,
             "temperature": 0.0,
+            "enable_thinking": false,
+            "chat_template_kwargs": {"enable_thinking": false},
             "stream": false
         }))
         .send()
@@ -4103,18 +4473,29 @@ where
         .as_ref()
         .is_some_and(|o| o.level.is_coding_ready());
 
-    if !candidate_ready && (any_live_probed || probe_outcome.is_some() || explicit_cfg.is_none()) {
+    if crate::is_shutdown_requested() {
+        return Err(anyhow::Error::new(
+            crate::errors::SelfwareError::Interrupted,
+        ));
+    }
+
+    if !candidate_ready
+        && (any_live_probed || probe_outcome.is_some() || explicit_cfg.is_none() || offline_active)
+    {
         let failed_level = match probe_outcome.as_ref().map(|o| o.level) {
             Some(crate::boot::state_machine::ReadinessEvidenceLevel::ConfigWrittenUnverified)
             | None => crate::boot::state_machine::ReadinessEvidenceLevel::Unconfigured,
             Some(level) => level,
         };
+        let default_missing_weights_reason = if offline_active {
+            "local model weights are not cached in SELFWARE_BOOT_DIR while `--offline` zero-egress mode is active; pre-populate GGUF weights offline or omit `--offline` and run `selfware guide --use lfm3 --yes`"
+        } else {
+            "local model weights not yet cached on disk; run `selfware guide --use lfm3 --yes` to download & verify"
+        };
         let base_reason = probe_outcome
             .as_ref()
             .map(|o| o.detail.as_str())
-            .unwrap_or(
-                "local model weights not yet cached on disk; run `selfware guide --use <slug> --yes` to download & verify",
-            );
+            .unwrap_or(default_missing_weights_reason);
         let full_reason = if skipped_summary.is_empty() {
             base_reason.to_string()
         } else {
@@ -4237,59 +4618,41 @@ where
 /// the interactive wizard menu when FunctionGemma weights are already verified
 /// on disk or a local boot server is already listening.
 async fn maybe_print_cached_functiongemma_advisory() {
-    const ONBOARDING_ADVISORY_CTX: usize = 4_096;
     let boot_dir = crate::boot::model::boot_dir();
     let env = crate::boot::chat::probe_boot_chat_environment(&boot_dir);
     if env.hw.simulated {
         return;
     }
-    let fg_path = crate::boot::model::model_path_in(&boot_dir);
-    let fg_spec = crate::boot::model::shipped_boot_model_spec();
-    let fg_cached = crate::boot::model::verify_model_file_spec(&fg_path, fg_spec).unwrap_or(false)
-        || crate::boot::model::find_bundled_model().is_some_and(|p| {
-            crate::boot::model::verify_model_file_spec(&p, fg_spec).unwrap_or(false)
-        });
     let healthy_port = crate::boot::model::find_healthy_boot_server_port(Some(
         crate::boot::model::SHIPPED_BOOT_MODEL_ID,
     ))
     .await;
-    if !fg_cached && healthy_port.is_none() {
-        return;
-    }
-
-    let base_url = if let Some(port) = healthy_port {
-        Some(format!("http://127.0.0.1:{}/v1", port))
-    } else {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            crate::boot::model::ensure_background_boot_server_for_model_with_context(
-                Some(crate::boot::model::SHIPPED_BOOT_MODEL_ID),
-                Some(ONBOARDING_ADVISORY_CTX),
-            ),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    };
-    let Some(base_url) = base_url else {
-        return;
-    };
-    if crate::boot::model::active_boot_server_kind() != Some(crate::engine::EngineKind::StubHarness)
-    {
-        if let Some(advisory) =
-            crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
+    if let Some(port) = healthy_port {
+        let base_url = format!("http://127.0.0.1:{}/v1", port);
+        if crate::boot::model::active_boot_server_kind()
+            != Some(crate::engine::EngineKind::StubHarness)
         {
-            println!("FunctionGemma 270M PC Advisory:");
-            for line in advisory.lines() {
-                println!("  {line}");
+            if let Some(advisory) =
+                crate::boot::chat::consult_functiongemma_onboarding_advisory(&env, &base_url).await
+            {
+                println!("FunctionGemma 270M PC Advisory:");
+                for line in advisory.lines() {
+                    println!("  {line}");
+                }
+                println!();
+                return;
             }
-            println!();
         }
     }
-    if healthy_port.is_none() {
-        crate::boot::model::shutdown_native_boot_server_async().await;
-        crate::boot::model::shutdown_background_boot_server();
+    let det_report = crate::boot::chat::execute_boot_chat_action(
+        crate::boot::chat::BootChatAction::DiagnoseEnvironment,
+        &env,
+    );
+    println!("Environment Preflight Advisory:");
+    for line in det_report.lines() {
+        println!("  {line}");
     }
+    println!();
 }
 
 /// `selfware boot` with no flags: interview → emit → verify loop.
@@ -4313,13 +4676,17 @@ pub async fn run_boot_wizard_for_path(config_path: Option<PathBuf>) -> Result<()
     // EOF and the wizard would persist an all-defaults config the user never
     // asked for.
     if !std::io::stdin().is_terminal() {
-        return Err(crate::errors::confirmation_required_with_context(
+        return Err(crate::errors::interactive_terminal_required_with_context(
             "boot_interactive_wizard",
             "`selfware boot` is an interactive wizard and needs a terminal on stdin. Use `selfware boot --auto` for autonomous PC discovery or `selfware boot --check` for a headless self-test.",
         ));
     }
 
-    maybe_print_cached_functiongemma_advisory().await;
+    // Never block the interactive `selfware boot` menu on a 7-9s live LLM
+    // `/v1/chat/completions` round-trip when `:8787` happens to be running in
+    // another session (`interview_with_readiness` prints the deterministic
+    // measured PC capability summary immediately).
+    let _ = maybe_print_cached_functiongemma_advisory;
 
     let explicit_cfg = config_path.clone();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

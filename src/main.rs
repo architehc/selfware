@@ -139,7 +139,8 @@ async fn async_main() -> ExitCode {
             _ = tokio::time::sleep(std::time::Duration::from_secs(SHUTDOWN_GRACE_SECS)) => {
                 let code = match reason {
                     selfware::ShutdownReason::SignalTerminate => 143,
-                    _ => 1,
+                    selfware::ShutdownReason::UserInterrupt => 130,
+                    selfware::ShutdownReason::Timeout => 1,
                 };
                 selfware::boot::model::shutdown_background_boot_server();
                 selfware::output::restore_terminal_before_exit();

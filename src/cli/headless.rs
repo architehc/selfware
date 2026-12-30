@@ -145,6 +145,19 @@ pub struct SessionResult {
     /// Deep-synthesis tasks explicitly restored when primary connectivity returned (`/restore-primary`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_work_restored: Vec<String>,
+    /// Positive completion evidence for clean read-only runs (`COMPLETED_READ_ONLY: ...`, `P1.1`),
+    /// kept distinct from `failure_mode` (which is `None` on clean read-only success).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_detail: Option<String>,
+    /// True strictly when a run timed out (`TIMEOUT` / `CALL_TIME_CAP`) *after* observing and
+    /// reconciling filesystem mutations (`outcome == "partial_reconciled_timeout"`, `exit_status != 0`,
+    /// `P0.5` & `P1.5`). Never set on clean completion or 0-mutation timeouts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_reconciled_timeout: Option<bool>,
+    /// Latest turn's separated warm-prefix reuse, cold prefill evaluation, TTFT, decode
+    /// throughput, and prefix-cache eviction telemetry (`P1.4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_timing: Option<crate::agent::llm_wait::LlmTimingBreakdown>,
 }
 
 /// Individual event emitted in `--output-format stream-json` mode.
@@ -1029,6 +1042,9 @@ mod audit18_io_error_tests {
             backend_changes: Vec::new(),
             queued_work_pending: Vec::new(),
             queued_work_restored: Vec::new(),
+            completion_detail: None,
+            partial_reconciled_timeout: None,
+            llm_timing: None,
         };
         assert!(try_emit_result_to(FailingWriter, &result, None).is_err());
     }

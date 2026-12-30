@@ -81,7 +81,8 @@ class FoxWaxSealAndDeviceMotionUnitTest {
 
     @Test
     fun runtimeDefaultAndFromBuildPropertiesReportHonestDeviceLabelsAndPixelTensorSignature() {
-        // Real Google Pixel 10 Pro (Android 16 / API 36, Tensor G5)
+        // Real Google Pixel 10 Pro (Android 16 / API 36, Tensor G5): Build-only profile marks
+        // RAM/features unmeasured (AGENTS.md Rules 3 & 4) while still recognizing Pixel/Tensor identity.
         val pixel10Pro = AndroidDeviceHardwareProfile.fromBuildProperties(
             model = "Pixel 10 Pro",
             manufacturer = "Google",
@@ -89,15 +90,18 @@ class FoxWaxSealAndDeviceMotionUnitTest {
             sdkInt = 36,
             socModel = "Tensor G5"
         )
-        assertEquals("Google Pixel 10 Pro (API 36)", pixel10Pro.label)
+        assertEquals("Google Pixel 10 Pro (API 36 · unmeasured)", pixel10Pro.label)
         assertEquals(36, pixel10Pro.sdkInt)
         assertTrue(!pixel10Pro.isEmulator)
+        assertTrue(!pixel10Pro.isHardwareMeasured)
+        assertEquals(0, pixel10Pro.ramGb)
         assertEquals(
             AndroidDeviceMotionSignature.TENSOR_TPU_WAVE,
             AndroidDeviceMotionSignature.forHardwareProfile(pixel10Pro)
         )
 
-        // Real Samsung Galaxy S25 Ultra (Android 15 / API 35)
+        // Real Samsung Galaxy S25 Ultra (Android 15 / API 35): stays conservative AIRGAP_RADAR_PING
+        // until real Context measurement proves >= 8 GB RAM and StrongBox, then upgrades to VULKAN_16KB_LATTICE.
         val s25Ultra = AndroidDeviceHardwareProfile.fromBuildProperties(
             model = "SM-S938B",
             manufacturer = "samsung",
@@ -105,11 +109,22 @@ class FoxWaxSealAndDeviceMotionUnitTest {
             sdkInt = 35,
             socModel = "SM8750"
         )
-        assertEquals("Samsung SM-S938B (API 35)", s25Ultra.label)
+        assertEquals("Samsung SM-S938B (API 35 · unmeasured)", s25Ultra.label)
         assertEquals(35, s25Ultra.sdkInt)
+        assertTrue(!s25Ultra.isHardwareMeasured)
+        assertEquals(
+            AndroidDeviceMotionSignature.AIRGAP_RADAR_PING,
+            AndroidDeviceMotionSignature.forHardwareProfile(s25Ultra)
+        )
+        val s25UltraMeasured = s25Ultra.copy(
+            label = "Samsung SM-S938B (API 35 · 12 GB)",
+            ramGb = 12,
+            hasStrongBoxKeystore = true,
+            isHardwareMeasured = true
+        )
         assertEquals(
             AndroidDeviceMotionSignature.VULKAN_16KB_LATTICE,
-            AndroidDeviceMotionSignature.forHardwareProfile(s25Ultra)
+            AndroidDeviceMotionSignature.forHardwareProfile(s25UltraMeasured)
         )
 
         // Codename-only Tensor device still carries honest Tensor hint -> TENSOR_TPU_WAVE
@@ -121,12 +136,13 @@ class FoxWaxSealAndDeviceMotionUnitTest {
             socModel = "Tensor G5"
         )
         assertTrue(tensorCodename.label.contains("Tensor G5"))
+        assertTrue(tensorCodename.label.contains("unmeasured"))
         assertEquals(
             AndroidDeviceMotionSignature.TENSOR_TPU_WAVE,
             AndroidDeviceMotionSignature.forHardwareProfile(tensorCodename)
         )
 
-        // Foldable Pixel still prioritizes DUAL_PANE_HINGE_UNFOLD
+        // Foldable Pixel prioritizes DUAL_PANE_HINGE_UNFOLD once hinge/foldable capability is measured
         val pixelFold = AndroidDeviceHardwareProfile.fromBuildProperties(
             model = "Pixel 9 Pro Fold",
             manufacturer = "Google",
@@ -134,20 +150,26 @@ class FoxWaxSealAndDeviceMotionUnitTest {
             sdkInt = 35,
             socModel = "Tensor G4"
         )
-        assertTrue(pixelFold.isFoldableDualPaneCapable)
+        assertTrue(!pixelFold.isFoldableDualPaneCapable)
+        val pixelFoldMeasured = pixelFold.copy(
+            isFoldableDualPaneCapable = true,
+            ramGb = 16,
+            isHardwareMeasured = true
+        )
+        assertTrue(pixelFoldMeasured.isFoldableDualPaneCapable)
         assertEquals(
             AndroidDeviceMotionSignature.DUAL_PANE_HINGE_UNFOLD,
-            AndroidDeviceMotionSignature.forHardwareProfile(pixelFold)
+            AndroidDeviceMotionSignature.forHardwareProfile(pixelFoldMeasured)
         )
 
-        // Budget API 29 device keeps honest minSdk 29 fallback and AIRGAP_RADAR_PING
+        // Budget API 29 device keeps honest minSdk 29 unmeasured fallback and AIRGAP_RADAR_PING
         val budgetApi29 = AndroidDeviceHardwareProfile.fromBuildProperties(
             model = "Moto G Power",
             manufacturer = "motorola",
             fingerprint = "motorola/sofia/sofia:10/QPM30/1:user/release-keys",
             sdkInt = 29
         )
-        assertEquals("Motorola Moto G Power (API 29)", budgetApi29.label)
+        assertEquals("Motorola Moto G Power (API 29 · unmeasured)", budgetApi29.label)
         assertEquals(29, budgetApi29.sdkInt)
         assertTrue(!budgetApi29.hasStrongBoxKeystore)
         assertEquals(
@@ -168,7 +190,7 @@ class FoxWaxSealAndDeviceMotionUnitTest {
             AndroidDeviceMotionSignature.forHardwareProfile(pixelEmulator)
         )
 
-        // Null / empty JVM unit-test Build fields degrade cleanly without throwing
+        // Null / empty JVM unit-test Build fields degrade cleanly to honest unmeasured API 29 fallback
         val jvmFallback = AndroidDeviceHardwareProfile.fromBuildProperties(
             model = null,
             manufacturer = null,
@@ -176,10 +198,11 @@ class FoxWaxSealAndDeviceMotionUnitTest {
             sdkInt = 0,
             socModel = null
         )
-        assertTrue(jvmFallback.label.isNotBlank())
-        assertEquals(35, jvmFallback.sdkInt)
+        assertEquals("Android Device (API 29 · RAM unmeasured)", jvmFallback.label)
+        assertEquals(29, jvmFallback.sdkInt)
+        assertTrue(!jvmFallback.isHardwareMeasured)
         assertEquals(
-            AndroidDeviceMotionSignature.VULKAN_16KB_LATTICE,
+            AndroidDeviceMotionSignature.AIRGAP_RADAR_PING,
             AndroidDeviceMotionSignature.forHardwareProfile(jvmFallback)
         )
 

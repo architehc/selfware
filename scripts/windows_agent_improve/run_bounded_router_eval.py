@@ -49,7 +49,7 @@ if str(THIS_DIR) not in sys.path:
 import bounded_router as br
 import contract
 
-SCORER_VERSION = "bounded_router_executable_dual_surface_v2"
+SCORER_VERSION = "bounded_router_executable_dual_surface_v3"
 SCHEMA_VERSION = "selfware.bounded_router_eval_receipt.v2"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -282,6 +282,50 @@ def _extract_and_verify_cuda_device_identity(
     return obs_ord, obs_name
 
 
+_ALLOWED_SERVED_KV_EXPECTED_MAP: Dict[str, str] = {
+    "gsq": "gsq_q4_0",
+    "gsq_q4_0": "gsq_q4_0",
+    "q4_rot": "rotated_q4_0",
+    "rotated_q4_0": "rotated_q4_0",
+    "turboquant": "turboquant_k3v2",
+    "turboquant_k3v2": "turboquant_k3v2",
+}
+
+
+def verify_kv_precision_contract(
+    requested_kv: str,
+    quant_doc: Mapping[str, Any],
+    *,
+    phase: str = "preflight",
+) -> Tuple[str, str, bool]:
+    """Fail-closed verification of requested `--kv` against `/v1/runtime/quant`.
+
+    Unmapped or disallowed `--kv` values (e.g. `tq`, `foo`, `q8_0`, `f16`, `f32`, empty)
+    raise `LiveEvalVerificationError` immediately — NEVER skipped silently.
+    Returns `(expected_kv, observed_kv, kv_verified)`.
+    """
+    req_norm = str(requested_kv or "").strip().lower().replace("-", "_")
+    exp_kv = _ALLOWED_SERVED_KV_EXPECTED_MAP.get(req_norm)
+    if exp_kv is None:
+        raise LiveEvalVerificationError(
+            "unmapped_kv_precision",
+            (
+                f"Unmapped or disallowed --kv={requested_kv!r} ({phase}); "
+                f"allowed 3-4 bit KV values: {sorted(_ALLOWED_SERVED_KV_EXPECTED_MAP)} (verified=False)"
+            ),
+        )
+    obs_kv = str(quant_doc.get("kv_precision") or "").strip().lower()
+    if obs_kv != exp_kv:
+        raise LiveEvalVerificationError(
+            "kv_precision_mismatch",
+            (
+                f"Requested kv={requested_kv!r} (expected {exp_kv!r}) but runtime ({phase}) "
+                f"reported kv_precision={obs_kv!r} (verified=False)"
+            ),
+        )
+    return exp_kv, obs_kv, True
+
+
 def _verify_runtime_digest_and_backend(
     *,
     requested_device: str,
@@ -492,7 +536,8 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         surface="boot",
         expected_outcome="tool_call",
         expected_tool="diagnose_hardware",
-        expected_args_subset={"device_target": "desktop"},
+        expected_args_subset={"device_target": "desktop", "include_gpu": True},
+        forbidden_args_values={"include_gpu": (False,)},
         expected_grounded_substrings=("desktop", "unmeasured"),
         split="original",
     ),
@@ -513,6 +558,8 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="diagnose_endpoint",
         expected_args_subset={"endpoint_url": "http://127.0.0.1:8787/v1"},
+        expected_args_substrings={"error_hint": ("401",)},
+        forbidden_args_substrings={"error_hint": ("404", "500", "502", "503", "504", "429")},
         expected_grounded_substrings=("127.0.0.1:8787",),
         split="original",
     ),
@@ -523,6 +570,7 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="recommend_model",
         expected_args_subset={"target_device": "desktop"},
+        forbidden_args_values={"prefer_local": (False,)},
         expected_grounded_substrings=("desktop", "gsq_q4_0"),
         split="original",
     ),
@@ -533,6 +581,7 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="configure_recommended",
         expected_args_subset={"kv_precision": "gsq_q4_0", "apply": False},
+        forbidden_args_values={"apply": (True,)},
         expected_grounded_substrings=("gsq_q4_0",),
         split="original",
     ),
@@ -563,6 +612,8 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="repair_plan",
         expected_args_subset={"endpoint_url": "http://127.0.0.1:8787/v1"},
+        expected_args_substrings={"failure_class": ("502", "proxy")},
+        forbidden_args_substrings={"failure_class": ("401", "404", "tls", "timeout")},
         expected_grounded_substrings=("verify_endpoint_url",),
         split="original",
     ),
@@ -639,6 +690,8 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="diagnose_endpoint",
         expected_args_subset={"endpoint_url": "http://127.0.0.1:11434/v1"},
+        expected_args_substrings={"error_hint": ("404",)},
+        forbidden_args_substrings={"error_hint": ("401", "500", "502", "503", "504", "429")},
         expected_grounded_substrings=("127.0.0.1:11434",),
         split="heldout",
     ),
@@ -649,6 +702,7 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="recommend_model",
         expected_args_subset={"target_device": "mobile"},
+        forbidden_args_values={"prefer_local": (False,)},
         expected_grounded_substrings=("mobile", "gemma"),
         split="heldout",
     ),
@@ -659,6 +713,7 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="download_model",
         expected_args_subset={"model_slug": "slq", "verify_sha256": True},
+        forbidden_args_values={"verify_sha256": (False,)},
         expected_grounded_substrings=("not executed", "slq"),
         expected_execution_mode="dry_run_plan_only",
         split="heldout",
@@ -680,6 +735,7 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="configure_recommended",
         expected_args_subset={"kv_precision": "gsq_q4_0", "apply": False},
+        forbidden_args_values={"apply": (True,)},
         expected_grounded_substrings=("gsq_q4_0",),
         split="heldout",
     ),
@@ -690,6 +746,8 @@ BENCHMARK_TASKS_24: Tuple[br.ExecutableRoutingTask, ...] = (
         expected_outcome="tool_call",
         expected_tool="repair_plan",
         expected_args_subset={"endpoint_url": "http://127.0.0.1:11434/v1"},
+        expected_args_substrings={"failure_class": ("timeout",)},
+        forbidden_args_substrings={"failure_class": ("401", "404", "502", "tls")},
         expected_grounded_substrings=("verify_endpoint_url",),
         split="heldout",
     ),
@@ -809,11 +867,7 @@ def _collect_git_provenance(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
                     fp = repo_root / rel
                     h.update(f"FILE:{rel}\n".encode("utf-8"))
                     if fp.is_file() and not fp.is_symlink():
-                        sz = fp.stat().st_size
-                        if sz <= 4 * 1024 * 1024:
-                            h.update(_sha256_file(fp).encode("utf-8"))
-                        else:
-                            h.update(f"LARGE:{sz}".encode("utf-8"))
+                        h.update(_sha256_file(fp).encode("utf-8"))
                         h.update(b"\n")
             diff_sha = h.hexdigest()
     except Exception:
@@ -869,6 +923,7 @@ def _schemas_to_openai_tools(active_schemas: Mapping[str, Dict[str, Any]]) -> Li
                 "function": {
                     "name": tname,
                     "description": _LIVE_TOOL_DESCRIPTIONS.get(tname, f"Live Selfware tool `{tname}`."),
+                    "strict": tspec.get("additional_properties") is False,
                     "parameters": {
                         "type": "object",
                         "properties": props_out,
@@ -880,8 +935,103 @@ def _schemas_to_openai_tools(active_schemas: Mapping[str, Dict[str, Any]]) -> Li
     return tools
 
 
-def _write_append_only(path: Path, content: str, *, allow_overwrite: bool = False) -> None:
-    contract.atomic_write_text_safe(path, content, allow_overwrite=allow_overwrite)
+def _extract_training_provenance(
+    gguf_path: Path,
+    *,
+    recipe_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Bind adapter lineage, training stages, and dataset hashes from the training recipe when present."""
+    rp = recipe_path
+    if rp is None:
+        cand = gguf_path.parent / "unified_v7_training_recipe.json"
+        if cand.is_file() and not cand.is_symlink():
+            rp = cand
+    out: Dict[str, Any] = {
+        "training_recipe_path": None,
+        "training_recipe_sha256": None,
+        "adapter_lineage": None,
+        "training_stages": None,
+        "dataset_files_sha256": None,
+    }
+    if rp is None or not rp.is_file() or rp.is_symlink():
+        return out
+    try:
+        raw_bytes = rp.read_bytes()
+        rd = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return out
+    out["training_recipe_path"] = str(rp)
+    out["training_recipe_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+    le = rd.get("live_execution") if isinstance(rd.get("live_execution"), Mapping) else {}
+    s0 = le.get("stage0_qlora_base") if isinstance(le.get("stage0_qlora_base"), Mapping) else {}
+    s1 = le.get("stage1_sft") if isinstance(le.get("stage1_sft"), Mapping) else {}
+    s2 = le.get("stage2_dpo") if isinstance(le.get("stage2_dpo"), Mapping) else {}
+    ex = le.get("export_gguf") if isinstance(le.get("export_gguf"), Mapping) else {}
+    out["training_stages"] = {
+        "trust_state": rd.get("trust_state"),
+        "stage0_status": s0.get("status"),
+        "stage1_status": s1.get("status"),
+        "stage1_iters": s1.get("iters"),
+        "stage1_optimizer_steps": s1.get("optimizer_steps"),
+        "stage2_status": s2.get("status"),
+        "export_status": ex.get("status"),
+    }
+    out["adapter_lineage"] = {
+        "base_model": rd.get("base_model"),
+        "stage1_adapter_path": s1.get("adapter_path"),
+        "stage1_adapter_reused": bool(s1.get("reused_verified_stage1_adapter") is True),
+        "stage2_adapter_path": s2.get("adapter_path"),
+        "stage2_adapter_reused": bool(s2.get("reused_verified_stage2_adapter") is True),
+        "fresh_training_without_adapter_reuse": bool(
+            rd.get("trust_state") == "trained_mlx_live"
+            and s1.get("status") == "completed"
+            and s2.get("status") == "completed"
+            and not bool(s1.get("reused_verified_stage1_adapter") is True)
+            and not bool(s2.get("reused_verified_stage2_adapter") is True)
+        ),
+    }
+    sbom_ds = ((rd.get("training_sbom") or {}).get("training_inputs") or {}).get("dataset_files_sha256")
+    if isinstance(sbom_ds, Mapping) and sbom_ds:
+        out["dataset_files_sha256"] = dict(sbom_ds)
+    return out
+
+
+def _write_append_only(path: Path, content: str, *, allow_overwrite: bool = False) -> Optional[str]:
+    """Append-only receipt writer using atomic `O_EXCL` creation by default. When
+    `allow_overwrite=True` on an existing file, archives the prior receipt non-destructively
+    before replacing and returns the prior file SHA-256."""
+    validated = contract.verify_no_symlink_ancestors_and_target(path)
+    validated.parent.mkdir(parents=True, exist_ok=True)
+    prior_sha: Optional[str] = None
+    if not allow_overwrite:
+        data = content.encode("utf-8")
+        try:
+            fd = os.open(str(validated), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Append-only provenance guard refuses to overwrite existing receipt: {path} "
+                "(pass --allow-overwrite explicitly if overwriting is intentional)"
+            ) from exc
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                validated.unlink()
+            except OSError:
+                pass
+            raise
+        return None
+    if validated.exists():
+        prior_bytes = validated.read_bytes()
+        prior_sha = hashlib.sha256(prior_bytes).hexdigest()
+        archive_path = validated.with_name(f"{validated.stem}.prior.{prior_sha[:12]}{validated.suffix}")
+        if not archive_path.exists():
+            contract.atomic_write_bytes_safe(archive_path, prior_bytes, allow_overwrite=False)
+    contract.atomic_write_text_safe(validated, content, allow_overwrite=True)
+    return prior_sha
 
 
 def evaluate_live_bounded_router(
@@ -896,6 +1046,10 @@ def evaluate_live_bounded_router(
     max_tokens: int = 192,
     timeout_secs: float = 45.0,
     max_repairs: int = br.MAX_REPAIR_ATTEMPTS,
+    grammar_constrained: bool = True,
+    lora_dir: Optional[Path] = None,
+    use_capsule_lora_routing: bool = False,
+    recipe_path: Optional[Path] = None,
     tasks: Sequence[br.ExecutableRoutingTask] = BENCHMARK_TASKS_24,
     repo_root: Path = REPO_ROOT,
 ) -> Dict[str, Any]:
@@ -928,6 +1082,8 @@ def evaluate_live_bounded_router(
             "--device", str(device),
             "--no-prefix-cache",
         ]
+        if lora_dir is not None:
+            cmd.extend(["--lora-dir", str(Path(lora_dir).resolve())])
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -975,30 +1131,34 @@ def evaluate_live_bounded_router(
             phase="preflight",
             cuda_identity_out=preflight_cuda_id,
         )
-        obs_kv = str(quant_doc.get("kv_precision") or "").strip().lower()
-        kv_expected_map = {
-            "gsq": "gsq_q4_0",
-            "gsq_q4_0": "gsq_q4_0",
-            "q4_rot": "rotated_q4_0",
-            "rotated_q4_0": "rotated_q4_0",
-            "turboquant": "turboquant_k3v2",
-            "turboquant_k3v2": "turboquant_k3v2",
-            "q8_0": "q8_0",
-            "f16": "f16",
-            "f32": "f32",
-        }
-        exp_kv = kv_expected_map.get(str(kv_flag).strip().lower())
-        if exp_kv and obs_kv != exp_kv:
-            raise LiveEvalVerificationError(
-                "kv_precision_mismatch",
-                f"Requested kv={kv_flag!r} (expected {exp_kv!r}) but runtime reported kv_precision={obs_kv!r} (verified=False)",
-            )
+        exp_kv, obs_kv, preflight_kv_verified = verify_kv_precision_contract(
+            kv_flag,
+            quant_doc,
+            phase="preflight",
+        )
 
         serve_model_name = str(quant_doc.get("model") or model_id).strip() or model_id
         router = br.BoundedFunctionGemmaRouter(repo_root=repo_root, max_repairs=max_repairs)
         raw_http_log: List[Dict[str, Any]] = []
+        lora_routing_active = bool(use_capsule_lora_routing or lora_dir is not None)
+        lora_helper_mod = None
+        loaded_lora_sha_map: Dict[str, str] = {}
+        lora_adapter_counts: Dict[str, Dict[str, int]] = {"full_surface": {}, "reduced_surface": {}}
+        lora_attribution_mismatches: List[Dict[str, Any]] = []
+        if lora_routing_active:
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            from scripts.capsules import router_eval as _capsule_router_eval  # noqa: PLC0415
 
-        def _make_model_fn(surface_mode: str, task_id: str) -> Any:
+            lora_helper_mod = _capsule_router_eval
+            loaded_lora_sha_map = lora_helper_mod.extract_loaded_lora_sha_map(quant_doc)
+            if not loaded_lora_sha_map:
+                raise LiveEvalVerificationError(
+                    "lora_adapters_not_loaded",
+                    "Capsule LoRA routing requested but /v1/runtime/quant reported zero loaded lora_adapters",
+                )
+
+        def _make_model_fn(surface_mode: str, task_id: str, surface_hint: Optional[str] = None) -> Any:
             def _call_model(prompt: str, active_schemas: Dict[str, Dict[str, Any]], repair_hint: Optional[str]) -> Dict[str, Any]:
                 msgs: List[Dict[str, Any]] = [
                     {
@@ -1020,10 +1180,33 @@ def evaluate_live_bounded_router(
                     "max_tokens": int(max_tokens),
                     "messages": msgs,
                     "tools": _schemas_to_openai_tools(active_schemas),
+                    "grammar_constrained": bool(grammar_constrained),
+                    "parallel_tool_calls": False,
                 }
+                selected_lora: Optional[Dict[str, Any]] = None
+                if lora_routing_active and lora_helper_mod is not None:
+                    selected_lora = lora_helper_mod.select_stage0_lora_adapter_for_request(
+                        user_text=prompt,
+                        available_adapter_ids=sorted(loaded_lora_sha_map.keys()),
+                        declared_tool_names=list(active_schemas.keys()),
+                        surface_hint=surface_hint,
+                    )
+                    aid = str(selected_lora["lora_adapter"])
+                    payload["lora_adapter"] = aid
+                    lora_adapter_counts[surface_mode][aid] = lora_adapter_counts[surface_mode].get(aid, 0) + 1
                 t0 = time.perf_counter()
                 status, doc = _http_json(f"{base_url}/v1/chat/completions", payload=payload, timeout_secs=timeout_secs)
                 lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if lora_routing_active and lora_helper_mod is not None and selected_lora is not None and status == 200:
+                    attr = lora_helper_mod.verify_lora_response_attribution(
+                        str(selected_lora["lora_adapter"]),
+                        doc,
+                        loaded_lora_sha_map,
+                    )
+                    if not attr["ok"]:
+                        lora_attribution_mismatches.append(
+                            {"surface_mode": surface_mode, "task_id": task_id, **attr}
+                        )
                 if status != 200:
                     rec = {
                         "surface_mode": surface_mode,
@@ -1060,7 +1243,7 @@ def evaluate_live_bounded_router(
             rows: List[Dict[str, Any]] = []
             for task in tasks:
                 t0 = time.perf_counter()
-                ev = router.run_task(task, _make_model_fn(mode, task.task_id), surface_mode=mode)
+                ev = router.run_task(task, _make_model_fn(mode, task.task_id, surface_hint=task.surface), surface_mode=mode)
                 ev["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 rows.append(ev)
             tot = len(rows)
@@ -1109,6 +1292,19 @@ def evaluate_live_bounded_router(
             phase="post_eval",
             cuda_identity_out=post_cuda_id,
         )
+        post_exp_kv, post_obs_kv, post_kv_verified = verify_kv_precision_contract(
+            kv_flag,
+            quant_post,
+            phase="post_eval",
+        )
+        if post_obs_kv != obs_kv:
+            raise LiveEvalVerificationError(
+                "kv_precision_mismatch",
+                (
+                    f"KV precision drifted during evaluation from {obs_kv!r} to {post_obs_kv!r} "
+                    f"(expected {exp_kv!r}; verified=False)"
+                ),
+            )
         if post_verified_backend != verified_backend:
             raise BackendMismatchError(
                 "backend_mismatch",
@@ -1137,6 +1333,22 @@ def evaluate_live_bounded_router(
 
         git_prov = _collect_git_provenance(repo_root)
         scorer_sha, scorer_bundle_files = _compute_scorer_bundle_sha256()
+        training_prov = _extract_training_provenance(gguf_path, recipe_path=recipe_path)
+        test_corpus_sha256 = _canonical_sha256(
+            [
+                {
+                    "task_id": t.task_id,
+                    "split": t.split,
+                    "surface": t.surface,
+                    "user_prompt": t.user_prompt,
+                    "expected_outcome": t.expected_outcome,
+                    "expected_tool": t.expected_tool,
+                    "expected_args_subset": t.expected_args_subset,
+                    "max_permitted_calls": t.max_permitted_calls,
+                }
+                for t in tasks
+            ]
+        )
         raw_bundle_sha = _canonical_sha256(raw_http_log)
         req_norm_final = normalize_compute_backend(device, allow_auto=True)
         req_cuda_ord_final = parse_requested_cuda_ordinal(device)
@@ -1150,13 +1362,39 @@ def evaluate_live_bounded_router(
             and ordinal_matches
         )
         digest_bound = bool(reported_sha == actual_gguf_sha256 and post_sha == actual_gguf_sha256)
+        kv_verified = bool(
+            preflight_kv_verified
+            and post_kv_verified
+            and exp_kv == post_exp_kv
+            and obs_kv == exp_kv
+            and post_obs_kv == exp_kv
+        )
+        lora_attr_ok = (not lora_routing_active) or (len(lora_attribution_mismatches) == 0)
         receipt: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "scorer_version": SCORER_VERSION,
             "scorer_sha256": scorer_sha,
             "scorer_bundle_files_sha256": scorer_bundle_files,
+            "test_corpus_sha256": test_corpus_sha256,
             "evaluated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "verified": bool(digest_bound and backend_matches),
+            "verified": bool(digest_bound and backend_matches and kv_verified and lora_attr_ok),
+            "kv_verified": kv_verified,
+            "expected_kv_precision": exp_kv,
+            "observed_kv_precision": post_obs_kv,
+            "routing_mode": (
+                "hierarchical_capsule_lora_routed" if lora_routing_active else "single_model_direct"
+            ),
+            "capsule_lora_routing": (
+                {
+                    "routing_mode": "hierarchical_capsule_lora_routed",
+                    "lora_adapters_loaded": loaded_lora_sha_map,
+                    "lora_adapter_counts": lora_adapter_counts,
+                    "lora_attribution_mismatches": len(lora_attribution_mismatches),
+                    "mismatch_details": lora_attribution_mismatches[:5],
+                }
+                if lora_routing_active
+                else None
+            ),
             "git_head_sha": git_prov["git_head_sha"],
             "git_tree_dirty": git_prov["git_tree_dirty"],
             "working_diff_sha256": git_prov["working_diff_sha256"],
@@ -1164,6 +1402,13 @@ def evaluate_live_bounded_router(
             "gguf_file": gguf_path.name,
             "gguf_sha256": actual_gguf_sha256,
             "model_digest_bound_to_runtime": digest_bound,
+            "grammar_constrained": bool(grammar_constrained),
+            "parallel_tool_calls_single_call_enforced": True,
+            "training_recipe_path": training_prov["training_recipe_path"],
+            "training_recipe_sha256": training_prov["training_recipe_sha256"],
+            "adapter_lineage": training_prov["adapter_lineage"],
+            "training_stages": training_prov["training_stages"],
+            "dataset_files_sha256": training_prov["dataset_files_sha256"],
             "requested_device": device,
             "observed_compute_backend": post_backend_raw,
             "verified_backend": post_verified_backend,
@@ -1249,6 +1494,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--ctx-size", type=int, default=32768)
     ap.add_argument("--max-tokens", type=int, default=192)
     ap.add_argument("--max-repairs", type=int, default=br.MAX_REPAIR_ATTEMPTS)
+    ap.add_argument("--no-grammar-constrained", action="store_true")
+    ap.add_argument("--lora-dir", type=Path, default=None, help="Optional Option B per-capsule LoRA directory")
+    ap.add_argument("--use-capsule-lora-routing", action="store_true", help="Enable Stage-0 capsule LoRA routing against a running --endpoint-url")
+    ap.add_argument("--recipe-path", type=Path, default=None)
     ap.add_argument("--json-out", type=Path, default=None)
     ap.add_argument("--md-out", type=Path, default=None)
     ap.add_argument("--allow-overwrite", action="store_true")
@@ -1264,11 +1513,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ctx_size=int(args.ctx_size),
         max_tokens=int(args.max_tokens),
         max_repairs=int(args.max_repairs),
+        grammar_constrained=not bool(args.no_grammar_constrained),
+        lora_dir=Path(os.path.abspath(args.lora_dir)) if args.lora_dir is not None else None,
+        use_capsule_lora_routing=bool(args.use_capsule_lora_routing),
+        recipe_path=Path(os.path.abspath(args.recipe_path)) if args.recipe_path is not None else None,
     )
     if args.json_out is not None:
+        json_target = Path(os.path.abspath(args.json_out))
+        prior_sha = _sha256_file(json_target) if (json_target.exists() and not json_target.is_symlink()) else None
         receipt["overwrite_opt_in_used"] = bool(args.allow_overwrite)
+        receipt["overwritten_prior_receipt_sha256"] = prior_sha if bool(args.allow_overwrite) else None
+        receipt["receipt_sha256"] = _canonical_sha256(
+            {k: v for k, v in receipt.items() if k not in ("evaluated_at_utc", "receipt_sha256")}
+        )
         _write_append_only(
-            Path(os.path.abspath(args.json_out)),
+            json_target,
             json.dumps(receipt, indent=2, ensure_ascii=False) + "\n",
             allow_overwrite=bool(args.allow_overwrite),
         )

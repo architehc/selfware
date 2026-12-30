@@ -680,7 +680,7 @@ pub(crate) fn broad_discovery_file_is_safe_in_root(root: &Path, path: &Path) -> 
 /// [`crate::tools::file::MAX_SOURCE_READ_SIZE`] (`10 MiB`), returning the
 /// typed error (`ToolError::FileTooLarge` or `std::io::Error`) for callers
 /// that distinguish oversized skips from binary/permission failures.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn read_broad_discovery_utf8_detailed(path: &Path) -> anyhow::Result<String> {
     if path_contains_private_discovery_state(path) {
         return Err(
@@ -709,7 +709,7 @@ pub(crate) fn read_broad_discovery_utf8_detailed_in_root(
 /// Read one implicitly discovered corpus file as UTF-8 from a single
 /// descriptor checked by [`open_broad_discovery_regular`], capped at
 /// [`crate::tools::file::MAX_SOURCE_READ_SIZE`].
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn read_broad_discovery_utf8(path: &Path) -> std::io::Result<String> {
     read_broad_discovery_utf8_detailed(path).map_err(|err| {
         if let Some(io_err) = err.downcast_ref::<std::io::Error>() {

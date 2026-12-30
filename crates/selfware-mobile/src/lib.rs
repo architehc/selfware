@@ -89,6 +89,59 @@
 #![deny(missing_docs)]
 
 pub mod app_archetype_catalog;
+
+pub(crate) mod boot {
+    pub(crate) mod hf_hub {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, OnceLock};
+        use std::time::SystemTime;
+
+        type GgufShaMemoKey = (PathBuf, u64, Option<SystemTime>);
+
+        fn memo_cache() -> &'static Mutex<HashMap<GgufShaMemoKey, String>> {
+            static CACHE: OnceLock<Mutex<HashMap<GgufShaMemoKey, String>>> = OnceLock::new();
+            CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+
+        fn regular_file_key(path: &Path) -> Option<GgufShaMemoKey> {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return None;
+            }
+            let canonical = std::fs::canonicalize(path).ok()?;
+            let cmeta = std::fs::symlink_metadata(&canonical).ok()?;
+            if cmeta.file_type().is_symlink()
+                || !cmeta.file_type().is_file()
+                || cmeta.len() != meta.len()
+            {
+                return None;
+            }
+            Some((canonical, cmeta.len(), cmeta.modified().ok()))
+        }
+
+        pub(crate) fn lookup_cached_file_sha256(path: &Path) -> Option<String> {
+            let key = regular_file_key(path)?;
+            memo_cache().lock().ok()?.get(&key).cloned()
+        }
+
+        pub(crate) fn record_cached_file_sha256(path: &Path, sha_lower: &str) {
+            let normalized = sha_lower.trim().to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return;
+            }
+            let Some(key) = regular_file_key(path) else {
+                return;
+            };
+            if let Ok(mut guard) = memo_cache().lock() {
+                if guard.len() >= 128 {
+                    guard.clear();
+                }
+                guard.insert(key, normalized);
+            }
+        }
+    }
+}
 pub mod assistant;
 pub mod automation_graph;
 pub mod clarification;

@@ -907,6 +907,515 @@ impl PrimaryEndpointSnapshot {
     }
 }
 
+/// Trusted, single-use host fallback approval schema version (`v4 Item 5`).
+pub const HOST_FALLBACK_APPROVAL_SCHEMA_VERSION: &str = "selfware-host-fallback-approval-v1";
+
+/// Environment variable pointing to an out-of-band host-owned fallback approval directory.
+pub const HOST_APPROVAL_DIR_ENV: &str = "SELFWARE_HOST_APPROVAL_DIR";
+
+fn hmac_sha256_hex(secret_key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const BLOCK_LEN: usize = 64;
+    let mut key_block = [0u8; BLOCK_LEN];
+    if secret_key.len() > BLOCK_LEN {
+        let digest = Sha256::digest(secret_key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..secret_key.len()].copy_from_slice(secret_key);
+    }
+    let mut ipad = [0x36u8; BLOCK_LEN];
+    let mut opad = [0x5cu8; BLOCK_LEN];
+    for i in 0..BLOCK_LEN {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    format!("{:x}", outer.finalize())
+}
+
+fn ct_eq_ascii_hex(a: &str, b: &str) -> bool {
+    let ab = a.trim().as_bytes();
+    let bb = b.trim().as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+    }
+    diff == 0
+}
+
+fn canonical_host_approval_message(
+    approval_id: &str,
+    session_id: &str,
+    previous_model: &str,
+    previous_endpoint: &str,
+    new_model: &str,
+    new_gguf_sha256: &str,
+    new_endpoint: &str,
+    reason: &str,
+    issued_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
+) -> Vec<u8> {
+    let prev_ep = crate::config::redact_endpoint(previous_endpoint.trim());
+    let next_ep = crate::config::redact_endpoint(new_endpoint.trim());
+    let norm_sha = new_gguf_sha256.trim().to_ascii_lowercase();
+    let norm_id = approval_id.trim().to_ascii_lowercase();
+    let mut out = Vec::with_capacity(384);
+    out.extend_from_slice(HOST_FALLBACK_APPROVAL_SCHEMA_VERSION.as_bytes());
+    out.push(0);
+    out.extend_from_slice(norm_id.as_bytes());
+    out.push(0);
+    out.extend_from_slice(session_id.trim().as_bytes());
+    out.push(0);
+    out.extend_from_slice(previous_model.trim().as_bytes());
+    out.push(0);
+    out.extend_from_slice(prev_ep.as_bytes());
+    out.push(0);
+    out.extend_from_slice(new_model.trim().as_bytes());
+    out.push(0);
+    out.extend_from_slice(norm_sha.as_bytes());
+    out.push(0);
+    out.extend_from_slice(next_ep.as_bytes());
+    out.push(0);
+    out.extend_from_slice(reason.trim().as_bytes());
+    out.push(0);
+    out.extend_from_slice(issued_at_unix_ms.to_string().as_bytes());
+    out.push(0);
+    out.extend_from_slice(expires_at_unix_ms.to_string().as_bytes());
+    out
+}
+
+/// On-disk record for a trusted, single-use host fallback approval artifact (`v4 Item 5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFallbackApprovalArtifact {
+    pub schema_version: String,
+    pub approval_id: String,
+    pub session_id: String,
+    pub previous_model: String,
+    pub previous_endpoint: String,
+    pub new_model: String,
+    pub new_gguf_sha256: String,
+    pub new_endpoint: String,
+    pub reason: String,
+    pub issued_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub host_hmac_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_by_session_id: Option<String>,
+}
+
+/// Trusted host-side store managing single-use HMAC-authenticated fallback approvals.
+///
+/// Replaces self-consistent public digests: an untrusted receipt cannot forge an
+/// approval without possessing the out-of-band `host_approval.key` AND atomically
+/// consuming `<approval_id>.pending.json` -> `<approval_id>.consumed.json` once.
+#[derive(Debug, Clone)]
+pub struct HostFallbackApprovalStore {
+    dir: PathBuf,
+}
+
+impl HostFallbackApprovalStore {
+    pub fn open_or_init(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "Refusing symlinked host approval directory: {}",
+                    dir.display()
+                );
+            }
+        } else {
+            std::fs::create_dir_all(&dir).with_context(|| {
+                format!(
+                    "Failed to create host approval directory: {}",
+                    dir.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let store = Self { dir };
+        let _ = store.load_or_create_secret_key()?;
+        Ok(store)
+    }
+
+    /// Resolve the active trusted host approval store: uses `SELFWARE_HOST_APPROVAL_DIR`
+    /// when provided by an external host harness, otherwise a per-process `0700` store
+    /// initialized once in this host process.
+    pub fn active_host_store() -> Result<Self> {
+        if let Ok(raw) = std::env::var(HOST_APPROVAL_DIR_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Self::open_or_init(PathBuf::from(trimmed));
+            }
+        }
+        static PROCESS_STORE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let dir = PROCESS_STORE_DIR
+            .get_or_init(|| {
+                let nonce = uuid::Uuid::new_v4().simple().to_string();
+                std::env::temp_dir().join(format!(
+                    "selfware-host-approvals-{}-{nonce}",
+                    std::process::id()
+                ))
+            })
+            .clone();
+        Self::open_or_init(dir)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.dir.join("host_approval.key")
+    }
+
+    fn pending_path(&self, approval_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.pending.json",
+            approval_id.trim().to_ascii_lowercase()
+        ))
+    }
+
+    fn claiming_path(&self, approval_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.claiming.json",
+            approval_id.trim().to_ascii_lowercase()
+        ))
+    }
+
+    fn consumed_path(&self, approval_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.consumed.json",
+            approval_id.trim().to_ascii_lowercase()
+        ))
+    }
+
+    fn validate_approval_id(approval_id: &str) -> Result<String> {
+        let norm = approval_id.trim().to_ascii_lowercase();
+        if norm.len() < 16 || norm.len() > 64 || !norm.chars().all(|c| c.is_ascii_hexdigit()) {
+            anyhow::bail!("Invalid host approval_id format");
+        }
+        Ok(norm)
+    }
+
+    fn ensure_not_symlink(path: &Path) -> Result<()> {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("Missing host approval file: {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "Refusing symlinked host approval artifact: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn load_or_create_secret_key(&self) -> Result<Vec<u8>> {
+        let kp = self.key_path();
+        if kp.exists() {
+            Self::ensure_not_symlink(&kp)?;
+            let hex_text = std::fs::read_to_string(&kp)?;
+            let key = hex::decode(hex_text.trim()).context("Invalid hex in host_approval.key")?;
+            if key.len() < 32 {
+                anyhow::bail!("host_approval.key shorter than 32 bytes");
+            }
+            return Ok(key);
+        }
+        let mut raw_key = [0u8; 32];
+        let u1 = uuid::Uuid::new_v4();
+        let u2 = uuid::Uuid::new_v4();
+        raw_key[..16].copy_from_slice(u1.as_bytes());
+        raw_key[16..].copy_from_slice(u2.as_bytes());
+        let encoded = hex::encode(raw_key);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&kp) {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(encoded.as_bytes())?;
+                f.sync_all()?;
+                Ok(raw_key.to_vec())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Self::ensure_not_symlink(&kp)?;
+                let hex_text = std::fs::read_to_string(&kp)?;
+                Ok(hex::decode(hex_text.trim())?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn load_existing_secret_key(&self) -> Result<Vec<u8>> {
+        let kp = self.key_path();
+        Self::ensure_not_symlink(&kp)?;
+        let hex_text = std::fs::read_to_string(&kp)?;
+        let key = hex::decode(hex_text.trim()).context("Invalid hex in host_approval.key")?;
+        if key.len() < 32 {
+            anyhow::bail!("host_approval.key shorter than 32 bytes");
+        }
+        Ok(key)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_single_use_approval(
+        &self,
+        session_id: &str,
+        previous_model: &str,
+        previous_endpoint: &str,
+        new_model: &str,
+        new_gguf_sha256: &str,
+        new_endpoint: &str,
+        reason: &str,
+        ttl_secs: u64,
+    ) -> Result<HostFallbackApprovalArtifact> {
+        let norm_sha = new_gguf_sha256.trim().to_ascii_lowercase();
+        if norm_sha.is_empty() {
+            anyhow::bail!("Target GGUF/provider identity digest must not be empty");
+        }
+        let secret = self.load_or_create_secret_key()?;
+        let approval_id = uuid::Uuid::new_v4().simple().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let expires_ms = now_ms.saturating_add(ttl_secs.max(1).saturating_mul(1000));
+        let prev_ep = crate::config::redact_endpoint(previous_endpoint.trim());
+        let next_ep = crate::config::redact_endpoint(new_endpoint.trim());
+        let msg = canonical_host_approval_message(
+            &approval_id,
+            session_id,
+            previous_model,
+            &prev_ep,
+            new_model,
+            &norm_sha,
+            &next_ep,
+            reason,
+            now_ms,
+            expires_ms,
+        );
+        let mac = hmac_sha256_hex(&secret, &msg);
+        let artifact = HostFallbackApprovalArtifact {
+            schema_version: HOST_FALLBACK_APPROVAL_SCHEMA_VERSION.to_string(),
+            approval_id: approval_id.clone(),
+            session_id: session_id.trim().to_string(),
+            previous_model: previous_model.trim().to_string(),
+            previous_endpoint: prev_ep,
+            new_model: new_model.trim().to_string(),
+            new_gguf_sha256: norm_sha,
+            new_endpoint: next_ep,
+            reason: reason.trim().to_string(),
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: expires_ms,
+            host_hmac_sha256: mac,
+            consumed_at_unix_ms: None,
+            consumed_by_session_id: None,
+        };
+        let pending = self.pending_path(&approval_id);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&pending)?;
+        use std::io::Write;
+        f.write_all(&serde_json::to_vec_pretty(&artifact)?)?;
+        f.sync_all()?;
+        Ok(artifact)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_single_use_approval(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        previous_model: &str,
+        previous_endpoint: &str,
+        new_model: &str,
+        new_gguf_sha256: &str,
+        new_endpoint: &str,
+        reason: &str,
+    ) -> Result<HostFallbackApprovalArtifact> {
+        let norm_id = Self::validate_approval_id(approval_id)?;
+        let secret = self.load_existing_secret_key()?;
+        let pending = self.pending_path(&norm_id);
+        let claiming = self.claiming_path(&norm_id);
+        let consumed = self.consumed_path(&norm_id);
+        Self::ensure_not_symlink(&pending)?;
+
+        // Atomic single-use claim: only ONE caller can win `rename(.pending -> .claiming)`.
+        std::fs::rename(&pending, &claiming).with_context(|| {
+            format!("Host fallback approval `{norm_id}` was already consumed or does not exist")
+        })?;
+
+        let verify_and_commit = || -> Result<HostFallbackApprovalArtifact> {
+            let raw = std::fs::read_to_string(&claiming)?;
+            let mut art: HostFallbackApprovalArtifact = serde_json::from_str(&raw)?;
+            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            if art.schema_version != HOST_FALLBACK_APPROVAL_SCHEMA_VERSION {
+                anyhow::bail!("Unsupported host approval schema version");
+            }
+            if art.approval_id.trim().to_ascii_lowercase() != norm_id {
+                anyhow::bail!("Mismatched approval_id inside host artifact");
+            }
+            if now_ms > art.expires_at_unix_ms {
+                anyhow::bail!("Host fallback approval `{norm_id}` has expired");
+            }
+            let prev_ep = crate::config::redact_endpoint(previous_endpoint.trim());
+            let next_ep = crate::config::redact_endpoint(new_endpoint.trim());
+            let norm_sha = new_gguf_sha256.trim().to_ascii_lowercase();
+            if (!art.session_id.is_empty() && art.session_id != session_id.trim())
+                || art.previous_model != previous_model.trim()
+                || art.previous_endpoint != prev_ep
+                || art.new_model != new_model.trim()
+                || art.new_gguf_sha256.to_ascii_lowercase() != norm_sha
+                || art.new_endpoint != next_ep
+                || art.reason != reason.trim()
+            {
+                anyhow::bail!("Host fallback approval fields do not match requested transition");
+            }
+            let msg = canonical_host_approval_message(
+                &art.approval_id,
+                &art.session_id,
+                &art.previous_model,
+                &art.previous_endpoint,
+                &art.new_model,
+                &art.new_gguf_sha256,
+                &art.new_endpoint,
+                &art.reason,
+                art.issued_at_unix_ms,
+                art.expires_at_unix_ms,
+            );
+            let expected_mac = hmac_sha256_hex(&secret, &msg);
+            if !ct_eq_ascii_hex(&art.host_hmac_sha256, &expected_mac) {
+                anyhow::bail!("Host fallback approval HMAC verification failed");
+            }
+            art.consumed_at_unix_ms = Some(now_ms);
+            art.consumed_by_session_id = Some(session_id.trim().to_string());
+            std::fs::write(&claiming, serde_json::to_vec_pretty(&art)?)?;
+            std::fs::rename(&claiming, &consumed)?;
+            Ok(art)
+        };
+
+        match verify_and_commit() {
+            Ok(art) => Ok(art),
+            Err(err) => {
+                let _ = std::fs::remove_file(&claiming);
+                Err(err)
+            }
+        }
+    }
+
+    /// Out-of-band host verification of a consumed single-use approval artifact.
+    /// Rejects self-consistent public digests, tampered events, symlinks, unconsumed
+    /// `.pending.json` files, and replayed `approval_artifact_id`s within `seen_ids`.
+    pub fn verify_consumed_event(
+        &self,
+        event: &BackendChangeEvent,
+        expected_session_id: Option<&str>,
+        seen_ids: &mut std::collections::BTreeSet<String>,
+    ) -> bool {
+        if !event.operator_approved {
+            return false;
+        }
+        let Some(ref raw_id) = event.approval_artifact_id else {
+            return false;
+        };
+        let Ok(norm_id) = Self::validate_approval_id(raw_id) else {
+            return false;
+        };
+        let Some(ref event_mac) = event.approval_hmac_sha256 else {
+            return false;
+        };
+        let Some(ref target_sha) = event.new_gguf_sha256 else {
+            return false;
+        };
+        if target_sha.trim().is_empty() {
+            return false;
+        }
+        let Ok(secret) = self.load_existing_secret_key() else {
+            return false;
+        };
+        // Pending file MUST be gone (single-use atomic consumption invariant).
+        if self.pending_path(&norm_id).exists() || self.claiming_path(&norm_id).exists() {
+            return false;
+        }
+        let consumed = self.consumed_path(&norm_id);
+        if Self::ensure_not_symlink(&consumed).is_err() {
+            return false;
+        }
+        let Ok(raw) = std::fs::read_to_string(&consumed) else {
+            return false;
+        };
+        let Ok(art) = serde_json::from_str::<HostFallbackApprovalArtifact>(&raw) else {
+            return false;
+        };
+        if art.schema_version != HOST_FALLBACK_APPROVAL_SCHEMA_VERSION
+            || art.approval_id.trim().to_ascii_lowercase() != norm_id
+            || art.consumed_at_unix_ms.is_none()
+        {
+            return false;
+        }
+        if let Some(exp_sess) = expected_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if (!art.session_id.is_empty() && art.session_id != exp_sess)
+                || art.consumed_by_session_id.as_deref() != Some(exp_sess)
+            {
+                return false;
+            }
+        }
+        let prev_ep = crate::config::redact_endpoint(event.previous_endpoint.trim());
+        let next_ep = crate::config::redact_endpoint(event.new_endpoint.trim());
+        let norm_sha = target_sha.trim().to_ascii_lowercase();
+        if art.previous_model != event.previous_model.trim()
+            || art.previous_endpoint != prev_ep
+            || art.new_model != event.new_model.trim()
+            || art.new_gguf_sha256.to_ascii_lowercase() != norm_sha
+            || art.new_endpoint != next_ep
+            || art.reason != event.reason.trim()
+        {
+            return false;
+        }
+        let msg = canonical_host_approval_message(
+            &art.approval_id,
+            &art.session_id,
+            &art.previous_model,
+            &art.previous_endpoint,
+            &art.new_model,
+            &art.new_gguf_sha256,
+            &art.new_endpoint,
+            &art.reason,
+            art.issued_at_unix_ms,
+            art.expires_at_unix_ms,
+        );
+        let expected_mac = hmac_sha256_hex(&secret, &msg);
+        if !ct_eq_ascii_hex(&art.host_hmac_sha256, &expected_mac)
+            || !ct_eq_ascii_hex(event_mac, &expected_mac)
+        {
+            return false;
+        }
+        // Single-use replay protection across events/receipts:
+        seen_ids.insert(norm_id)
+    }
+}
+
 /// Structured audit record emitted whenever Selfware switches active LLM backends
 /// (`P0.4` approved provider recovery, `P1.1` explicit offline fallback, or `/restore-primary`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -915,9 +1424,19 @@ pub struct BackendChangeEvent {
     pub previous_model: String,
     pub new_endpoint: String,
     pub new_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_gguf_sha256: Option<String>,
     pub reason: String,
     pub locality_tier: RecoveryLocalityTier,
     pub tool_capability_verified: bool,
+    #[serde(default)]
+    pub operator_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_consent_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_hmac_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_checkpoint_id: Option<String>,
     pub queued_deep_synthesis_count: usize,
@@ -926,6 +1445,34 @@ pub struct BackendChangeEvent {
 }
 
 impl BackendChangeEvent {
+    pub fn compute_operator_consent_digest(
+        previous_model: &str,
+        previous_endpoint: &str,
+        new_model: &str,
+        new_gguf_sha256: &str,
+        new_endpoint: &str,
+        reason: &str,
+    ) -> String {
+        use sha2::{Digest, Sha256};
+        let prev_ep = crate::config::redact_endpoint(previous_endpoint.trim());
+        let next_ep = crate::config::redact_endpoint(new_endpoint.trim());
+        let norm_sha = new_gguf_sha256.trim().to_ascii_lowercase();
+        let mut hasher = Sha256::new();
+        hasher.update(b"selfware-fallback-consent-v1\0");
+        hasher.update(previous_model.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(prev_ep.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(new_model.trim().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(norm_sha.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(next_ep.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(reason.trim().as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         previous_endpoint: &str,
@@ -945,13 +1492,102 @@ impl BackendChangeEvent {
             previous_model: previous_model.into(),
             new_endpoint: crate::config::redact_endpoint(new_endpoint.trim()),
             new_model: new_model.into(),
+            new_gguf_sha256: None,
             reason: reason_str,
             locality_tier,
             tool_capability_verified,
+            operator_approved: false,
+            approval_consent_sha256: None,
+            approval_artifact_id: None,
+            approval_hmac_sha256: None,
             resumed_checkpoint_id,
             queued_deep_synthesis_count,
             initiating_component,
         }
+    }
+
+    pub fn with_new_gguf_sha256(mut self, sha256: impl Into<String>) -> Self {
+        let s = sha256.into().trim().to_ascii_lowercase();
+        if !s.is_empty() {
+            self.new_gguf_sha256 = Some(s);
+        }
+        self
+    }
+
+    /// Attach a consumed single-use host fallback approval artifact (`v4 Item 5`).
+    pub fn with_consumed_host_approval(mut self, consumed: &HostFallbackApprovalArtifact) -> Self {
+        self.new_gguf_sha256 = Some(consumed.new_gguf_sha256.trim().to_ascii_lowercase());
+        self.operator_approved = true;
+        self.approval_artifact_id = Some(consumed.approval_id.clone());
+        self.approval_hmac_sha256 = Some(consumed.host_hmac_sha256.clone());
+        self.approval_consent_sha256 = None;
+        self
+    }
+
+    /// Issue and immediately consume a single-use host approval artifact in `store`
+    /// for interactive host-owned operator decisions (`v4 Item 5`).
+    pub fn with_issued_single_use_host_approval(
+        self,
+        store: &HostFallbackApprovalStore,
+        session_id: &str,
+        target_digest_sha256: impl Into<String>,
+    ) -> Result<Self> {
+        let norm_sha = target_digest_sha256.into().trim().to_ascii_lowercase();
+        let issued = store.issue_single_use_approval(
+            session_id,
+            &self.previous_model,
+            &self.previous_endpoint,
+            &self.new_model,
+            &norm_sha,
+            &self.new_endpoint,
+            &self.reason,
+            300,
+        )?;
+        let consumed = store.consume_single_use_approval(
+            &issued.approval_id,
+            session_id,
+            &self.previous_model,
+            &self.previous_endpoint,
+            &self.new_model,
+            &norm_sha,
+            &self.new_endpoint,
+            &self.reason,
+        )?;
+        Ok(self.with_consumed_host_approval(&consumed))
+    }
+
+    /// Legacy self-consistent digest helper retained ONLY so unit tests can construct
+    /// forged self-consistent events and prove they are REJECTED (`v4 Item 5`).
+    pub fn with_digest_bound_operator_consent(
+        mut self,
+        target_digest_sha256: impl Into<String>,
+    ) -> Self {
+        let norm_sha = target_digest_sha256.into().trim().to_ascii_lowercase();
+        if !norm_sha.is_empty() {
+            let consent = Self::compute_operator_consent_digest(
+                &self.previous_model,
+                &self.previous_endpoint,
+                &self.new_model,
+                &norm_sha,
+                &self.new_endpoint,
+                &self.reason,
+            );
+            self.new_gguf_sha256 = Some(norm_sha);
+            self.operator_approved = true;
+            self.approval_consent_sha256 = Some(consent);
+        }
+        self
+    }
+
+    /// Verify this fallback transition against the active trusted host approval store (`v4 Item 5`).
+    /// Self-consistent public SHA-256 digests (`approval_consent_sha256` without a consumed
+    /// single-use host artifact) ALWAYS return `false`.
+    pub fn has_valid_digest_bound_consent(&self) -> bool {
+        let Ok(store) = HostFallbackApprovalStore::active_host_store() else {
+            return false;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        store.verify_consumed_event(self, None, &mut seen)
     }
 }
 
@@ -1109,6 +1745,7 @@ impl ProbeHandle {
 }
 
 /// Two-phase candidate state prepared before mutating [`OfflineFallbackController`] or [`crate::agent::Agent`] (`§3.2`).
+#[derive(Debug)]
 pub struct PreparedOfflineActivation {
     resolved: ResolvedOfflineGguf,
     server_handle: NativeServerHandle,
@@ -1121,6 +1758,7 @@ pub struct PreparedOfflineActivation {
     reason: String,
     resumed_checkpoint_id: Option<String>,
     cwd: Option<PathBuf>,
+    tool_capability_verified: bool,
 }
 
 impl PreparedOfflineActivation {
@@ -2170,6 +2808,14 @@ impl OfflineFallbackController {
         self.backend_changes.push(event);
     }
 
+    pub fn replace_last_backend_change(&mut self, event: BackendChangeEvent) {
+        if let Some(last) = self.backend_changes.last_mut() {
+            *last = event;
+        } else {
+            self.backend_changes.push(event);
+        }
+    }
+
     pub fn update_latest_backend_change_queue_and_checkpoint(
         &mut self,
         resumed_checkpoint_id: Option<String>,
@@ -2331,20 +2977,31 @@ impl OfflineFallbackController {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let explicit_cli_or_env_model = matches!(
+        let explicit_user_model = matches!(
             current_config.source_of("model"),
-            crate::config::ConfigSource::CliArg(_) | crate::config::ConfigSource::EnvVar(_)
+            crate::config::ConfigSource::CliArg(_)
+                | crate::config::ConfigSource::EnvVar(_)
+                | crate::config::ConfigSource::ConfigFile(_)
+                | crate::config::ConfigSource::Profile(_)
         );
+        let allow_model_substitution = is_explicit_mid_task_fallback_consent(current_config);
         let effective_preferred = preferred_model_or_path.or_else(|| {
-            if !explicit_cli_or_env_model {
+            if !explicit_user_model {
                 return None;
             }
             let model_trim = current_config.model.trim();
-            (!model_trim.is_empty()
-                && (find_boot_model_spec(model_trim).is_some()
-                    || crate::cli::guide_cmd::find_guide_model(model_trim).is_some()
-                    || Path::new(model_trim).exists()))
-            .then_some(model_trim)
+            if model_trim.is_empty() {
+                return None;
+            }
+            let is_local_catalog_or_gguf = find_boot_model_spec(model_trim).is_some()
+                || crate::cli::guide_cmd::find_guide_model(model_trim).is_some()
+                || Path::new(model_trim).exists()
+                || model_trim.to_ascii_lowercase().ends_with(".gguf");
+            if is_local_catalog_or_gguf || !allow_model_substitution {
+                Some(model_trim)
+            } else {
+                None
+            }
         });
         let resolved = resolve_cached_offline_gguf(
             &boot_dir(),
@@ -2355,6 +3012,14 @@ impl OfflineFallbackController {
 
         let handle = spawn_inprocess_offline_server(&resolved).await?;
         let base_url = handle.base_url();
+        let tool_probe = verify_endpoint_tool_capability_observed(
+            &base_url,
+            &resolved.model_id,
+            None,
+            Duration::from_millis(1500),
+            None,
+        )
+        .await;
 
         let mut candidate_config = current_config.clone();
         apply_offline_inprocess_model_config(&mut candidate_config, &resolved, base_url, air_gap);
@@ -2371,6 +3036,7 @@ impl OfflineFallbackController {
             reason: reason.to_string(),
             resumed_checkpoint_id,
             cwd,
+            tool_capability_verified: tool_probe.verified,
         })
     }
 
@@ -2394,6 +3060,7 @@ impl OfflineFallbackController {
             reason,
             resumed_checkpoint_id,
             cwd,
+            tool_capability_verified,
         } = prepared;
 
         let prev_queue_path = self.queue_store_path.clone();
@@ -2459,10 +3126,11 @@ impl OfflineFallbackController {
             resolved.model_id.clone(),
             &reason,
             RecoveryLocalityTier::LocalLoopback,
-            true,
+            tool_capability_verified,
             resumed_checkpoint_id,
             self.queued_deep_synthesis.len(),
-        );
+        )
+        .with_new_gguf_sha256(resolved.sha256.clone());
         self.backend_changes.push(backend_change.clone());
 
         if self.air_gap {
@@ -2556,10 +3224,11 @@ impl OfflineFallbackController {
             resolved.model_id.clone(),
             reason,
             RecoveryLocalityTier::LocalLoopback,
-            true,
+            false,
             None,
             self.queued_deep_synthesis.len(),
-        );
+        )
+        .with_new_gguf_sha256(resolved.sha256.clone());
         self.backend_changes.push(backend_change.clone());
 
         if self.air_gap {
@@ -3026,6 +3695,7 @@ fn validate_queue_store_path_no_symlinks(path: &Path) -> Result<PathBuf> {
     Ok(abs)
 }
 
+#[cfg(unix)]
 fn verify_expected_owner_uid(actual_uid: u32, expected_uid: u32, path: &Path) -> Result<()> {
     if actual_uid != expected_uid {
         bail!(
@@ -4089,6 +4759,24 @@ pub fn is_explicit_mid_task_fallback_consent(config: &Config) -> bool {
 pub fn is_explicit_offline_fallback_allowed_for_endpoint(config: &Config) -> bool {
     if is_explicit_mid_task_fallback_consent(config) {
         return true;
+    }
+    let explicit_user_model = matches!(
+        config.source_of("model"),
+        crate::config::ConfigSource::CliArg(_)
+            | crate::config::ConfigSource::EnvVar(_)
+            | crate::config::ConfigSource::ConfigFile(_)
+            | crate::config::ConfigSource::Profile(_)
+    );
+    if explicit_user_model {
+        let model_trim = config.model.trim();
+        let is_local_catalog_or_gguf = !model_trim.is_empty()
+            && (find_boot_model_spec(model_trim).is_some()
+                || crate::cli::guide_cmd::find_guide_model(model_trim).is_some()
+                || Path::new(model_trim).exists()
+                || model_trim.to_ascii_lowercase().ends_with(".gguf"));
+        if !is_local_catalog_or_gguf {
+            return false;
+        }
     }
     is_offline_forced(config) && !is_offline_loopback_url(&config.endpoint)
 }
@@ -5366,7 +6054,10 @@ mod tests {
             act.backend_change.locality_tier,
             RecoveryLocalityTier::LocalLoopback
         );
-        assert!(act.backend_change.tool_capability_verified);
+        assert!(
+            !act.backend_change.tool_capability_verified,
+            "unprobed loopback latch must report tool_capability_verified=false until live tool probe runs"
+        );
         assert_eq!(controller.backend_changes().len(), 1);
 
         controller.queue_deep_synthesis_task("Synthesize multi-crate architecture");
@@ -7073,5 +7764,68 @@ mod tests {
         )
         .expect("interactive `yes` grants cold download consent");
         assert!(accepted);
+    }
+
+    #[tokio::test]
+    async fn config_file_model_is_never_silently_replaced_by_functiongemma_and_tool_verified_is_measured(
+    ) {
+        let _offline = ScopedProcessOfflineMode::enter(true);
+        let _allow = ScopedAllowOfflineFallback::enter(false);
+
+        // 1. A config-file model (`ConfigSource::File`) without `--allow-offline-fallback`
+        //    must NEVER authorize silent replacement by FunctionGemma.
+        let mut file_cfg = Config {
+            endpoint: "https://api.example.com/v1".to_string(),
+            model: "qwen3.5-122b-a10b".to_string(),
+            ..Default::default()
+        };
+        file_cfg.agent.offline_mode = true;
+        file_cfg.sources.set(
+            "model",
+            crate::config::ConfigSource::ConfigFile(PathBuf::from("selfware.toml")),
+        );
+        assert!(
+            !is_explicit_offline_fallback_allowed_for_endpoint(&file_cfg),
+            "config-file model without --allow-offline-fallback must not allow FunctionGemma replacement"
+        );
+
+        let ctrl = OfflineFallbackController::new();
+        let replace_err = ctrl
+            .prepare_activation_with_reason(&file_cfg, None, true, "explicit_offline_mode", None)
+            .await
+            .expect_err("prepare_activation_with_reason must refuse replacing config-file model with FunctionGemma");
+        assert!(
+            replace_err
+                .to_string()
+                .contains("refusing silent fallback to FunctionGemma"),
+            "expected explicit refusal, got: {replace_err:#}"
+        );
+
+        // 2. Unprobed loopback switch must report `tool_verified=false` (`tool_capability_verified == false`).
+        let tmp = tempfile::tempdir().unwrap();
+        let gguf = tmp.path().join("synthetic-fg.gguf");
+        write_synthetic_gemma3_gguf(&gguf);
+        let resolved = ResolvedOfflineGguf {
+            path: gguf,
+            model_id: "functiongemma-270m-it".to_string(),
+            architecture: "gemma3".to_string(),
+            sha256: "abc123".to_string(),
+            size_bytes: 1024,
+            context_length: FUNCTIONGEMMA_CTX_32K,
+            pinned_sha256_verified: false,
+        };
+        let mut latch_ctrl = OfflineFallbackController::new();
+        let mut latch_cfg = file_cfg.clone();
+        let outcome = latch_ctrl.latch_with_running_loopback_server(
+            &mut latch_cfg,
+            resolved,
+            "http://127.0.0.1:41999/v1".to_string(),
+            true,
+        );
+        assert!(!outcome.backend_change.tool_capability_verified);
+        assert!(outcome
+            .backend_change
+            .banner_line()
+            .contains("tool_verified=false"));
     }
 }

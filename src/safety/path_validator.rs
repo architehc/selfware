@@ -18,8 +18,8 @@ const ELOOP: i32 = -1;
 const O_NOFOLLOW: i32 = 0o0400000;
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const O_NOFOLLOW: i32 = 0;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 /// Atomically open a path with O_NOFOLLOW to prevent TOCTOU symlink races.
 /// Returns the real path of the opened file descriptor.
@@ -194,7 +194,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_after_lexical_validate_hook(hook: Box<dyn FnOnce()>) {
     AFTER_LEXICAL_VALIDATE.with(|h| *h.borrow_mut() = Some(hook));
 }

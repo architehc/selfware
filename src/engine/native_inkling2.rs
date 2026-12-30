@@ -2327,6 +2327,8 @@ pub struct NativeInkling2Engine {
     residency: MoeResidencyPlanner,
     scratch: ScratchBuffers,
     pool: MatvecPool,
+    max_reasoning_tokens_override: Option<usize>,
+    last_reasoning_telemetry: Option<super::native_server::NativeReasoningTelemetry>,
     last_prefill_batches_executed: usize,
     #[cfg(test)]
     on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
@@ -2992,6 +2994,8 @@ impl NativeInkling2Engine {
             residency,
             scratch,
             pool,
+            max_reasoning_tokens_override: None,
+            last_reasoning_telemetry: None,
             last_prefill_batches_executed: 0,
             #[cfg(test)]
             on_prefill_batch_complete: None,
@@ -3460,21 +3464,46 @@ impl NativeInkling2Engine {
         // `<|content_thinking|>...<|end_message|>` block before `<|message_model|><|content_text|>`.
         // Granting bounded thinking headroom keeps short `max_tokens` requests (`64..128`) from
         // truncating mid-thought while strictly enforcing `opts.max_tokens` on visible output tokens.
-        const INKLING2_THINKING_HEADROOM_TOKENS: usize = 192;
+        const INKLING2_DEFAULT_REASONING_BUDGET_TOKENS: usize = 256;
         let allow_thinking_headroom = !opts.include_special_tokens && opts.max_tokens > 0;
+        let early_gate_active =
+            allow_thinking_headroom && logit_mask.is_none() && opts.temperature <= 0.2;
+        let reasoning_hard_budget = self
+            .max_reasoning_tokens_override
+            .unwrap_or(INKLING2_DEFAULT_REASONING_BUDGET_TOKENS);
         let mut in_thinking_block = false;
         let mut saw_thinking_block = false;
         let mut thinking_headroom_used = 0usize;
+        let mut visible_tokens_used = 0usize;
+        let mut reasoning_budget_forced_close = false;
+        let mut early_answer_terminated = false;
+        let mut length_stop_budget: Option<&'static str> = Some("visible_max_tokens");
 
-        while generated_ids.len() < opts.max_tokens.saturating_add(thinking_headroom_used) {
+        'decode_loop: while visible_tokens_used < opts.max_tokens {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
             if is_stop_token(next_tok, &self.tokenizer, &opts.stop_token_ids) {
+                if early_gate_active && !in_thinking_block {
+                    if let super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } = super::native_server::inspect_visible_early_answer_gate(
+                        &decoded_bytes,
+                        false,
+                        true,
+                    ) {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                    }
+                }
                 hit_eog = true;
+                length_stop_budget = None;
                 break;
             }
+            let mut counted_as_thinking = false;
             if allow_thinking_headroom {
                 if let Some(tok_str) = self
                     .tokenizer
@@ -3488,26 +3517,23 @@ impl NativeInkling2Engine {
                             saw_thinking_block = true;
                             // Reclaim the preceding `<|message_model|>` opener if it was token 0.
                             if generated_ids.len() == 1
-                                && thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS
+                                && visible_tokens_used == 1
                                 && self
                                     .tokenizer
                                     .tokens
                                     .get(generated_ids[0] as usize)
                                     .is_some_and(|s| s == "<|message_model|>")
                             {
+                                visible_tokens_used = 0;
                                 thinking_headroom_used += 1;
                             }
-                            if thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS {
-                                thinking_headroom_used += 1;
-                            }
+                            thinking_headroom_used += 1;
+                            counted_as_thinking = true;
                         }
-                        "<|end_message|>" => {
-                            if in_thinking_block {
-                                in_thinking_block = false;
-                                if thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS {
-                                    thinking_headroom_used += 1;
-                                }
-                            }
+                        "<|end_message|>" if in_thinking_block => {
+                            in_thinking_block = false;
+                            thinking_headroom_used += 1;
+                            counted_as_thinking = true;
                         }
                         "<|content_text|>"
                         | "<|content_invoke_tool_json|>"
@@ -3515,42 +3541,83 @@ impl NativeInkling2Engine {
                         | "<|content_xml|>" => {
                             in_thinking_block = false;
                         }
-                        "<|message_model|>"
-                            if saw_thinking_block
-                                && !in_thinking_block
-                                && thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS =>
-                        {
+                        "<|message_model|>" if saw_thinking_block && !in_thinking_block => {
                             thinking_headroom_used += 1;
+                            counted_as_thinking = true;
                         }
-                        _ if in_thinking_block
-                            && thinking_headroom_used < INKLING2_THINKING_HEADROOM_TOKENS =>
-                        {
+                        _ if in_thinking_block => {
                             thinking_headroom_used += 1;
+                            counted_as_thinking = true;
                         }
                         _ => {}
                     }
                 }
             }
-            let effective_cap = opts.max_tokens.saturating_add(thinking_headroom_used);
-            if generated_ids.len() >= effective_cap {
-                break;
+            if !counted_as_thinking {
+                visible_tokens_used += 1;
             }
             generated_ids.push(next_tok);
             let include_special = opts.include_special_tokens
                 || is_inkling2_wire_special_token(&self.tokenizer, next_tok);
             self.tokenizer
                 .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
-            if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+            let mut safe_emit_end = decoded_bytes.len();
+            if early_gate_active && !in_thinking_block {
+                match super::native_server::inspect_visible_early_answer_gate(
+                    &decoded_bytes,
+                    false,
+                    false,
+                ) {
+                    super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } => {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                        hit_eog = true;
+                        length_stop_budget = None;
+                        break;
+                    }
+                    super::native_server::VisibleEarlyAnswerAction::Continue {
+                        safe_emit_bytes,
+                    } => {
+                        safe_emit_end = safe_emit_bytes;
+                    }
+                }
+            }
+            if !emit_utf8_chunks(
+                &decoded_bytes[..safe_emit_end],
+                &mut emitted_bytes,
+                false,
+                on_piece,
+            ) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
-            if generated_ids.len() >= effective_cap || pos >= self.config.max_context {
+            if !in_thinking_block && visible_tokens_used >= opts.max_tokens {
+                length_stop_budget = Some("visible_max_tokens");
                 break;
             }
+            if pos >= self.config.max_context {
+                length_stop_budget = Some("context_window");
+                break;
+            }
+            let rumination_close = early_gate_active
+                && in_thinking_block
+                && super::native_server::should_early_close_reasoning_rumination(
+                    &decoded_bytes,
+                    false,
+                    thinking_headroom_used,
+                );
+            let should_force_close = allow_thinking_headroom
+                && in_thinking_block
+                && (thinking_headroom_used >= reasoning_hard_budget || rumination_close);
             if let Err(err) = self.forward_step(next_tok, pos, true) {
                 self.reset_kv();
                 return Err(err);
@@ -3559,6 +3626,67 @@ impl NativeInkling2Engine {
             debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
             decode_steps += 1;
             pos += 1;
+
+            if should_force_close {
+                let close_ids = super::native_server::encode_exact_reasoning_close_sequence(
+                    &self.tokenizer,
+                    &["<|end_message|>", "<|message_model|>", "<|content_text|>"],
+                );
+                if close_ids.is_empty() {
+                    length_stop_budget = Some("max_total_tokens");
+                    break;
+                }
+                if pos.saturating_add(close_ids.len()) > self.config.max_context {
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+                for ctok in close_ids {
+                    let is_text_opener = self
+                        .tokenizer
+                        .tokens
+                        .get(ctok as usize)
+                        .is_some_and(|s| s == "<|content_text|>");
+                    generated_ids.push(ctok);
+                    if is_text_opener {
+                        visible_tokens_used += 1;
+                    } else {
+                        thinking_headroom_used += 1;
+                    }
+                    let c_special = opts.include_special_tokens
+                        || is_inkling2_wire_special_token(&self.tokenizer, ctok);
+                    self.tokenizer
+                        .decode_token_bytes(ctok, c_special, &mut decoded_bytes);
+                    if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+                        callback_stopped = true;
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+                        callback_stopped = true;
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if let Err(err) = self.forward_step(ctok, pos, true) {
+                        self.reset_kv();
+                        return Err(err);
+                    }
+                    self.cached_prompt_tokens.push(ctok);
+                    debug_assert_eq!(self.cached_prompt_tokens.len(), self.kv_cache.seq_len());
+                    decode_steps += 1;
+                    pos += 1;
+                }
+                in_thinking_block = false;
+                reasoning_budget_forced_close = true;
+                if visible_tokens_used >= opts.max_tokens {
+                    length_stop_budget = Some("visible_max_tokens");
+                    break;
+                }
+                if pos >= self.config.max_context {
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+            }
+
             if let Some(mask) = logit_mask.as_deref_mut() {
                 mask(&mut self.scratch.logits, Some(next_tok));
             }
@@ -3576,6 +3704,17 @@ impl NativeInkling2Engine {
                 return Err(non_finite_logits_fault(decode_steps, vocab_size));
             }
         }
+
+        let is_len_stop = !callback_stopped && !hit_eog;
+        self.last_reasoning_telemetry = Some(super::native_server::NativeReasoningTelemetry {
+            reasoning_tokens: thinking_headroom_used,
+            visible_completion_tokens: visible_tokens_used,
+            reasoning_budget_forced_close,
+            length_stop_budget: is_len_stop.then_some(length_stop_budget).flatten(),
+            reasoning_token_budget: allow_thinking_headroom.then_some(reasoning_hard_budget),
+            visible_token_budget: opts.max_tokens,
+            early_answer_terminated,
+        });
 
         if !callback_stopped
             && emitted_bytes < decoded_bytes.len()
@@ -4545,6 +4684,7 @@ impl NativeInkling2Engine {
                             gpu.latch_runtime_fallback();
                         }
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                         self.has_gpu_eligible_projection = false;
                         tracing::warn!(
                             error = %err,
@@ -6666,6 +6806,31 @@ impl NativeCausalModel for NativeInkling2Engine {
 
     fn tokenizer(&self) -> Option<&GgufTokenizer> {
         Some(&self.tokenizer)
+    }
+
+    fn set_max_reasoning_tokens(&mut self, max_reasoning_tokens: Option<usize>) {
+        self.max_reasoning_tokens_override = max_reasoning_tokens;
+    }
+
+    fn take_last_reasoning_telemetry(
+        &mut self,
+    ) -> Option<super::native_server::NativeReasoningTelemetry> {
+        self.last_reasoning_telemetry.take()
+    }
+
+    fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
+        let native_ctx = self
+            .config
+            .context_length_train
+            .unwrap_or(self.config.max_context);
+        Some(
+            super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
+                self.kv_cache.layer_specs(),
+                self.gguf.file_len() as u64,
+                native_ctx,
+                &super::hardware_probe::probe_hardware(),
+            ),
+        )
     }
 
     fn format_chat_prompt(&self, messages: &[NativeChatMessage], tools: Option<&Value>) -> String {

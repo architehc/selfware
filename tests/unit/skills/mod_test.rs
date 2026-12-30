@@ -453,10 +453,10 @@ fn test_admit_candidate_rejects_symlink_destination() {
     // Create a symlink at the destination path
     let escape_target = temp.path().join("escape_target.txt");
     std::fs::write(&escape_target, "safe").unwrap();
-    let dest_link = active_skills.join("sym_test.md");
 
     #[cfg(unix)]
     {
+        let dest_link = active_skills.join("sym_test.md");
         std::os::unix::fs::symlink(&escape_target, &dest_link).unwrap();
         let result = SkillRegistry::admit_candidate(&candidate_file, &active_skills);
         assert!(result.is_err());

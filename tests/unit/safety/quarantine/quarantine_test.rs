@@ -134,12 +134,14 @@ fn prepare(fx: &Fixture, repo: &Path, name: &str, sandbox: bool) -> ArmQuarantin
 const LIB_OK: &str =
     "pub fn one() -> u8 { 1 }\n#[test]\nfn one_is_one() { assert_eq!(one(), 1); }\n";
 
+#[cfg(unix)]
 async fn cargo(arm: &ArmQuarantine, args: &[&str]) -> QuarantinedOutput {
     arm.run("cargo", args, Duration::from_secs(300), 1 << 20)
         .await
         .expect("spawn cargo in arm")
 }
 
+#[cfg(unix)]
 fn assert_ok(out: &QuarantinedOutput) {
     assert!(
         out.success,

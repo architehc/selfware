@@ -436,6 +436,7 @@ workflows:
     );
 }
 
+#[cfg(not(target_os = "windows"))]
 async fn spawn_mock_llm_server_for_base<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
     F: Fn(&str) -> String + Send + Sync + 'static,
@@ -503,6 +504,7 @@ where
     (format!("http://127.0.0.1:{}/v1", addr.port()), server)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn mock_text_resp(content: &str) -> String {
     serde_json::json!({
         "id": "base-mock-1",
@@ -519,6 +521,7 @@ fn mock_text_resp(content: &str) -> String {
     .to_string()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn mock_tool_resp(call_id: &str, name: &str, arguments: &str) -> String {
     serde_json::json!({
         "id": "base-mock-tool",

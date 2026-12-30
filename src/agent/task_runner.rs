@@ -340,12 +340,12 @@ pub struct OutputContractEvaluation {
 }
 
 /// Evaluate `actual` against `expected` keeping normalized display comparison and
-/// exact byte comparison strictly separate (`P0.B #1`).
+/// strict UTF-8 byte comparison completely separate (`P0.B #1`).
+///
+/// `exact_bytes_match` requires `actual.as_bytes() == expected.as_bytes()` with zero
+/// trailing-newline stripping or whitespace normalization.
 pub fn evaluate_output_contract(actual: &str, expected: &str) -> OutputContractEvaluation {
-    let actual_clean = strip_single_trailing_newline(actual);
-    let expected_clean = strip_single_trailing_newline(expected);
-    let exact_bytes_match = actual.as_bytes() == expected.as_bytes()
-        || actual_clean.as_bytes() == expected_clean.as_bytes();
+    let exact_bytes_match = actual.as_bytes() == expected.as_bytes();
     let norm_actual = actual.split_whitespace().collect::<Vec<_>>().join(" ");
     let norm_expected = expected.split_whitespace().collect::<Vec<_>>().join(" ");
     let prohibited_framing =
@@ -394,11 +394,33 @@ pub(super) fn task_requests_readback_verification(task_context: &str) -> bool {
         "verify using `file_read`",
         "verify via file_read",
         "verify via `file_read`",
+        "use file_read to verify",
+        "use `file_read` to verify",
+        "file_read to verify",
+        "`file_read` to verify",
+        "read to verify",
+        "verify the changed file",
+        "verify the changed files",
+        "verify the modified file",
+        "verify the modified files",
+        "reading the files back",
+        "reading both files back",
+        "read the files back",
+        "read both files back",
         "check with file_read",
         "check with `file_read`",
     ]
     .iter()
     .any(|m| lower.contains(m))
+        || lower.split(['.', ';', '\n']).any(|clause| {
+            (clause.contains("verify ") || clause.contains("confirm ") || clause.contains("check "))
+                && (clause.contains("with file_read")
+                    || clause.contains("with `file_read`")
+                    || clause.contains("using file_read")
+                    || clause.contains("using `file_read`")
+                    || clause.contains("via file_read")
+                    || clause.contains("via `file_read`"))
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -545,26 +567,95 @@ fn matches_grounded_exact_target(
     expected: &str,
     is_file_content_target: bool,
 ) -> Option<String> {
+    let contract = evaluate_output_contract(candidate, expected);
+    if contract.prohibited_framing.is_some() {
+        return None;
+    }
     let cand_no_eof = strip_single_trailing_newline(candidate);
     let exp_no_eof = strip_single_trailing_newline(expected);
-    if candidate == expected {
+    if contract.exact_bytes_match {
         return Some(cand_no_eof.to_string());
     }
-    // 1-line literal token without newline vs 1-line file/response with a single trailing `\n` / `\r\n`.
-    if !cand_no_eof.contains(['\r', '\n'])
-        && !exp_no_eof.contains(['\r', '\n'])
-        && cand_no_eof == exp_no_eof
+    if ((!cand_no_eof.contains(['\r', '\n']) && !exp_no_eof.contains(['\r', '\n']))
+        || is_file_content_target)
+        && evaluate_output_contract(cand_no_eof, exp_no_eof).exact_bytes_match
     {
         return Some(cand_no_eof.to_string());
     }
-    // Multi-line observed `file_read` content with a single POSIX EOF `\n` / `\r\n` (or CRLF/LF parity).
-    if is_file_content_target
-        && (candidate == exp_no_eof
-            || candidate.replace("\r\n", "\n") == expected.replace("\r\n", "\n"))
-    {
-        return Some(cand_no_eof.to_string());
+    // Multi-line observed `file_read` content with CRLF/LF parity across platforms.
+    if is_file_content_target {
+        let cand_lf = strip_single_trailing_newline(&candidate.replace("\r\n", "\n")).to_string();
+        let exp_lf = strip_single_trailing_newline(&expected.replace("\r\n", "\n")).to_string();
+        let lf_contract = evaluate_output_contract(&cand_lf, &exp_lf);
+        if lf_contract.prohibited_framing.is_none() && lf_contract.exact_bytes_match {
+            return Some(cand_no_eof.to_string());
+        }
     }
     None
+}
+
+/// Extract `(path, is_whole_file, raw_content)` strictly when `json_str` is a
+/// verified `file_read` payload that actually returned the file's bytes (never an
+/// error, `"unchanged_since_turn"` note, compacted stub, or metadata-only stub).
+pub(crate) fn parse_verified_file_read_payload(
+    json_str: &str,
+    args_opt: Option<&str>,
+) -> Option<(Option<String>, bool, String)> {
+    let args_val: Option<serde_json::Value> = args_opt.and_then(|a| serde_json::from_str(a).ok());
+    let arg_path = args_val
+        .as_ref()
+        .and_then(|a| {
+            ["path", "file_path", "file", "filepath"]
+                .iter()
+                .find_map(|k| a.get(*k).and_then(serde_json::Value::as_str))
+        })
+        .map(|s| s.trim().to_string());
+    let args_has_range = args_val
+        .as_ref()
+        .and_then(|a| a.get("line_range"))
+        .is_some_and(|r| !r.is_null());
+
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        let trimmed = json_str.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('{')
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("error:")
+            || trimmed.contains("[compacted")
+        {
+            return None;
+        }
+        return Some((arg_path, !args_has_range, json_str.to_string()));
+    };
+    if v.get("error").is_some()
+        || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
+        || v.get(super::result_compaction::COMPACTED_RESULT_KEY)
+            .is_some()
+    {
+        return None;
+    }
+    let content = crate::tools::line_numbers::raw_file_read_content(&v)?;
+    let path = arg_path.or_else(|| {
+        v.get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+    });
+    let truncated = v.get("truncated").and_then(serde_json::Value::as_bool) == Some(true)
+        || v.get("has_more").and_then(serde_json::Value::as_bool) == Some(true);
+    let partial_lines = match (
+        v.get("lines_returned").and_then(serde_json::Value::as_u64),
+        v.get("total_lines").and_then(serde_json::Value::as_u64),
+    ) {
+        (Some(ret), Some(tot)) => ret < tot,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let whole_file = !truncated
+        && !partial_lines
+        && (!args_has_range
+            || (v.get("lines_returned").is_some()
+                && v.get("lines_returned") == v.get("total_lines")));
+    Some((path, whole_file, content))
 }
 
 fn detect_exact_output_prohibited_markup_or_prose(candidate: &str) -> Option<&'static str> {
@@ -658,20 +749,52 @@ fn detect_exact_output_prohibited_markup_or_prose(candidate: &str) -> Option<&'s
     if PROSE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return Some("response included explanatory prose");
     }
-    if let Some((first_line, rest)) = trimmed.split_once('\n') {
-        if !rest.trim().is_empty() {
-            let fl = first_line.trim().to_ascii_lowercase();
-            if matches!(
-                fl.as_str(),
-                "contents:" | "exact contents:" | "content:" | "answer:" | "output:" | "result:"
-            ) || (fl.ends_with(" contents:") || fl.ends_with(" exact contents:"))
-                && fl.len() <= 160
-            {
-                return Some("response included file/label header before exact output");
+    if trimmed.contains('\n') {
+        let non_empty_lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if non_empty_lines.len() >= 2 {
+            for line in &non_empty_lines {
+                let ll = line.to_ascii_lowercase();
+                if matches!(
+                    ll.as_str(),
+                    "contents:"
+                        | "exact contents:"
+                        | "content:"
+                        | "answer:"
+                        | "output:"
+                        | "result:"
+                ) || ((ll.ends_with(" contents:")
+                    || ll.ends_with(" exact contents:")
+                    || ll.ends_with(" content:"))
+                    && ll.len() <= 160)
+                {
+                    return Some("response included file/label header before exact output");
+                }
+            }
+            let first = non_empty_lines[0];
+            if !first.is_empty() && non_empty_lines.iter().all(|l| *l == first) {
+                return Some("response repeated single-line exact output across multiple lines");
             }
         }
     }
     None
+}
+
+fn detect_duplicate_single_line_echo(candidate: &str, expected: &str) -> Option<&'static str> {
+    let exp_clean = strip_single_trailing_newline(expected).trim();
+    if exp_clean.is_empty() || exp_clean.contains(['\r', '\n']) {
+        return None;
+    }
+    let matches_count = candidate
+        .lines()
+        .map(str::trim)
+        .filter(|line| *line == exp_clean)
+        .count();
+    (matches_count >= 2)
+        .then_some("response repeated single-line exact output across multiple lines")
 }
 
 /// Strictly validate `raw_answer` for 0-mutation read-only tasks that explicitly
@@ -706,11 +829,19 @@ pub(crate) fn validate_exact_readonly_final_answer(
         } else {
             all_read_contents
         };
+        if source.is_empty() {
+            return ExactOutputValidation::Violation {
+                reason: format!(
+                    "file_read never returned verified file bytes to ground requested key `{key}`"
+                ),
+            };
+        }
         if let Some(expected_val) = lookup_literal_key_value_in_reads(&key, source) {
             if let Some(valid) = matches_grounded_exact_target(&candidate, &expected_val, false) {
                 return ExactOutputValidation::Valid(valid);
             }
             let reason = detect_exact_output_prohibited_markup_or_prose(&candidate)
+                .or_else(|| detect_duplicate_single_line_echo(&candidate, &expected_val))
                 .unwrap_or("response included extra prefix, prose, or non-exact key value");
             return ExactOutputValidation::Violation {
                 reason: reason.to_string(),
@@ -725,6 +856,7 @@ pub(crate) fn validate_exact_readonly_final_answer(
             return ExactOutputValidation::Valid(valid);
         }
         let reason = detect_exact_output_prohibited_markup_or_prose(&candidate)
+            .or_else(|| detect_duplicate_single_line_echo(&candidate, &explicit_literal))
             .unwrap_or("response did not match the requested exact literal");
         return ExactOutputValidation::Violation {
             reason: reason.to_string(),
@@ -749,17 +881,35 @@ pub(crate) fn validate_exact_readonly_final_answer(
                 unique_reads.push(content.as_str());
             }
         }
+        if unique_reads.is_empty() {
+            return ExactOutputValidation::Violation {
+                reason: "file_read never returned verified file bytes for requested exact contents"
+                    .to_string(),
+            };
+        }
         if unique_reads.len() == 1 {
             let expected = unique_reads[0];
             if let Some(valid) = matches_grounded_exact_target(&candidate, expected, true) {
                 return ExactOutputValidation::Valid(valid);
             }
             let reason = detect_exact_output_prohibited_markup_or_prose(&candidate)
+                .or_else(|| detect_duplicate_single_line_echo(&candidate, expected))
                 .unwrap_or("response included extra prose, formatting, or non-exact file contents");
             return ExactOutputValidation::Violation {
                 reason: reason.to_string(),
             };
         }
+        if let Some(valid) = unique_reads
+            .iter()
+            .find_map(|expected| matches_grounded_exact_target(&candidate, expected, true))
+        {
+            return ExactOutputValidation::Valid(valid);
+        }
+        let reason = detect_exact_output_prohibited_markup_or_prose(&candidate)
+            .unwrap_or("response did not match any verified file_read payload bytes");
+        return ExactOutputValidation::Violation {
+            reason: reason.to_string(),
+        };
     }
 
     // 4. General exact-output contract check when no single literal target is pre-computable:
@@ -1472,6 +1622,10 @@ pub struct RunSummary {
     /// checks the model ran about the workspace, not a verification of a
     /// change — rendered as informational, never "verification FAILED".
     pub verification_informational: bool,
+    /// True strictly when post-edit `file_read` returned verified whole-file
+    /// bytes matching disk AND satisfied the task's explicit read-back contract,
+    /// so banner ✅ and summary `verification:` / `outcome:` agree.
+    pub readback_verified_satisfies_contract: bool,
     /// Checks that fail on the final tree with errors that were ALL already
     /// reported on the tree the task started from — one line each
     /// ("`cargo check`: failing before the task too (pre-existing: …) — not
@@ -2060,6 +2214,16 @@ impl WorkspaceHashBaseline {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AdaptiveReasoningBase {
+    base_extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    active_override: bool,
+}
+
+static AGENT_ADAPTIVE_REASONING_BASE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, AdaptiveReasoningBase>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 static AGENT_WORKSPACE_BASELINES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<usize, WorkspaceHashBaseline>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -2116,6 +2280,10 @@ pub(crate) fn remove_workspace_baseline_slot(key: usize) {
     if let Ok(mut map) = AGENT_WORKSPACE_BASELINES.lock() {
         map.remove(&key);
     }
+    if let Ok(mut map) = AGENT_ADAPTIVE_REASONING_BASE.lock() {
+        map.remove(&key);
+    }
+    super::streaming::remove_llm_timing_slot(key);
 }
 
 /// A logged tool call that counts toward the run's credited verification: a
@@ -2599,6 +2767,8 @@ impl Agent {
             verification: self.credited_verification_summary(),
             verification_checks: self.verification_check_names(),
             verification_informational: self.current_task_is_read_only() && self.made_no_edits(),
+            readback_verified_satisfies_contract: self.post_mutation_readback_verified()
+                && self.task_satisfied_by_readback_verification(),
             preexisting_failures: self.preexisting_failure_notes(),
             vision_calls: self.vision_call_outcomes(),
             total_tokens: task_usage.total_tokens,
@@ -3066,11 +3236,13 @@ impl Agent {
 
     /// True when at least one file mutation occurred AND every mutated file recorded in
     /// `current_checkpoint` (or `WorkspaceHashBaseline`) was subsequently read back via a
-    /// successful `file_read` tool call after its last mutation (`P0.B #4`).
+    /// successful `file_read` tool call after its last mutation that actually returned the
+    /// verified whole-file post-mutation bytes (`P0.B #4`, `AGENTS.md` Rule 3).
     pub fn post_mutation_readback_verified(&self) -> bool {
         let Some(cp) = self.current_checkpoint.as_ref() else {
             return false;
         };
+        let root = self.tools.workspace_root().path();
         let mut last_write_idx: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
         let mut last_read_idx: std::collections::BTreeMap<String, usize> =
@@ -3083,11 +3255,41 @@ impl Agent {
                 continue;
             };
             if tc.tool_name == "file_read" {
-                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                let Some(raw_res) = tc.result.as_deref() else {
+                    continue;
+                };
+                let Some((parsed_path, is_whole, read_content)) =
+                    parse_verified_file_read_payload(raw_res, Some(&tc.arguments))
+                else {
+                    continue;
+                };
+                if !is_whole {
+                    continue;
+                }
+                if let Some(p) = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .or(parsed_path.as_deref())
+                {
                     let norm = p.trim().trim_start_matches("./").replace('\\', "/");
-                    if !norm.is_empty() {
-                        last_read_idx.insert(norm, idx);
+                    if norm.is_empty() {
+                        continue;
                     }
+                    let disk_path = root.join(&norm);
+                    let Ok(disk_text) = std::fs::read_to_string(&disk_path) else {
+                        continue;
+                    };
+                    let strict_eq =
+                        evaluate_output_contract(&read_content, &disk_text).exact_bytes_match;
+                    let eof_eq = evaluate_output_contract(
+                        strip_single_trailing_newline(&read_content),
+                        strip_single_trailing_newline(&disk_text),
+                    )
+                    .exact_bytes_match;
+                    if !strict_eq && !eof_eq {
+                        continue;
+                    }
+                    last_read_idx.insert(norm, idx);
                 }
             } else {
                 for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
@@ -3118,6 +3320,7 @@ impl Agent {
         if target.is_empty() {
             return false;
         }
+        let root = self.tools.workspace_root().path();
         let mut last_write: Option<usize> = None;
         let mut last_read: Option<usize> = None;
         for (idx, tc) in cp.tool_calls.iter().enumerate() {
@@ -3128,9 +3331,38 @@ impl Agent {
                 continue;
             };
             if tc.tool_name == "file_read" {
-                if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                let Some(raw_res) = tc.result.as_deref() else {
+                    continue;
+                };
+                let Some((parsed_path, is_whole, read_content)) =
+                    parse_verified_file_read_payload(raw_res, Some(&tc.arguments))
+                else {
+                    continue;
+                };
+                if !is_whole {
+                    continue;
+                }
+                if let Some(p) = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .or(parsed_path.as_deref())
+                {
                     let norm = p.trim().trim_start_matches("./").replace('\\', "/");
                     if norm == target {
+                        let disk_path = root.join(&norm);
+                        let Ok(disk_text) = std::fs::read_to_string(&disk_path) else {
+                            continue;
+                        };
+                        let strict_eq =
+                            evaluate_output_contract(&read_content, &disk_text).exact_bytes_match;
+                        let eof_eq = evaluate_output_contract(
+                            strip_single_trailing_newline(&read_content),
+                            strip_single_trailing_newline(&disk_text),
+                        )
+                        .exact_bytes_match;
+                        if !strict_eq && !eof_eq {
+                            continue;
+                        }
                         last_read = Some(idx);
                     }
                 }
@@ -3154,10 +3386,265 @@ impl Agent {
     }
 
     /// True when the task explicitly asked for `file_read` read-back verification
-    /// (and no project test runner failed), so `readback_verified=true` satisfies
-    /// the task's verification contract (`P0.B #4`).
+    /// OR is an artifact-only non-code task verified by a whole-file post-mutation
+    /// byte readback (and no project test runner failed), so `readback_verified=true`
+    /// satisfies the task's verification contract (`P0.B #4`, `W2`).
     pub fn task_satisfied_by_readback_verification(&self) -> bool {
-        self.explicit_edit_verified_by_readback()
+        if self.explicit_edit_verified_by_readback() {
+            return true;
+        }
+        let task_root = self.verification_task_root();
+        let has_failed_check = self
+            .verification_failures
+            .blocking(&task_root, self.mutation_sequence)
+            .is_some()
+            || (self.last_failed_verification_summary.is_some()
+                && self.last_failed_verification_mutation_sequence
+                    >= self.last_successful_verification_mutation_sequence);
+        !has_failed_check
+            && self.task_test_command().is_none()
+            && self.post_mutation_readback_verified()
+            && self
+                .non_code_artifact_readback()
+                .is_some_and(|r| r.artifact_only && r.missing_paths.is_empty())
+    }
+
+    /// True when at least one mutating tool call ran and every mutated file has a
+    /// verified whole-file `file_read` *after* its last write (`P0.4c`).
+    pub fn all_mutated_files_read_back_after_last_write(&self) -> bool {
+        self.total_mutating_tool_calls() > 0 && self.post_mutation_readback_verified()
+    }
+
+    /// True when `task` explicitly requests running `shell_exec`, `cargo`, `pytest`,
+    /// or another command-line test/build tool before completion (`P0.4c`).
+    pub(crate) fn task_explicitly_requires_shell_or_test_execution(&self, task: &str) -> bool {
+        if self.task_test_command().is_some()
+            || self
+                .required_task_tools
+                .iter()
+                .any(|t| t == "shell_exec" || t == "pty_shell" || t.starts_with("cargo_"))
+        {
+            return true;
+        }
+        let lower = task.to_ascii_lowercase();
+        [
+            "shell_exec",
+            "cargo test",
+            "cargo check",
+            "cargo clippy",
+            "cargo build",
+            "pytest",
+            "unittest",
+            "npm test",
+            "pnpm test",
+            "yarn test",
+            "go test",
+            "run test",
+            "run the test",
+            "run unit test",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+    }
+
+    /// True when a bounded edit task has completed all requested mutations and
+    /// post-write `file_read` verifications, requires no pending tools or shell/test
+    /// commands, and should immediately arm tool-free finalization (`P0.4c`).
+    pub(crate) fn should_arm_post_verification_tool_free_finalization(&self) -> bool {
+        if self.is_reflex_or_offline_fallback_active()
+            || !self.all_mutated_files_read_back_after_last_write()
+            || !self.missing_required_task_tools().is_empty()
+        {
+            return false;
+        }
+        let task = self.active_readonly_task_text();
+        if self.task_explicitly_requires_shell_or_test_execution(&task) {
+            return false;
+        }
+        let has_blocking_failure = self
+            .verification_failures
+            .blocking(&self.verification_task_root(), self.mutation_sequence)
+            .is_some()
+            || (self.last_failed_verification_summary.is_some()
+                && self.last_failed_verification_mutation_sequence
+                    >= self.last_successful_verification_mutation_sequence);
+        if has_blocking_failure {
+            return false;
+        }
+        task_requests_readback_verification(&task)
+            || self.task_satisfied_by_readback_verification()
+            || super::verification::exact_response_target(&task).is_some()
+            || extract_explicit_exact_literal(&task).is_some()
+            || task_requests_exact_output(&task)
+    }
+
+    pub(super) fn capture_task_adaptive_reasoning_base(&self) {
+        let key = self.workspace_baseline_key();
+        let mut map = AGENT_ADAPTIVE_REASONING_BASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_insert_with(|| AdaptiveReasoningBase {
+            base_extra_body: self.config.extra_body.clone(),
+            active_override: false,
+        });
+        if !entry.active_override {
+            entry.base_extra_body = self.config.extra_body.clone();
+        }
+    }
+
+    pub(super) fn restore_task_adaptive_reasoning_base(&mut self) {
+        let key = self.workspace_baseline_key();
+        let restored = {
+            let mut map = AGENT_ADAPTIVE_REASONING_BASE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = map.get_mut(&key) else {
+                return;
+            };
+            if !entry.active_override {
+                return;
+            }
+            entry.active_override = false;
+            entry.base_extra_body.clone()
+        };
+        if self.config.extra_body != restored {
+            self.config.extra_body = restored;
+            if let Ok(rebuilt) = self.client.rebuild(&self.config) {
+                self.client = rebuilt;
+            }
+        }
+    }
+
+    /// Apply task-adaptive `reasoning_effort` (`P0.4a`) when the user did NOT
+    /// explicitly configure reasoning/thinking in `extra_body` or `workloads`:
+    /// - `"low"` on bounded read/edit tool-selection turns (including Turn 0)
+    /// - `"none"` (`chat_template_kwargs.enable_thinking = false`) when tool-free
+    ///   post-verification or exact-output finalization is armed.
+    pub(super) fn sync_task_adaptive_reasoning_for_turn(&mut self, suppress_tools_this_turn: bool) {
+        self.capture_task_adaptive_reasoning_base();
+        let key = self.workspace_baseline_key();
+        let base_extra_body = AGENT_ADAPTIVE_REASONING_BASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|e| e.base_extra_body.clone());
+
+        let user_explicitly_configured_reasoning = !self.config.workloads.is_empty()
+            || crate::api::client::extra_body_pins_reasoning(base_extra_body.as_ref())
+            || base_extra_body.as_ref().is_some_and(|eb| {
+                eb.contains_key("reasoning_effort")
+                    || eb.contains_key("enable_thinking")
+                    || eb.contains_key("thinking")
+                    || eb
+                        .get("chat_template_kwargs")
+                        .and_then(serde_json::Value::as_object)
+                        .is_some_and(|kw| {
+                            kw.contains_key("enable_thinking")
+                                || kw.contains_key("reasoning_effort")
+                        })
+            });
+
+        if user_explicitly_configured_reasoning || self.is_reflex_or_offline_fallback_active() {
+            self.restore_task_adaptive_reasoning_base();
+            return;
+        }
+
+        let task = self.active_readonly_task_text();
+        let exact_or_verified_finalization = suppress_tools_this_turn
+            && (self.exact_output_readonly_contract_ready()
+                || self.all_mutated_files_read_back_after_last_write()
+                || self.should_arm_post_verification_tool_free_finalization());
+
+        let mentioned_existing = self.task_mentioned_existing_files(&task).len();
+        let mentioned_tokens = task
+            .split_whitespace()
+            .filter(|w| is_mentioned_file_token(w))
+            .count();
+        let mentioned_count = mentioned_existing.max(mentioned_tokens);
+        let bounded_read_or_edit = !self.task_is_chat
+            && self.review_phase().is_none()
+            && !super::task_policy::task_is_code_review(&task)
+            && ((1..=3).contains(&mentioned_count)
+                || self.loop_control.max_iterations() <= 8
+                || self.is_exact_output_readonly_task(&task));
+
+        if !exact_or_verified_finalization && !bounded_read_or_edit {
+            self.restore_task_adaptive_reasoning_base();
+            return;
+        }
+
+        let model_lc = self.config.model.to_ascii_lowercase();
+        let is_non_looped_lfm_slq = (model_lc.contains("lfm") || model_lc.contains("slq"))
+            && !model_lc.contains("omni")
+            && !model_lc.contains("looped");
+
+        let mut merged = base_extra_body.unwrap_or_default();
+        if exact_or_verified_finalization {
+            if is_non_looped_lfm_slq {
+                // Keep `<think>` open in-distribution for non-looped LFM3/SLQ with a tight
+                // 48-token hidden budget (nested inside `chat_template_kwargs` so third-party
+                // OpenAI/vLLM servers never reject an unknown top-level field while Selfware's
+                // native server reads `chat_template_kwargs.max_reasoning_tokens` directly).
+                merged.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::Value::String("low".to_string()),
+                );
+                let mut kwargs = merged
+                    .remove("chat_template_kwargs")
+                    .and_then(|v| match v {
+                        serde_json::Value::Object(m) => Some(m),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                kwargs.insert(
+                    "max_reasoning_tokens".to_string(),
+                    serde_json::Value::Number(serde_json::Number::from(48)),
+                );
+                merged.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::Value::Object(kwargs),
+                );
+            } else {
+                merged.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::Value::String("none".to_string()),
+                );
+                let mut kwargs = merged
+                    .remove("chat_template_kwargs")
+                    .and_then(|v| match v {
+                        serde_json::Value::Object(m) => Some(m),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                kwargs.insert(
+                    "enable_thinking".to_string(),
+                    serde_json::Value::Bool(false),
+                );
+                merged.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::Value::Object(kwargs),
+                );
+            }
+        } else {
+            merged.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::String("low".to_string()),
+            );
+        }
+        let target = Some(merged);
+        if self.config.extra_body != target {
+            self.config.extra_body = target;
+            if let Ok(rebuilt) = self.client.rebuild(&self.config) {
+                self.client = rebuilt;
+            }
+        }
+        if let Some(entry) = AGENT_ADAPTIVE_REASONING_BASE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&key)
+        {
+            entry.active_override = true;
+        }
     }
 
     /// Classify project-level test execution separately from `readback_verified` (`P0.B #4`).
@@ -3222,6 +3709,23 @@ impl Agent {
             Some(b) => b.changed_files(),
             None => self.run_summary().files_changed,
         };
+        // Merge any prior-segment `reconciled_mutation_receipts` across `checkpoint -> resume`
+        // chains so original `before_sha256` from Segment 1 is preserved when Segment 2 starts
+        // in a new OS process whose baseline began after Segment 1's mutations (`v4 Item 3`).
+        let mut prior_before_by_path: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for prev in &self.reconciled_mutation_receipts {
+            let clean_prev = prev.path.trim().trim_start_matches("./").replace('\\', "/");
+            if !clean_prev.is_empty() {
+                prior_before_by_path.insert(clean_prev.clone(), prev.before_sha256.clone());
+                if !changed_paths
+                    .iter()
+                    .any(|p| p.trim().trim_start_matches("./").replace('\\', "/") == clean_prev)
+                {
+                    changed_paths.push(clean_prev);
+                }
+            }
+        }
         changed_paths.sort();
         changed_paths.dedup();
 
@@ -3232,9 +3736,14 @@ impl Agent {
             if clean_rel.is_empty() {
                 continue;
             }
-            let before_sha256 = baseline
-                .as_ref()
-                .and_then(|b| b.files.get(&clean_rel).map(|f| hex::encode(f.sha256)));
+            let before_sha256 = prior_before_by_path
+                .get(&clean_rel)
+                .and_then(|v| v.clone())
+                .or_else(|| {
+                    baseline
+                        .as_ref()
+                        .and_then(|b| b.files.get(&clean_rel).map(|f| hex::encode(f.sha256)))
+                });
             let full_path = root.join(&clean_rel);
             let (after_sha256, bytes_len) = match std::fs::read(&full_path) {
                 Ok(bytes) => (
@@ -3264,39 +3773,214 @@ impl Agent {
             .as_ref()
             .map(|c| c.task_id.clone())
             .unwrap_or_else(|| "ephemeral".to_string());
-        let task_desc = self
-            .current_checkpoint
-            .as_ref()
-            .map(|c| c.task_description.clone())
-            .unwrap_or_else(|| self.current_task_context.clone());
 
-        // 1. Write atomic mutation receipt file under `<workdir>/.selfware/mutation_receipts/<task_id>.json`.
-        let receipt_dir = root.join(".selfware").join("mutation_receipts");
-        if std::fs::create_dir_all(&receipt_dir).is_ok() {
-            let receipt_path = receipt_dir.join(format!("{task_id}.json"));
-            let tmp_path = receipt_dir.join(format!("{task_id}.json.tmp"));
-            let payload = serde_json::json!({
-                "task_id": task_id,
-                "requested_model": self.requested_model(),
-                "actual_model": self.actual_runtime_model(),
-                "reconciled_at": now.to_rfc3339(),
-                "mutations": receipts,
-            });
-            if let Ok(serialized) = serde_json::to_vec_pretty(&payload) {
-                if std::fs::write(&tmp_path, serialized).is_ok() {
-                    let _ = std::fs::rename(&tmp_path, &receipt_path);
+        // 1. Write atomic mutation receipt file under `<workdir>/.selfware/mutation_receipts/<task_id>.json`
+        //    ONLY when filesystem mutations actually occurred (never dirty a clean Git working tree on
+        //    0-mutation read-only tasks; the empty `reconciled_mutations` vec is already persisted in
+        //    `CheckpointManager::default_path()` below).
+        if !receipts.is_empty() {
+            let receipt_dir = root.join(".selfware").join("mutation_receipts");
+            if std::fs::create_dir_all(&receipt_dir).is_ok() {
+                let receipt_path = receipt_dir.join(format!("{task_id}.json"));
+                let tmp_path = receipt_dir.join(format!("{task_id}.json.tmp"));
+                let payload = serde_json::json!({
+                    "task_id": task_id,
+                    "requested_model": self.requested_model(),
+                    "actual_model": self.actual_runtime_model(),
+                    "reconciled_at": now.to_rfc3339(),
+                    "mutations": receipts,
+                });
+                if let Ok(serialized) = serde_json::to_vec_pretty(&payload) {
+                    if std::fs::write(&tmp_path, serialized).is_ok() {
+                        let _ = std::fs::rename(&tmp_path, &receipt_path);
+                    }
                 }
             }
         }
 
-        // 2. Re-save `current_checkpoint` so checkpoint and filesystem state agree even on timeout/cancel.
-        if !task_id.is_empty() && task_id != "ephemeral" {
-            if let Ok(mgr) = CheckpointManager::default_path() {
-                let cp = self.to_checkpoint(&task_id, &task_desc);
-                let _ = mgr.save(&cp);
-                self.current_checkpoint = Some(cp);
+        // 2. Re-save `current_checkpoint` via `save_final` on the active checkpoint manager
+        //    so `<task_id>.json` is always the complete canonical base checkpoint (`P1.3`:
+        //    never strand Turn-1+ `mutating_tool_call_count`, `messages`, or `reconciled_mutations`
+        //    only in `.delta.jsonl` or a mismatched default directory on timeout/error/exit).
+        self.flush_canonical_terminal_checkpoint(None);
+    }
+
+    pub(crate) fn reconcile_and_persist_terminal_checkpoint(
+        &mut self,
+        run_result: Option<&Result<()>>,
+    ) {
+        self.reconcile_and_persist_mutation_receipts();
+        if run_result.is_some() {
+            self.flush_canonical_terminal_checkpoint(run_result);
+        }
+    }
+
+    fn flush_canonical_terminal_checkpoint(&mut self, run_result: Option<&Result<()>>) {
+        let Some((task_id, task_desc)) = self
+            .current_checkpoint
+            .as_ref()
+            .map(|c| (c.task_id.clone(), c.task_description.clone()))
+        else {
+            return;
+        };
+        if task_id.is_empty() || task_id == "ephemeral" {
+            return;
+        }
+        self.refresh_persisted_evidence();
+        let mut cp = self.to_checkpoint(&task_id, &task_desc);
+        cp.guard_counters.mutating_tool_call_count = Some(self.total_mutating_tool_calls());
+        cp.guard_counters.total_tool_call_count = Some(self.total_tool_call_count());
+        cp.set_messages(self.messages.clone());
+        cp.reconciled_mutations = self.reconciled_mutation_receipts.clone();
+        cp.turn_attributions = self.turn_attributions.clone();
+        if let Some(Err(run_err)) = run_result {
+            if !self.is_cancelled()
+                && !matches!(
+                    cp.status,
+                    crate::checkpoint::TaskStatus::Failed | crate::checkpoint::TaskStatus::Paused
+                )
+            {
+                cp.set_status(crate::checkpoint::TaskStatus::Failed);
+                let reason = run_err.to_string();
+                if cp.errors.last().is_none_or(|e| e.recovered) {
+                    cp.log_error(self.loop_control.current_step(), reason, false);
+                }
             }
         }
+        let save_res = match self.checkpoint_manager.as_ref() {
+            Some(mgr) => mgr.save_final(&cp),
+            None => CheckpointManager::default_path().and_then(|mgr| mgr.save_final(&cp)),
+        };
+        if let Err(e) = save_res {
+            warn!("Failed to flush canonical terminal checkpoint for {task_id}: {e:#}");
+        }
+        self.current_checkpoint = Some(cp);
+    }
+
+    /// Extract an explicitly requested post-mutation exact completion literal
+    /// (e.g., `"Verify by reading the files back with file_read, then reply with only MULTIFILE_EDIT_OK."`)
+    /// so models like `LFM3-Omni-2B` finalize to the requested literal WITHOUT touching
+    /// already-verified edits on disk (`v4 Item 6`).
+    pub(crate) fn post_mutation_exact_reply_literal(&self) -> Option<String> {
+        if self.mutation_sequence == 0 {
+            return None;
+        }
+        let task_text = self
+            .current_checkpoint
+            .as_ref()
+            .map(|cp| cp.task_description.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.current_task_context.as_str());
+        extract_explicit_exact_literal(task_text)
+    }
+
+    /// Finalize a verified mutation run to `expected_literal` via at most ONE bounded,
+    /// tool-free (`tools = None`, `ThinkingMode::Disabled`) model call (`v4 Item 6`).
+    ///
+    /// Invariant: snapshots SHA-256 digests of every mutated workspace file before the
+    /// tool-free call and asserts zero byte changes afterward, so verified edits are
+    /// guaranteed immutable while preserving real model generation, token metering, and
+    /// per-turn GGUF/backend/ordinal attribution (`AGENTS.md` Rules 3 & 4).
+    pub(crate) async fn finalize_verified_mutation_exact_reply(
+        &mut self,
+        candidate_answer: &str,
+        expected_literal: &str,
+    ) -> Result<String> {
+        let stripped = strip_think_blocks_preserving_body_whitespace(candidate_answer);
+        if let Some(already_exact) =
+            matches_grounded_exact_target(&stripped, expected_literal, false)
+        {
+            return Ok(already_exact);
+        }
+
+        // Snapshot pre-finalization SHA-256 of every mutated file on disk.
+        let root = self.tools.workspace_root().path();
+        let mut pre_shas: std::collections::BTreeMap<String, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for rel in self.run_summary().files_changed {
+            let clean_rel = rel.trim().trim_start_matches("./").replace('\\', "/");
+            if !clean_rel.is_empty() {
+                if let Ok(bytes) = std::fs::read(root.join(&clean_rel)) {
+                    pre_shas.insert(clean_rel, sha256_bytes(&bytes).to_vec());
+                }
+            }
+        }
+
+        let mut final_msgs = self.messages.clone();
+        final_msgs.push(crate::api::types::Message::user(format!(
+            "<selfware_system_directive>\n\
+             Your file edits and read-back verification are already complete and verified.\n\
+             Do NOT output file contents, code, filenames, markdown fences, or explanations.\n\
+             Reply now with ONLY the exact requested completion token and nothing else:\n\
+             {expected_literal}\n\
+             </selfware_system_directive>"
+        )));
+
+        let (resp, meta) = self
+            .client
+            .chat_with_meta(final_msgs, None, crate::api::ThinkingMode::Disabled)
+            .await?;
+        self.sync_api_usage();
+        crate::output::record_tokens(
+            resp.usage.prompt_tokens as u64,
+            resp.usage.completion_tokens as u64,
+        );
+        let raw_reply = resp
+            .choices
+            .first()
+            .map(|c| c.message.content.text().to_string())
+            .unwrap_or_default();
+        let cleaned_reply = strip_think_blocks_preserving_body_whitespace(&raw_reply);
+
+        // Verify zero mutated files changed a single byte during tool-free finalization.
+        for (rel, expected_sha) in &pre_shas {
+            let bytes = std::fs::read(root.join(rel)).with_context(|| {
+                format!("verified edit `{rel}` disappeared during exact finalization")
+            })?;
+            if sha256_bytes(&bytes).as_slice() != expected_sha.as_slice() {
+                anyhow::bail!(
+                    "INVARIANT_VIOLATION: verified edit `{rel}` changed during tool-free exact finalization"
+                );
+            }
+        }
+
+        let step = self.loop_control.current_step().saturating_add(1);
+        let Some(exact) = matches_grounded_exact_target(&cleaned_reply, expected_literal, false)
+        else {
+            Box::pin(self.write_turn_artifact(
+                step,
+                Some(&meta),
+                &[],
+                super::turn_artifacts::AgentDecision::Refused {
+                    reason: format!(
+                        "post-edit exact finalization did not match `{expected_literal}`"
+                    ),
+                },
+                &raw_reply,
+                None,
+            ))
+            .await;
+            return Err(crate::errors::AgentError::TaskFailed {
+                message: format!(
+                    "EXACT_OUTPUT_CONTRACT_VIOLATION: verified edits succeeded, but tool-free finalization reply {:?} did not match requested exact literal {:?}",
+                    cleaned_reply, expected_literal
+                ),
+            }
+            .into());
+        };
+
+        Box::pin(self.write_turn_artifact(
+            step,
+            Some(&meta),
+            &[],
+            super::turn_artifacts::AgentDecision::FinalAnswer {
+                text: exact.clone(),
+            },
+            &raw_reply,
+            None,
+        ))
+        .await;
+        Ok(exact)
     }
 
     /// Execute the bounded `file_read -> surgical file_edit -> verifying file_read -> EDIT_OK`
@@ -3316,7 +4000,7 @@ impl Agent {
         let root = self.tools.workspace_root().path();
         let Some(spec) = extract_bounded_reflex_edit_spec(task, &root) else {
             return Some(Err(anyhow::anyhow!(
-                "UnsupportedCapability: FunctionGemma-270M (`{}`) is a bounded Tier-1 setup/tool router (512-token local SWA) and cannot synthesize open-ended or multi-file code edits. Switch to `lfm3` (`selfware guide --use lfm3`) or `lfm3-looped` for coding tasks.",
+                "UnsupportedCapability: FunctionGemma-270M (`{}`) is a bounded Tier-1 setup/tool router (512-token local SWA) and refuses multi-file or open-ended code edits by design. Route coding tasks to LFM3: run `selfware guide --use lfm3` (or one-shot `selfware -m lfm3 -p \"...\"`).",
                 self.config.model
             )));
         };
@@ -3490,6 +4174,9 @@ impl Agent {
             cp.status = crate::checkpoint::TaskStatus::Completed;
         }
 
+        const HOST_ASSIST_TAG: &str = "functiongemma_bounded_surgical_edit_deterministic_recovery";
+        self.record_host_assistance(HOST_ASSIST_TAG);
+
         let final_reply = spec.reply_literal.unwrap_or_else(|| "EDIT_OK".to_string());
         self.messages
             .push(crate::api::types::Message::assistant(final_reply.clone()));
@@ -3498,7 +4185,7 @@ impl Agent {
         self.last_run_failure_mode = Some(super::failure_mode::FailureMode {
             kind: super::failure_mode::FailureKind::Success,
             evidence: format!(
-                "1 mutating tool calls, 3 total tool calls, 0 progress guards, completed naturally; {}",
+                "1 mutating tool calls, 3 total tool calls, 0 progress guards, completed naturally; {}; host_assisted=true ({HOST_ASSIST_TAG})",
                 super::failure_mode::READBACK_VERIFIED_NOTE
             ),
             advice: "-".to_string(),
@@ -3687,9 +4374,11 @@ impl Agent {
             self.run_task_in_root_boxed(root, task),
         )
         .await;
-        // P0.B #5-#6: Durably persist mutation receipts and reconcile checkpoint with
-        // filesystem evidence BEFORE reporting timeout, cancellation, or completion.
-        self.reconcile_and_persist_mutation_receipts();
+        self.restore_task_adaptive_reasoning_base();
+        // P0.B #5-#6 & P1.3: Durably persist mutation receipts and flush the full canonical
+        // `.json` checkpoint with synced `guard_counters` and `messages` BEFORE reporting
+        // timeout, cancellation, or completion.
+        self.reconcile_and_persist_terminal_checkpoint(Some(&result));
         let _ = self.task_effects_telemetry(Some(&result));
         let (effects, finish_err) = self.try_lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
@@ -3738,7 +4427,8 @@ impl Agent {
         result: &Result<()>,
     ) -> Option<anyhow::Error> {
         self.set_explicit_mutation_prohibited(false);
-        self.reconcile_and_persist_mutation_receipts();
+        self.restore_task_adaptive_reasoning_base();
+        self.reconcile_and_persist_terminal_checkpoint(Some(result));
         let (effects, mut persistence_err) = self.try_lifecycle_finish(result);
         if let Some(ref err) = persistence_err {
             warn!(error = %err, "terminal task lifecycle persistence failed");
@@ -4070,6 +4760,7 @@ impl Agent {
         // the SHA-256 filesystem baseline for non-Git and post-readback accuracy (`P1.4`).
         self.capture_baseline_dirty_paths();
         self.capture_workspace_hash_baseline();
+        super::streaming::clear_llm_timing_slot(self.workspace_baseline_key());
         let task_description = task.to_string();
         let available_tool_names: Vec<String> = self
             .tools
@@ -4100,8 +4791,11 @@ impl Agent {
             message: "Starting task...".to_string(),
         });
 
-        cli_println!("{}", "🦊 Selfware starting task...".bright_cyan());
-        cli_println!("Task: {}", task.bright_white());
+        let quiet_pure_chat = super::chat_turn::is_pure_chat(task) && !crate::output::is_verbose();
+        if !quiet_pure_chat {
+            cli_println!("{}", "🦊 Selfware starting task...".bright_cyan());
+            cli_println!("Task: {}", task.bright_white());
+        }
 
         // Always start with a fresh checkpoint for a genuinely new task. When an
         // Agent is reused for a queued follow-up, current_checkpoint is still
@@ -4187,8 +4881,23 @@ impl Agent {
             });
 
         // Initialize hierarchical context map: set modality + build L1 tree.
+        // Skip building/injecting the 250-token `# Project tree` on exact-output
+        // read-only tasks and bounded 1-file tasks (`P0.3` & `P0.4c`) so small/local
+        // models are not distracted by repository-wide listings and KV prefix cache
+        // stays intact across turns.
+        self.capture_task_adaptive_reasoning_base();
         self.context_map.set_modality_from_task(&task_description);
-        self.build_l1_project_tree().await;
+        let skip_l1_project_tree = !matches!(
+            self.context_map.modality(),
+            Some(super::context_map::ContextModality::Review)
+        ) && !super::task_policy::task_is_code_review(&task_description)
+            && (self.is_exact_output_readonly_task(&task_description)
+                || self.task_mentioned_existing_files(&task_description).len() == 1);
+        if skip_l1_project_tree {
+            self.context_map.clear_entries();
+        } else {
+            self.build_l1_project_tree().await;
+        }
 
         // For Review modality: auto-load L2 skeletons so the model
         // doesn't need to read 100+ files one by one.
@@ -4685,7 +5394,8 @@ impl Agent {
             self.continue_execution_segment_boxed(),
         )
         .await;
-        self.reconcile_and_persist_mutation_receipts();
+        self.restore_task_adaptive_reasoning_base();
+        self.reconcile_and_persist_terminal_checkpoint(Some(&result));
         let (effects, finish_err) = self.try_lifecycle_finish(&result);
         self.teardown_after_run(&owner, &effects).await;
         match (result, finish_err) {
@@ -5073,6 +5783,9 @@ impl Agent {
                         if self.is_cancelled() {
                             return Ok(false);
                         }
+                        self.record_host_assistance(
+                            "functiongemma_readonly_cap_grounded_synthesis",
+                        );
                         output::final_answer(&grounded);
                         self.messages.push(Message::assistant(grounded));
                         self.emit_progress(super::progress::ProgressEvent::TurnDecision {
@@ -5812,6 +6525,7 @@ impl Agent {
                 } else {
                     crate::api::ThinkingMode::Workload(crate::config::TurnWorkload::Planning)
                 };
+                self.sync_task_adaptive_reasoning_for_turn(false);
                 match self.plan_with_thinking_boxed(thinking).await {
                     Ok(has_tool_calls) => break has_tool_calls,
                     Err(e) => {
@@ -5991,9 +6705,11 @@ impl Agent {
                     if self.is_cancelled() {
                         return Err(self.cancellation_loop_exit(task_description));
                     }
+                    let show_planning_progress = mode == LoopMode::NewTask
+                        && !(self.task_is_chat && !crate::output::is_verbose());
                     self.try_settle_natural_completion(
                         &fm,
-                        (mode == LoopMode::NewTask).then_some(progress),
+                        show_planning_progress.then_some(progress),
                         NaturalProgressAction::CompleteCurrentPhase,
                     )?;
                     return Ok(Some(LoopSegmentExit::Finished));
@@ -6775,7 +7491,7 @@ impl Agent {
     ) -> Result<LoopSegmentExit> {
         let mut counters = ExecutionLoopCounters::default();
         let mut progress = output::TaskProgress::open_ended(&["Planning"]);
-        if mode == LoopMode::NewTask {
+        if mode == LoopMode::NewTask && !(self.task_is_chat && !crate::output::is_verbose()) {
             progress.start_phase();
         }
 
@@ -7356,12 +8072,24 @@ impl Agent {
         }
     }
 
+    /// Canonical checkpoint artifact directory (`<checkpoints_dir>/<task_id>`) for the
+    /// current task (`P1.3`), using the agent's active `CheckpointManager` so
+    /// `Path(checkpoint_source_path).with_extension("") == artifact_dir` holds 100% of the time.
+    pub fn checkpoint_artifact_dir(&self) -> Option<std::path::PathBuf> {
+        let cp = self.current_checkpoint.as_ref()?;
+        let base = match self.checkpoint_manager.as_ref() {
+            Some(mgr) => mgr.checkpoints_dir().clone(),
+            None => crate::session::checkpoint::CheckpointManager::default_dir(),
+        };
+        Some(base.join(&cp.task_id))
+    }
+
     /// Resolve the directory `failure_mode.json` should be written to.
     ///
     /// Order:
     /// 1. `SELFWARE_RESULT_DIR` env var (set by the SWE-bench Pro harness
     ///    next to its `result.json`).
-    /// 2. The current task's checkpoint directory under `~/.selfware/...`.
+    /// 2. The current task's canonical checkpoint artifact directory (`P1.3`).
     /// 3. None — silently skip the artifact write.
     fn failure_mode_artifact_dir(&self) -> Option<std::path::PathBuf> {
         if let Ok(dir) = std::env::var("SELFWARE_RESULT_DIR") {
@@ -7369,19 +8097,34 @@ impl Agent {
                 return Some(std::path::PathBuf::from(dir));
             }
         }
-        let task_id = self
-            .current_checkpoint
-            .as_ref()
-            .map(|c| c.task_id.clone())?;
-        let home = dirs::home_dir()?;
-        Some(home.join(".selfware").join("checkpoints").join(task_id))
+        self.checkpoint_artifact_dir()
     }
 
-    /// True when the local 270M Reflex / FunctionGemma / offline fallback model is active.
+    #[cfg(test)]
+    pub(crate) fn set_checkpoint_manager_for_test(
+        &mut self,
+        mgr: Option<crate::session::checkpoint::CheckpointManager>,
+    ) {
+        self.checkpoint_manager = mgr;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_current_task_read_only_for_test(&mut self, read_only: bool, is_chat: bool) {
+        self.task_is_read_only = read_only;
+        self.task_is_chat = is_chat;
+    }
+
+    /// True when the local 270M Reflex / FunctionGemma offline fallback router is active.
+    /// Non-Reflex models (`slq`, `lfm3`, `bonsai`, `inkling`) running with `--offline`
+    /// MUST return `false` so `validate_exact_output_readonly_response` remains enforced (`P0.3`).
     pub(super) fn is_reflex_or_offline_fallback_active(&self) -> bool {
         self.offline_fallback.is_active()
-            || crate::boot::offline_fallback::is_offline_forced(&self.config)
             || super::is_functiongemma_reflex_model(&self.config.model)
+    }
+
+    /// True when the current task was classified as pure conversational chat (`P1.1`).
+    pub fn current_task_is_chat(&self) -> bool {
+        self.task_is_chat
     }
 
     fn task_mentioned_existing_files(&self, task: &str) -> Vec<String> {
@@ -7441,50 +8184,10 @@ impl Agent {
         let target_files = self.task_mentioned_existing_files(task);
         let mut records: Vec<(Option<String>, bool, String)> = Vec::new();
 
-        let parse_file_read_json = |json_str: &str,
-                                    args_opt: Option<&str>|
-         -> Option<(Option<String>, bool, String)> {
-            let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
-            if v.get("error").is_some()
-                || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
-                || v.get(super::result_compaction::COMPACTED_RESULT_KEY)
-                    .is_some()
-            {
-                return None;
-            }
-            let content = crate::tools::line_numbers::raw_file_read_content(&v)?;
-            let args_val: Option<serde_json::Value> =
-                args_opt.and_then(|a| serde_json::from_str(a).ok());
-            let path = args_val
-                .as_ref()
-                .and_then(|a| {
-                    ["path", "file_path", "file", "filepath"]
-                        .iter()
-                        .find_map(|k| a.get(*k).and_then(serde_json::Value::as_str))
-                })
-                .or_else(|| v.get("path").and_then(serde_json::Value::as_str))
-                .map(|s| s.trim().to_string());
-            let args_has_range = args_val
-                .as_ref()
-                .and_then(|a| a.get("line_range"))
-                .is_some_and(|r| !r.is_null());
-            let truncated = v.get("truncated").and_then(serde_json::Value::as_bool) == Some(true)
-                || v.get("has_more").and_then(serde_json::Value::as_bool) == Some(true);
-            let partial_lines = match (
-                v.get("lines_returned").and_then(serde_json::Value::as_u64),
-                v.get("total_lines").and_then(serde_json::Value::as_u64),
-            ) {
-                (Some(ret), Some(tot)) => ret < tot,
-                (Some(_), None) => true,
-                _ => false,
+        let parse_file_read_json =
+            |json_str: &str, args_opt: Option<&str>| -> Option<(Option<String>, bool, String)> {
+                parse_verified_file_read_payload(json_str, args_opt)
             };
-            let whole_file = !truncated
-                && !partial_lines
-                && (!args_has_range
-                    || (v.get("lines_returned").is_some()
-                        && v.get("lines_returned") == v.get("total_lines")));
-            Some((path, whole_file, content))
-        };
 
         let mut call_map: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
@@ -7631,10 +8334,13 @@ impl Agent {
             return true;
         }
         let mentioned = self.task_mentioned_existing_files(&task);
-        if !mentioned.is_empty() {
-            return false;
-        }
         let (_, all_reads) = self.verified_file_read_payloads_for_task(&task);
+        if !mentioned.is_empty()
+            || task_requests_only_contents(&task)
+            || extract_requested_only_value_key(&task).is_some()
+        {
+            return !all_reads.is_empty();
+        }
         !all_reads.is_empty() || self.has_collected_file_read_evidence()
     }
 
@@ -8189,8 +8895,16 @@ mod mixed_verification_and_scout_tests {
                 exclude_patterns: Vec::new(),
                 custom_checks: vec![CustomCheck {
                     name: "always_pass".to_string(),
-                    command: "true".to_string(),
-                    args: Vec::new(),
+                    command: if cfg!(windows) {
+                        "cmd".to_string()
+                    } else {
+                        "true".to_string()
+                    },
+                    args: if cfg!(windows) {
+                        vec!["/C".to_string(), "exit".to_string(), "0".to_string()]
+                    } else {
+                        Vec::new()
+                    },
                     run_on: vec!["*.rs".to_string()],
                 }],
                 ..Default::default()
@@ -10181,10 +10895,18 @@ mod mixed_verification_and_scout_tests {
 
     #[test]
     fn w43_p0_evaluate_output_contract_separates_normalized_display_from_exact_bytes() {
-        let exact = evaluate_output_contract("391\n", "391");
-        assert!(exact.exact_bytes_match);
-        assert!(exact.normalized_display_match);
-        assert!(exact.prohibited_framing.is_none());
+        let identical = evaluate_output_contract("391", "391");
+        assert!(identical.exact_bytes_match);
+        assert!(identical.normalized_display_match);
+        assert!(identical.prohibited_framing.is_none());
+
+        let trailing_nl = evaluate_output_contract("391\n", "391");
+        assert!(
+            !trailing_nl.exact_bytes_match,
+            "trailing newline changes raw UTF-8 bytes and must NOT pass strict exact_bytes_match"
+        );
+        assert!(trailing_nl.normalized_display_match);
+        assert!(trailing_nl.prohibited_framing.is_none());
 
         let spaced = evaluate_output_contract("  391  ", "391");
         assert!(
@@ -10205,5 +10927,592 @@ mod mixed_verification_and_scout_tests {
         assert!(!header.exact_bytes_match);
         assert!(!header.normalized_display_match);
         assert!(header.prohibited_framing.is_some());
+    }
+
+    #[tokio::test]
+    async fn w44_byteless_read_rejects_exact_output_and_withholds_clean_check_matching_summary() {
+        // 1. Exact-output read-only validation fails closed when `file_read` returned 0 file bytes,
+        //    and enforces `evaluate_output_contract(...).exact_bytes_match` (rejecting padded whitespace).
+        assert!(matches!(
+            validate_exact_readonly_final_answer(
+                "Read bench.txt and return only its contents.",
+                "SELFWARE_BENCH_OK",
+                &[],
+                &[],
+            ),
+            ExactOutputValidation::Violation { .. }
+        ));
+        assert!(matches!(
+            validate_exact_readonly_final_answer(
+                "Read config.ini and return only the value of API_PORT.",
+                "8080",
+                &[],
+                &[],
+            ),
+            ExactOutputValidation::Violation { .. }
+        ));
+        assert!(matches!(
+            validate_exact_readonly_final_answer(
+                "Read bench.txt and return only its contents.",
+                "  SELFWARE_BENCH_OK  ",
+                &["SELFWARE_BENCH_OK\n".to_string()],
+                &["SELFWARE_BENCH_OK\n".to_string()],
+            ),
+            ExactOutputValidation::Violation { .. }
+        ));
+        assert_eq!(
+            validate_exact_readonly_final_answer(
+                "Read bench.txt and return only its contents.",
+                "SELFWARE_BENCH_OK\n",
+                &["SELFWARE_BENCH_OK\n".to_string()],
+                &["SELFWARE_BENCH_OK\n".to_string()],
+            ),
+            ExactOutputValidation::Valid("SELFWARE_BENCH_OK".to_string())
+        );
+
+        // 2. A post-edit `file_read` that never returned the whole file's bytes (e.g.
+        //    `"unchanged_since_turn"` stub or partial 1-line read of a 2-line file) MUST NOT
+        //    satisfy `post_mutation_readback_verified`, MUST withhold a clean ✅ check, and MUST
+        //    align with the summary's `verification: not performed`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "Title\nStatus: draft\n").unwrap();
+        std::fs::write(dir.path().join("app.py"), "def answer():\n    return 1\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+        let server = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"notes.md\",\"old_str\":\"Status: draft\",\"new_str\":\"Status: final\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"notes.md\",\"line_range\":[1,1]}</arguments>\n</tool>",
+            )
+            .with_default_response(MockResponse::Text("DONE".to_string()))
+            .build()
+            .await;
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+        let run_res = crate::tools::workspace_root::scope(
+            root.clone(),
+            agent.run_task("Update notes.md status from draft to final."),
+        )
+        .await;
+        assert!(run_res.is_ok(), "run_task: {run_res:?}");
+
+        assert!(
+            !agent.post_mutation_readback_verified(),
+            "partial/byte-incomplete file_read must never mark post_mutation_readback_verified=true"
+        );
+        let fm = agent
+            .last_run_failure_mode()
+            .expect("terminal failure_mode recorded");
+        assert!(
+            !fm.is_clean_success(),
+            "edit without full byte readback or test verification must withhold ✅: {}",
+            fm.cli_banner()
+        );
+        let summary_text =
+            crate::cli::render_text_run_summary_for_agent(&agent, &agent.run_summary(), &Ok(()));
+        assert!(
+            summary_text.contains("verification: not performed"),
+            "summary must report verification: not performed alongside withheld ✅: {summary_text}"
+        );
+
+        // Also verify a checkpoint whose post-write `file_read` returned an `"unchanged_since_turn"`
+        // note (0 file bytes) returns `post_mutation_readback_verified() == false`.
+        if let Some(cp) = agent.current_checkpoint.as_mut() {
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".to_string(),
+                arguments: r#"{"path":"notes.md"}"#.to_string(),
+                result: Some(r#"{"unchanged_since_turn":1}"#.to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+        }
+        assert!(
+            !agent.post_mutation_readback_verified(),
+            "byte-less unchanged_since_turn file_read must never mark post_mutation_readback_verified=true"
+        );
+
+        // 3. Conversely, when a task explicitly requests `file_read` readback verification AND
+        //    `file_read` returns the full post-edit bytes (even with 0 language test checks on
+        //    `notes.md`), BOTH banner (`✅`) and summary (`verification: read-back verified`)
+        //    agree — never saying `not performed`!
+        let server2 = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"notes.md\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"notes.md\",\"old_str\":\"Status: final\",\"new_str\":\"Status: published\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"notes.md\"}</arguments>\n</tool>",
+            )
+            .with_default_response(MockResponse::Text("EDIT_OK".to_string()))
+            .build()
+            .await;
+        let mut cfg2 = crate::test_support::mock_agent_config(&format!("{}/v1", server2.url()));
+        cfg2.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut agent2 = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg2))
+            .await
+            .unwrap();
+        let res2 = crate::tools::workspace_root::scope(
+            root,
+            agent2.run_task(
+                "Edit notes.md so Status is published instead of final, verify by reading the file back, then reply EDIT_OK.",
+            ),
+        )
+        .await;
+        assert!(
+            res2.is_ok(),
+            "verified readback edit must succeed: {res2:?}"
+        );
+        assert!(agent2.post_mutation_readback_verified());
+        let fm2 = agent2.last_run_failure_mode().unwrap();
+        assert!(fm2.is_clean_success());
+        let summary_text2 =
+            crate::cli::render_text_run_summary_for_agent(&agent2, &agent2.run_summary(), &Ok(()));
+        assert!(
+            !summary_text2.contains("verification: not performed")
+                && !summary_text2.contains("verification NOT PERFORMED"),
+            "clean ✅ readback-verified run summary must never say verification not performed: {summary_text2}"
+        );
+        assert!(summary_text2.contains("verification: read-back verified"));
+
+        server2.stop().await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn w44_item6_item7_item3_omni_exact_finalization_preserves_verified_edits_fg_routes_lfm3_and_resume_keeps_attribution(
+    ) {
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("billing");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("discount.py"),
+            "def discount_basis_points() -> int:\n    return 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("checkout.py"),
+            "from .discount import discount_basis_points\ndef final_total_cents(subtotal_cents: int, tax_cents: int) -> int:\n    bps = discount_basis_points()\n    discounted = subtotal_cents - (subtotal_cents * bps) // 10_000\n    return discounted\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        // 1. Item 7: FunctionGemma multi-file capability refusal preserves clean tree and routes to `lfm3`.
+        let mut fg_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        fg_cfg.model = "functiongemma-270m-it".to_string();
+        fg_cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut fg_agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(fg_cfg))
+            .await
+            .unwrap();
+        let task = "Fix two bugs in the `billing` package using `file_edit`: \
+                    (1) in `billing/discount.py`, make `discount_basis_points()` return `500` instead of `0`; \
+                    (2) in `billing/checkout.py`, make `final_total_cents` return `discounted + tax_cents`. \
+                    Verify by reading the files back with `file_read`, then reply with only `MULTIFILE_EDIT_OK`.";
+        let fg_err = crate::tools::workspace_root::scope(root.clone(), fg_agent.run_task(task))
+            .await
+            .expect_err("FunctionGemma must refuse multi-file edit");
+        let fg_msg = format!("{fg_err:#}");
+        assert!(fg_msg.contains("UnsupportedCapability"), "{fg_msg}");
+        assert!(
+            fg_msg.contains("selfware guide --use lfm3"),
+            "FunctionGemma refusal must route users to LFM3: {fg_msg}"
+        );
+        assert!(
+            std::fs::read_to_string(pkg.join("discount.py"))
+                .unwrap()
+                .contains("return 0"),
+            "FunctionGemma refusal must leave files untouched"
+        );
+
+        // 2. Item 6: Omni edits both files, reads both back, echoes file contents instead of `MULTIFILE_EDIT_OK`,
+        //    and its first requirements-audit reply lacks `AUDIT:` before returning `` `AUDIT: ALL ADDRESSED` ``.
+        //    Tool-free exact finalization produces `MULTIFILE_EDIT_OK` WITHOUT changing verified edits on disk!
+        let server = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"billing/discount.py\"}</arguments>\n</tool>\n\
+                 <tool>\n<name>file_read</name>\n<arguments>{\"path\":\"billing/checkout.py\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"billing/discount.py\",\"old_str\":\"return 0\",\"new_str\":\"return 500\"}</arguments>\n</tool>\n\
+                 <tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"billing/checkout.py\",\"old_str\":\"return discounted\",\"new_str\":\"return discounted + tax_cents\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"billing/discount.py\"}</arguments>\n</tool>\n\
+                 <tool>\n<name>file_read</name>\n<arguments>{\"path\":\"billing/checkout.py\"}</arguments>\n</tool>",
+            )
+            // Omni's Turn-4 reply echoes the edited files instead of `MULTIFILE_EDIT_OK`:
+            .with_response(
+                "billing/discount.py:\ndef discount_basis_points() -> int:\n    return 500\n\nbilling/checkout.py:\n    return discounted + tax_cents",
+            )
+            // Attempt 1 of requirements_audit omits `AUDIT:` verdict line:
+            .with_response("Both discount.py and checkout.py match the specification.")
+            // Attempt 2 of requirements_audit emits backtick-wrapped verdict:
+            .with_response("<think>verified</think>\n`AUDIT: ALL ADDRESSED`")
+            // Tool-free exact finalization call returns `<think>` + `MULTIFILE_EDIT_OK\n`:
+            .with_default_response(MockResponse::Text(
+                "<think>emit exact token</think>\nMULTIFILE_EDIT_OK\n".to_string(),
+            ))
+            .build()
+            .await;
+
+        let mut omni_cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        omni_cfg.model = "LFM3 Omni 2B Looped Latent v2.1".to_string();
+        omni_cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut omni_agent =
+            crate::tools::workspace_root::scope(root.clone(), Agent::new(omni_cfg))
+                .await
+                .unwrap();
+        let omni_res =
+            crate::tools::workspace_root::scope(root.clone(), omni_agent.run_task(task)).await;
+        assert!(
+            omni_res.is_ok(),
+            "Omni multi-file edit + exact finalization must succeed: {omni_res:?}"
+        );
+        assert_eq!(omni_agent.last_assistant_response(), "MULTIFILE_EDIT_OK");
+        assert!(omni_agent.post_mutation_readback_verified());
+        assert_eq!(
+            omni_agent.requirements_audit_status(),
+            Some(RequirementsAuditStatus::Performed(
+                "ALL ADDRESSED".to_string()
+            ))
+        );
+        assert!(
+            std::fs::read_to_string(pkg.join("discount.py"))
+                .unwrap()
+                .contains("return 500")
+                && std::fs::read_to_string(pkg.join("checkout.py"))
+                    .unwrap()
+                    .contains("return discounted + tax_cents"),
+            "verified edits on disk must remain intact after exact finalization"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn w45_byteless_artifact_readback_rejected_and_unreadable_file_never_earns_readback_credit(
+    ) {
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes.md");
+        std::fs::write(&notes, "status: final\n").unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+        agent.current_task_context = "Update notes.md status to final.".to_string();
+
+        // 1. Byteless `file_read` payloads (`unchanged_since_turn`, metadata-only `{}`, empty,
+        //    or compacted) MUST NOT satisfy `non_code_artifact_readback` (`missing_paths` stays non-empty).
+        for bad_result in [
+            r#"{"unchanged_since_turn":1}"#,
+            r#"{"path":"notes.md","total_lines":1}"#,
+            "",
+            "[compacted earlier read]",
+        ] {
+            let mut cp = TaskCheckpoint::new(
+                "w45-byteless".to_string(),
+                "Update notes.md status to final.".to_string(),
+            );
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_write".to_string(),
+                arguments: r#"{"path":"notes.md","content":"status: final\n"}"#.to_string(),
+                result: Some(r#"{"written":true}"#.to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".to_string(),
+                arguments: r#"{"path":"notes.md"}"#.to_string(),
+                result: Some(bad_result.to_string()),
+                success: true,
+                duration_ms: Some(1),
+            });
+            agent.current_checkpoint = Some(cp);
+            agent.has_written_any_file = true;
+            agent.mutation_sequence = 1;
+
+            let rb = crate::tools::workspace_root::scope(root.clone(), async {
+                agent.non_code_artifact_readback()
+            })
+            .await
+            .expect("artifact tracked");
+            assert_eq!(
+                rb.missing_paths,
+                vec!["notes.md".to_string()],
+                "byteless file_read `{bad_result}` must NOT pass non_code_artifact_readback"
+            );
+            assert!(!agent.post_mutation_readback_verified());
+            assert!(!agent.task_satisfied_by_readback_verification());
+        }
+
+        // 2. Real whole-file byte readback matching disk passes `non_code_artifact_readback` AND
+        //    reconciles `task_satisfied_by_readback_verification()` so summary prints
+        //    `verification: read-back verified` rather than `verification: not performed`.
+        let mut good_cp = TaskCheckpoint::new(
+            "w45-good".to_string(),
+            "Update notes.md status to final.".to_string(),
+        );
+        good_cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: r#"{"path":"notes.md","content":"status: final\n"}"#.to_string(),
+            result: Some(r#"{"written":true}"#.to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+        good_cp.log_tool_call(crate::session::checkpoint::ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_read".to_string(),
+            arguments: r#"{"path":"notes.md"}"#.to_string(),
+            result: Some(
+                r#"{"path":"notes.md","content":"status: final\n","total_lines":1}"#.to_string(),
+            ),
+            success: true,
+            duration_ms: Some(1),
+        });
+        agent.current_checkpoint = Some(good_cp);
+        let rb_good = crate::tools::workspace_root::scope(root.clone(), async {
+            agent.non_code_artifact_readback()
+        })
+        .await
+        .expect("artifact tracked");
+        assert!(rb_good.artifact_only && rb_good.missing_paths.is_empty());
+        assert!(agent.post_mutation_readback_verified());
+        assert!(
+            crate::tools::workspace_root::scope(root.clone(), async {
+                agent.task_satisfied_by_readback_verification()
+            })
+            .await
+        );
+
+        // 3. Unreadable or missing/replaced file on disk MUST fail closed and NEVER get
+        //    `post_mutation_readback_verified` or `file_was_read_back_after_last_write` credit.
+        std::fs::remove_file(&notes).unwrap();
+        std::fs::create_dir(&notes).unwrap();
+        assert!(
+            !agent.post_mutation_readback_verified(),
+            "unreadable directory at target path must never earn post_mutation_readback_verified"
+        );
+        assert!(
+            !agent.file_was_read_back_after_last_write("notes.md"),
+            "unreadable directory at target path must never earn file_was_read_back_after_last_write"
+        );
+        let rb_unreadable =
+            crate::tools::workspace_root::scope(root, async { agent.non_code_artifact_readback() })
+                .await
+                .expect("artifact tracked");
+        assert_eq!(rb_unreadable.missing_paths, vec!["notes.md".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn w42_p0_3_offline_non_reflex_models_enforce_exact_output_and_reject_mid_response_labels(
+    ) {
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("deep-read-only-fixture.txt"),
+            "SELFWARE_BENCH_OK\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let slq_framed = "SELFWARE_BENCH_OK\nSELFWARE_BENCH_OK\n\ndeep-read-only-fixture.txt contents:\nSELFWARE_BENCH_OK";
+
+        // 1. Non-Reflex models (`LFM3 1.7B` and `slq`) with `--offline` (`offline_mode = true`)
+        //    MUST return `is_reflex_or_offline_fallback_active() == false` and enforce
+        //    `validate_exact_output_readonly_response`, rejecting mid-response `<file> contents:`
+        //    labels and duplicate multi-line echoes while arming tool-free exact finalization.
+        for model_name in ["LFM3 1.7B", "slq"] {
+            let server = MockLlmServer::builder()
+                .with_response(
+                    "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"deep-read-only-fixture.txt\"}</arguments>\n</tool>",
+                )
+                .with_response(slq_framed)
+                .with_default_response(MockResponse::Text("SELFWARE_BENCH_OK".to_string()))
+                .build()
+                .await;
+            let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+            cfg.model = model_name.to_string();
+            cfg.agent.offline_mode = true;
+            assert!(crate::boot::offline_fallback::is_offline_forced(&cfg));
+
+            let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+                .await
+                .unwrap();
+            assert!(
+                !agent.is_reflex_or_offline_fallback_active(),
+                "{model_name} with --offline must NOT be treated as 270M FunctionGemma Reflex"
+            );
+
+            let task = "Read deep-read-only-fixture.txt using file_read and return only its exact contents with no markdown fences or explanation.";
+            let res = crate::tools::workspace_root::scope(root.clone(), agent.run_task(task)).await;
+            assert!(
+                res.is_ok(),
+                "{model_name}: tool-free retry after rejecting SLQ framed echo must succeed cleanly: {res:?}"
+            );
+            assert_eq!(agent.last_assistant_response(), "SELFWARE_BENCH_OK");
+            assert!(matches!(
+                agent.validate_exact_output_readonly_response(slq_framed),
+                ExactOutputValidation::Violation { .. }
+            ));
+
+            let bodies = server.captured_request_bodies().await;
+            assert!(
+                bodies.len() >= 2,
+                "{model_name}: expected Turn 0 read + Turn 1 tool-free finalization, got {} calls",
+                bodies.len()
+            );
+            let turn1_req: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+            let turn1_tools_empty = turn1_req
+                .get("tools")
+                .and_then(|t| t.as_array())
+                .is_none_or(|a| a.is_empty());
+            assert!(
+                turn1_tools_empty,
+                "{model_name}: Turn 1 exact finalization must omit tool schemas: {turn1_req}"
+            );
+            server.stop().await;
+        }
+
+        // 2. Persistent framed/duplicated output on `slq --offline` fails closed (never exits 0).
+        let fail_server = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"deep-read-only-fixture.txt\"}</arguments>\n</tool>",
+            )
+            .with_default_response(MockResponse::Text(slq_framed.to_string()))
+            .build()
+            .await;
+        let mut fail_cfg =
+            crate::test_support::mock_agent_config(&format!("{}/v1", fail_server.url()));
+        fail_cfg.model = "slq".to_string();
+        fail_cfg.agent.offline_mode = true;
+        let mut fail_agent =
+            crate::tools::workspace_root::scope(root.clone(), Agent::new(fail_cfg))
+                .await
+                .unwrap();
+        let fail_res = crate::tools::workspace_root::scope(
+            root,
+            fail_agent.run_task(
+                "Read deep-read-only-fixture.txt using file_read and return only its exact contents with no explanation.",
+            ),
+        )
+        .await;
+        assert!(
+            fail_res.is_err(),
+            "persistent SLQ framed/duplicated response under --offline must fail closed"
+        );
+        fail_server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn w42_p0_4_post_edit_readback_arms_tool_free_finalization_adaptive_reasoning_and_short_forecast(
+    ) {
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("calculator.py"),
+            "def add(a, b):\n    return a - b\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let server = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"calculator.py\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "FILES: calculator.py\n<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"calculator.py\",\"old_str\":\"return a - b\",\"new_str\":\"return a + b\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"calculator.py\"}</arguments>\n</tool>",
+            )
+            .with_default_response(MockResponse::Text("EDIT_OK".to_string()))
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.model = "bonsai".to_string();
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        cfg.agent.max_iterations = 6;
+        cfg.extra_body = None;
+
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+        let task = "Use file_edit to change calculator.py so add(a, b) returns a + b instead of a - b. Then use file_read to verify the changed file. Reply with exactly EDIT_OK.";
+
+        agent.current_task_context = task.to_string();
+        assert!(
+            agent.call_forecast().answer_completion_tokens <= 24,
+            "exact completion literal task must cap forecast answer_completion_tokens <= 24"
+        );
+
+        let res = crate::tools::workspace_root::scope(root, agent.run_task(task)).await;
+        assert!(
+            res.is_ok(),
+            "post-edit + post-file_read verification must finalize EDIT_OK cleanly: {res:?}"
+        );
+        assert_eq!(agent.last_assistant_response(), "EDIT_OK");
+        assert!(agent.all_mutated_files_read_back_after_last_write());
+        assert!(
+            agent
+                .last_run_failure_mode()
+                .is_some_and(|fm| fm.is_clean_success()),
+            "verified readback edit must classify as clean success"
+        );
+
+        let bodies = server.captured_request_bodies().await;
+        assert_eq!(
+            bodies.len(),
+            4,
+            "expected Turn 0 read -> Turn 1 edit -> Turn 2 verify read -> Turn 3 tool-free EDIT_OK"
+        );
+        let turn0: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(
+            turn0.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some("low"),
+            "Turn 0 bounded read/edit task must set adaptive reasoning_effort=low: {turn0}"
+        );
+        let turn3: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+        let turn3_tools_empty = turn3
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .is_none_or(|a| a.is_empty());
+        assert!(
+            turn3_tools_empty,
+            "Turn 3 post-verification finalization must omit tool schemas: {turn3}"
+        );
+        assert_eq!(
+            turn3.get("reasoning_effort").and_then(|v| v.as_str()),
+            Some("none"),
+            "Turn 3 post-verification finalization must disable thinking via reasoning_effort=none: {turn3}"
+        );
+        assert_eq!(
+            turn3["chat_template_kwargs"]["enable_thinking"],
+            serde_json::Value::Bool(false)
+        );
+        assert!(
+            agent.config.extra_body.is_none(),
+            "user base extra_body must be restored cleanly after run_task finishes"
+        );
+        server.stop().await;
     }
 }

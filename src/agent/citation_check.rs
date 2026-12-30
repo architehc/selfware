@@ -1843,7 +1843,7 @@ impl CitationResolver {
         path.strip_prefix(&self.root)
             .unwrap_or(path)
             .to_string_lossy()
-            .into_owned()
+            .replace('\\', "/")
     }
 
     /// Steps 1–3 of the confinement contract (see the type docs). Touches

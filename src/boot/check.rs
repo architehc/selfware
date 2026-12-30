@@ -367,6 +367,20 @@ async fn check_current_config(config: &Config) -> BootCheck {
         );
     }
     if model::is_boot_server_endpoint(&effective_config.endpoint) {
+        let already_running =
+            model::find_healthy_boot_server_port(Some(&effective_config.model)).await;
+        if already_running.is_none()
+            && !model::has_verified_cached_boot_model(&effective_config.model, &model::boot_dir())
+        {
+            return BootCheck::fail(
+                "current config llm-doctor",
+                format!(
+                    "configured local model `{}` is not cached in `{}` (`boot --check` is read-only and skips unprompted downloads — run `selfware guide --use lfm3 --yes` or `selfware models download <slug> --yes`)",
+                    effective_config.model,
+                    model::boot_dir().display()
+                ),
+            );
+        }
         let context_explicit =
             crate::config::unpack::provenance_is_user_set(&effective_config, "context_length");
         match model::ensure_background_boot_server_for_model_with_context_provenance(

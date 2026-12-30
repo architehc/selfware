@@ -14,6 +14,7 @@ use super::types::{
 };
 
 const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(unix)]
 const MAX_GRAPH_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]

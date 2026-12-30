@@ -3154,6 +3154,8 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
                     prefix_cache,
                     no_prefix_cache,
                     prefix_cache_idle_secs,
+                    lora_adapters,
+                    lora_dir,
                 },
         }) => {
             assert_eq!(model, Path::new("model.gguf"));
@@ -3165,6 +3167,8 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert!(prefix_cache);
             assert!(!no_prefix_cache);
             assert_eq!(prefix_cache_idle_secs, 300);
+            assert!(lora_adapters.is_empty());
+            assert_eq!(lora_dir, None);
         }
         other => panic!("unexpected parsed command: {other:?}"),
     }
@@ -3185,6 +3189,8 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
                     prefix_cache,
                     no_prefix_cache,
                     prefix_cache_idle_secs,
+                    lora_adapters,
+                    lora_dir,
                 },
         }) => {
             assert_eq!(model, Path::new("/tmp/gemma3.gguf"));
@@ -3196,6 +3202,8 @@ fn cli_engine_serve_parses_defaults_and_custom_flags() {
             assert!(prefix_cache);
             assert!(!no_prefix_cache);
             assert_eq!(prefix_cache_idle_secs, 300);
+            assert!(lora_adapters.is_empty());
+            assert_eq!(lora_dir, None);
         }
         other => panic!("unexpected default serve command: {other:?}"),
     }
@@ -4364,6 +4372,158 @@ async fn native_server_health_dynamically_reflects_runtime_gpu_fallback_to_cpu_s
         .await
         .unwrap();
     assert_eq!(post_health["compute_backend"], "cpu-simd");
+
+    // Reset mock back to AppleMetal and verify a STREAMING (`stream: true`) turn that falls
+    // back to CPU during generation snapshots post-fallback `cpu-simd` in BOTH HTTP response
+    // headers AND the terminal SSE `execution_attribution` payload (never stale `apple-metal`).
+    fell_back.store(false, Ordering::Release);
+    let stream_resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&serde_json::json!({
+            "model": "fallback-mock-model",
+            "messages": [{"role": "user", "content": "hi stream"}],
+            "max_tokens": 4,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        stream_resp
+            .headers()
+            .get("x-selfware-compute-backend")
+            .and_then(|v| v.to_str().ok()),
+        Some("cpu-simd"),
+        "streaming HTTP headers must reflect post-fallback cpu-simd backend"
+    );
+    let sse_body = stream_resp.text().await.unwrap();
+    assert!(
+        sse_body.contains("\"compute_backend\":\"cpu-simd\""),
+        "terminal SSE chunk must carry post-fallback cpu-simd execution_attribution: {sse_body}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn strict_json_schema_response_format_rejects_extra_properties_on_native_server() {
+    struct ExtraKeyJsonMockModel;
+    impl NativeCausalModel for ExtraKeyJsonMockModel {
+        fn model_id(&self) -> &str {
+            "strict-json-mock"
+        }
+        fn architecture(&self) -> &str {
+            "gemma3"
+        }
+        fn cpu_isa(&self) -> CpuIsa {
+            CpuIsa::Scalar
+        }
+        fn max_context(&self) -> usize {
+            4096
+        }
+        fn kv_stats(&self) -> KvCacheStats {
+            KvCacheStats {
+                precision: KvPrecision::RotatedQ4_0,
+                seq_len: 0,
+                max_context: 4096,
+                allocated_bytes: 0,
+                logical_f32_bytes: 0,
+                swa_saved_bytes: 0,
+                compression_ratio: 1.0,
+                pages_allocated: 0,
+                recurrent_state_bytes: 0,
+            }
+        }
+        fn generate_streaming(
+            &mut self,
+            prompt: &str,
+            _max_tokens: usize,
+            _temperature: f32,
+            _top_k: usize,
+            _top_p: f32,
+            _seed: u64,
+            on_piece: &mut dyn FnMut(&str) -> bool,
+        ) -> anyhow::Result<NativeStreamResult> {
+            let text = if prompt.contains("EMIT_CLEAN") {
+                r#"{"city":"Lisbon","country":"Portugal","temperature":19}"#
+            } else {
+                r#"{"city":"Lisbon","country":"Portugal","temperature":19,"extra_prop":"forbidden"}"#
+            };
+            let _ = on_piece(text);
+            Ok(NativeStreamResult {
+                text: text.to_string(),
+                token_ids: vec![1, 2, 3],
+                prompt_tokens: 4,
+                prefill_ms: 1.0,
+                decode_ms: 1.0,
+                prompt_tps: 1000.0,
+                decode_tps: 1000.0,
+                finish_reason: "stop".to_string(),
+                kv_stats: self.kv_stats(),
+            })
+        }
+        fn reset_kv(&mut self) {}
+    }
+
+    let handle = spawn_native_openai_server(Box::new(ExtraKeyJsonMockModel), "127.0.0.1", 0)
+        .await
+        .expect("spawn strict json server");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let schema_rf = serde_json::json!({
+        "type": "json_schema",
+        "json_schema": {
+            "name": "city_report",
+            "strict": true,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "country": {"type": "string"},
+                    "temperature": {"type": "integer"}
+                },
+                "required": ["city", "country", "temperature"],
+                "additionalProperties": false
+            }
+        }
+    });
+
+    // 1. Extra property -> HTTP 422 Unprocessable Entity (`structured_json_schema_violation`).
+    let bad_resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&serde_json::json!({
+            "model": "strict-json-mock",
+            "messages": [{"role": "user", "content": "EMIT_EXTRA"}],
+            "response_format": schema_rf,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_body: serde_json::Value = bad_resp.json().await.unwrap();
+    assert_eq!(
+        bad_body["error"]["code"],
+        "structured_json_schema_violation"
+    );
+
+    // 2. Exact required shape -> HTTP 200 OK.
+    let ok_resp = client
+        .post(format!("{}/chat/completions", handle.base_url()))
+        .json(&serde_json::json!({
+            "model": "strict-json-mock",
+            "messages": [{"role": "user", "content": "EMIT_CLEAN"}],
+            "response_format": schema_rf,
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
 
     handle.shutdown().await;
 }

@@ -499,10 +499,7 @@ pub(crate) async fn summarize_and_spill_with_budget(
     // is pinned to the real directory so it can't land outside the workspace.
     let workdir = crate::tools::workspace_root::current_path();
     let spill_name = spill_file_name(tool_name, call_id);
-    let spill_path = std::path::Path::new(TOOL_RESULTS_DIR)
-        .join(&spill_name)
-        .display()
-        .to_string();
+    let spill_path = format!("{TOOL_RESULTS_DIR}/{spill_name}");
     let spill_dir = ScratchDir::open(&workdir, &[TOOL_RESULTS_SUBDIR], true);
     let written = spill_dir.and_then(|dir| {
         // Keep the agent's scratch out of the user's repo: drop a .gitignore

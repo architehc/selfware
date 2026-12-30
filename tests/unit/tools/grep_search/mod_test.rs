@@ -15,6 +15,7 @@ fn permissive_safety_config() -> SafetyConfig {
 
 /// Allow only `root` and its children — used to prove that a symlink escaping
 /// `root` is rejected while a symlink staying inside it is fine.
+#[cfg(unix)]
 fn restricted_safety_config(root: &std::path::Path) -> SafetyConfig {
     SafetyConfig {
         allowed_paths: vec![format!("{}/**", root.display())],

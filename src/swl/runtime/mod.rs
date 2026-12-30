@@ -1577,32 +1577,28 @@ impl SwlToolVerificationTracker {
                             candidate_targets.push((dst.to_string(), false));
                         }
                     }
-                    "mv" => {
-                        if non_flag_args.len() >= 2 {
-                            let dst = non_flag_args[non_flag_args.len() - 1];
-                            let mut any_src_was_test = false;
-                            for &src in &non_flag_args[..non_flag_args.len() - 1] {
-                                let src_norm = Self::normalize_artifact_path(src);
-                                if self.touched_test_artifacts.remove(&src_norm)
-                                    || Self::is_test_file_path(src)
-                                {
-                                    any_src_was_test = true;
-                                }
+                    "mv" if non_flag_args.len() >= 2 => {
+                        let dst = non_flag_args[non_flag_args.len() - 1];
+                        let mut any_src_was_test = false;
+                        for &src in &non_flag_args[..non_flag_args.len() - 1] {
+                            let src_norm = Self::normalize_artifact_path(src);
+                            if self.touched_test_artifacts.remove(&src_norm)
+                                || Self::is_test_file_path(src)
+                            {
+                                any_src_was_test = true;
                             }
-                            if any_src_was_test && !Self::is_doc_only_path(dst) {
-                                let dst_norm = Self::normalize_artifact_path(dst);
-                                if !dst_norm.is_empty() {
-                                    self.touched_test_artifacts.insert(dst_norm);
-                                }
-                            }
-                            candidate_targets.push((dst.to_string(), true));
                         }
-                    }
-                    "sed" | "perl" => {
-                        if non_flag_args.len() >= 2 {
-                            for &t in &non_flag_args[1..] {
-                                candidate_targets.push((t.to_string(), true));
+                        if any_src_was_test && !Self::is_doc_only_path(dst) {
+                            let dst_norm = Self::normalize_artifact_path(dst);
+                            if !dst_norm.is_empty() {
+                                self.touched_test_artifacts.insert(dst_norm);
                             }
+                        }
+                        candidate_targets.push((dst.to_string(), true));
+                    }
+                    "sed" | "perl" if non_flag_args.len() >= 2 => {
+                        for &t in &non_flag_args[1..] {
+                            candidate_targets.push((t.to_string(), true));
                         }
                     }
                     "python" | "python3" | "node" => {

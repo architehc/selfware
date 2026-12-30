@@ -5745,7 +5745,7 @@ async fn failed_tool_call_sequential_produces_one_unified_error_message() {
     agent
         .execute_tool_batch(vec![(
             "file_read".to_string(),
-            serde_json::json!({"path": "/nonexistent/definitely-missing.rs"}).to_string(),
+            serde_json::json!({"path": "nonexistent_dir_xyz/definitely-missing.rs"}).to_string(),
             None,
         )])
         .await
@@ -5769,7 +5769,12 @@ async fn failed_tool_call_sequential_produces_one_unified_error_message() {
     let text = feedback.content.text();
     // All actionable information rides the single message: error text, the
     // kind hint, and the tool-specific guidance — under ONE Recovery header.
-    assert!(text.contains("No such file"));
+    assert!(
+        text.contains("No such file")
+            || text.contains("cannot find the path")
+            || text.contains("cannot find the file"),
+        "expected missing-file OS error text, got: {text}"
+    );
     assert!(text.contains("Check the path exists or create the resource first."));
     assert!(text.contains("Try ONE of these alternatives"));
     assert!(text.contains("DO NOT attempt the same file path again"));
@@ -7367,7 +7372,11 @@ async fn agent_hooks_run_in_the_entered_worktree() {
         .unwrap();
     agent.hook_registry.register(crate::hooks::HookConfig {
         event: crate::hooks::HookEvent::Stop,
-        command: "pwd > marker".to_string(),
+        command: if cfg!(windows) {
+            "cd > marker".to_string()
+        } else {
+            "pwd > marker".to_string()
+        },
         match_tools: vec![],
         timeout_secs: 10,
     });
@@ -7856,8 +7865,7 @@ async fn context_map_and_task_state_get_raw_text_from_numbered_reads() {
         .await;
     let state = agent
         .file_tracker
-        .read_state
-        .get(&path)
+        .read_state_of(&path)
         .expect("read tracked");
     assert_eq!(
         state.content_hash,

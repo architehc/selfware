@@ -1341,12 +1341,16 @@ impl Config {
                     ),
                 )));
             }
-            config_warning(&format!(
-                "no API key configured for remote endpoint '{}' — requests will fail with 401. \
-                 Fix: export SELFWARE_API_KEY=<key>{}, or run `selfware config set-key <key>` \
-                 to store it in the OS keyring, or add `api_key = \"...\"` to your config file.",
-                config.endpoint, key_hint,
-            ));
+            if !crate::boot::offline_fallback::is_process_offline_mode()
+                && !config.agent.offline_mode
+            {
+                config_warning(&format!(
+                    "no API key configured for remote endpoint '{}' — requests will fail with 401. \
+                     Fix: export SELFWARE_API_KEY=<key>{}, or run `selfware config set-key <key>` \
+                     to store it in the OS keyring, or add `api_key = \"...\"` to your config file.",
+                    config.endpoint, key_hint,
+                ));
+            }
         }
         // Suppress unused-variable warning; the value is consumed by the
         // match arms above and kept around only for clarity / future use.
@@ -2700,10 +2704,7 @@ impl Config {
                 && normalize_config_path_for_compare(&checkout_toml, cwd) != norm_written
             {
                 shadowed_by.push(checkout_toml.display().to_string());
-                remediation_commands.push(
-                    "Re-run with `--config ./selfware.toml` to update the project config"
-                        .to_string(),
-                );
+                remediation_commands.push("selfware --config ./selfware.toml boot".to_string());
             }
         }
 

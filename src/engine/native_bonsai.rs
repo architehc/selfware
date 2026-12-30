@@ -1912,6 +1912,8 @@ pub struct NativeBonsaiEngine {
     rope_cache: RopeTableCache,
     scratch: ScratchBuffers,
     prefix_cache: PrefixCacheState,
+    max_reasoning_tokens_override: Option<usize>,
+    last_reasoning_telemetry: Option<super::native_server::NativeReasoningTelemetry>,
     last_prefill_batches_executed: usize,
     #[cfg(test)]
     on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
@@ -2445,6 +2447,8 @@ impl NativeBonsaiEngine {
             rope_cache,
             scratch,
             prefix_cache: PrefixCacheState::default(),
+            max_reasoning_tokens_override: None,
+            last_reasoning_telemetry: None,
             last_prefill_batches_executed: 0,
             #[cfg(test)]
             on_prefill_batch_complete: None,
@@ -2578,6 +2582,7 @@ impl NativeBonsaiEngine {
                         gpu.latch_runtime_fallback();
                     }
                     self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    super::compute_backend::notify_runtime_cpu_fallback_observer();
                     self.has_gpu_eligible_projection = false;
                     self.metal_decode = None;
                     tracing::warn!(
@@ -4815,6 +4820,7 @@ impl NativeBonsaiEngine {
                             gpu.latch_runtime_fallback();
                         }
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                         self.has_gpu_eligible_projection = false;
                         self.metal_decode = None;
                         use_metal_single_cb = false;
@@ -5164,32 +5170,144 @@ impl NativeBonsaiEngine {
         let mut callback_stopped = false;
         let mut hit_eog = false;
 
+        const BONSAI_DEFAULT_REASONING_BUDGET_TOKENS: usize = 320;
+        let allow_reasoning_budget = !opts.include_special_tokens && opts.max_tokens > 0;
+        let early_gate_active =
+            allow_reasoning_budget && logit_mask.is_none() && opts.temperature <= 0.2;
+        let reasoning_hard_budget = self
+            .max_reasoning_tokens_override
+            .unwrap_or(BONSAI_DEFAULT_REASONING_BUDGET_TOKENS);
+        let reasoning_soft_budget =
+            reasoning_hard_budget.saturating_sub((reasoning_hard_budget / 8).min(32));
+        let prompt_preopened_think = allow_reasoning_budget
+            && prompt.trim_end().ends_with("<think>")
+            && !prompt.trim_end().ends_with("</think>");
+        let mut in_thinking = prompt_preopened_think;
+        let mut reasoning_tokens_used = 0usize;
+        let mut visible_tokens_used = 0usize;
+        let mut reasoning_budget_forced_close = false;
+        let mut early_answer_terminated = false;
+        let mut length_stop_budget: Option<&'static str> = Some("visible_max_tokens");
+
         let decode_start = Instant::now();
         let mut decode_steps = 0usize;
 
-        while generated_ids.len() < opts.max_tokens {
+        'decode_loop: while visible_tokens_used < opts.max_tokens {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
             if is_stop_token(next_tok, &self.tokenizer, &opts.stop_token_ids) {
+                if early_gate_active && !in_thinking {
+                    if let super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } = super::native_server::inspect_visible_early_answer_gate(
+                        &decoded_bytes,
+                        prompt_preopened_think,
+                        true,
+                    ) {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                    }
+                }
                 hit_eog = true;
+                length_stop_budget = None;
                 break;
             }
             generated_ids.push(next_tok);
+            let tok_str = self
+                .tokenizer
+                .tokens
+                .get(next_tok as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if allow_reasoning_budget {
+                if tok_str == "<think>" {
+                    in_thinking = true;
+                    reasoning_tokens_used += 1;
+                } else if tok_str == "</think>" {
+                    in_thinking = false;
+                    reasoning_tokens_used += 1;
+                } else if in_thinking {
+                    reasoning_tokens_used += 1;
+                } else {
+                    visible_tokens_used += 1;
+                }
+            } else {
+                visible_tokens_used += 1;
+            }
             let include_special = opts.include_special_tokens
                 || is_bonsai_wire_special_token(&self.tokenizer, next_tok);
             self.tokenizer
                 .decode_token_bytes(next_tok, include_special, &mut decoded_bytes);
-            if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_token) {
+            let mut safe_emit_end = decoded_bytes.len();
+            if early_gate_active && !in_thinking {
+                match super::native_server::inspect_visible_early_answer_gate(
+                    &decoded_bytes,
+                    prompt_preopened_think,
+                    false,
+                ) {
+                    super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } => {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                        hit_eog = true;
+                        length_stop_budget = None;
+                        break;
+                    }
+                    super::native_server::VisibleEarlyAnswerAction::Continue {
+                        safe_emit_bytes,
+                    } => {
+                        safe_emit_end = safe_emit_bytes;
+                    }
+                }
+            }
+            if !emit_utf8_chunks(
+                &decoded_bytes[..safe_emit_end],
+                &mut emitted_bytes,
+                false,
+                on_token,
+            ) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                 callback_stopped = true;
+                length_stop_budget = None;
                 break;
             }
-            if generated_ids.len() >= opts.max_tokens || pos >= self.config.max_context {
+            if !in_thinking && visible_tokens_used >= opts.max_tokens {
+                length_stop_budget = Some("visible_max_tokens");
+                break;
+            }
+            if pos >= self.config.max_context {
+                length_stop_budget = Some("context_window");
+                break;
+            }
+            let clean_thought_boundary = decoded_bytes
+                .last()
+                .is_some_and(|&b| matches!(b, b'\n' | b'.' | b'!' | b'?'));
+            let rumination_close = early_gate_active
+                && in_thinking
+                && super::native_server::should_early_close_reasoning_rumination(
+                    &decoded_bytes,
+                    prompt_preopened_think,
+                    reasoning_tokens_used,
+                );
+            let should_force_close = allow_reasoning_budget
+                && in_thinking
+                && (reasoning_tokens_used >= reasoning_hard_budget
+                    || rumination_close
+                    || (reasoning_hard_budget > 0
+                        && reasoning_tokens_used >= reasoning_soft_budget
+                        && clean_thought_boundary));
+            if should_force_close && logit_mask.is_some() {
+                length_stop_budget = Some("max_total_tokens");
                 break;
             }
             if let Err(err) = self.forward_step(next_tok, pos, true) {
@@ -5204,6 +5322,63 @@ impl NativeBonsaiEngine {
             }
             decode_steps += 1;
             pos += 1;
+
+            if should_force_close {
+                let close_segs: &[&str] = if decoded_bytes.last() == Some(&b'\n') {
+                    &["</think>", "\n"]
+                } else {
+                    &["\n", "</think>", "\n"]
+                };
+                let close_ids = super::native_server::encode_exact_reasoning_close_sequence(
+                    &self.tokenizer,
+                    close_segs,
+                );
+                if close_ids.is_empty() {
+                    length_stop_budget = Some("max_total_tokens");
+                    break;
+                }
+                if pos.saturating_add(close_ids.len()) > self.config.max_context {
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+                for ctok in close_ids {
+                    generated_ids.push(ctok);
+                    reasoning_tokens_used += 1;
+                    let c_special = opts.include_special_tokens
+                        || is_bonsai_wire_special_token(&self.tokenizer, ctok);
+                    self.tokenizer
+                        .decode_token_bytes(ctok, c_special, &mut decoded_bytes);
+                    if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_token) {
+                        callback_stopped = true;
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        callback_stopped = true;
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if let Err(err) = self.forward_step(ctok, pos, true) {
+                        if enable_prefix_reuse {
+                            self.reset_kv();
+                        }
+                        return Err(err);
+                    }
+                    if enable_prefix_reuse {
+                        self.prefix_cache.cached_tokens.push(ctok);
+                        self.prefix_cache.last_logits_valid = true;
+                    }
+                    decode_steps += 1;
+                    pos += 1;
+                }
+                in_thinking = false;
+                reasoning_budget_forced_close = true;
+                if pos >= self.config.max_context {
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+            }
+
             if let Some(mask) = logit_mask.as_deref_mut() {
                 mask(&mut self.scratch.logits, Some(next_tok));
                 self.prefix_cache.last_logits_valid = false;
@@ -5222,6 +5397,17 @@ impl NativeBonsaiEngine {
                 return Err(non_finite_logits_fault(decode_steps, vocab_size));
             }
         }
+
+        let is_len_stop = !callback_stopped && !hit_eog;
+        self.last_reasoning_telemetry = Some(super::native_server::NativeReasoningTelemetry {
+            reasoning_tokens: reasoning_tokens_used,
+            visible_completion_tokens: visible_tokens_used,
+            reasoning_budget_forced_close,
+            length_stop_budget: is_len_stop.then_some(length_stop_budget).flatten(),
+            reasoning_token_budget: allow_reasoning_budget.then_some(reasoning_hard_budget),
+            visible_token_budget: opts.max_tokens,
+            early_answer_terminated,
+        });
 
         if !callback_stopped && emitted_bytes < decoded_bytes.len() {
             let _ = emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, true, on_token);
@@ -5399,6 +5585,31 @@ impl NativeCausalModel for NativeBonsaiEngine {
 
     fn tokenizer(&self) -> Option<&GgufTokenizer> {
         Some(&self.tokenizer)
+    }
+
+    fn set_max_reasoning_tokens(&mut self, max_reasoning_tokens: Option<usize>) {
+        self.max_reasoning_tokens_override = max_reasoning_tokens;
+    }
+
+    fn take_last_reasoning_telemetry(
+        &mut self,
+    ) -> Option<super::native_server::NativeReasoningTelemetry> {
+        self.last_reasoning_telemetry.take()
+    }
+
+    fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
+        let native_ctx = self
+            .config
+            .context_length_train
+            .unwrap_or(self.config.max_context);
+        Some(
+            super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
+                self.kv_cache.layer_specs(),
+                self.gguf.file_len() as u64,
+                native_ctx,
+                &super::hardware_probe::probe_hardware(),
+            ),
+        )
     }
 
     fn measured_max_context(&self) -> Option<usize> {

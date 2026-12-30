@@ -74,7 +74,7 @@ impl LspClientHandle {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn from_client(
         project_root: PathBuf,
         safety_config: Option<SafetyConfig>,

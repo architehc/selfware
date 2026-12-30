@@ -86,6 +86,7 @@ pub struct PtySession {
     #[cfg(unix)]
     stdin: tokio::net::UnixStream,
     #[cfg(not(unix))]
+    #[allow(dead_code)]
     stdin: tokio::process::ChildStdin,
     /// Buffered reader for the child's stdout.
     stdout: BufReader<tokio::process::ChildStdout>,
@@ -1531,6 +1532,7 @@ impl PtySession {
         .await;
     }
 
+    #[cfg(unix)]
     async fn drain_stdout_into(
         &mut self,
         bytes: &mut Vec<u8>,

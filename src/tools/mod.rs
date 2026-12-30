@@ -6644,48 +6644,47 @@ fn check_offline_package_or_build_cli(
                 ));
             }
         }
-        "uv" | "uvx" => {
+        "uv" | "uvx"
             if prog == "uvx"
                 || matches!(
                     first_sub.as_deref(),
                     Some("pip" | "add" | "sync" | "lock" | "tool" | "python" | "run")
-                )
+                ) =>
+        {
+            if any_arg_has_cmd_sub {
+                return Err(offline_blocked(
+                    operation,
+                    prog,
+                    "command substitution in uv arguments is blocked in `--offline` mode",
+                ));
+            }
+            if let Some(bad) = args_contain_non_loopback_url(args) {
+                return Err(offline_blocked(
+                    operation,
+                    format!("{prog} {bad}"),
+                    "remote package URL is blocked in `--offline` mode",
+                ));
+            }
+            if !args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--offline" | "--no-index"))
             {
-                if any_arg_has_cmd_sub {
-                    return Err(offline_blocked(
-                        operation,
-                        prog,
-                        "command substitution in uv arguments is blocked in `--offline` mode",
-                    ));
-                }
-                if let Some(bad) = args_contain_non_loopback_url(args) {
-                    return Err(offline_blocked(
-                        operation,
-                        format!("{prog} {bad}"),
-                        "remote package URL is blocked in `--offline` mode",
-                    ));
-                }
-                if !args
+                return Err(offline_blocked(
+                    operation,
+                    prog,
+                    "uv network package resolution is blocked in `--offline` mode (pass `--offline`)",
+                ));
+            }
+            if first_sub.as_deref() == Some("run") {
+                let inner: Vec<String> = args
                     .iter()
-                    .any(|a| matches!(a.as_str(), "--offline" | "--no-index"))
-                {
-                    return Err(offline_blocked(
-                        operation,
-                        prog,
-                        "uv network package resolution is blocked in `--offline` mode (pass `--offline`)",
-                    ));
-                }
-                if first_sub.as_deref() == Some("run") {
-                    let inner: Vec<String> = args
-                        .iter()
-                        .skip_while(|a| !a.eq_ignore_ascii_case("run"))
-                        .skip(1)
-                        .skip_while(|a| a.starts_with('-'))
-                        .cloned()
-                        .collect();
-                    if !inner.is_empty() {
-                        check_offline_argv_slice(&inner, env, cwd, operation, depth + 1)?;
-                    }
+                    .skip_while(|a| !a.eq_ignore_ascii_case("run"))
+                    .skip(1)
+                    .skip_while(|a| a.starts_with('-'))
+                    .cloned()
+                    .collect();
+                if !inner.is_empty() {
+                    check_offline_argv_slice(&inner, env, cwd, operation, depth + 1)?;
                 }
             }
         }
@@ -7155,7 +7154,7 @@ fn check_offline_package_or_build_cli(
                 ));
             }
         }
-        "composer" => {
+        "composer"
             if matches!(
                 first_sub.as_deref(),
                 Some(
@@ -7169,14 +7168,13 @@ fn check_offline_package_or_build_cli(
                         | "search"
                         | "outdated"
                 )
-            ) && (any_arg_has_cmd_sub || !has_offline_flag)
-            {
-                return Err(offline_blocked(
-                    operation,
-                    format!("composer {}", first_sub.unwrap_or_default()),
-                    "`composer` network package operation is blocked in `--offline` mode",
-                ));
-            }
+            ) && (any_arg_has_cmd_sub || !has_offline_flag) =>
+        {
+            return Err(offline_blocked(
+                operation,
+                format!("composer {}", first_sub.unwrap_or_default()),
+                "`composer` network package operation is blocked in `--offline` mode",
+            ));
         }
         "bundle" | "bundler" => {
             if first_sub.as_deref() == Some("exec") {
@@ -7202,7 +7200,7 @@ fn check_offline_package_or_build_cli(
                 ));
             }
         }
-        "gem" => {
+        "gem"
             if matches!(
                 first_sub.as_deref(),
                 Some(
@@ -7220,14 +7218,13 @@ fn check_offline_package_or_build_cli(
                     first_sub.as_deref(),
                     Some("push" | "yank" | "owner" | "signin")
                 )
-                || !args.iter().any(|a| matches!(a.as_str(), "--local" | "-l")))
-            {
-                return Err(offline_blocked(
-                    operation,
-                    format!("gem {}", first_sub.unwrap_or_default()),
-                    "`gem` remote RubyGems access is blocked in `--offline` mode (pass `--local`)",
-                ));
-            }
+                || !args.iter().any(|a| matches!(a.as_str(), "--local" | "-l"))) =>
+        {
+            return Err(offline_blocked(
+                operation,
+                format!("gem {}", first_sub.unwrap_or_default()),
+                "`gem` remote RubyGems access is blocked in `--offline` mode (pass `--local`)",
+            ));
         }
         "hg" => {
             if matches!(
@@ -11082,6 +11079,7 @@ mod shard_r2_dc1_t3_t5_tests {
         }
         let ws = tempfile::tempdir().unwrap();
         let ws_canon = ws.path().canonicalize().unwrap();
+        #[cfg(unix)]
         let ws_safety = crate::config::SafetyConfig {
             allowed_paths: vec![format!("{}/**", ws_canon.display())],
             denied_paths: Vec::new(),

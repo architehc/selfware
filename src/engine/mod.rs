@@ -81,6 +81,7 @@ pub mod hardware_probe;
 pub mod iq_lowbit;
 pub mod k_quants;
 pub mod kv_cache;
+pub mod lora;
 pub mod moe_residency;
 pub mod native_bonsai;
 pub mod native_gemma3;
@@ -159,6 +160,10 @@ pub use kv_cache::{
     KvCacheBudgetPlan, KvCacheStats, KvLayerSpec, KvPage, KvPrecision, KvPrefixCheckpoint,
     LayerCacheKind, PagedKvLayer, ShortConvState, BYTES_GSQ_Q4, BYTES_GSQ_Q4_SALIENT,
     DEFAULT_KV_PAGE_TOKENS, QK_GSQ_Q4,
+};
+pub use lora::{
+    discover_lora_adapters_in_dir, parse_lora_adapter_cli_spec, validate_lora_adapter_id,
+    Gemma3LayerLora, Gemma3LoraAdapter, Gemma3LoraGeometry, LoraAdapterSummary, LoraLinearPair,
 };
 pub use moe_residency::{
     ExpertKey, MoeResidencyPlanner, ResidencyMove, ResidencyTelemetry, ResidencyTier,

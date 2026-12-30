@@ -3586,6 +3586,8 @@ pub struct NativeLfm3Engine {
     /// Sequence length at which `self.scratch.logits` was most recently computed,
     /// enabling zero-prefill exact-prompt replay when unchanged.
     logits_seq_len: Option<usize>,
+    max_reasoning_tokens_override: Option<usize>,
+    last_reasoning_telemetry: Option<super::native_server::NativeReasoningTelemetry>,
     last_prefill_batches_executed: usize,
     #[cfg(test)]
     on_prefill_batch_complete: Option<Box<dyn FnMut(usize) + Send>>,
@@ -4200,6 +4202,8 @@ impl NativeLfm3Engine {
             token_cache: IncrementalTokenState::default(),
             prefix_checkpoints: Vec::new(),
             logits_seq_len: None,
+            max_reasoning_tokens_override: None,
+            last_reasoning_telemetry: None,
             last_prefill_batches_executed: 0,
             #[cfg(test)]
             on_prefill_batch_complete: None,
@@ -4369,6 +4373,7 @@ impl NativeLfm3Engine {
                         gpu.latch_runtime_fallback();
                     }
                     self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    super::compute_backend::notify_runtime_cpu_fallback_observer();
                     self.gpu_dispatches_any = false;
                     self.metal_single_cb = None;
                     tracing::warn!(
@@ -6141,6 +6146,7 @@ impl NativeLfm3Engine {
                         gpu.latch_runtime_fallback();
                     }
                     self.gpu_runtime_fallback.store(true, Ordering::Release);
+                    super::compute_backend::notify_runtime_cpu_fallback_observer();
                     self.gpu_dispatches_any = false;
                     self.metal_single_cb = None;
                     tracing::warn!(
@@ -7189,7 +7195,20 @@ impl NativeLfm3Engine {
         };
 
         let mut generated_ids: Vec<u32> = Vec::with_capacity(max_tokens);
+        const LFM3_DEFAULT_REASONING_BUDGET_TOKENS: usize = 320;
+        let reasoning_hard_budget = self
+            .max_reasoning_tokens_override
+            .unwrap_or(LFM3_DEFAULT_REASONING_BUDGET_TOKENS);
         if max_tokens == 0 {
+            self.last_reasoning_telemetry = Some(super::native_server::NativeReasoningTelemetry {
+                reasoning_tokens: 0,
+                visible_completion_tokens: 0,
+                reasoning_budget_forced_close: false,
+                length_stop_budget: Some("visible_max_tokens"),
+                reasoning_token_budget: Some(reasoning_hard_budget),
+                visible_token_budget: 0,
+                early_answer_terminated: false,
+            });
             let kv_stats = self.kv_stats();
             return Ok((
                 NativeStreamResult {
@@ -7230,21 +7249,43 @@ impl NativeLfm3Engine {
         let mut emitted_bytes = 0usize;
         let mut finish_reason = "length";
 
-        const LFM3_THINKING_HEADROOM_TOKENS: usize = 320;
-        let mut in_thinking = prompt.trim_end().ends_with("<think>");
+        let reasoning_soft_budget =
+            reasoning_hard_budget.saturating_sub((reasoning_hard_budget / 8).min(32));
+        let allow_force_close = logit_mask.is_none();
+        let early_gate_active = allow_force_close && temperature <= 0.2;
+        let prompt_preopened_think = prompt.trim_end().ends_with("<think>");
+        let mut in_thinking = prompt_preopened_think;
         let mut thinking_tokens_used = 0usize;
         let mut non_thinking_tokens = 0usize;
+        let mut reasoning_budget_forced_close = false;
+        let mut early_answer_terminated = false;
+        let mut length_stop_budget: Option<&'static str> = Some("visible_max_tokens");
 
         let decode_start = Instant::now();
         let mut decode_steps = 0usize;
 
-        while non_thinking_tokens < max_tokens {
+        'decode_loop: while non_thinking_tokens < max_tokens {
             if cancel.is_some_and(|c| c()) {
                 finish_reason = "cancelled";
+                length_stop_budget = None;
                 break;
             }
             if self.tokenizer.is_eog(next_tok) {
+                if early_gate_active && !in_thinking {
+                    if let super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } = super::native_server::inspect_visible_early_answer_gate(
+                        &decoded_bytes,
+                        prompt_preopened_think,
+                        true,
+                    ) {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                    }
+                }
                 finish_reason = "stop";
+                length_stop_budget = None;
                 break;
             }
             generated_ids.push(next_tok);
@@ -7267,20 +7308,74 @@ impl NativeLfm3Engine {
             }
             self.tokenizer
                 .decode_token_bytes(next_tok, false, &mut decoded_bytes);
-            if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+            let mut safe_emit_end = decoded_bytes.len();
+            if early_gate_active && !in_thinking {
+                match super::native_server::inspect_visible_early_answer_gate(
+                    &decoded_bytes,
+                    prompt_preopened_think,
+                    false,
+                ) {
+                    super::native_server::VisibleEarlyAnswerAction::Terminate {
+                        truncate_to_bytes,
+                    } => {
+                        decoded_bytes.truncate(truncate_to_bytes);
+                        emitted_bytes = emitted_bytes.min(decoded_bytes.len());
+                        early_answer_terminated = true;
+                        finish_reason = "stop";
+                        length_stop_budget = None;
+                        break;
+                    }
+                    super::native_server::VisibleEarlyAnswerAction::Continue {
+                        safe_emit_bytes,
+                    } => {
+                        safe_emit_end = safe_emit_bytes;
+                    }
+                }
+            }
+            if !emit_utf8_chunks(
+                &decoded_bytes[..safe_emit_end],
+                &mut emitted_bytes,
+                false,
+                on_piece,
+            ) {
                 finish_reason = "cancelled";
+                length_stop_budget = None;
                 break;
             }
             if cancel.is_some_and(|c| c()) {
                 finish_reason = "cancelled";
+                length_stop_budget = None;
                 break;
             }
-            let budget_reached = non_thinking_tokens >= max_tokens
-                || (in_thinking
-                    && thinking_tokens_used
-                        >= max_tokens.saturating_add(LFM3_THINKING_HEADROOM_TOKENS));
-            if budget_reached || pos >= self.config.max_context {
+            if !in_thinking && non_thinking_tokens >= max_tokens {
                 finish_reason = "length";
+                length_stop_budget = Some("visible_max_tokens");
+                break;
+            }
+            if pos >= self.config.max_context {
+                finish_reason = "length";
+                length_stop_budget = Some("context_window");
+                break;
+            }
+            let clean_thought_boundary = decoded_bytes
+                .last()
+                .is_some_and(|&b| matches!(b, b'\n' | b'.' | b'!' | b'?'));
+            let rumination_close = early_gate_active
+                && in_thinking
+                && super::native_server::should_early_close_reasoning_rumination(
+                    &decoded_bytes,
+                    prompt_preopened_think,
+                    thinking_tokens_used,
+                );
+            let should_force_close = in_thinking
+                && (thinking_tokens_used >= reasoning_hard_budget
+                    || rumination_close
+                    || (reasoning_hard_budget > 0
+                        && thinking_tokens_used >= reasoning_soft_budget
+                        && clean_thought_boundary));
+            if should_force_close && !allow_force_close {
+                finish_reason = "length";
+                length_stop_budget = Some("max_total_tokens");
                 break;
             }
             if let Err(err) = self.forward_step(next_tok, pos, true) {
@@ -7293,6 +7388,61 @@ impl NativeLfm3Engine {
             debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
             decode_steps += 1;
             pos += 1;
+
+            if should_force_close {
+                let close_segs: &[&str] = if decoded_bytes.last() == Some(&b'\n') {
+                    &["</think>", "\n"]
+                } else {
+                    &["\n", "</think>", "\n"]
+                };
+                let close_ids = super::native_server::encode_exact_reasoning_close_sequence(
+                    &self.tokenizer,
+                    close_segs,
+                );
+                if close_ids.is_empty() {
+                    finish_reason = "length";
+                    length_stop_budget = Some("max_total_tokens");
+                    break;
+                }
+                if pos.saturating_add(close_ids.len()) > self.config.max_context {
+                    finish_reason = "length";
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+                for ctok in close_ids {
+                    generated_ids.push(ctok);
+                    thinking_tokens_used += 1;
+                    self.tokenizer
+                        .decode_token_bytes(ctok, false, &mut decoded_bytes);
+                    if !emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, false, on_piece) {
+                        finish_reason = "cancelled";
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if cancel.is_some_and(|c| c()) {
+                        finish_reason = "cancelled";
+                        length_stop_budget = None;
+                        break 'decode_loop;
+                    }
+                    if let Err(err) = self.forward_step(ctok, pos, true) {
+                        self.reset_kv();
+                        return Err(err);
+                    }
+                    self.cached_prompt_tokens.push(ctok);
+                    self.logits_seq_len = Some(self.active_seq_len());
+                    debug_assert_eq!(self.cached_prompt_tokens.len(), self.active_seq_len());
+                    decode_steps += 1;
+                    pos += 1;
+                }
+                in_thinking = false;
+                reasoning_budget_forced_close = true;
+                if pos >= self.config.max_context {
+                    finish_reason = "length";
+                    length_stop_budget = Some("context_window");
+                    break;
+                }
+            }
+
             if let Some(mask) = logit_mask.as_deref_mut() {
                 mask(&mut self.scratch.logits, Some(next_tok));
                 self.logits_seq_len = None;
@@ -7311,6 +7461,18 @@ impl NativeLfm3Engine {
                 return Err(non_finite_logits_fault(decode_steps, vocab_size));
             }
         }
+
+        self.last_reasoning_telemetry = Some(super::native_server::NativeReasoningTelemetry {
+            reasoning_tokens: thinking_tokens_used,
+            visible_completion_tokens: non_thinking_tokens,
+            reasoning_budget_forced_close,
+            length_stop_budget: (finish_reason == "length")
+                .then_some(length_stop_budget)
+                .flatten(),
+            reasoning_token_budget: Some(reasoning_hard_budget),
+            visible_token_budget: max_tokens,
+            early_answer_terminated,
+        });
 
         if finish_reason != "cancelled" && emitted_bytes < decoded_bytes.len() {
             let _ = emit_utf8_chunks(&decoded_bytes, &mut emitted_bytes, true, on_piece);
@@ -7386,6 +7548,31 @@ impl NativeCausalModel for NativeLfm3Engine {
 
     fn tokenizer(&self) -> Option<&GgufTokenizer> {
         Some(&self.tokenizer)
+    }
+
+    fn set_max_reasoning_tokens(&mut self, max_reasoning_tokens: Option<usize>) {
+        self.max_reasoning_tokens_override = max_reasoning_tokens;
+    }
+
+    fn take_last_reasoning_telemetry(
+        &mut self,
+    ) -> Option<super::native_server::NativeReasoningTelemetry> {
+        self.last_reasoning_telemetry.take()
+    }
+
+    fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
+        let native_ctx = self
+            .config
+            .context_length_train
+            .unwrap_or(self.config.max_context);
+        Some(
+            super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
+                self.kv_cache.layer_specs(),
+                self.gguf.file_len() as u64,
+                native_ctx,
+                &super::hardware_probe::probe_hardware(),
+            ),
+        )
     }
 
     fn format_chat_prompt(
@@ -11035,5 +11222,151 @@ mod tests {
             prompt_len - 1
         );
         assert_eq!(r2.token_ids, cold_r2.token_ids);
+    }
+
+    #[test]
+    fn lfm3_reasoning_budget_force_closes_think_and_preserves_full_visible_token_budget() {
+        let gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(128), false);
+        let mut engine = NativeLfm3Engine::from_gguf_with_kv(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-reasoning-budget".to_string(),
+        )
+        .expect("build micro LFM3 engine");
+        engine.gpu = None;
+
+        // Ensure `<think>` and `</think>` exist in the micro tokenizer so force-close can resolve `</think>`.
+        let open_think_id = 10u32;
+        let close_think_id = 11u32;
+        engine.tokenizer.tokens[open_think_id as usize] = "<think>".to_string();
+        engine.tokenizer.tokens[close_think_id as usize] = "</think>".to_string();
+
+        // Cap hidden reasoning at 6 tokens while requesting `max_tokens = 4` visible tokens
+        // on a prompt that pre-opens `<think>`.
+        NativeCausalModel::set_max_reasoning_tokens(&mut engine, Some(6));
+        let mut streamed = String::new();
+        let mut on_piece = |piece: &str| {
+            streamed.push_str(piece);
+            true
+        };
+        let (res, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "Find code\n<think>",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut on_piece,
+        )
+        .expect("generate with bounded reasoning and forced </think> close");
+
+        let telem = NativeCausalModel::take_last_reasoning_telemetry(&mut engine)
+            .expect("reasoning telemetry recorded");
+        assert!(
+            telem.reasoning_budget_forced_close,
+            "open <think> reaching max_reasoning_tokens=6 must force-close </think>: {telem:?}"
+        );
+        assert!(
+            res.token_ids.contains(&close_think_id),
+            "generated token IDs must include injected </think> token: {:?}",
+            res.token_ids
+        );
+        assert!(
+            res.text.contains("</think>"),
+            "decoded text must contain closed </think> delimiter: {:?}",
+            res.text
+        );
+        assert_eq!(
+            telem.visible_completion_tokens, 4,
+            "visible output must still receive its full max_tokens=4 budget after </think>"
+        );
+        assert_eq!(
+            telem.length_stop_budget,
+            Some("visible_max_tokens"),
+            "length stop after </think> must attribute visible_max_tokens"
+        );
+        assert_eq!(
+            engine.cached_prompt_tokens.len(),
+            engine.active_seq_len(),
+            "KV/ShortConv cached_prompt_tokens invariant must hold after injected </think>"
+        );
+        let (visible, reasoning) =
+            crate::engine::native_server::separate_reasoning_and_content(&res.text, true);
+        assert!(
+            !visible.is_empty() && reasoning.is_some(),
+            "post-</think> visible content must be non-empty (`{visible:?}`), reasoning=`{reasoning:?}`"
+        );
+    }
+
+    #[test]
+    fn lfm3_early_answer_gate_truncates_duplicate_line_and_preserves_kv_seq_len_invariant() {
+        let gguf = build_micro_lfm3_gguf_with_opts(true, true, Some(128), false);
+        let mut engine = NativeLfm3Engine::from_gguf_with_kv(
+            gguf,
+            128,
+            Some(KvPrecision::Q8_0),
+            "micro-lfm3-early-gate".to_string(),
+        )
+        .expect("build micro LFM3 engine");
+        engine.gpu = None;
+
+        // Probe which token IDs greedy argmax emits on steps 0 and 1 for `"Reply OK"`, then assign
+        // `"SELFWARE_BENCH_OK\n"` to non-EOG vocab entries (or those step IDs) so step 0 emits
+        // `"SELFWARE_BENCH_OK\n"` and step 1 repeats it identically.
+        let eog_set: std::collections::HashSet<u32> =
+            engine.tokenizer.eog_ids().iter().copied().collect();
+        for (tid, slot) in engine.tokenizer.tokens.iter_mut().enumerate() {
+            if !eog_set.contains(&(tid as u32)) && slot != "<think>" && slot != "</think>" {
+                *slot = "SELFWARE_BENCH_OK\n".to_string();
+            }
+        }
+
+        NativeCausalModel::set_max_reasoning_tokens(&mut engine, Some(64));
+        let mut streamed = String::new();
+        let (res, _) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "Reply OK",
+            12,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut |piece| {
+                streamed.push_str(piece);
+                true
+            },
+        )
+        .expect("generate with duplicate-line early termination");
+
+        let telem = NativeCausalModel::take_last_reasoning_telemetry(&mut engine)
+            .expect("reasoning telemetry recorded");
+        assert_eq!(res.finish_reason, "stop");
+        assert_eq!(res.text, "SELFWARE_BENCH_OK");
+        assert_eq!(streamed, "SELFWARE_BENCH_OK");
+        assert!(telem.early_answer_terminated, "{telem:?}");
+        assert_eq!(telem.reasoning_token_budget, Some(64));
+        assert_eq!(telem.visible_token_budget, 12);
+        assert_eq!(
+            engine.cached_prompt_tokens.len(),
+            engine.active_seq_len(),
+            "KV/ShortConv cached_prompt_tokens invariant must hold after early-answer termination"
+        );
+
+        // Subsequent warm-prefix turn must remain 100% aligned without KV rollback panic.
+        let (res2, reused2) = NativeCausalModel::generate_streaming_with_prefix_reuse(
+            &mut engine,
+            "Reply OK again",
+            4,
+            0.0,
+            1,
+            1.0,
+            42,
+            &mut |_| true,
+        )
+        .expect("subsequent warm turn after early-answer gate");
+        assert!(reused2 > 0 || res2.prompt_tokens > 0);
+        assert_eq!(engine.cached_prompt_tokens.len(), engine.active_seq_len());
     }
 }

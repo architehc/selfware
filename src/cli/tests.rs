@@ -1452,6 +1452,7 @@ fn sample_summary() -> crate::agent::RunSummary {
         verification: Some((true, 4)),
         verification_checks: Vec::new(),
         verification_informational: false,
+        readback_verified_satisfies_contract: false,
         preexisting_failures: Vec::new(),
         vision_calls: None,
         total_tokens: 123_456,
@@ -7339,6 +7340,7 @@ keyboard_only = true
         verification: Some((true, 2)),
         verification_checks: vec!["cargo check".to_string(), "cargo test --lib".to_string()],
         verification_informational: false,
+        readback_verified_satisfies_contract: false,
         preexisting_failures: vec!["cargo test --lib (1 pre-existing)".to_string()],
         vision_calls: None,
         total_tokens: 150,
@@ -7397,6 +7399,9 @@ keyboard_only = true
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let sr_line =
         session_result_json_with_verification(&sr, None, Some(&ver)).expect("single-line NDJSON");
@@ -8323,6 +8328,9 @@ async fn w43_p0_structured_result_records_turn_attribution_slow_prefill_and_unre
             >= 1
     );
     assert_eq!(parsed["eval_validity"], "valid_model_eval");
+    assert_eq!(parsed["host_assisted"], false);
+    assert_eq!(parsed["independent_model_capability"], true);
+    assert!(parsed.get("host_assistance_reasons").is_none());
     assert!(parsed.get("execution_failure_category").is_none());
     let attrs = parsed["turn_attributions"]
         .as_array()
@@ -8433,4 +8441,325 @@ async fn w43_p0_structured_result_records_turn_attribution_slow_prefill_and_unre
         dead_json["execution_failure_category"],
         "unreachable_endpoint"
     );
+
+    // 4. Zero-turn run that returned `Ok(())` (non-failure, 0 fallbacks) MUST STILL
+    //    be classified `"integration_aborted_not_model_eval"`, NEVER `"valid_model_eval"`.
+    let zero_ok_root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let zero_ok_cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+    let zero_ok_agent =
+        crate::tools::workspace_root::scope(zero_ok_root, crate::agent::Agent::new(zero_ok_cfg))
+            .await
+            .unwrap();
+    assert_eq!(zero_ok_agent.requested_model_turns_completed(), 0);
+    let mut zero_ok_buf = Vec::new();
+    let zero_ok_line = emit_structured_result_to(
+        &mut zero_ok_buf,
+        &zero_ok_agent,
+        &Ok(()),
+        10,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let zero_ok_json: serde_json::Value = serde_json::from_str(&zero_ok_line).unwrap();
+    assert_eq!(zero_ok_json["requested_model_turns_completed"], 0);
+    assert_eq!(
+        zero_ok_json["eval_validity"], "integration_aborted_not_model_eval",
+        "0-turn non-failure run must never be marked valid_model_eval: {zero_ok_json}"
+    );
+    assert_eq!(zero_ok_json["fallback_classification"], "none");
+
+    // 5. Trusted, single-use host approval artifacts (`v4 Item 5`):
+    //    - Unapproved fallback -> `fallback_classification == "unapproved_fallback"`, `eval_validity == "invalid_unapproved_fallback"`
+    //    - Self-consistent public SHA-256 digest (`with_digest_bound_operator_consent`) WITHOUT a consumed host artifact -> REJECTED!
+    //    - Consumed single-use host approval artifact -> accepted ONCE (`"approved_digest_bound_fallback"`)
+    //    - Second attempt to consume or replay the same `approval_artifact_id` -> REJECTED!
+    //    - Tampered target GGUF SHA-256 -> REJECTED!
+    let host_approval_dir = dir.path().join("host_approvals");
+    let host_env = crate::test_support::EnvGuard::capture(&[
+        crate::boot::offline_fallback::HOST_APPROVAL_DIR_ENV,
+    ]);
+    host_env.set(
+        crate::boot::offline_fallback::HOST_APPROVAL_DIR_ENV,
+        host_approval_dir.to_str().unwrap(),
+    );
+    let host_store =
+        crate::boot::offline_fallback::HostFallbackApprovalStore::open_or_init(&host_approval_dir)
+            .unwrap();
+
+    let unapproved_ev = crate::boot::offline_fallback::BackendChangeEvent::new(
+        "http://127.0.0.1:9001/v1",
+        "Ternary-Bonsai-2.5-27B",
+        "http://127.0.0.1:9002/v1",
+        "functiongemma-270m-it",
+        "mid_run_planning_connectivity_loss",
+        crate::boot::endpoint_scout::RecoveryLocalityTier::LocalLoopback,
+        false,
+        None,
+        0,
+    )
+    .with_new_gguf_sha256("2222222222222222222222222222222222222222222222222222222222222222");
+    assert!(!unapproved_ev.has_valid_digest_bound_consent());
+
+    let forged_self_consistent_ev = unapproved_ev.clone().with_digest_bound_operator_consent(
+        "2222222222222222222222222222222222222222222222222222222222222222",
+    );
+    assert!(
+        !forged_self_consistent_ev.has_valid_digest_bound_consent(),
+        "self-consistent public SHA-256 digest without a trusted single-use host artifact must be rejected"
+    );
+
+    let mut fb_agent = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path()),
+        crate::agent::Agent::new(crate::test_support::mock_agent_config(
+            "http://127.0.0.1:9/v1",
+        )),
+    )
+    .await
+    .unwrap();
+    fb_agent.requested_model_turns_completed = 1;
+    fb_agent.current_checkpoint = Some(crate::session::checkpoint::TaskCheckpoint::new(
+        "fb-sess-001".to_string(),
+        "verify fallback host approval".to_string(),
+    ));
+
+    // Issue a single-use host approval bound to `fb_agent.session_id()`, verify pending cannot pass before consumption,
+    // consume once, and verify a second consume attempt fails closed.
+    let issued_art = host_store
+        .issue_single_use_approval(
+            fb_agent.session_id(),
+            "Ternary-Bonsai-2.5-27B",
+            "http://127.0.0.1:9001/v1",
+            "functiongemma-270m-it",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            "http://127.0.0.1:9002/v1",
+            "mid_run_planning_connectivity_loss",
+            300,
+        )
+        .unwrap();
+    let unconsumed_ev = unapproved_ev
+        .clone()
+        .with_consumed_host_approval(&issued_art);
+    assert!(
+        !unconsumed_ev.has_valid_digest_bound_consent(),
+        "unconsumed pending host approval artifact must not pass verification"
+    );
+
+    let consumed_art = host_store
+        .consume_single_use_approval(
+            &issued_art.approval_id,
+            fb_agent.session_id(),
+            "Ternary-Bonsai-2.5-27B",
+            "http://127.0.0.1:9001/v1",
+            "functiongemma-270m-it",
+            "2222222222222222222222222222222222222222222222222222222222222222",
+            "http://127.0.0.1:9002/v1",
+            "mid_run_planning_connectivity_loss",
+        )
+        .unwrap();
+    assert!(
+        host_store
+            .consume_single_use_approval(
+                &issued_art.approval_id,
+                fb_agent.session_id(),
+                "Ternary-Bonsai-2.5-27B",
+                "http://127.0.0.1:9001/v1",
+                "functiongemma-270m-it",
+                "2222222222222222222222222222222222222222222222222222222222222222",
+                "http://127.0.0.1:9002/v1",
+                "mid_run_planning_connectivity_loss",
+            )
+            .is_err(),
+        "re-consuming a single-use host approval artifact must fail closed"
+    );
+
+    let approved_ev = unapproved_ev
+        .clone()
+        .with_consumed_host_approval(&consumed_art);
+    assert!(approved_ev.has_valid_digest_bound_consent());
+
+    let mut tampered_ev = approved_ev.clone();
+    tampered_ev.new_gguf_sha256 =
+        Some("3333333333333333333333333333333333333333333333333333333333333333".to_string());
+    assert!(
+        !tampered_ev.has_valid_digest_bound_consent(),
+        "tampering with target GGUF SHA-256 must invalidate consumed host approval verification"
+    );
+
+    fb_agent
+        .offline_fallback
+        .record_backend_change(forged_self_consistent_ev);
+    let mut unapp_buf = Vec::new();
+    let unapp_line = emit_structured_result_to(
+        &mut unapp_buf,
+        &fb_agent,
+        &Ok(()),
+        10,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let unapp_json: serde_json::Value = serde_json::from_str(&unapp_line).unwrap();
+    assert_eq!(unapp_json["fallback_classification"], "unapproved_fallback");
+    assert_eq!(unapp_json["eval_validity"], "invalid_unapproved_fallback");
+
+    fb_agent
+        .offline_fallback
+        .replace_last_backend_change(approved_ev.clone());
+    let mut app_buf = Vec::new();
+    let app_line = emit_structured_result_to(
+        &mut app_buf,
+        &fb_agent,
+        &Ok(()),
+        10,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let app_json: serde_json::Value = serde_json::from_str(&app_line).unwrap();
+    assert_eq!(
+        app_json["fallback_classification"],
+        "approved_digest_bound_fallback"
+    );
+    assert_eq!(
+        app_json["eval_validity"],
+        "contaminated_by_approved_fallback"
+    );
+
+    // Replaying the same single-use `approval_artifact_id` in a second transition MUST be rejected!
+    fb_agent.offline_fallback.record_backend_change(approved_ev);
+    let mut replay_buf = Vec::new();
+    let replay_line = emit_structured_result_to(
+        &mut replay_buf,
+        &fb_agent,
+        &Ok(()),
+        10,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let replay_json: serde_json::Value = serde_json::from_str(&replay_line).unwrap();
+    assert_eq!(
+        replay_json["fallback_classification"],
+        "unapproved_fallback"
+    );
+    assert_eq!(replay_json["eval_validity"], "invalid_unapproved_fallback");
+
+    // 6. FunctionGemma multi-file capability refusal (`v4 Item 7`) emits structured routing to `lfm3`:
+    let fg_agent = crate::tools::workspace_root::scope(
+        crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path()),
+        crate::agent::Agent::new(crate::test_support::mock_agent_config(
+            "http://127.0.0.1:9/v1",
+        )),
+    )
+    .await
+    .unwrap();
+    let refusal_err: anyhow::Result<()> = Err(anyhow::anyhow!(
+        "UnsupportedCapability: FunctionGemma-270M (`functiongemma-270m-it`) refuses multi-file edits. Route coding tasks to LFM3: run `selfware guide --use lfm3`."
+    ));
+    let mut fg_buf = Vec::new();
+    let fg_line = emit_structured_result_to(
+        &mut fg_buf,
+        &fg_agent,
+        &refusal_err,
+        5,
+        None,
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let fg_json: serde_json::Value = serde_json::from_str(&fg_line).unwrap();
+    assert_eq!(fg_json["execution_failure_category"], "capability_refusal");
+    assert_eq!(
+        fg_json["eval_validity"],
+        "capability_refusal_not_coding_tier"
+    );
+    assert_eq!(fg_json["capability_refusal"]["recommended_model"], "lfm3");
+}
+
+#[tokio::test]
+async fn w44_p0_host_assisted_functiongemma_edit_never_claims_valid_model_eval() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let body = serde_json::json!({
+                "id": "chatcmpl-fg-host-assist",
+                "object": "chat.completion",
+                "created": 1700000000u64,
+                "model": "Functiongemma-270M-It",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "OK" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 1, "total_tokens": 21 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("calculator.py"),
+        "def answer():\n    return 1\n",
+    )
+    .unwrap();
+    let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+    let mut cfg = crate::test_support::mock_agent_config(&format!("http://{addr}/v1"));
+    cfg.model = "functiongemma-270m-it-UD-Q6_K_XL.gguf".to_string();
+    cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+    let mut agent =
+        crate::tools::workspace_root::scope(root.clone(), crate::agent::Agent::new(cfg))
+            .await
+            .unwrap();
+
+    let run_res = crate::tools::workspace_root::scope(
+        root,
+        agent.run_task(
+            "Use file_edit to change calculator.py so answer returns 2 instead of 1. Then use file_read to verify the changed file. Reply with exactly EDIT_OK.",
+        ),
+    )
+    .await;
+    assert!(run_res.is_ok(), "bounded edit must complete: {run_res:?}");
+    assert!(agent.is_host_assisted());
+
+    let mut out_buf = Vec::new();
+    let line = emit_structured_result_to(
+        &mut out_buf,
+        &agent,
+        &run_res,
+        25,
+        Some("EDIT_OK".to_string()),
+        &headless::PatchBaseline::none(),
+    )
+    .unwrap()
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        parsed["eval_validity"],
+        "host_assisted_not_independent_model_eval"
+    );
+    assert_eq!(parsed["host_assisted"], true);
+    assert_eq!(parsed["independent_model_capability"], false);
+    let reasons = parsed["host_assistance_reasons"]
+        .as_array()
+        .expect("host_assistance_reasons array");
+    assert!(reasons
+        .iter()
+        .any(|v| v == "functiongemma_bounded_surgical_edit_deterministic_recovery"));
+    srv.abort();
 }

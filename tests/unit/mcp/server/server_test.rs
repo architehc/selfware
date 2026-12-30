@@ -2336,7 +2336,7 @@ async fn test_resources_read_refuses_private_discovery_trees_and_symlinks() {
     let ok_resp = server.handle_request(&read_uri("src_ok.rs")).await.unwrap();
     assert!(ok_resp.error.is_none(), "{ok_resp:?}");
 
-    let mut blocked = vec![
+    let blocked = vec![
         ".claude/settings.json",
         ".codex/auth.json",
         ".agents/notes.md",
@@ -2346,10 +2346,12 @@ async fn test_resources_read_refuses_private_discovery_trees_and_symlinks() {
         ".selfware/tech_debt.json",
     ];
     #[cfg(unix)]
-    {
+    let blocked = {
+        let mut blocked = blocked;
         blocked.push("innocent_link.json");
         blocked.push("state_dir/tech_debt.json");
-    }
+        blocked
+    };
 
     for rel in blocked {
         let resp = server.handle_request(&read_uri(rel)).await.unwrap();

@@ -1473,16 +1473,23 @@ pub fn format_guide_catalog_text(
         } else {
             format!("ctx {}", m.context_length)
         };
+        let kv_display = {
+            let badge = guide_ui_chrome(m.kv_badge);
+            if badge.contains("vs F16") {
+                format!("KV {badge}")
+            } else {
+                format!("KV {badge} ({:.2}x vs F16)", m.kv_compression_vs_f16)
+            }
+        };
         out.push_str(&format!(
-            "\n  [{}] {:<8} {}  [{}]\n      {} {sep} {} {sep} KV {} ({:.2}x vs F16) {sep} RAM req {} MiB {sep} {}\n      Speed: {} {sep} Best for: {}\n",
+            "\n  [{}] {:<8} {}  [{}]\n      {} {sep} {} {sep} {} {sep} RAM req {} MiB {sep} {}\n      Speed: {} {sep} Best for: {}\n",
             m.index,
             m.slug,
             guide_ui_chrome(m.title),
             guide_ui_chrome(&m.fit_badge),
             guide_ui_chrome(m.arch_summary),
             ctx_note,
-            guide_ui_chrome(m.kv_badge),
-            m.kv_compression_vs_f16,
+            kv_display,
             m.required_ram_mb,
             dl_note,
             guide_ui_chrome(m.speed_tier),
@@ -2178,7 +2185,10 @@ pub(crate) fn render_guide_config_for_verified_endpoint(
             .join("\n");
         rendered.push('\n');
     }
-    if server_url != card.endpoint {
+    if server_url != card.endpoint
+        && !(crate::boot::model::is_boot_server_endpoint(card.endpoint)
+            && crate::boot::model::is_boot_server_endpoint(server_url))
+    {
         rendered = rendered.replacen(card.endpoint, server_url, 1);
     }
     Ok(rendered)
@@ -3040,10 +3050,56 @@ pub(crate) async fn configure_cloud_fallback_card_io(
     })
 }
 
+fn persist_guide_config_atomically(
+    entry: &'static SmallModelGuideEntry,
+    verified_served_model: &str,
+    server_url: &str,
+    context_length: Option<usize>,
+    cfg_target: &Path,
+    trust_confirmed: bool,
+) -> Result<(PathBuf, Option<PathBuf>, bool)> {
+    let existed_before = std::fs::symlink_metadata(cfg_target)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    let was_trusted_before = crate::config::trust::is_config_trusted(cfg_target);
+    let card = find_card(entry.card_name)
+        .ok_or_else(|| anyhow::anyhow!("missing recipe card {}", entry.card_name))?;
+    let rendered = render_guide_config_for_verified_endpoint(
+        card,
+        verified_served_model,
+        server_url,
+        context_length,
+    )?;
+    let mut trust_recorded = false;
+    if was_trusted_before {
+        crate::boot::wizard::write_validated_config_atomically_with_trust(
+            cfg_target, &rendered, true, true,
+        )
+        .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+        trust_recorded = true;
+    } else {
+        crate::boot::wizard::write_validated_config_atomically_with_trust(
+            cfg_target, &rendered, true, false,
+        )
+        .with_context(|| format!("failed to write config to {}", cfg_target.display()))?;
+        if trust_confirmed {
+            trust_recorded = crate::config::trust::add_trusted_config(cfg_target).is_ok();
+        }
+    }
+    let backup_path =
+        existed_before.then(|| crate::boot::wizard::previous_config_backup_path(cfg_target));
+    Ok((cfg_target.to_path_buf(), backup_path, trust_recorded))
+}
+
 /// Fail closed with [`crate::errors::SetupReadinessError`] when a guide setup
-/// flow finished without reaching unshadowed `first_task_verified` readiness (`P0.1`).
+/// flow finished without reaching verified setup readiness (`P0.1`).
 pub fn ensure_guide_report_ready(report: &GuideCliRunReport) -> Result<()> {
     if report.attempted_setup && !report.setup_ready {
+        let hint = if report.shadowed {
+            "clear the shadowing config/environment override above and re-run `selfware guide`"
+        } else {
+            "inspect the stage diagnostics above or run `selfware llm-doctor` to reach `first_task_verified`"
+        };
         return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
             readiness_level: report.readiness_level.as_str().to_string(),
             shadowed: report.shadowed,
@@ -3055,9 +3111,10 @@ pub fn ensure_guide_report_ready(report: &GuideCliRunReport) -> Result<()> {
                             | crate::boot::ReadinessEvidenceLevel::ToolUseVerified
                     )),
             detail: format!(
-                "Guide setup finished at `{}` (coding_ready=false, shadowed={}); verify credentials/shadowing and run `selfware llm-doctor` to reach `first_task_verified`.",
+                "Guide setup finished at `{}` (coding_ready=false, shadowed={}); {}.",
                 report.readiness_level.as_str(),
-                report.shadowed
+                report.shadowed,
+                hint
             ),
         }));
     }
@@ -3171,7 +3228,12 @@ pub async fn run_guide_cli_with_report(
         return Ok(GuideCliRunReport::default());
     }
 
-    if opts.models_only {
+    let implicit_json_catalog = opts.json
+        && !opts.disk_only
+        && !opts.tour_only
+        && opts.clean_target.is_none()
+        && opts.use_model.is_none();
+    if opts.models_only || implicit_json_catalog {
         let env = probe_boot_chat_environment(&cache_dir);
         let report = assess_guide_catalog(&env);
         if opts.json {
@@ -3319,9 +3381,27 @@ pub async fn run_guide_cli_with_report(
         if opts.json {
             crate::boot::model::set_suppress_stdout_progress(crate::output::is_json_mode());
         }
-        let outcome = outcome_res?;
+        let mut outcome = outcome_res?;
         let effective_readiness = outcome.readiness_level;
-        let setup_ready = effective_readiness.is_coding_ready();
+        let coding_ready = effective_readiness.is_coding_ready();
+        let router_tool_ready = !coding_ready
+            && crate::boot::wizard::is_bounded_setup_router_model(entry.model_id)
+            && outcome.tool_use_verified
+            && effective_readiness == crate::boot::ReadinessEvidenceLevel::ToolUseVerified;
+        if router_tool_ready && outcome.config_saved_to.is_none() {
+            let (saved, bak, trusted) = persist_guide_config_atomically(
+                entry,
+                &outcome.scouted.model,
+                &outcome.endpoint_url,
+                outcome.scouted.context_length,
+                &target_cfg,
+                trust_confirmed,
+            )?;
+            outcome.config_saved_to = Some(saved);
+            outcome.backup_path = bak;
+            outcome.trust_recorded = trusted;
+        }
+        let setup_ready = coding_ready || router_tool_ready;
 
         if opts.json {
             println!(
@@ -3330,6 +3410,7 @@ pub async fn run_guide_cli_with_report(
                     &serde_json::json!({
                         "ok": setup_ready,
                         "setup_ready": setup_ready,
+                        "coding_ready": coding_ready,
                         "readiness_level": effective_readiness.as_str(),
                         "shadowed": false,
                         "shadowed_by": Vec::<String>::new(),
@@ -3353,9 +3434,19 @@ pub async fn run_guide_cli_with_report(
                 crate::mark_failure_reported();
             }
         } else {
-            if setup_ready {
+            if coding_ready {
                 println!(
                     "{} Coding-ready (`{}`): verified `{}` on `{}` in {}ms ({})",
+                    g_check(),
+                    effective_readiness.as_str(),
+                    outcome.entry.model_id,
+                    outcome.endpoint_url,
+                    outcome.latency_ms,
+                    outcome.completion_detail
+                );
+            } else if router_tool_ready {
+                println!(
+                    "{} Setup/tool-router ready (`{}`, coding_ready=false): verified `{}` on `{}` in {}ms ({})",
                     g_check(),
                     effective_readiness.as_str(),
                     outcome.entry.model_id,
@@ -3422,7 +3513,7 @@ pub async fn run_guide_cli_with_report(
     }
 
     if !is_tty {
-        return Err(crate::errors::confirmation_required_with_context(
+        return Err(crate::errors::interactive_terminal_required_with_context(
             "guide_interactive_wizard",
             "`selfware guide` interactive wizard requires a TTY on stdin. For non-interactive usage, pass `--models [--json]`, `--disk [--json]`, `--tour`, `--clean unused --yes`, or `--use <slug> --yes`.",
         ));
@@ -3571,13 +3662,43 @@ pub async fn run_guide_cli_with_report(
                 )
                 .await
                 {
-                    Ok(outcome) => {
+                    Ok(mut outcome) => {
                         let effective_readiness = outcome.readiness_level;
-                        let setup_ready = effective_readiness.is_coding_ready();
+                        let coding_ready = effective_readiness.is_coding_ready();
+                        let router_tool_ready = !coding_ready
+                            && crate::boot::wizard::is_bounded_setup_router_model(entry.model_id)
+                            && outcome.tool_use_verified
+                            && effective_readiness
+                                == crate::boot::ReadinessEvidenceLevel::ToolUseVerified;
+                        if router_tool_ready && outcome.config_saved_to.is_none() {
+                            if let Some(cfg_target) = persist_opt {
+                                let (saved, bak, trusted) = persist_guide_config_atomically(
+                                    entry,
+                                    &outcome.scouted.model,
+                                    &outcome.endpoint_url,
+                                    outcome.scouted.context_length,
+                                    cfg_target,
+                                    trust_confirmed,
+                                )?;
+                                outcome.config_saved_to = Some(saved);
+                                outcome.backup_path = bak;
+                                outcome.trust_recorded = trusted;
+                            }
+                        }
+                        let setup_ready = coding_ready || router_tool_ready;
 
-                        if setup_ready {
+                        if coding_ready {
                             io.say(&format!(
                                 "  {} Coding-ready (`{}`): verified on `{}` in {}ms ({})",
+                                g_check(),
+                                effective_readiness.as_str(),
+                                outcome.endpoint_url,
+                                outcome.latency_ms,
+                                outcome.completion_detail
+                            ));
+                        } else if router_tool_ready {
+                            io.say(&format!(
+                                "  {} Setup/tool-router ready (`{}`, coding_ready=false): verified on `{}` in {}ms ({})",
                                 g_check(),
                                 effective_readiness.as_str(),
                                 outcome.endpoint_url,

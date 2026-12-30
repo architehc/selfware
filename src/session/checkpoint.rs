@@ -2636,10 +2636,20 @@ fn open_verified_parent_dir_fd(dir: &std::path::Path) -> std::io::Result<fs::Fil
         dir
     };
     validate_no_symlink_dir_and_ancestors(effective_dir)?;
+    let open_target = if is_macos_system_root_symlink(effective_dir, true) {
+        match effective_dir.to_str() {
+            Some("/tmp") => std::path::Path::new("/private/tmp"),
+            Some("/var") => std::path::Path::new("/private/var"),
+            Some("/etc") => std::path::Path::new("/private/etc"),
+            _ => effective_dir,
+        }
+    } else {
+        effective_dir
+    };
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(effective_dir)?;
+        .open(open_target)?;
     if !file.metadata()?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -3056,9 +3066,10 @@ fn sync_parent_dir_best_effort(path: &std::path::Path) {
     let _ = sync_verified_parent_dir(path);
 }
 
-/// Validate both paths and attempt exactly one atomic rename. Unix production
+///Unix production
 /// code uses this path: a failed rename must leave the old destination in
 /// place instead of moving it aside for a second attempt.
+#[cfg(not(windows))]
 fn replace_atomically_direct_with<F>(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -4430,12 +4441,9 @@ fn ensure_checkpoint_identity(
     Ok(())
 }
 
-fn is_macos_system_root_symlink(candidate: &std::path::Path, is_target_leaf: bool) -> bool {
+fn is_macos_system_root_symlink(candidate: &std::path::Path, _is_target_leaf: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
-        if is_target_leaf {
-            return false;
-        }
         (candidate == std::path::Path::new("/var")
             && fs::read_link(candidate).ok().as_deref()
                 == Some(std::path::Path::new("private/var")))
@@ -4448,7 +4456,7 @@ fn is_macos_system_root_symlink(candidate: &std::path::Path, is_target_leaf: boo
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (candidate, is_target_leaf);
+        let _ = (candidate, _is_target_leaf);
         false
     }
 }
@@ -4509,7 +4517,13 @@ pub(crate) fn validate_no_symlink_dir_and_ancestors(dir: &std::path::Path) -> st
     let comps: Vec<_> = dir.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
         cur.push(comp.as_os_str());
-        if cur.as_os_str() == "." || cur.as_os_str().is_empty() {
+        if cur.as_os_str() == "."
+            || cur.as_os_str().is_empty()
+            || matches!(
+                comp,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        {
             continue;
         }
         let is_leaf = idx + 1 == comps.len();
@@ -4517,7 +4531,13 @@ pub(crate) fn validate_no_symlink_dir_and_ancestors(dir: &std::path::Path) -> st
     }
 
     for (idx, anc) in full_dir.ancestors().enumerate() {
-        if anc.as_os_str().is_empty() {
+        if anc.as_os_str().is_empty()
+            || anc.parent().is_none()
+            || matches!(
+                anc.components().next_back(),
+                Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
+            )
+        {
             continue;
         }
         inspect_no_symlink_dir_candidate(anc, idx == 0)?;
@@ -7745,8 +7765,7 @@ impl CheckpointManager {
             .any(|candidate| fs::symlink_metadata(candidate).is_ok())
     }
 
-    /// Get the checkpoints directory path (test helper)
-    #[cfg(test)]
+    /// Get the checkpoints directory path (`P1.3`).
     pub fn checkpoints_dir(&self) -> &PathBuf {
         &self.checkpoints_dir
     }
@@ -7899,11 +7918,19 @@ impl CheckpointManager {
     }
 }
 
-/// Get home directory
+/// Get home directory consistently across Unix and Windows (`P1.3`):
+/// checks non-empty `HOME`, then non-empty `USERPROFILE`, before falling back
+/// to `dirs::home_dir()` (which on Windows queries `SHGetKnownFolderPath` and
+/// ignores `HOME` / `USERPROFILE` overrides).
 fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(key) {
+            if !val.to_string_lossy().trim().is_empty() {
+                return PathBuf::from(val);
+            }
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Full sha of the HEAD commit of the repository containing `path`

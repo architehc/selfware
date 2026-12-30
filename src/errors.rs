@@ -70,6 +70,9 @@ pub enum AgentError {
     #[error("Tool '{tool_name}' requires confirmation but running in non-interactive mode, so nobody can approve it; the call was not executed and the run stopped. Re-run with `-m auto-edit` (auto-approves file edits) or `-m yolo` (auto-approves all tools), or run interactively.")]
     ConfirmationRequired { tool_name: String },
 
+    #[error("Interactive command '{command}' requires a TTY terminal on stdin.")]
+    InteractiveTerminalRequired { command: String },
+
     #[error("Iteration limit reached ({limit})")]
     IterationLimit { limit: usize },
 
@@ -622,7 +625,10 @@ pub fn is_confirmation_error(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         matches!(
             as_agent_error(cause),
-            Some(AgentError::ConfirmationRequired { .. })
+            Some(
+                AgentError::ConfirmationRequired { .. }
+                    | AgentError::InteractiveTerminalRequired { .. }
+            )
         )
     })
 }
@@ -664,6 +670,7 @@ pub fn as_safety_error<'a>(
 pub fn confirmation_required_tool(e: &anyhow::Error) -> Option<String> {
     e.chain().find_map(|cause| match as_agent_error(cause) {
         Some(AgentError::ConfirmationRequired { tool_name }) => Some(tool_name.clone()),
+        Some(AgentError::InteractiveTerminalRequired { command }) => Some(command.clone()),
         _ => None,
     })
 }
@@ -676,6 +683,19 @@ pub fn confirmation_required_with_context(
 ) -> anyhow::Error {
     anyhow::Error::new(AgentError::ConfirmationRequired {
         tool_name: action.into(),
+    })
+    .context(message.into())
+}
+
+/// Construct an [`anyhow::Error`] backed by [`AgentError::InteractiveTerminalRequired`]
+/// (`exit 6`, recognized by [`is_confirmation_error`]) without emitting misleading
+/// `-m auto-edit` / `-m yolo` agent-tool boilerplate for interactive CLI wizards.
+pub fn interactive_terminal_required_with_context(
+    command: impl Into<String>,
+    message: impl Into<String>,
+) -> anyhow::Error {
+    anyhow::Error::new(AgentError::InteractiveTerminalRequired {
+        command: command.into(),
     })
     .context(message.into())
 }

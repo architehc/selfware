@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::json;
 
 use crate::boot::model::{
@@ -19,8 +19,9 @@ use crate::boot::model::{
 };
 use crate::cli::args::{EngineCommands, ModelsCommands};
 use crate::engine::native_server::{
-    spawn_native_openai_server_with_device, validate_server_startup_device_preference,
-    NativeServerConfig, NativeStreamResult, DEFAULT_PREFIX_CACHE_IDLE_SECS,
+    compute_gguf_geometry_fit_by_kv_mode, spawn_native_openai_server_with_device,
+    validate_server_startup_device_preference, CapacityEvidenceReport, NativeServerConfig,
+    NativeStreamResult, DEFAULT_PREFIX_CACHE_IDLE_SECS,
 };
 use crate::engine::{
     inspect_gguf_file, plan_cohort_execution, probe_all_compute_backends,
@@ -1336,6 +1337,7 @@ fn run_engine_command_inner(
             let authorized_fit =
                 fit_verified && hardware_fits && !hw.simulated && disk_measured && disk_reserve_ok;
             let ready = authorized_fit;
+            let capacity_evidence = build_preflight_capacity_evidence(&pf, &hw);
             let emit_json = *as_json || json_global;
             if emit_json {
                 let payload = json!({
@@ -1363,6 +1365,7 @@ fn run_engine_command_inner(
                     "requires_prism_runtime": pf.requires_prism_runtime(),
                     "uses_prism_hadamard": pf.uses_prism_hadamard(),
                     "logical_layers": pf.logical_layer_count(),
+                    "capacity_evidence": capacity_evidence,
                     "budgets": {
                         "f16_kv": budget_f16,
                         "q8_0_kv": budget_q8,
@@ -1410,6 +1413,23 @@ fn run_engine_command_inner(
                     budget_q8.total_mib(),
                     budget_q4.total_mib(),
                     budget_q8.gpu_vram_mib(),
+                ))?;
+                let by_kv = &capacity_evidence.geometry_fit_by_kv_mode;
+                write_stdout_line(&format!(
+                    "  Capacity Evidence (highest={}): geometry_fit={} tok (f32={} | f16={} | q8_0={} | gsq={} | q4_rot={} | q4k2v={} | turboquant={} | q2_rot={}) | server_allocated={} | prompt_exercised={} | quality_validated={}",
+                    capacity_evidence.highest_evidence_level,
+                    capacity_evidence.geometry_fit_tokens,
+                    by_kv.f32,
+                    by_kv.f16,
+                    by_kv.q8_0,
+                    by_kv.gsq,
+                    by_kv.q4_rot,
+                    by_kv.q4k2v,
+                    by_kv.turboquant,
+                    by_kv.q2_rot,
+                    capacity_evidence.server_allocated_tokens,
+                    capacity_evidence.prompt_exercised_tokens,
+                    capacity_evidence.quality_validated_tokens,
                 ))?;
             }
             Ok(())
@@ -1642,10 +1662,19 @@ fn run_engine_command_inner(
             prefix_cache,
             no_prefix_cache,
             prefix_cache_idle_secs,
+            lora_adapters,
+            lora_dir,
         } => {
             let emit_json = json_global;
             if *ctx_size == Some(0) {
                 bail!("requested context_length (`--ctx-size`) must be > 0 (got 0)");
+            }
+            let mut lora_specs: Vec<(String, std::path::PathBuf)> = Vec::new();
+            if let Some(dir) = lora_dir {
+                lora_specs.extend(crate::engine::discover_lora_adapters_in_dir(dir)?);
+            }
+            for spec in lora_adapters {
+                lora_specs.push(crate::engine::parse_lora_adapter_cli_spec(spec)?);
             }
             let pref = ComputeDevicePreference::try_resolve(Some(device.to_preference()))?;
             if pref != ComputeDevicePreference::Auto {
@@ -1666,13 +1695,24 @@ fn run_engine_command_inner(
                 gguf_ctx,
                 4096,
             );
-            let native_model = open_native_model_with_provenance(
+            let mut native_model = open_native_model_with_provenance(
                 model,
                 resolved_ctx,
                 kv.to_kv_precision(),
                 ctx_explicit,
             )?;
             validate_server_startup_device_preference(native_model.as_ref(), Some(pref))?;
+            for (adapter_id, adapter_dir) in &lora_specs {
+                native_model
+                    .register_lora_adapter_dir(adapter_id, adapter_dir)
+                    .with_context(|| {
+                        format!(
+                            "failed to load LoRA adapter `{adapter_id}` from {}",
+                            adapter_dir.display()
+                        )
+                    })?;
+            }
+            let loaded_loras = native_model.loaded_lora_adapters();
             let kv_stats = native_model.kv_stats();
             let max_ctx = native_model.max_context();
             let model_supports_prefix_cache = native_model.supports_prefix_cache();
@@ -1732,6 +1772,7 @@ fn run_engine_command_inner(
                         "kv_precision": kv_stats.precision.to_string(),
                         "prefix_cache_enabled": handle.prefix_cache_enabled(),
                         "prefix_cache_idle_secs": idle_timeout.as_secs(),
+                        "loaded_lora_adapters": loaded_loras,
                         "base_url": handle.base_url(),
                         "health_url": handle.health_url(),
                     }))?;
@@ -1754,6 +1795,15 @@ fn run_engine_command_inner(
                         "  Context / KV : {} tokens (precision: {})",
                         max_ctx, kv_stats.precision
                     ))?;
+                    if !loaded_loras.is_empty() {
+                        let names: Vec<String> = loaded_loras
+                            .iter()
+                            .map(|a| {
+                                format!("{} (r={}, sha256={:.12})", a.adapter_id, a.rank, a.sha256)
+                            })
+                            .collect();
+                        write_stdout_line(&format!("  LoRA Adapters: {}", names.join(", ")))?;
+                    }
                     if handle.prefix_cache_enabled() {
                         if idle_timeout.is_zero() {
                             write_stdout_line("  Prefix Cache : enabled (idle eviction disabled)")?;
@@ -3703,6 +3753,102 @@ async fn run_models_command_inner(
     }
 }
 
+/// Build the four-level offline GGUF preflight [`CapacityEvidenceReport`] (`P1.5`),
+/// ensuring `server_allocated_tokens`, `prompt_exercised_tokens`, and
+/// `quality_validated_tokens` are strictly `0` and `highest_evidence_level` is
+/// `"geometry_fit"` (never `"quality_validated"`).
+pub fn build_preflight_capacity_evidence(
+    pf: &crate::engine::GgufPreflight,
+    hw: &HardwareProfile,
+) -> CapacityEvidenceReport {
+    let by_mode = compute_gguf_geometry_fit_by_kv_mode(pf, hw);
+    CapacityEvidenceReport::for_offline_preflight(by_mode, KvPrecision::Q8_0)
+}
+
+/// Measured quality, throughput, and KV memory evidence for a single KV-cache precision mode (`P1.8`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KvModeBenchmarkEvidence {
+    pub kv_mode: String,
+    pub retrieval_pass_rate: f64,
+    pub overall_quality_pass_rate: f64,
+    pub decode_tok_s: f64,
+    pub kv_allocated_bytes: usize,
+}
+
+/// Structured promotion decision comparing a candidate KV mode against `q8_0` (`P1.8`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct KvModePromotionDecision {
+    pub candidate_kv_mode: String,
+    pub baseline_kv_mode: String,
+    pub promoted: bool,
+    pub retrieval_non_regressing: bool,
+    pub quality_non_regressing: bool,
+    pub speed_advantage: bool,
+    pub memory_advantage: bool,
+    pub rejection_reasons: Vec<String>,
+}
+
+/// Enforce the `P1.8` KV-mode promotion gate (`AGENTS.md` Rules 3 & 4):
+/// promotes `candidate` over `baseline_q8_0` ONLY when:
+/// - `candidate.retrieval_pass_rate >= baseline_q8_0.retrieval_pass_rate`, AND
+/// - `candidate.overall_quality_pass_rate >= baseline_q8_0.overall_quality_pass_rate`, AND
+/// - (`candidate.decode_tok_s > baseline_q8_0.decode_tok_s` OR
+///   `candidate.kv_allocated_bytes < baseline_q8_0.kv_allocated_bytes` with non-zero measured KV).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn evaluate_kv_mode_promotion(
+    candidate: &KvModeBenchmarkEvidence,
+    baseline_q8_0: &KvModeBenchmarkEvidence,
+) -> KvModePromotionDecision {
+    let mut rejection_reasons = Vec::new();
+
+    let retrieval_non_regressing = candidate.retrieval_pass_rate.is_finite()
+        && baseline_q8_0.retrieval_pass_rate.is_finite()
+        && candidate.retrieval_pass_rate >= baseline_q8_0.retrieval_pass_rate;
+    if !retrieval_non_regressing {
+        rejection_reasons.push(format!(
+            "retrieval_pass_rate_below_q8_0 ({:.4} < {:.4})",
+            candidate.retrieval_pass_rate, baseline_q8_0.retrieval_pass_rate
+        ));
+    }
+
+    let quality_non_regressing = candidate.overall_quality_pass_rate.is_finite()
+        && baseline_q8_0.overall_quality_pass_rate.is_finite()
+        && candidate.overall_quality_pass_rate >= baseline_q8_0.overall_quality_pass_rate;
+    if !quality_non_regressing {
+        rejection_reasons.push(format!(
+            "overall_quality_pass_rate_below_q8_0 ({:.4} < {:.4})",
+            candidate.overall_quality_pass_rate, baseline_q8_0.overall_quality_pass_rate
+        ));
+    }
+
+    let speed_advantage = candidate.decode_tok_s.is_finite()
+        && baseline_q8_0.decode_tok_s.is_finite()
+        && candidate.decode_tok_s > 0.0
+        && candidate.decode_tok_s > baseline_q8_0.decode_tok_s;
+    let memory_advantage = candidate.kv_allocated_bytes > 0
+        && baseline_q8_0.kv_allocated_bytes > 0
+        && candidate.kv_allocated_bytes < baseline_q8_0.kv_allocated_bytes;
+    if !(speed_advantage || memory_advantage) {
+        rejection_reasons.push("no_measured_speed_or_memory_advantage_over_q8_0".to_string());
+    }
+
+    let promoted =
+        retrieval_non_regressing && quality_non_regressing && (speed_advantage || memory_advantage);
+
+    KvModePromotionDecision {
+        candidate_kv_mode: candidate.kv_mode.clone(),
+        baseline_kv_mode: baseline_q8_0.kv_mode.clone(),
+        promoted,
+        retrieval_non_regressing,
+        quality_non_regressing,
+        speed_advantage,
+        memory_advantage,
+        rejection_reasons,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4192,6 +4338,8 @@ mod tests {
             prefix_cache: true,
             no_prefix_cache: false,
             prefix_cache_idle_secs: 300,
+            lora_adapters: Vec::new(),
+            lora_dir: None,
         })
         .unwrap_err();
         assert!(err_serve.to_string().contains("--ctx-size"));
@@ -4364,6 +4512,8 @@ mod tests {
                 prefix_cache: true,
                 no_prefix_cache: false,
                 prefix_cache_idle_secs: 300,
+                lora_adapters: Vec::new(),
+                lora_dir: None,
             },
             true,
             true,
@@ -5581,5 +5731,161 @@ mod tests {
         assert_eq!(by_kind["amd-mlir-hip"]["status_badge"], json!("DEGRADED"));
         assert_eq!(by_kind["cpu-simd"]["ready"], json!(true));
         assert_eq!(by_kind["cpu-simd"]["status_badge"], json!("READY"));
+    }
+
+    #[test]
+    fn wave42_preflight_capacity_evidence_distinguishes_four_levels_across_eight_kv_modes() {
+        let gguf_tmp = tempfile::NamedTempFile::new().expect("temp gguf");
+        let gguf_bytes =
+            crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
+                architecture: "lfm3".into(),
+                name: "wave42-lfm3-capacity".into(),
+                u32_kvs: vec![
+                    ("lfm3.context_length".into(), 262_144),
+                    ("lfm3.block_count".into(), 24),
+                    ("lfm3.embedding_length".into(), 2048),
+                    ("lfm3.feed_forward_length".into(), 6144),
+                    ("lfm3.attention.head_count".into(), 16),
+                    ("lfm3.attention.head_count_kv".into(), 4),
+                    ("lfm3.attention.key_length".into(), 128),
+                    ("lfm3.attention.value_length".into(), 128),
+                    ("lfm3.shortconv.l_cache".into(), 7),
+                ],
+                bool_kvs: vec![],
+                u32_array_kvs: vec![],
+                string_array_kvs: vec![],
+                tensors: vec![(
+                    "output_norm.weight".into(),
+                    vec![2048],
+                    crate::engine::GgmlType::F32,
+                )],
+            });
+        std::fs::write(gguf_tmp.path(), gguf_bytes).unwrap();
+        let pf = inspect_gguf_file(gguf_tmp.path()).expect("inspect synthetic lfm3 gguf");
+
+        // Constrained RAM host (`12 GiB` total, `920 MiB` free) forces lower precision KV modes
+        // to fit strictly larger token windows than `f32` / `f16`.
+        let mut constrained_hw = HardwareProfile::from_json_str(
+            r#"{"os":"windows","arch":"x86_64","cpu_brand":"Ryzen","cpu_cores":16,"cpu_isa":"X86Avx2Fma","ram_total_mb":12288,"ram_available_mb":920}"#,
+        )
+        .unwrap();
+        constrained_hw.ram_available_measured = true;
+
+        let cap = build_preflight_capacity_evidence(&pf, &constrained_hw);
+        assert!(cap.geometry_fit_tokens > 0);
+        assert_eq!(cap.server_allocated_tokens, 0);
+        assert!(cap.lazy_kv_paging);
+        assert_eq!(cap.prompt_exercised_tokens, 0);
+        assert_eq!(cap.quality_validated_tokens, 0);
+        assert_ne!(
+            cap.quality_validated_tokens, cap.geometry_fit_tokens,
+            "offline preflight must NEVER report quality_validated_tokens == geometry_fit_tokens"
+        );
+        assert_eq!(cap.highest_evidence_level, "geometry_fit");
+        assert_ne!(cap.highest_evidence_level, "quality_validated");
+
+        let m = cap.geometry_fit_by_kv_mode;
+        assert!(
+            m.f32 <= m.f16
+                && m.f16 <= m.q8_0
+                && m.q8_0 <= m.gsq
+                && m.gsq <= m.q4_rot
+                && m.q4_rot <= m.q4k2v
+                && m.q4k2v <= m.turboquant
+                && m.turboquant <= m.q2_rot,
+            "expected monotonic planning ceilings across all 8 KV modes: {m:?}"
+        );
+        assert!(
+            m.q2_rot > m.f32,
+            "sub-byte q2_rot ceiling ({}) must strictly exceed f32 ({}) on constrained RAM",
+            m.q2_rot,
+            m.f32
+        );
+    }
+
+    #[test]
+    fn wave42_evaluate_kv_mode_promotion_enforces_retrieval_quality_and_speed_or_memory_gain() {
+        let baseline_q8 = KvModeBenchmarkEvidence {
+            kv_mode: "q8_0".to_string(),
+            retrieval_pass_rate: 1.0,
+            overall_quality_pass_rate: 0.9375,
+            decode_tok_s: 48.0,
+            kv_allocated_bytes: 36 * 1024 * 1024,
+        };
+
+        // 1. Quality-equal + memory reduction (`gsq`) -> promoted.
+        let gsq_cand = KvModeBenchmarkEvidence {
+            kv_mode: "gsq".to_string(),
+            retrieval_pass_rate: 1.0,
+            overall_quality_pass_rate: 0.9375,
+            decode_tok_s: 47.5,
+            kv_allocated_bytes: 10 * 1024 * 1024,
+        };
+        let d_gsq = evaluate_kv_mode_promotion(&gsq_cand, &baseline_q8);
+        assert!(d_gsq.promoted, "{d_gsq:?}");
+        assert!(d_gsq.memory_advantage);
+        assert!(!d_gsq.speed_advantage);
+        assert!(d_gsq.rejection_reasons.is_empty());
+
+        // 2. Quality-better + decode speed gain (equal memory) -> promoted.
+        let faster_cand = KvModeBenchmarkEvidence {
+            kv_mode: "q4_rot".to_string(),
+            retrieval_pass_rate: 1.0,
+            overall_quality_pass_rate: 1.0,
+            decode_tok_s: 55.0,
+            kv_allocated_bytes: 36 * 1024 * 1024,
+        };
+        let d_fast = evaluate_kv_mode_promotion(&faster_cand, &baseline_q8);
+        assert!(d_fast.promoted, "{d_fast:?}");
+        assert!(d_fast.speed_advantage);
+        assert!(!d_fast.memory_advantage);
+
+        // 3. Retrieval regression -> rejected even if 2x faster and 10x smaller.
+        let bad_retrieval = KvModeBenchmarkEvidence {
+            kv_mode: "q2_rot".to_string(),
+            retrieval_pass_rate: 0.75,
+            overall_quality_pass_rate: 0.95,
+            decode_tok_s: 96.0,
+            kv_allocated_bytes: 4 * 1024 * 1024,
+        };
+        let d_bad_ret = evaluate_kv_mode_promotion(&bad_retrieval, &baseline_q8);
+        assert!(!d_bad_ret.promoted);
+        assert!(!d_bad_ret.retrieval_non_regressing);
+
+        // 4. Overall quality regression -> rejected even with 100% retrieval & smaller KV.
+        let bad_qual = KvModeBenchmarkEvidence {
+            kv_mode: "turboquant".to_string(),
+            retrieval_pass_rate: 1.0,
+            overall_quality_pass_rate: 0.875,
+            decode_tok_s: 60.0,
+            kv_allocated_bytes: 6 * 1024 * 1024,
+        };
+        let d_bad_qual = evaluate_kv_mode_promotion(&bad_qual, &baseline_q8);
+        assert!(!d_bad_qual.promoted);
+        assert!(!d_bad_qual.quality_non_regressing);
+
+        // 5. Equal quality, no speed gain, and no memory gain (or unmeasured 0-byte KV) -> rejected.
+        let no_gain = KvModeBenchmarkEvidence {
+            kv_mode: "f16".to_string(),
+            retrieval_pass_rate: 1.0,
+            overall_quality_pass_rate: 0.9375,
+            decode_tok_s: 45.0,
+            kv_allocated_bytes: 72 * 1024 * 1024,
+        };
+        let d_no_gain = evaluate_kv_mode_promotion(&no_gain, &baseline_q8);
+        assert!(!d_no_gain.promoted);
+
+        let zero_kv_unmeasured = KvModeBenchmarkEvidence {
+            kv_mode: "turboquant".to_string(),
+            retrieval_pass_rate: 1.0,
+            overall_quality_pass_rate: 0.9375,
+            decode_tok_s: 48.0,
+            kv_allocated_bytes: 0,
+        };
+        let d_zero_kv = evaluate_kv_mode_promotion(&zero_kv_unmeasured, &baseline_q8);
+        assert!(
+            !d_zero_kv.promoted && !d_zero_kv.memory_advantage,
+            "unallocated 0-byte KV must never claim a memory advantage: {d_zero_kv:?}"
+        );
     }
 }

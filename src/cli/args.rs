@@ -437,7 +437,7 @@ pub(crate) enum Commands {
         /// Show the hardware-ranked small-model catalog and disk headroom scorecard
         #[arg(long)]
         models: bool,
-        /// Run the interactive 4-lesson `selfware chat` enablement tour
+        /// Run the interactive 6-step Selfware feature walkthrough (`tour`)
         #[arg(long)]
         tour: bool,
         /// Inspect cached `.gguf` model disk usage and protected free-disk reserve
@@ -446,7 +446,7 @@ pub(crate) enum Commands {
         /// Reclaim disk space from cached `.gguf` models (`unused`, `all`, or a model slug)
         #[arg(long, value_name = "TARGET")]
         clean: Option<String>,
-        /// Download/verify, start pure-Rust engine, verify live round-trip, and save config for `<gemma|lfm3|slq|bonsai|inkling>`
+        /// Download/verify, start pure-Rust engine, verify live round-trip, and save config for `<gemma|lfm3|lfm3-looped|slq|bonsai|inkling>`
         #[arg(long = "use", value_name = "SLUG")]
         use_model: Option<String>,
         /// Skip interactive overwrite confirmations
@@ -455,7 +455,7 @@ pub(crate) enum Commands {
         /// Keep the verified local boot engine warm in RAM and transition straight into interactive chat
         #[arg(long)]
         launch_chat: bool,
-        /// Emit machine-readable JSON output (for `--models`, `--disk`, `--clean`, or `--use`)
+        /// Emit machine-readable JSON output (defaults to `--models` catalog when no action flag is set)
         #[arg(long)]
         json: bool,
     },
@@ -1262,6 +1262,12 @@ pub(crate) enum EngineCommands {
         /// Idle timeout in seconds before automatically evicting a retained KV prefix cache (0 disables idle eviction; default: 300)
         #[arg(long, default_value_t = 300)]
         prefix_cache_idle_secs: u64,
+        /// Optional named LoRA adapter directories (`--lora name=/path/to/adapter_dir`, repeatable)
+        #[arg(long = "lora", value_name = "NAME=DIR")]
+        lora_adapters: Vec<String>,
+        /// Optional directory of LoRA adapter subdirectories to auto-discover at startup
+        #[arg(long)]
+        lora_dir: Option<std::path::PathBuf>,
     },
     /// Execute the 5-lane deterministic backend parity matrix (CPU, CUDA, Vulkan, upstream llama-server, Prism)
     Parity {

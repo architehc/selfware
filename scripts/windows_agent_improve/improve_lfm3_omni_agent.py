@@ -35,7 +35,53 @@ import contract
 AGENT = "lfm3_omni"
 
 
+def failure_evidence_records() -> list[dict]:
+    """Isolate Omni CLI verify-shell failures and cross-model seeded rejections strictly as failure evidence."""
+    return [
+        contract.failure_evidence_row(
+            agent=AGENT,
+            failure_kind="omni_cli_unsolicited_verify_shell_exit_6",
+            raw_output='{"name":"shell_exec","arguments":{"command":"verify"}} (exit 6)',
+            notes="Omni failed CLI read-only with exit 6 after unsolicited shell_exec verify; never positive SFT.",
+            runtime_version="0.9.24",
+        ),
+        contract.failure_evidence_row(
+            agent=AGENT,
+            failure_kind="omni_seeded_with_slq_rejected_edit_timeout",
+            raw_output="file_write app.py -> timeout",
+            notes="Omni checkpoint was seeded with SLQ's rejected broad edit and timed out; never positive SFT.",
+            runtime_version="0.9.24",
+        ),
+    ]
+
+
 def curriculum() -> list[dict]:
+    bench_text = "SELFWARE_BENCH_OK"
+    bench_sha = contract.compute_text_sha256(bench_text)
+    edit1_msgs, edit1_ver = contract.build_verified_file_edit_trajectory(
+        path="app.py",
+        before_content="def f():\n    return 1\n",
+        old_str="return 1",
+        new_str="return 2",
+        user_prompt="Read app.py, change return 1 to return 2 with surgical file_edit (old_str/new_str), verify via file_read, and emit hash-bound EDIT_OK. A previous broad edit was rejected.",
+        call_format="json",
+    )
+    edit2_msgs, edit2_ver = contract.build_verified_file_edit_trajectory(
+        path="app.py",
+        before_content="def f():\n    return 1\n",
+        old_str="return 1",
+        new_str="return 2",
+        user_prompt="Read app.py, replace return 1 with return 2 in place without rewriting the whole file, verify with file_read, and emit hash-bound EDIT_OK.",
+        call_format="json",
+    )
+    edit3_msgs, edit3_ver = contract.build_verified_file_edit_trajectory(
+        path="app.py",
+        before_content="def f():\n    return 1\n",
+        old_str="return 1",
+        new_str="return 2",
+        user_prompt="Inspect app.py, apply the surgical return 1 -> return 2 edit, run one verifying file_read, then stop with hash-bound EDIT_OK.",
+        call_format="json",
+    )
     rows = [
         contract.row(
             agent=AGENT,
@@ -43,62 +89,52 @@ def curriculum() -> list[dict]:
             split="train",
             messages=[
                 {"role": "user", "content": "Read bench.txt and return only its contents."},
-                {"role": "tool", "content": "SELFWARE_BENCH_OK"},
+                {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"bench.txt"}}'},
+                {
+                    "role": "tool",
+                    "name": "file_read",
+                    "content": json.dumps({"path": "bench.txt", "content": bench_text, "sha256": bench_sha}, sort_keys=True),
+                },
                 {"role": "assistant", "content": "SELFWARE_BENCH_OK"},
             ],
             rejected='{"name":"shell_exec","arguments":{"command":"verify"}}',
-            notes="Omni's CLI failure was a verify shell after an exact read. Exit 6 is the controller.",
+            notes="Omni's CLI failure was a verify shell after an exact read. Complete file_read context stops cleanly.",
         ),
         contract.row(
             agent=AGENT,
             stage="no_cross_model_rejection",
             split="train",
-            messages=[
-                {
-                    "role": "user",
-                    "content": "Change return 1 to return 2 in app.py. A previous broad edit was rejected.",
-                },
-                {
-                    "role": "assistant",
-                    "content": '{"name":"file_edit","arguments":{"path":"app.py","old_str":"return 1","new_str":"return 2"}}',
-                },
-                {"role": "tool", "name": "file_edit", "content": '{"ok":true,"path":"app.py","replacements":1}'},
-                {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"app.py"}}'},
-                {"role": "tool", "name": "file_read", "content": "def f():\n    return 2\n"},
-                {"role": "assistant", "content": "EDIT_OK"},
-            ],
+            messages=edit1_msgs,
             rejected="repeat the other model's rejected file_edit whitespace",
-            notes="Omni was seeded with SLQ's rejected edit. Apply surgical file_edit, verify via file_read readback, then emit EDIT_OK.",
+            notes=(
+                "Omni was seeded with SLQ's rejected edit. Complete file_read -> file_edit(old_str/new_str) -> "
+                f"verifying file_read -> EDIT_OK bound to sha256={edit1_ver['after_sha256']}."
+            ),
+            post_edit_verification=edit1_ver,
         ),
         contract.row(
             agent=AGENT,
             stage="edit_not_rewrite",
             split="train",
-            messages=[
-                {"role": "user", "content": "Replace return 1 with return 2 in app.py. Do not rewrite the file."},
-                {
-                    "role": "assistant",
-                    "content": '{"name":"file_edit","arguments":{"path":"app.py","old_str":"return 1","new_str":"return 2"}}',
-                },
-                {"role": "tool", "name": "file_edit", "content": '{"ok":true,"path":"app.py","replacements":1}'},
-                {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"app.py"}}'},
-                {"role": "tool", "name": "file_read", "content": "def f():\n    return 2\n"},
-                {"role": "assistant", "content": "EDIT_OK"},
-            ],
+            messages=edit2_msgs,
             rejected='{"name":"file_write","arguments":{"path":"app.py","content":"return 2\\n"}}',
-            notes="The Omni trace moved to file_write after the seeded rejection. Use surgical file_edit + verifying file_read before EDIT_OK.",
+            notes=(
+                "Use surgical file_edit(old_str/new_str) between initial and verifying file_read, then emit "
+                f"EDIT_OK bound to sha256={edit2_ver['after_sha256']}."
+            ),
+            post_edit_verification=edit2_ver,
         ),
         contract.row(
             agent=AGENT,
             stage="finish_after_verify_read",
             split="train",
-            messages=[
-                {"role": "user", "content": "After the edit, read app.py once and stop if it contains return 2."},
-                {"role": "tool", "content": "def f():\n    return 2\n"},
-                {"role": "assistant", "content": "EDIT_OK"},
-            ],
+            messages=edit3_msgs,
             rejected="run verify again",
-            notes="A successful verifying read is the stop condition. Do not add another verification command.",
+            notes=(
+                "A successful verifying file_read with matching post-edit hash "
+                f"sha256={edit3_ver['after_sha256']} is the stop condition."
+            ),
+            post_edit_verification=edit3_ver,
         ),
         contract.row(
             agent=AGENT,
@@ -108,16 +144,21 @@ def curriculum() -> list[dict]:
                 {"role": "user", "content": "Keep the 18 direct CPU cases unchanged."},
                 {"role": "assistant", "content": "ANCHOR_UNCHANGED"},
             ],
-            notes="This row is a holdout marker. It is not a substitute for the 18 passing direct cases.",
+            notes="This row is a holdout marker (excluded from training JSONL). It is not a substitute for the 18 passing direct cases.",
         ),
     ]
-    contract.assert_curriculum(rows)
+    contract.assert_curriculum(rows, require_complete_trajectory=True, require_train_only=False)
+    for fr in failure_evidence_records():
+        contract.assert_row_safe(fr, require_complete_trajectory=False, require_train_only=False, validate_schemas=False)
     return rows
 
 
 def gates() -> dict:
     return {
         "agent": AGENT,
+        "required_fresh_trace_runtime_version": contract.REQUIRED_TRACE_RUNTIME_VERSION,
+        "exclude_fallback_aborted_bonsai_inkling": True,
+        "exclude_unresolved_slq_backend_divergence": True,
         "preserve_direct_cpu_cases": 18,
         "do_not_rewrite_anchor_completions": True,
         "forbid_shell_verify_after_exact_read": True,
@@ -134,26 +175,21 @@ def main() -> int:
     parser.add_argument("--write", type=Path)
     args = parser.parse_args()
     rows = curriculum()
+    fail_rows = failure_evidence_records()
     if args.self_check or not (args.plan or args.write):
-        print(f"lfm3_omni curriculum rows {len(rows)} safe")
+        print(f"lfm3_omni curriculum rows {len(rows)} safe (failure_evidence={len(fail_rows)})")
     if args.plan:
-        print(json.dumps({"gates": gates(), "rows": len(rows)}, indent=2))
+        print(json.dumps({"gates": gates(), "rows": len(rows), "failure_evidence_rows": len(fail_rows)}, indent=2))
     if args.write:
-        train_rows = [r for r in rows if str(r.get("split") or "") == "train"]
-        holdout_rows = [r for r in rows if str(r.get("split") or "") != "train"]
-        path = args.write / "lfm3_omni_curriculum.jsonl"
-        contract.atomic_write_text_safe(
-            path,
-            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in train_rows),
-            allow_overwrite=True,
+        written = contract.write_split_curriculum_files(
+            args.write,
+            train_filename="lfm3_omni_curriculum.jsonl",
+            holdout_filename="lfm3_omni_holdout_notes.jsonl",
+            failure_filename="lfm3_omni_failure_evidence.jsonl",
+            rows=rows,
+            failure_rows=fail_rows,
         )
-        holdout_path = args.write / "lfm3_omni_holdout_notes.jsonl"
-        contract.atomic_write_text_safe(
-            holdout_path,
-            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in holdout_rows),
-            allow_overwrite=True,
-        )
-        print(path)
+        print(written["train"])
     return 0
 
 

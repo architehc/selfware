@@ -2150,7 +2150,14 @@ fn cli_subcommand_requests_json(cli: &Cli) -> bool {
 }
 
 fn should_print_garden_banner_for_cli(cli: &Cli, json_mode_active: bool) -> bool {
+    let quiet_conversational_prompt = !cli.verbose
+        && cli.command.is_none()
+        && cli
+            .prompt
+            .as_deref()
+            .is_some_and(crate::agent::chat_turn::is_pure_chat);
     !json_mode_active
+        && !quiet_conversational_prompt
         && should_print_garden_banner(cli.quiet, cli.output_format)
         && !cli_subcommand_requests_json(cli)
 }
@@ -2479,6 +2486,9 @@ fn classify_execution_failure_category(
         }
         return Some("generation_timeout");
     }
+    if combined.contains("unsupportedcapability:") {
+        return Some("capability_refusal");
+    }
     if combined.contains("tool")
         && (combined.contains("failed")
             || combined.contains("invalid")
@@ -2500,19 +2510,43 @@ fn session_result_json_with_execution_truth(
     let requested_model = agent.requested_model().to_string();
     let actual_model = agent.actual_runtime_model();
     let requested_turns = agent.requested_model_turns_completed();
-    let has_fallback = !agent.backend_changes().is_empty();
-    let is_nonfailure = run_result.is_ok()
-        && agent
-            .last_run_failure_mode()
-            .is_none_or(|fm| fm.kind.is_nonfailure());
-    let eval_validity = if requested_turns == 0 && (!is_nonfailure || has_fallback) {
+    let backend_changes = agent.backend_changes();
+    let has_fallback = !backend_changes.is_empty();
+    let all_fallbacks_approved = has_fallback && {
+        match crate::boot::offline_fallback::HostFallbackApprovalStore::active_host_store() {
+            Ok(store) => {
+                let mut seen_ids = std::collections::BTreeSet::new();
+                backend_changes.iter().all(|ev| {
+                    store.verify_consumed_event(ev, Some(&session.session_id), &mut seen_ids)
+                })
+            }
+            Err(_) => false,
+        }
+    };
+    let fallback_classification = if !has_fallback {
+        "none"
+    } else if all_fallbacks_approved {
+        "approved_digest_bound_fallback"
+    } else {
+        "unapproved_fallback"
+    };
+    let failure_cat = classify_execution_failure_category(agent, run_result, &session.stop_reason);
+    let is_capability_refusal = failure_cat == Some("capability_refusal");
+    let host_assisted = agent.is_host_assisted();
+    let eval_validity = if is_capability_refusal {
+        "capability_refusal_not_coding_tier"
+    } else if requested_turns == 0 {
         "integration_aborted_not_model_eval"
+    } else if has_fallback && !all_fallbacks_approved {
+        "invalid_unapproved_fallback"
     } else if has_fallback {
-        "contaminated_by_fallback"
+        "contaminated_by_approved_fallback"
+    } else if host_assisted {
+        "host_assisted_not_independent_model_eval"
     } else {
         "valid_model_eval"
     };
-    let failure_cat = classify_execution_failure_category(agent, run_result, &session.stop_reason);
+    let independent_model_capability = eval_validity == "valid_model_eval" && !host_assisted;
     let readback_verified = agent.post_mutation_readback_verified();
     let project_tests_status = agent.project_tests_status();
     let mutation_receipts = agent.reconciled_mutation_receipts();
@@ -2520,7 +2554,7 @@ fn session_result_json_with_execution_truth(
     let mut map = serde_json::Map::new();
     map.insert(
         "requested_model".to_string(),
-        serde_json::Value::String(requested_model),
+        serde_json::Value::String(requested_model.clone()),
     );
     map.insert(
         "actual_model".to_string(),
@@ -2534,10 +2568,43 @@ fn session_result_json_with_execution_truth(
         "eval_validity".to_string(),
         serde_json::Value::String(eval_validity.to_string()),
     );
+    map.insert(
+        "host_assisted".to_string(),
+        serde_json::Value::Bool(host_assisted),
+    );
+    map.insert(
+        "independent_model_capability".to_string(),
+        serde_json::Value::Bool(independent_model_capability),
+    );
+    if !agent.host_assistance_reasons().is_empty() {
+        map.insert(
+            "host_assistance_reasons".to_string(),
+            serde_json::json!(agent.host_assistance_reasons()),
+        );
+    }
+    map.insert(
+        "fallback_classification".to_string(),
+        serde_json::Value::String(fallback_classification.to_string()),
+    );
     if let Some(cat) = failure_cat {
         map.insert(
             "execution_failure_category".to_string(),
             serde_json::Value::String(cat.to_string()),
+        );
+    }
+    if is_capability_refusal {
+        map.insert(
+            "capability_refusal".to_string(),
+            serde_json::json!({
+                "refused": true,
+                "model": requested_model,
+                "reason": "multifile_or_open_ended_code_edit",
+                "recommended_model": "lfm3",
+                "route_commands": [
+                    "selfware guide --use lfm3",
+                    "selfware -m lfm3"
+                ]
+            }),
         );
     }
     if !agent.turn_attributions().is_empty() {
@@ -2865,8 +2932,13 @@ async fn emit_preflight_endpoint_failure(config: &Config, err: anyhow::Error) ->
         formatted_msg.push_str("\nOffline fallback: ");
         formatted_msg.push_str(&notice);
     }
+    let clean_msg = formatted_msg
+        .strip_prefix("API error: Network error: ")
+        .or_else(|| formatted_msg.strip_prefix("Network error: "))
+        .unwrap_or(&formatted_msg)
+        .to_string();
     Err(anyhow::Error::new(crate::errors::SelfwareError::Api(
-        crate::errors::ApiError::Network(formatted_msg),
+        crate::errors::ApiError::Network(clean_msg),
     )))
 }
 
@@ -3093,7 +3165,17 @@ pub(crate) async fn preflight_or_rescue_llm_endpoint_with_fallback_intent(
                 }
             }
         }
-        return Ok(false);
+        // When an explicit custom loopback URL is configured under `--offline`
+        // (i.e. NOT the default/boot-managed endpoint where `Agent::new` starts
+        // an in-process offline server), run fast preflight so a dead loopback
+        // port fails in ~1.5s instead of hanging 90s+ in streaming retries.
+        let uses_inprocess_offline_gguf = (config.source_of("endpoint")
+            == crate::config::ConfigSource::Default
+            || crate::boot::model::is_boot_server_endpoint(&config.endpoint))
+            && crate::boot::offline_fallback::has_cached_offline_gguf_for_host();
+        if uses_inprocess_offline_gguf {
+            return Ok(false);
+        }
     }
     let primary_err = match crate::llm_doctor::preflight_endpoint(config).await {
         Ok(preflight) => {
@@ -3476,7 +3558,7 @@ pub(crate) fn actionable_cli_error_guidance(raw_message: &str) -> Option<CliErro
     {
         return Some(CliErrorGuidance {
             why: "The configured inference server is not reachable (or a local `./selfware.toml` points to a stopped server).",
-            fix: "Run `selfware config path` to check active config precedence, `selfware --offline` to start built-in FunctionGemma, or `selfware llm-doctor` to diagnose the endpoint.",
+            fix: "Run `selfware config path` to check active config precedence, pass `--allow-offline-fallback` to fail over to local FunctionGemma, or run `selfware guide --use lfm3 --yes` / `selfware llm-doctor`.",
         });
     }
     if lower.contains("401")
@@ -5200,7 +5282,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             } else {
                 for card in crate::boot::cards::CARDS {
                     println!(
-                        "{:<24} {:<32} model={:<38} ctx={:<8} — {}",
+                        "{:<28} {:<32} model={:<38} ctx={:<8} — {}",
                         card.name,
                         card.endpoint,
                         if card.model.is_empty() {
@@ -5276,6 +5358,9 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
         }
         if *check {
+            if *json || is_structured_format(cli.output_format) {
+                crate::config::set_config_line_suppressed(true);
+            }
             let loaded = match load_async_config_with_provenance(&cli, &config_path).await {
                 Ok(mut config) => {
                     if cli.offline || crate::boot::offline_fallback::is_process_offline_mode() {
@@ -5361,7 +5446,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 }
             }
         } else if *chat {
-            crate::boot::chat::run_boot_chat().await?;
+            crate::boot::chat::run_boot_chat_for_path(
+                config_path.as_ref().map(std::path::PathBuf::from),
+            )
+            .await?;
         } else {
             crate::boot::wizard::run_boot_wizard_for_path(
                 config_path.as_ref().map(std::path::PathBuf::from),
@@ -5490,9 +5578,18 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                             "remediation": "Run `selfware guide --use lfm3 --yes` or `selfware boot` to configure an explicit local or hosted provider.",
                         }))
                     } else {
-                        let (healthy, status_label, diag, llm_rep) =
-                            probe_llm_doctor_json_verdict(cfg, std::time::Duration::from_secs(10))
+                        let mut doctor_cfg = cfg.clone();
+                        let started_diag_boot =
+                            maybe_autostart_cached_boot_server_for_diagnostics(&mut doctor_cfg)
                                 .await;
+                        let (healthy, status_label, diag, llm_rep) = probe_llm_doctor_json_verdict(
+                            &doctor_cfg,
+                            std::time::Duration::from_secs(15),
+                        )
+                        .await;
+                        if started_diag_boot {
+                            crate::boot::model::shutdown_all_boot_servers_async().await;
+                        }
                         llm_ok = healthy;
                         Some(serde_json::json!({
                             "healthy": healthy,
@@ -5541,9 +5638,6 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                     "doctor: non-loopback LLM endpoint blocked while offline mode is active",
                 ));
             }
-            if report_only {
-                return Ok(());
-            }
             if report.exit_code() != 0 || !llm_ok {
                 crate::mark_failure_reported();
                 let is_live_endpoint_failure =
@@ -5585,9 +5679,6 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
         }
         let code = report.exit_code();
         if code != 0 {
-            if report_only {
-                return Ok(());
-            }
             return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
                 readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
                     .as_str()
@@ -5609,9 +5700,6 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             println!(
                 "  Next step: run `selfware guide --use lfm3 --yes` or `selfware boot` to configure a local or hosted backend."
             );
-            if report_only {
-                return Ok(());
-            }
             return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
                 readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
                     .as_str()
@@ -5625,7 +5713,15 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             &cfg.endpoint,
             cfg.agent.offline_mode,
         )?;
-        crate::llm_doctor::run_llm_doctor_with_options(&cfg, report_only).await?;
+        let mut doctor_cfg = cfg;
+        let started_diag_boot =
+            maybe_autostart_cached_boot_server_for_diagnostics(&mut doctor_cfg).await;
+        let llm_res =
+            crate::llm_doctor::run_llm_doctor_with_options(&doctor_cfg, report_only).await;
+        if started_diag_boot {
+            crate::boot::model::shutdown_all_boot_servers_async().await;
+        }
+        llm_res?;
         return Ok(());
     }
 
@@ -6438,7 +6534,10 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             }
         }
 
-        if !cli.quiet && !is_structured {
+        let compact_conversational_prompt =
+            !cli.verbose && crate::agent::chat_turn::is_pure_chat(&actual_prompt);
+
+        if !cli.quiet && !is_structured && !compact_conversational_prompt {
             write_headless_stdout_line(&render_workshop_header_with_offline(
                 &ctx,
                 offline_forced_startup,
@@ -6521,12 +6620,15 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
             jsonl.flush_text();
         }
 
+        let run_summary = agent.run_summary();
+        let finished_as_zero_tool_chat =
+            compact_conversational_prompt && run_result.is_ok() && run_summary.turns == 0;
         let mut stdout_write_err: Option<anyhow::Error> =
             jsonl.as_ref().and_then(|j| j.take_io_error().err());
-        if !cli.quiet && !is_structured {
+        if !cli.quiet && !is_structured && !finished_as_zero_tool_chat {
             if let Err(err) =
                 write_headless_stdout_line(&crate::output::hyperlink::linkify_for_terminal(
-                    &render_text_run_summary_for_agent(&agent, &agent.run_summary(), &run_result),
+                    &render_text_run_summary_for_agent(&agent, &run_summary, &run_result),
                 ))
             {
                 stdout_write_err = Some(err);
@@ -6558,6 +6660,7 @@ async fn run_cli_dispatched(cli: Cli, json_stdout_emitted: &mut bool) -> Result<
                 }
             }
         } else if !cli.quiet
+            && !finished_as_zero_tool_chat
             && stdout_write_err.is_none()
             && run_result.is_ok()
             && earns_task_complete_banner(&agent)
@@ -6714,6 +6817,7 @@ pub(crate) fn build_pre_agent_failed_session_result(
         failure_mode: Some(format!("{failure_tag}: {redacted_err}")),
         artifact_dir: std::env::var("SELFWARE_RESULT_DIR")
             .ok()
+            .filter(|d| !d.is_empty())
             .map(std::path::PathBuf::from),
         outcome,
         files_changed: 0,
@@ -6729,6 +6833,9 @@ pub(crate) fn build_pre_agent_failed_session_result(
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     }
 }
 
@@ -7181,11 +7288,24 @@ fn build_session_result(
 ) -> headless::SessionResult {
     // The process exits with this same code (src/main.rs), so the structured
     // record never disagrees with `$?` (130 on interrupt, 143 on SIGTERM, ...).
-    let exit_status = i32::from(crate::errors::process_exit_code(
+    let raw_exit_status = i32::from(crate::errors::process_exit_code(
         run_result,
         crate::shutdown_reason(),
     ));
+    let is_clean_success = agent
+        .last_run_failure_mode()
+        .is_some_and(|fm| fm.is_clean_success());
+    let is_clean_readonly_completion = run_result.is_ok()
+        && is_clean_success
+        && agent
+            .last_run_failure_mode()
+            .is_some_and(|fm| fm.kind == crate::agent::failure_mode::FailureKind::NoChange)
+        && agent.total_mutating_tool_calls() == 0
+        && (agent.current_task_is_read_only()
+            || (!agent.current_task_requires_mutation()
+                && (!agent.current_task_is_chat() || agent.total_tool_call_count() > 0)));
     let stop_reason = match run_result {
+        Ok(()) if is_clean_readonly_completion => "COMPLETED_READ_ONLY".to_string(),
         Ok(()) => agent
             .last_run_failure_mode()
             .map(|fm| fm.kind.tag().to_string())
@@ -7200,10 +7320,7 @@ fn build_session_result(
     // and reset on auto-continue, so it disagreed with the event stream
     // (1 vs 3 step_started in a 0.9.1 field run).
     let num_turns = agent.turns_run();
-    let is_clean_success = agent
-        .last_run_failure_mode()
-        .is_some_and(|fm| fm.is_clean_success());
-    let outcome = crate::errors::RunEnd::classify(run_result, crate::shutdown_reason())
+    let mut outcome = crate::errors::RunEnd::classify(run_result, crate::shutdown_reason())
         .session_outcome_str(is_clean_success)
         .to_string();
     let effects = agent
@@ -7258,30 +7375,88 @@ fn build_session_result(
     let usage = agent.cumulative_token_usage().clone();
     let token_accounting_complete = agent.current_task_usage().token_accounting_complete;
     let model = agent.model().to_string();
-    // Prefer the agent's own failure mode; otherwise report a patch-capture
-    // failure so a git error is visible in the structured result.
-    let failure_mode = agent
-        .last_run_failure_mode()
-        .map(|fm| {
+    // P1.1: A clean read-only completion is NOT a failure — omit `failure_mode` (`None`)
+    // and populate `completion_detail` instead of `"NO_CHANGES: ... — no files changed"`.
+    let (failure_mode, completion_detail) = if is_clean_readonly_completion {
+        let detail = agent.last_run_failure_mode().map(|fm| {
             crate::observability::telemetry::redact_secrets(&format!(
-                "{}: {}",
-                fm.kind.tag(),
+                "COMPLETED_READ_ONLY: {}",
                 fm.evidence
             ))
-        })
-        .or(patch_capture_error);
+        });
+        (patch_capture_error, detail)
+    } else {
+        let fm = agent
+            .last_run_failure_mode()
+            .map(|fm| {
+                crate::observability::telemetry::redact_secrets(&format!(
+                    "{}: {}",
+                    fm.kind.tag(),
+                    fm.evidence
+                ))
+            })
+            .or(patch_capture_error);
+        (fm, None)
+    };
+
+    // P0.5 & P1.5: Distinguish timeouts (`TIMEOUT` / `CALL_TIME_CAP`) after reconciled
+    // filesystem mutations from both `"completed"` and 0-progress `"failed"`, keeping
+    // `exit_status != 0` strictly enforced (`AGENTS.md` Rule 3).
+    let is_timeout_failure = run_result.is_err()
+        && (agent.last_run_failure_mode().is_some_and(|fm| {
+            matches!(
+                fm.kind,
+                crate::agent::failure_mode::FailureKind::Timeout
+                    | crate::agent::failure_mode::FailureKind::CallTimeCap
+            )
+        }) || run_result
+            .as_ref()
+            .err()
+            .is_some_and(crate::errors::is_timeout_error_chain));
+    let has_reconciled_mutations = files_changed > 0
+        || effects.filesystem_mutations_observed > 0
+        || !agent.reconciled_mutation_receipts().is_empty();
+    let is_partial_reconciled_timeout = is_timeout_failure && has_reconciled_mutations;
+    let exit_status = if is_partial_reconciled_timeout && raw_exit_status == 0 {
+        1
+    } else {
+        raw_exit_status
+    };
+    let partial_reconciled_timeout = if is_partial_reconciled_timeout {
+        outcome = "partial_reconciled_timeout".to_string();
+        Some(true)
+    } else {
+        None
+    };
+    let mut partial = agent.partial_progress(run_result);
+    if is_partial_reconciled_timeout {
+        match partial.as_mut() {
+            Some(p) => {
+                p.label = crate::agent::deadline::PARTIAL_RECONCILED_TIMEOUT_LABEL.to_string();
+            }
+            None => {
+                let err_reason = run_result
+                    .as_ref()
+                    .err()
+                    .map(|e| crate::observability::telemetry::redact_secrets(&e.to_string()))
+                    .unwrap_or_else(|| "Wall-clock timeout".to_string());
+                partial = Some(crate::agent::deadline::PartialProgress {
+                    label: crate::agent::deadline::PARTIAL_RECONCILED_TIMEOUT_LABEL.to_string(),
+                    reason: err_reason,
+                    last_assistant_text: None,
+                    work_ledger: None,
+                });
+            }
+        }
+    }
+
+    // P1.3: Always derive `artifact_dir` via `agent.checkpoint_artifact_dir()` so
+    // `Path(checkpoint_source_path).with_extension("") == artifact_dir` holds 100% of the time.
     let artifact_dir = std::env::var("SELFWARE_RESULT_DIR")
         .ok()
+        .filter(|d| !d.is_empty())
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            agent.current_checkpoint.as_ref().map(|c| {
-                dirs::home_dir()
-                    .unwrap_or_default()
-                    .join(".selfware")
-                    .join("checkpoints")
-                    .join(&c.task_id)
-            })
-        });
+        .or_else(|| agent.checkpoint_artifact_dir());
 
     headless::SessionResult {
         session_id: agent
@@ -7305,7 +7480,7 @@ fn build_session_result(
         token_accounting_complete,
         answer,
         requirements_audit: agent.requirements_audit_status().map(|a| a.label()),
-        partial: agent.partial_progress(run_result),
+        partial,
         resources: agent.resource_teardown.clone(),
         task_edited: agent.edited_task_description(),
         review_coverage: agent.review_coverage(),
@@ -7313,6 +7488,9 @@ fn build_session_result(
         backend_changes: agent.backend_changes(),
         queued_work_pending: agent.queued_work_pending(),
         queued_work_restored: agent.queued_work_restored(),
+        completion_detail,
+        partial_reconciled_timeout,
+        llm_timing: agent.latest_llm_timing_breakdown(),
     }
 }
 
@@ -9929,9 +10107,57 @@ fn handle_command_boxed<'a>(
     ))
 }
 
+/// Start an on-demand managed local pure-Rust boot server for diagnostic commands
+/// (`selfware llm-doctor`, `selfware doctor`) ONLY when `config.endpoint` is a
+/// managed boot endpoint (`127.0.0.1:8787..=8797`), no server is already healthy
+/// for `config.model`, and `config.model` already has SHA-256-verified GGUF weights
+/// cached on disk (strictly zero network downloads).
+async fn maybe_autostart_cached_boot_server_for_diagnostics(config: &mut Config) -> bool {
+    if !crate::boot::model::is_boot_server_endpoint(&config.endpoint) {
+        return false;
+    }
+    if let Some(running_port) =
+        crate::boot::model::find_healthy_boot_server_port(Some(&config.model)).await
+    {
+        config.endpoint = format!("http://127.0.0.1:{running_port}/v1");
+        config.sync_default_model_profile();
+        return false;
+    }
+    if !crate::boot::model::has_verified_cached_boot_model(
+        &config.model,
+        &crate::boot::model::boot_dir(),
+    ) {
+        return false;
+    }
+    let had_active = crate::boot::model::active_boot_server_kind().is_some();
+    let user_explicit_ctx = crate::config::unpack::provenance_is_user_set(config, "context_length");
+    if let Ok(base_url) =
+        crate::boot::model::ensure_background_boot_server_for_model_with_context_provenance(
+            Some(&config.model),
+            Some(config.context_length),
+            user_explicit_ctx,
+        )
+        .await
+    {
+        if crate::boot::model::active_boot_server_kind()
+            != Some(crate::engine::EngineKind::StubHarness)
+        {
+            config.endpoint = base_url;
+            if !user_explicit_ctx {
+                if let Some(actual_ctx) = crate::boot::model::active_native_boot_server_context() {
+                    config.context_length = actual_ctx;
+                }
+            }
+            config.sync_default_model_profile();
+            return !had_active;
+        }
+    }
+    false
+}
+
 #[inline(never)]
 async fn handle_llm_doctor_command(
-    config: Config,
+    mut config: Config,
     output_format: HeadlessOutputFormat,
     json_stdout_emitted: &mut bool,
 ) -> Result<()> {
@@ -9985,9 +10211,6 @@ async fn handle_llm_doctor_command(
                 matches!(output_format, HeadlessOutputFormat::StreamJson),
             )?)?;
             *json_stdout_emitted = true;
-            if is_doctor_report_only_requested() {
-                return Ok(());
-            }
             crate::mark_failure_reported();
             return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
                 readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
@@ -9999,11 +10222,16 @@ async fn handle_llm_doctor_command(
                     .to_string(),
             }));
         }
+        let started_diag_boot =
+            maybe_autostart_cached_boot_server_for_diagnostics(&mut config).await;
         let (probe_healthy, probe_status, diag, llm_rep) = Box::pin(probe_llm_doctor_json_verdict(
             &config,
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(20),
         ))
         .await;
+        if started_diag_boot {
+            crate::boot::model::shutdown_all_boot_servers_async().await;
+        }
         let healthy = cfg_ok && probe_healthy;
         let status = if healthy {
             "healthy"
@@ -10034,9 +10262,6 @@ async fn handle_llm_doctor_command(
             matches!(output_format, HeadlessOutputFormat::StreamJson),
         )?)?;
         *json_stdout_emitted = true;
-        if is_doctor_report_only_requested() {
-            return Ok(());
-        }
         if !healthy {
             crate::mark_failure_reported();
             let failed_cfg_details: Vec<String> = cfg_checks
@@ -10113,9 +10338,6 @@ async fn handle_llm_doctor_command(
             println!(
                 "  Next step: run `selfware guide --use lfm3 --yes` or `selfware boot` to configure a local or hosted backend."
             );
-            if report_only {
-                return Ok(());
-            }
             return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
                 readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
                     .as_str()
@@ -10131,12 +10353,17 @@ async fn handle_llm_doctor_command(
             .filter(|c| c.status == crate::doctor::CheckStatus::Missing)
             .map(|c| format!("{}: {}", c.name, c.message))
             .collect();
-        if let Err(err) = Box::pin(crate::llm_doctor::run_llm_doctor_with_options(
+        let started_diag_boot =
+            maybe_autostart_cached_boot_server_for_diagnostics(&mut config).await;
+        let doctor_res = Box::pin(crate::llm_doctor::run_llm_doctor_with_options(
             &config,
             report_only,
         ))
-        .await
-        {
+        .await;
+        if started_diag_boot {
+            crate::boot::model::shutdown_all_boot_servers_async().await;
+        }
+        if let Err(err) = doctor_res {
             if !failed_cfg_details.is_empty() {
                 return Err(anyhow::Error::new(crate::errors::SetupReadinessError {
                     readiness_level: crate::boot::ReadinessEvidenceLevel::Unconfigured
@@ -10946,7 +11173,19 @@ async fn handle_command_inner(
 
             // Fast reachability probe of configured endpoint (2s timeout)
             // to satisfy Rule 3 (never claim Connected without verification).
-            let (endpoint_reachable, endpoint_status_detail) = probe_status_endpoint(&config).await;
+            let (endpoint_reachable, mut endpoint_status_detail) =
+                probe_status_endpoint(&config).await;
+            let on_demand_boot_ready = !endpoint_reachable
+                && crate::boot::model::is_boot_server_endpoint(&config.endpoint)
+                && crate::boot::model::has_verified_cached_boot_model(
+                    &config.model,
+                    &crate::boot::model::boot_dir(),
+                );
+            if on_demand_boot_ready {
+                endpoint_status_detail =
+                    "Idle on-demand (verified GGUF cached; pure-Rust engine starts automatically on chat/run/llm-doctor)"
+                        .to_string();
+            }
             let redacted_endpoint = crate::config::redact_endpoint(&config.endpoint);
             let precedence = inspect_config_precedence(&config);
             let git_branch = detect_current_git_branch();
@@ -10975,8 +11214,10 @@ async fn handle_command_inner(
                     let status = serde_json::json!({
                         "model": ctx.model_name,
                         "endpoint": redacted_endpoint,
+                        "context_length": config.context_length,
                         "is_local": ctx.is_local_model,
                         "endpoint_reachable": endpoint_reachable,
+                        "on_demand_ready": on_demand_boot_ready,
                         "endpoint_status": endpoint_status_detail,
                         "project_path": ctx.project_path,
                         "git_branch": git_branch,
@@ -11005,8 +11246,21 @@ async fn handle_command_inner(
 
                     let hosting = if ctx.is_local_model {
                         if endpoint_reachable {
-                            format!("{} Running on your hardware (local)", Glyphs::home())
-                                .garden_healthy()
+                            format!(
+                                "{} Running on your hardware ({} · ctx {})",
+                                Glyphs::home(),
+                                redacted_endpoint,
+                                config.context_length
+                            )
+                            .garden_healthy()
+                        } else if on_demand_boot_ready {
+                            format!(
+                                "{} Pure-Rust local engine ready on-demand ({} · ctx {} · verified GGUF cached)",
+                                Glyphs::home(),
+                                redacted_endpoint,
+                                config.context_length
+                            )
+                            .garden_healthy()
                         } else {
                             format!(
                                 "{} Local model endpoint issue: {} ({})",
@@ -11017,7 +11271,13 @@ async fn handle_command_inner(
                             .garden_wilting()
                         }
                     } else if endpoint_reachable {
-                        format!("{} Connected to remote model", Glyphs::compass()).garden_healthy()
+                        format!(
+                            "{} Connected to remote model ({} · ctx {})",
+                            Glyphs::compass(),
+                            redacted_endpoint,
+                            config.context_length
+                        )
+                        .garden_healthy()
                     } else {
                         format!(
                             "{} Remote model endpoint issue: {} ({})",
@@ -11069,9 +11329,9 @@ async fn handle_command_inner(
                         )
                     );
 
-                    if !endpoint_reachable {
+                    if !endpoint_reachable && !on_demand_boot_ready {
                         println!(
-                            "\n   Next steps: run `selfware llm-doctor` (diagnose endpoint), `selfware --offline` (local FunctionGemma), or `selfware config show`."
+                            "\n   Next steps: run `selfware boot` (guided setup), `selfware llm-doctor` (diagnose endpoint), `selfware guide --use lfm3 --yes` (local pure-Rust engine), or `selfware config show`."
                         );
                     }
 
@@ -14029,6 +14289,57 @@ pub(crate) fn render_text_run_summary_for_agent(
     let caveat = agent_nonfailure_caveat(agent);
     let mut rendered =
         render_run_summary_for_with_caveat(summary, end, reason.as_deref(), caveat.as_deref());
+    let is_clean_readonly = run_result.is_ok()
+        && agent.total_mutating_tool_calls() == 0
+        && (agent.current_task_is_read_only()
+            || (!agent.current_task_requires_mutation()
+                && (!agent.current_task_is_chat() || agent.total_tool_call_count() > 0)))
+        && !agent.current_task_is_chat()
+        && agent.last_run_failure_mode().is_some_and(|fm| {
+            fm.is_clean_success() && fm.kind == crate::agent::failure_mode::FailureKind::NoChange
+        });
+    if is_clean_readonly {
+        rendered = rendered.replacen(
+            "\noutcome: completed\n",
+            "\noutcome: completed (read-only — COMPLETED_READ_ONLY)\n",
+            1,
+        );
+    } else if run_result.is_err()
+        && (agent.last_run_failure_mode().is_some_and(|fm| {
+            matches!(
+                fm.kind,
+                crate::agent::failure_mode::FailureKind::Timeout
+                    | crate::agent::failure_mode::FailureKind::CallTimeCap
+            )
+        }) || run_result
+            .as_ref()
+            .err()
+            .is_some_and(crate::errors::is_timeout_error_chain))
+        && (!summary.files_changed.is_empty()
+            || !agent.reconciled_mutation_receipts().is_empty()
+            || agent.total_mutating_tool_calls() > 0)
+    {
+        rendered = rendered.replacen(
+            "\noutcome: failed — ",
+            "\noutcome: partial_reconciled_timeout — ",
+            1,
+        );
+    }
+    if let Some(timing) = agent.latest_llm_timing_breakdown() {
+        let plain_profile = crate::ui::theme::TerminalAccessibilityProfile {
+            no_color: true,
+            ascii_only: true,
+            reduced_motion: false,
+            columns: 120,
+            keyboard_only: true,
+        };
+        let formatted =
+            crate::output::format_llm_timing_breakdown_for_profile(&timing, false, &plain_profile);
+        let body = formatted
+            .strip_prefix("[LLM Timing] ")
+            .unwrap_or(&formatted);
+        rendered.push_str(&format!("\nllm timing: {body}"));
+    }
     let changes = agent.backend_changes();
     if !changes.is_empty() {
         for change in &changes {
@@ -14246,10 +14557,14 @@ fn render_run_summary_for_with_caveat(
                 "outcome: completed — answer not fully grounded (see citations below)".to_string(),
             )
         }
-        // Edits landed, but no verification check ever ran on them (matches
+        // Edits landed, but no verification check (and no contract-satisfying
+        // verified post-edit `file_read`) ran on them (matches
         // `FailureMode::banner_header` VERIFICATION_NOT_PERFORMED_NOTE): never
         // render a bare "outcome: completed".
-        None if !summary.files_changed.is_empty() && summary.verification.is_none() => {
+        None if !summary.files_changed.is_empty()
+            && summary.verification.is_none()
+            && !summary.readback_verified_satisfies_contract =>
+        {
             lines.push(
                 "outcome: completed — edits landed, but verification NOT PERFORMED (no check ran on the final tree)"
                     .to_string(),
@@ -14369,6 +14684,9 @@ fn render_run_summary_for_with_caveat(
             named(ver.checks)
         ),
         Some(ver) => format!("failed ({})", named(ver.checks)),
+        None if summary.readback_verified_satisfies_contract => {
+            "read-back verified (post-edit file_read; project tests not run)".to_string()
+        }
         None => "not performed".to_string(),
     };
     lines.push(format!("verification: {verification}"));
@@ -15267,6 +15585,7 @@ mod rollback_and_probe_tests {
             verification: None,
             verification_checks: Vec::new(),
             verification_informational: false,
+            readback_verified_satisfies_contract: false,
             preexisting_failures: Vec::new(),
             vision_calls: None,
             total_tokens: 1_024,
@@ -16043,5 +16362,251 @@ mod w40_4_init_config_bootstrap_tests {
                 crate::errors::EXIT_CONFIG_ERROR
             );
         }
+    }
+
+    #[tokio::test]
+    async fn w42_p1_1_p1_4_readonly_clean_completion_and_separated_llm_timing_breakdown() {
+        use crate::agent::failure_mode::{FailureKind, FailureMode};
+        use crate::agent::llm_wait::LlmTimingBreakdown;
+
+        assert_eq!(
+            FailureKind::NoChange.tag(),
+            "NO_CHANGES",
+            "internal FailureKind::NoChange tag must remain NO_CHANGES"
+        );
+
+        let cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        let mut agent = crate::agent::Agent::new(cfg).await.unwrap();
+        agent.set_current_task_read_only_for_test(true, false);
+        let clean_ro = FailureMode {
+            kind: FailureKind::NoChange,
+            evidence:
+                "completed naturally with 0 mutating tool calls (1 total) — no files changed"
+                    .to_string(),
+            advice: "if this task needed edits, the model made none; if it was read-only/Q&A, this is expected".to_string(),
+            restored_files: Vec::new(),
+        };
+        assert!(clean_ro.is_clean_success());
+        agent.set_last_run_failure_mode_for_test(Some(clean_ro));
+
+        let ok: anyhow::Result<()> = Ok(());
+        let sr = super::build_session_result(
+            &agent,
+            &ok,
+            42,
+            Some("SELFWARE_BENCH_OK".to_string()),
+            &super::headless::PatchBaseline::none(),
+        );
+        assert_eq!(sr.exit_status, 0);
+        assert_eq!(sr.outcome, "completed");
+        assert_eq!(sr.stop_reason, "COMPLETED_READ_ONLY");
+        assert!(
+            sr.failure_mode.is_none(),
+            "clean read-only completion must omit failure_mode: {:?}",
+            sr.failure_mode
+        );
+        assert!(
+            sr.completion_detail
+                .as_deref()
+                .is_some_and(|d| d.starts_with("COMPLETED_READ_ONLY: ")),
+            "expected completion_detail on clean read-only completion: {:?}",
+            sr.completion_detail
+        );
+        assert!(sr.partial_reconciled_timeout.is_none());
+
+        let summary_text =
+            super::render_text_run_summary_for_agent(&agent, &agent.run_summary(), &ok);
+        assert!(
+            summary_text.contains("outcome: completed (read-only — COMPLETED_READ_ONLY)"),
+            "human text summary must frame clean read-only completion as COMPLETED_READ_ONLY: {summary_text}"
+        );
+
+        // Also verify file_read-grounded exact-output prompts ("Use file_read to read ..."),
+        // where `task_is_read_only` (report classifier) is false, `task_requires_mutation` is
+        // false, and 1 read-only tool call ran (`0` mutating calls).
+        let dir_ro = tempfile::tempdir().unwrap();
+        let fixture_ro = dir_ro.path().join("deep-read-only-fixture.txt");
+        std::fs::write(&fixture_ro, "SELFWARE_BENCH_OK\n").unwrap();
+        let server_ro = crate::testing::mock_api::MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"deep-read-only-fixture.txt\"}</arguments>\n</tool>",
+            )
+            .with_default_response(crate::testing::mock_api::MockResponse::Text(
+                "SELFWARE_BENCH_OK".to_string(),
+            ))
+            .build()
+            .await;
+        let mut cfg_ro = crate::test_support::mock_agent_config(&format!("{}/v1", server_ro.url()));
+        cfg_ro.safety.allowed_paths = vec!["./**".to_string()];
+        let root_ro = crate::tools::workspace_root::WorkspaceRoot::fixed(dir_ro.path());
+        let mut agent_ro =
+            crate::tools::workspace_root::scope(root_ro.clone(), crate::agent::Agent::new(cfg_ro))
+                .await
+                .unwrap();
+        let run_ro = crate::tools::workspace_root::scope(
+            root_ro,
+            agent_ro.run_task(
+                "Use file_read to read deep-read-only-fixture.txt, then return its exact contents and nothing else.",
+            ),
+        )
+        .await;
+        assert!(
+            run_ro.is_ok(),
+            "exact file_read task must succeed: {run_ro:?}"
+        );
+        let sr_ro = super::build_session_result(
+            &agent_ro,
+            &run_ro,
+            25,
+            Some(agent_ro.last_assistant_response().to_string()),
+            &super::headless::PatchBaseline::none(),
+        );
+        assert_eq!(sr_ro.stop_reason, "COMPLETED_READ_ONLY");
+        assert!(
+            sr_ro.failure_mode.is_none(),
+            "exact file_read task must omit failure_mode: {:?}",
+            sr_ro.failure_mode
+        );
+        assert_eq!(sr_ro.answer.as_deref(), Some("SELFWARE_BENCH_OK"));
+        let summary_ro =
+            super::render_text_run_summary_for_agent(&agent_ro, &agent_ro.run_summary(), &run_ro);
+        assert!(
+            summary_ro.contains("outcome: completed (read-only — COMPLETED_READ_ONLY)"),
+            "exact file_read summary must render COMPLETED_READ_ONLY: {summary_ro}"
+        );
+        server_ro.stop().await;
+
+        // P1.4: Warm cached tokens must NEVER be divided by warm TTFT as cold prefill throughput.
+        let warm_hit = LlmTimingBreakdown::compute(2048, 2048, 12, Some(16), 240, None);
+        assert_eq!(warm_hit.warm_prefix_reused_tokens, 2048);
+        assert_eq!(warm_hit.cold_prefill_evaluated_tokens, 0);
+        assert_eq!(
+            warm_hit.cold_prefill_tok_s, None,
+            "100% warm prefix hit must report cold_prefill_tok_s = None, never total_prompt / warm_ms"
+        );
+        assert_eq!(warm_hit.ttft_ms, Some(16));
+        assert_eq!(warm_hit.decode_tok_s, Some(50.0));
+    }
+
+    #[tokio::test]
+    async fn w42_p0_5_p1_3_timeout_after_mutation_emits_partial_reconciled_timeout_and_flushes_canonical_checkpoint(
+    ) {
+        use crate::session::checkpoint::CheckpointManager;
+        use crate::testing::mock_api::{MockLlmServer, MockResponse};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let ws_dir = tempfile::tempdir().unwrap();
+        let cp_dir = tempfile::tempdir().unwrap();
+        let target_file = ws_dir.path().join("calculator.py");
+        std::fs::write(&target_file, "def add(a, b):\n    return a - b\n").unwrap();
+
+        let server = MockLlmServer::builder()
+            .with_response(
+                "<tool>\n<name>file_read</name>\n<arguments>{\"path\":\"calculator.py\"}</arguments>\n</tool>",
+            )
+            .with_response(
+                "FILES: calculator.py\n<tool>\n<name>file_edit</name>\n<arguments>{\"path\":\"calculator.py\",\"old_str\":\"return a - b\",\"new_str\":\"return a + b\"}</arguments>\n</tool>",
+            )
+            .with_delayed_response(
+                "<tool>\n<name>directory_tree</name>\n<arguments>{\"path\":\".\"}</arguments>\n</tool>",
+                1250,
+            )
+            .with_default_response(MockResponse::DelayedText {
+                text: "still exploring".to_string(),
+                latency_ms: 1250,
+            })
+            .build()
+            .await;
+
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(ws_dir.path());
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.execution_mode = crate::config::ExecutionMode::Yolo;
+        cfg.agent.max_wall_secs = Some(1);
+        let mut agent =
+            crate::tools::workspace_root::scope(root.clone(), crate::agent::Agent::new(cfg))
+                .await
+                .unwrap();
+
+        let mgr = CheckpointManager::new(cp_dir.path().to_path_buf()).unwrap();
+        agent.set_checkpoint_manager_for_test(Some(mgr));
+
+        let timeout_res = crate::tools::workspace_root::scope(
+            root.clone(),
+            agent.run_task("Edit calculator.py so add returns a + b, then run full checks."),
+        )
+        .await;
+        assert!(
+            timeout_res.is_err(),
+            "1s wall-clock budget must time out on delayed Turn 2"
+        );
+        assert_eq!(agent.total_mutating_tool_calls(), 1);
+
+        let task_id = agent
+            .current_checkpoint
+            .as_ref()
+            .map(|c| c.task_id.clone())
+            .expect("task checkpoint created");
+
+        let sr = crate::tools::workspace_root::scope(root, async {
+            super::build_session_result(
+                &agent,
+                &timeout_res,
+                1_250,
+                None,
+                &super::headless::PatchBaseline::none(),
+            )
+        })
+        .await;
+
+        assert_ne!(
+            sr.exit_status, 0,
+            "timeout after mutation must NEVER exit 0"
+        );
+        assert_eq!(sr.outcome, "partial_reconciled_timeout");
+        assert_eq!(sr.partial_reconciled_timeout, Some(true));
+        let partial = sr
+            .partial
+            .as_ref()
+            .expect("partial progress must be populated");
+        assert_eq!(
+            partial.label,
+            crate::agent::deadline::PARTIAL_RECONCILED_TIMEOUT_LABEL
+        );
+
+        let expected_artifact_dir = cp_dir.path().join(&task_id);
+        assert_eq!(
+            sr.artifact_dir.as_ref(),
+            Some(&expected_artifact_dir),
+            "artifact_dir must match checkpoint_dir.join(task_id) with zero mismatches"
+        );
+
+        let cp_json_path = cp_dir.path().join(format!("{task_id}.json"));
+        assert_eq!(
+            cp_json_path.with_extension(""),
+            expected_artifact_dir,
+            "Path(checkpoint_source_path).with_extension(\"\") == artifact_dir"
+        );
+        let raw_cp_text = std::fs::read_to_string(&cp_json_path)
+            .expect("canonical base <task_id>.json must exist on disk");
+        assert!(
+            !cp_dir.path().join(format!("{task_id}.delta.jsonl")).exists(),
+            "terminal save_final must consolidate into base .json without leaving Turn-1 mutations stranded in .delta.jsonl"
+        );
+        let loaded_cp = CheckpointManager::new(cp_dir.path().to_path_buf())
+            .unwrap()
+            .load(&task_id)
+            .expect("canonical base checkpoint loads cleanly");
+        assert!(
+            loaded_cp
+                .guard_counters
+                .mutating_tool_call_count
+                .unwrap_or(0)
+                >= 1,
+            "base .json checkpoint must record mutating_tool_call_count >= 1, got {:?} (raw: {raw_cp_text})",
+            loaded_cp.guard_counters.mutating_tool_call_count
+        );
+        assert_eq!(loaded_cp.reconciled_mutations.len(), 1);
+        assert_eq!(loaded_cp.reconciled_mutations[0].path, "calculator.py");
+        server.stop().await;
     }
 }

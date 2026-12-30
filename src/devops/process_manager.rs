@@ -632,7 +632,7 @@ impl ProcessManager {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn start_tracked_with_registry(
         &self,
         config: ProcessConfig,
@@ -1296,6 +1296,8 @@ impl ProcessManager {
             }
             return Ok(true);
         }
+        #[cfg(not(unix))]
+        let _ = force;
         child
             .start_kill()
             .with_context(|| format!("kill process '{id}'"))?;

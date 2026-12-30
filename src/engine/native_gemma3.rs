@@ -20,6 +20,7 @@
 //!   `Q2_0`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `PTQ1_0`, `F32`, `F16`, and `BF16`.
 
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,7 +43,7 @@ use super::gguf_loader::{
     SamplingScratch, SplitMix64, DEFAULT_ROPE_CACHE_MAX_POS,
 };
 use super::gguf_preflight::GgmlType;
-use super::gpu_metal::{MetalBuffer, MetalComputeBackend, MetalWeightRegion};
+use super::gpu_metal::{MetalBatchEncoder, MetalBuffer, MetalComputeBackend, MetalWeightRegion};
 use super::gpu_opencl::{
     OpenClBuffer, OpenClComputeBackend, OpenClKernelKind, OpenClProbeStatus, OpenClWeightRegion,
 };
@@ -61,6 +62,7 @@ use super::kv_cache::{
     resolve_explicit_kv_context_with_provenance, KvCache, KvCacheStats, KvLayerSpec, KvPrecision,
     KvPrefixCheckpoint, DEFAULT_FALLBACK_KV_PRECISION, DEFAULT_KV_PAGE_TOKENS,
 };
+use super::lora::{Gemma3LoraAdapter, Gemma3LoraGeometry, LoraAdapterSummary, LoraLinearPair};
 use super::native_server::{
     format_chat_prompt_for_arch, tokenizer_has_functiongemma_special_tokens,
     FunctionGemmaCallGrammarMask, FunctionGemmaGrammarVocab, NativeCausalModel, NativeChatMessage,
@@ -1515,6 +1517,7 @@ struct ScratchBuffers {
     rope_sin_global: Vec<f32>,
     logits: Vec<f32>,
     sampling: SamplingScratch,
+    lora_tmp: Vec<f32>,
 }
 
 impl ScratchBuffers {
@@ -1542,6 +1545,7 @@ impl ScratchBuffers {
             rope_sin_global: vec![0.0f32; half_rope],
             logits: vec![0.0f32; cfg.vocab_size],
             sampling: SamplingScratch::new(),
+            lora_tmp: Vec::new(),
         }
     }
 }
@@ -2883,6 +2887,10 @@ struct Gemma3MetalPrefillScratch {
     ffn_gate: MetalBuffer,
     ffn_up: MetalBuffer,
     ffn_hidden: MetalBuffer,
+    lora_tmp: Option<MetalBuffer>,
+    lora_delta: Option<MetalBuffer>,
+    lora_rank_cap: usize,
+    lora_delta_dim_cap: usize,
 }
 
 impl Gemma3MetalPrefillScratch {
@@ -2905,7 +2913,28 @@ impl Gemma3MetalPrefillScratch {
             ffn_gate: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
             ffn_up: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
             ffn_hidden: metal.alloc_shared_f32(capacity_tokens * cfg.n_ff)?,
+            lora_tmp: None,
+            lora_delta: None,
+            lora_rank_cap: 0,
+            lora_delta_dim_cap: 0,
         })
+    }
+
+    fn ensure_lora_scratch(
+        &mut self,
+        metal: &MetalComputeBackend,
+        rank: usize,
+        max_out_dim: usize,
+    ) -> Result<()> {
+        if self.lora_tmp.is_none() || self.lora_rank_cap < rank {
+            self.lora_tmp = Some(metal.alloc_shared_f32(self.capacity_tokens * rank)?);
+            self.lora_rank_cap = rank;
+        }
+        if self.lora_delta.is_none() || self.lora_delta_dim_cap < max_out_dim {
+            self.lora_delta = Some(metal.alloc_shared_f32(self.capacity_tokens * max_out_dim)?);
+            self.lora_delta_dim_cap = max_out_dim;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2994,6 +3023,10 @@ struct Gemma3MetalDecodeState {
     logits: MetalBuffer,
     inv_freq_local: MetalBuffer,
     inv_freq_global: MetalBuffer,
+    lora_tmp: Option<MetalBuffer>,
+    lora_delta: Option<MetalBuffer>,
+    lora_rank_cap: usize,
+    lora_delta_dim_cap: usize,
     prefill: Option<Gemma3MetalPrefillScratch>,
     gpu_seq_len: usize,
     had_swa_eviction: bool,
@@ -3220,6 +3253,10 @@ impl Gemma3MetalDecodeState {
             logits: metal.alloc_shared_f32(config.vocab_size)?,
             inv_freq_local,
             inv_freq_global,
+            lora_tmp: None,
+            lora_delta: None,
+            lora_rank_cap: 0,
+            lora_delta_dim_cap: 0,
             prefill: None,
             gpu_seq_len: 0,
             had_swa_eviction: false,
@@ -3273,6 +3310,23 @@ impl Gemma3MetalDecodeState {
         if need_alloc {
             let cap = min_tokens.max(METAL_PREFILL_BATCH_SIZE);
             self.prefill = Some(Gemma3MetalPrefillScratch::allocate(metal, cfg, cap)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_lora_scratch(
+        &mut self,
+        metal: &MetalComputeBackend,
+        rank: usize,
+        max_out_dim: usize,
+    ) -> Result<()> {
+        if self.lora_tmp.is_none() || self.lora_rank_cap < rank {
+            self.lora_tmp = Some(metal.alloc_shared_f32(rank)?);
+            self.lora_rank_cap = rank;
+        }
+        if self.lora_delta.is_none() || self.lora_delta_dim_cap < max_out_dim {
+            self.lora_delta = Some(metal.alloc_shared_f32(max_out_dim)?);
+            self.lora_delta_dim_cap = max_out_dim;
         }
         Ok(())
     }
@@ -4565,11 +4619,106 @@ impl Gemma3OpenClDecodeState {
 // Pure-Rust Gemma 3 Neural Inference Engine
 // ============================================================================
 
+/// One registered LoRA adapter paired with its optional copied Metal UMA
+/// weight slab for single-CB GPU hot-swap on top of a shared 4-bit base.
+struct LoadedGemma3Lora {
+    // Dropped before `NativeGemma3Engine::gpu` because `lora_adapters` is
+    // declared before `gpu`.
+    metal_region: Option<MetalWeightRegion>,
+    adapter: Gemma3LoraAdapter,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_lora_delta(
+    batch: &mut MetalBatchEncoder<'_>,
+    lora_region: &MetalWeightRegion,
+    pair: &LoraLinearPair,
+    x_buf: &MetalBuffer,
+    out_buf: &MetalBuffer,
+    tmp_buf: &MetalBuffer,
+    delta_buf: &MetalBuffer,
+) -> Result<()> {
+    batch.encode_matvec_quant(
+        GgmlType::F32,
+        lora_region,
+        pair.a_byte_offset,
+        pair.rank,
+        pair.in_dim,
+        x_buf,
+        0,
+        tmp_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_matvec_quant(
+        GgmlType::F32,
+        lora_region,
+        pair.b_byte_offset,
+        pair.out_dim,
+        pair.rank,
+        tmp_buf,
+        0,
+        delta_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_scale_and_add_residual(out_buf, 0, delta_buf, 0, pair.out_dim, pair.scale)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_lora_delta_batch(
+    batch: &mut MetalBatchEncoder<'_>,
+    lora_region: &MetalWeightRegion,
+    pair: &LoraLinearPair,
+    batch_size: usize,
+    x_buf: &MetalBuffer,
+    out_buf: &MetalBuffer,
+    tmp_buf: &MetalBuffer,
+    delta_buf: &MetalBuffer,
+) -> Result<()> {
+    batch.encode_matvec_multi_token(
+        GgmlType::F32,
+        lora_region,
+        pair.a_byte_offset,
+        pair.rank,
+        pair.in_dim,
+        batch_size,
+        x_buf,
+        0,
+        tmp_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_matvec_multi_token(
+        GgmlType::F32,
+        lora_region,
+        pair.b_byte_offset,
+        pair.out_dim,
+        pair.rank,
+        batch_size,
+        tmp_buf,
+        0,
+        delta_buf,
+        0,
+    )?;
+    batch.memory_barrier()?;
+    batch.encode_scale_and_add_residual(
+        out_buf,
+        0,
+        delta_buf,
+        0,
+        batch_size * pair.out_dim,
+        pair.scale,
+    )?;
+    Ok(())
+}
+
 /// Pure-Rust in-process Gemma 3 neural inference engine (`EngineKind::InProcessRust`).
 pub struct NativeGemma3Engine {
     // SAFETY: Rust drops struct fields strictly top-to-bottom:
-    // 1. `metal_decode`, `metal_scratch`, `vulkan_decode`, and `opencl_decode`
-    //    drop all owned GPU buffers BEFORE `gpu` releases the GPU context/device.
+    // 1. `metal_decode`, `metal_scratch`, `vulkan_decode`, `opencl_decode`, and
+    //    `lora_adapters` drop all owned GPU buffers BEFORE `gpu` releases the GPU context/device.
     // 2. `gpu` MUST be declared BEFORE `gguf` so `GpuComputeExecutor`'s
     //    zero-copy weight mapping (`MetalWeightRegion` / `AmdWeightBacking::Uma`)
     //    is released BEFORE `GgufModelFile` unmaps the backing `mmap`.
@@ -4577,8 +4726,10 @@ pub struct NativeGemma3Engine {
     metal_scratch: Option<MetalScratchBuffers>,
     vulkan_decode: Option<Gemma3VulkanDecodeState>,
     opencl_decode: Option<Gemma3OpenClDecodeState>,
+    lora_adapters: HashMap<String, LoadedGemma3Lora>,
     gpu: Option<GpuComputeExecutor>,
     gguf: GgufModelFile,
+    active_lora_id: Option<String>,
     model_id: String,
     config: Gemma3Config,
     tokenizer: GgufTokenizer,
@@ -5181,8 +5332,10 @@ impl NativeGemma3Engine {
             metal_scratch,
             vulkan_decode,
             opencl_decode,
+            lora_adapters: HashMap::new(),
             gpu,
             gguf,
+            active_lora_id: None,
             model_id,
             config,
             tokenizer,
@@ -5419,6 +5572,14 @@ impl NativeGemma3Engine {
         if self.gpu_runtime_fallback.load(Ordering::Acquire) {
             return ComputeBackendKind::CpuSimd;
         }
+        // When a LoRA adapter is active, only Apple Metal single-CB executes
+        // GPU LoRA deltas; all other paths fall back honestly to exact CPU LoRA.
+        if self.active_lora_id.is_some() {
+            if self.uses_metal_single_cb() {
+                return ComputeBackendKind::AppleMetal;
+            }
+            return ComputeBackendKind::CpuSimd;
+        }
         if self.metal_decode.is_some()
             || self.vulkan_decode.is_some()
             || self.opencl_decode.is_some()
@@ -5436,15 +5597,26 @@ impl NativeGemma3Engine {
     /// Returns `true` when the single-command-buffer full-GPU Metal decode and
     /// batched prefill pipeline is active.
     pub fn uses_metal_single_cb(&self) -> bool {
-        !self.gpu_runtime_fallback.load(Ordering::Acquire)
-            && self.metal_decode.is_some()
-            && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
+        if self.gpu_runtime_fallback.load(Ordering::Acquire)
+            || self.metal_decode.is_none()
+            || !self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
+        {
+            return false;
+        }
+        if let Some(active_id) = self.active_lora_id.as_deref() {
+            return self
+                .lora_adapters
+                .get(active_id)
+                .is_some_and(|loaded| loaded.metal_region.is_some());
+        }
+        true
     }
 
     /// Returns `true` when the single-command-buffer full-GPU Vulkan 1.1+ decode
     /// pipeline is active (1 `vkQueueSubmit` per token, GPU-resident KV cache).
     pub fn uses_vulkan_single_cb(&self) -> bool {
-        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+        self.active_lora_id.is_none()
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
             && self.vulkan_decode.is_some()
             && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
     }
@@ -5452,9 +5624,126 @@ impl NativeGemma3Engine {
     /// Returns `true` when the asynchronous single-command-queue OpenCL 1.2+ decode
     /// pipeline (with Adreno `image2d_t` texture cache & GSQ/TurboQuant KV) is active.
     pub fn uses_opencl_single_queue(&self) -> bool {
-        !self.gpu_runtime_fallback.load(Ordering::Acquire)
+        self.active_lora_id.is_none()
+            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
             && self.opencl_decode.is_some()
             && self.gpu.as_ref().is_some_and(|g| !g.has_runtime_fallback())
+    }
+
+    /// Gemma 3 tensor geometry used for fail-closed LoRA adapter validation.
+    pub fn lora_geometry(&self) -> Gemma3LoraGeometry {
+        Gemma3LoraGeometry {
+            n_layers: self.config.n_layers,
+            n_embd: self.config.n_embd,
+            q_dim: self.config.n_head * self.config.head_dim_k,
+            kv_dim: self.config.n_head_kv * self.config.head_dim_k,
+            o_in_dim: self.config.n_head * self.config.head_dim_v,
+            n_ff: self.config.n_ff,
+        }
+    }
+
+    /// Load, validate fail-closed, and register a hot-swappable MLX LoRA adapter
+    /// directory (`adapter_config.json` + `adapters.safetensors`) on top of the
+    /// shared read-only base weights.
+    pub fn register_lora_adapter_dir(
+        &mut self,
+        adapter_id: &str,
+        dir: &Path,
+    ) -> Result<LoraAdapterSummary> {
+        let adapter = Gemma3LoraAdapter::load_mlx_dir(adapter_id, dir, self.lora_geometry())?;
+        ensure!(
+            !self.lora_adapters.contains_key(&adapter.adapter_id),
+            "LoRA adapter `{}` is already registered",
+            adapter.adapter_id
+        );
+        let metal_region = if self.metal_decode.is_some() {
+            if let Some((metal, _)) = self.gpu.as_ref().and_then(GpuComputeExecutor::as_metal) {
+                Some(
+                    metal
+                        .register_weight_bytes_copied(&adapter.packed_f32_bytes)
+                        .with_context(|| {
+                            format!(
+                                "failed uploading LoRA adapter `{}` weights to Apple Metal",
+                                adapter.adapter_id
+                            )
+                        })?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if self.scratch.lora_tmp.len() < adapter.rank {
+            self.scratch.lora_tmp.resize(adapter.rank, 0.0);
+        }
+        let summary = adapter.summary();
+        tracing::info!(
+            adapter_id = %summary.adapter_id,
+            sha256 = %summary.sha256,
+            rank = summary.rank,
+            scale = summary.scale,
+            tensors = summary.tensor_count,
+            weight_mib = summary.weight_bytes as f64 / (1024.0 * 1024.0),
+            metal_uploaded = metal_region.is_some(),
+            "registered hot-swappable LoRA adapter on NativeGemma3Engine"
+        );
+        self.lora_adapters.insert(
+            adapter.adapter_id.clone(),
+            LoadedGemma3Lora {
+                metal_region,
+                adapter,
+            },
+        );
+        Ok(summary)
+    }
+
+    /// Activate a previously registered LoRA adapter (`Some(id)`) or restore
+    /// pure base weights (`None`), resetting the KV/prefix cache whenever the
+    /// active adapter changes so cached hidden states never leak across adapters.
+    pub fn set_active_lora_adapter(
+        &mut self,
+        adapter_id: Option<&str>,
+    ) -> Result<Option<LoraAdapterSummary>> {
+        if let Some(id) = adapter_id {
+            ensure!(
+                self.lora_adapters.contains_key(id),
+                "unknown LoRA adapter `{id}` (registered: {:?})",
+                self.loaded_lora_adapters()
+                    .into_iter()
+                    .map(|a| a.adapter_id)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let changed = self.active_lora_id.as_deref() != adapter_id;
+        if changed {
+            self.reset_kv();
+            self.active_lora_id = adapter_id.map(str::to_string);
+        }
+        Ok(self
+            .active_lora_id
+            .as_deref()
+            .and_then(|id| self.lora_adapters.get(id))
+            .map(|loaded| loaded.adapter.summary()))
+    }
+
+    /// Currently active hot-swapped LoRA adapter summary (`None` = base weights).
+    pub fn active_lora_adapter(&self) -> Option<LoraAdapterSummary> {
+        self.active_lora_id
+            .as_deref()
+            .and_then(|id| self.lora_adapters.get(id))
+            .map(|loaded| loaded.adapter.summary())
+    }
+
+    /// Deterministically sorted summaries of all registered LoRA adapters.
+    pub fn loaded_lora_adapters(&self) -> Vec<LoraAdapterSummary> {
+        let mut list: Vec<LoraAdapterSummary> = self
+            .lora_adapters
+            .values()
+            .map(|loaded| loaded.adapter.summary())
+            .collect();
+        list.sort_by(|a, b| a.adapter_id.cmp(&b.adapter_id));
+        list
     }
 
     /// Model display/catalog identifier parsed from `general.name` (or file stem).
@@ -5470,15 +5759,20 @@ impl NativeGemma3Engine {
     /// Measured runtime telemetry for the paged, quantized KV cache (or live
     /// GPU `F16` / GSQ / TurboQuant KV buffers when Metal/Vulkan/OpenCL is active).
     pub fn kv_stats(&self) -> KvCacheStats {
-        if let Some(md) = &self.metal_decode {
-            md.kv_stats(&self.config)
-        } else if let Some(vk) = &self.vulkan_decode {
-            vk.kv_stats(&self.config)
-        } else if let Some(cl) = &self.opencl_decode {
-            cl.kv_stats(&self.config)
-        } else {
-            self.kv_cache.stats()
+        if self.uses_metal_single_cb() {
+            if let Some(md) = &self.metal_decode {
+                return md.kv_stats(&self.config);
+            }
+        } else if self.uses_vulkan_single_cb() {
+            if let Some(vk) = &self.vulkan_decode {
+                return vk.kv_stats(&self.config);
+            }
+        } else if self.uses_opencl_single_queue() {
+            if let Some(cl) = &self.opencl_decode {
+                return cl.kv_stats(&self.config);
+            }
         }
+        self.kv_cache.stats()
     }
 
     /// Total heap/UMA bytes currently allocated for KV-cache storage across all layers.
@@ -5493,15 +5787,20 @@ impl NativeGemma3Engine {
 
     #[inline]
     fn live_seq_len(&self) -> usize {
-        if let Some(md) = &self.metal_decode {
-            md.gpu_seq_len
-        } else if let Some(vk) = &self.vulkan_decode {
-            vk.gpu_seq_len
-        } else if let Some(cl) = &self.opencl_decode {
-            cl.gpu_seq_len
-        } else {
-            self.kv_cache.seq_len()
+        if self.uses_metal_single_cb() {
+            if let Some(md) = &self.metal_decode {
+                return md.gpu_seq_len;
+            }
+        } else if self.uses_vulkan_single_cb() {
+            if let Some(vk) = &self.vulkan_decode {
+                return vk.gpu_seq_len;
+            }
+        } else if self.uses_opencl_single_queue() {
+            if let Some(cl) = &self.opencl_decode {
+                return cl.gpu_seq_len;
+            }
         }
+        self.kv_cache.seq_len()
     }
 
     /// Number of tokens currently retained in the live KV prefix cache
@@ -5596,60 +5895,90 @@ impl NativeGemma3Engine {
     }
 
     fn can_truncate_prefix_losslessly(&self, target_seq_len: usize) -> bool {
-        if let Some(md) = &self.metal_decode {
-            md.can_truncate_prefix_losslessly(target_seq_len)
-        } else if let Some(vk) = &self.vulkan_decode {
-            vk.can_truncate_prefix_losslessly(target_seq_len)
-        } else if let Some(cl) = &self.opencl_decode {
-            cl.can_truncate_prefix_losslessly(target_seq_len)
-        } else {
-            self.kv_cache.can_truncate_prefix_losslessly(target_seq_len)
+        if self.uses_metal_single_cb() {
+            if let Some(md) = &self.metal_decode {
+                return md.can_truncate_prefix_losslessly(target_seq_len);
+            }
+        } else if self.uses_vulkan_single_cb() {
+            if let Some(vk) = &self.vulkan_decode {
+                return vk.can_truncate_prefix_losslessly(target_seq_len);
+            }
+        } else if self.uses_opencl_single_queue() {
+            if let Some(cl) = &self.opencl_decode {
+                return cl.can_truncate_prefix_losslessly(target_seq_len);
+            }
         }
+        self.kv_cache.can_truncate_prefix_losslessly(target_seq_len)
     }
 
     fn truncate_prefix(&mut self, new_seq_len: usize) {
-        if let Some(md) = &mut self.metal_decode {
-            md.truncate(new_seq_len);
-        } else if let Some(vk) = &mut self.vulkan_decode {
-            vk.truncate(new_seq_len);
-        } else if let Some(cl) = &mut self.opencl_decode {
-            cl.truncate(new_seq_len);
-        } else {
-            self.kv_cache.truncate(new_seq_len);
+        if self.uses_metal_single_cb() {
+            if let Some(md) = &mut self.metal_decode {
+                md.truncate(new_seq_len);
+                return;
+            }
+        } else if self.uses_vulkan_single_cb() {
+            if let Some(vk) = &mut self.vulkan_decode {
+                vk.truncate(new_seq_len);
+                return;
+            }
+        } else if self.uses_opencl_single_queue() {
+            if let Some(cl) = &mut self.opencl_decode {
+                cl.truncate(new_seq_len);
+                return;
+            }
         }
+        self.kv_cache.truncate(new_seq_len);
     }
 
     fn capture_prefix_checkpoint(&self, token_hash: u64) -> Option<Gemma3PrefixCheckpoint> {
-        if let Some(md) = &self.metal_decode {
-            md.capture_swa_checkpoint(token_hash)
-                .ok()
-                .map(Gemma3PrefixCheckpoint::Metal)
-        } else if let Some(vk) = &self.vulkan_decode {
-            vk.capture_swa_checkpoint(token_hash)
-                .ok()
-                .map(Gemma3PrefixCheckpoint::Vulkan)
-        } else if self.opencl_decode.is_some() {
-            // OpenCL SWA ring is recomputed cleanly on prefix miss when wrapped; lossless truncation handles non-wrapped prefix hits.
-            None
-        } else {
-            Some(Gemma3PrefixCheckpoint::Cpu(
-                self.kv_cache
-                    .capture_prefix_checkpoint_with_hash(token_hash),
-            ))
+        if self.uses_metal_single_cb() {
+            return self.metal_decode.as_ref().and_then(|md| {
+                md.capture_swa_checkpoint(token_hash)
+                    .ok()
+                    .map(Gemma3PrefixCheckpoint::Metal)
+            });
         }
+        if self.uses_vulkan_single_cb() {
+            return self.vulkan_decode.as_ref().and_then(|vk| {
+                vk.capture_swa_checkpoint(token_hash)
+                    .ok()
+                    .map(Gemma3PrefixCheckpoint::Vulkan)
+            });
+        }
+        if self.uses_opencl_single_queue() {
+            // OpenCL SWA ring is recomputed cleanly on prefix miss when wrapped; lossless truncation handles non-wrapped prefix hits.
+            return None;
+        }
+        Some(Gemma3PrefixCheckpoint::Cpu(
+            self.kv_cache
+                .capture_prefix_checkpoint_with_hash(token_hash),
+        ))
     }
 
     fn restore_prefix_checkpoint(&mut self, ckpt: &Gemma3PrefixCheckpoint) -> Result<()> {
-        match (&mut self.metal_decode, &mut self.vulkan_decode, ckpt) {
-            (Some(md), _, Gemma3PrefixCheckpoint::Metal(mckpt)) => md.restore_swa_checkpoint(mckpt),
-            (_, Some(vk), Gemma3PrefixCheckpoint::Vulkan(vckpt)) => {
-                vk.restore_swa_checkpoint(vckpt)
+        if self.uses_metal_single_cb() {
+            if let (Some(md), Gemma3PrefixCheckpoint::Metal(mckpt)) = (&mut self.metal_decode, ckpt)
+            {
+                return md.restore_swa_checkpoint(mckpt);
             }
-            (None, None, Gemma3PrefixCheckpoint::Cpu(cckpt)) => {
-                self.kv_cache.restore_prefix_checkpoint(cckpt)
-            }
-            _ => bail!("Gemma 3 prefix checkpoint backend mismatch"),
+            bail!("Gemma 3 Metal prefix checkpoint backend mismatch");
         }
+        if self.uses_vulkan_single_cb() {
+            if let (Some(vk), Gemma3PrefixCheckpoint::Vulkan(vckpt)) =
+                (&mut self.vulkan_decode, ckpt)
+            {
+                return vk.restore_swa_checkpoint(vckpt);
+            }
+            bail!("Gemma 3 Vulkan prefix checkpoint backend mismatch");
+        }
+        if self.uses_opencl_single_queue() {
+            bail!("Gemma 3 OpenCL prefix checkpoint backend mismatch");
+        }
+        if let Gemma3PrefixCheckpoint::Cpu(cckpt) = ckpt {
+            return self.kv_cache.restore_prefix_checkpoint(cckpt);
+        }
+        bail!("Gemma 3 CPU prefix checkpoint backend mismatch")
     }
 
     fn record_prefix_checkpoint(&mut self, ckpt: Gemma3PrefixCheckpoint) {
@@ -5872,6 +6201,7 @@ impl NativeGemma3Engine {
                         );
                     } else {
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                     }
                     self.gpu_dispatches_any = false;
                     self.metal_decode = None;
@@ -5907,6 +6237,7 @@ impl NativeGemma3Engine {
                         );
                     } else {
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                     }
                     self.gpu_dispatches_any = false;
                     self.vulkan_decode = None;
@@ -5917,8 +6248,7 @@ impl NativeGemma3Engine {
             }
         }
 
-        if self.opencl_decode.is_some()
-            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+        if self.uses_opencl_single_queue()
             && self
                 .gpu
                 .as_ref()
@@ -5943,6 +6273,7 @@ impl NativeGemma3Engine {
                         );
                     } else {
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                     }
                     self.gpu_dispatches_any = false;
                     self.opencl_decode = None;
@@ -5998,12 +6329,25 @@ impl NativeGemma3Engine {
         }
 
         // 2. Transformer blocks 0..n_layers.
+        let active_lora = self
+            .active_lora_id
+            .as_deref()
+            .and_then(|id| self.lora_adapters.get(id))
+            .map(|loaded| &loaded.adapter);
+        if let Some(lora) = active_lora {
+            if self.scratch.lora_tmp.len() < lora.rank {
+                self.scratch.lora_tmp.resize(lora.rank, 0.0);
+            }
+        }
+        let lora_active = active_lora.is_some();
         for l in 0..self.config.n_layers {
             let layer = &self.layers[l];
+            let layer_lora = active_lora.map(|lora| &lora.layers[l]);
             let is_global = self.config.is_global_layer(l);
 
             // 2a. Pre-attention RMSNorm + Q/K/V projections (GPU with clean CPU fallback).
-            let qkv_on_gpu = self.gpu_dispatches_any
+            let qkv_on_gpu = !lora_active
+                && self.gpu_dispatches_any
                 && self.gpu.as_ref().is_some_and(|exec| {
                     can_dispatch_gpu_group(
                         exec,
@@ -6066,6 +6410,29 @@ impl NativeGemma3Engine {
                     &self.scratch.act_q8,
                     isa,
                 )?;
+                if let Some(ll) = layer_lora {
+                    if let Some(p) = &ll.attn_q {
+                        p.add_matvec(
+                            &self.scratch.normed,
+                            &mut self.scratch.q,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                    if let Some(p) = &ll.attn_k {
+                        p.add_matvec(
+                            &self.scratch.normed,
+                            &mut self.scratch.k,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                    if let Some(p) = &ll.attn_v {
+                        p.add_matvec(
+                            &self.scratch.normed,
+                            &mut self.scratch.v,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                }
             }
 
             // 2b. Per-head Q/K RMSNorm + NeoX half-split RoPE.
@@ -6113,7 +6480,8 @@ impl NativeGemma3Engine {
             )?;
 
             // 2d. Output projection + post-attention RMSNorm + residual add.
-            let attn_out_on_gpu = self.gpu_dispatches_any
+            let attn_out_on_gpu = !lora_active
+                && self.gpu_dispatches_any
                 && self.gpu.as_ref().is_some_and(|exec| {
                     can_dispatch_gpu_group(exec, self.gpu_min_batch_ops, 1, &[&layer.attn_output])
                 });
@@ -6153,6 +6521,13 @@ impl NativeGemma3Engine {
                     &mut self.scratch.proj,
                     isa,
                 )?;
+                if let Some(p) = layer_lora.and_then(|ll| ll.attn_o.as_ref()) {
+                    p.add_matvec(
+                        &self.scratch.attn_ctx,
+                        &mut self.scratch.proj,
+                        &mut self.scratch.lora_tmp,
+                    );
+                }
                 rms_norm_into(
                     &self.scratch.proj,
                     &layer.post_attention_norm,
@@ -6163,7 +6538,8 @@ impl NativeGemma3Engine {
             vec_add_inplace(&mut self.scratch.x, &self.scratch.normed);
 
             // 2e. Pre-FFN RMSNorm + GEGLU FFN + post-FFN RMSNorm + residual add.
-            let ffn_on_gpu = self.gpu_dispatches_any
+            let ffn_on_gpu = !lora_active
+                && self.gpu_dispatches_any
                 && self.gpu.as_ref().is_some_and(|exec| {
                     can_dispatch_gpu_group(
                         exec,
@@ -6223,6 +6599,22 @@ impl NativeGemma3Engine {
                     &self.scratch.act_q8,
                     isa,
                 )?;
+                if let Some(ll) = layer_lora {
+                    if let Some(p) = &ll.ffn_gate {
+                        p.add_matvec(
+                            &self.scratch.normed,
+                            &mut self.scratch.gate,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                    if let Some(p) = &ll.ffn_up {
+                        p.add_matvec(
+                            &self.scratch.normed,
+                            &mut self.scratch.up,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                }
                 geglu_tanh_mul_inplace(&mut self.scratch.gate, &self.scratch.up);
                 self.pool.matvec(
                     raw_file,
@@ -6232,6 +6624,13 @@ impl NativeGemma3Engine {
                     &mut self.scratch.proj,
                     isa,
                 )?;
+                if let Some(p) = layer_lora.and_then(|ll| ll.ffn_down.as_ref()) {
+                    p.add_matvec(
+                        &self.scratch.gate,
+                        &mut self.scratch.proj,
+                        &mut self.scratch.lora_tmp,
+                    );
+                }
                 rms_norm_into(
                     &self.scratch.proj,
                     &layer.post_ffw_norm,
@@ -6277,6 +6676,23 @@ impl NativeGemma3Engine {
             .ok_or_else(|| anyhow::anyhow!("Gemma3MetalDecodeState not initialized"))?;
 
         md.ensure_kv_allocated(metal)?;
+        let active_lora_metal: Option<(&Gemma3LoraAdapter, &MetalWeightRegion)> =
+            if let Some(active_id) = self.active_lora_id.as_deref() {
+                let loaded = self.lora_adapters.get(active_id).ok_or_else(|| {
+                    anyhow::anyhow!("active LoRA adapter `{active_id}` missing from registry")
+                })?;
+                let lora_region = loaded.metal_region.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("active LoRA adapter `{active_id}` has no Metal weight slab")
+                })?;
+                let max_out_dim = (self.config.n_head * self.config.head_dim_k)
+                    .max(self.config.n_head_kv * self.config.head_dim_k)
+                    .max(self.config.n_embd)
+                    .max(self.config.n_ff);
+                md.ensure_lora_scratch(metal, loaded.adapter.rank, max_out_dim)?;
+                Some((&loaded.adapter, lora_region))
+            } else {
+                None
+            };
 
         let n_embd = self.config.n_embd;
         let n_ff = self.config.n_ff;
@@ -6307,9 +6723,11 @@ impl NativeGemma3Engine {
         // 2. Encode ALL transformer blocks + optional LM head in ONE concurrent Metal command buffer.
         let mut batch = metal.begin_concurrent_batch()?;
         let end_pos = pos + 1;
-        for (layer, gpu_layer) in self.layers.iter().zip(md.layers.iter()) {
+        for (layer_idx, (layer, gpu_layer)) in self.layers.iter().zip(md.layers.iter()).enumerate()
+        {
             let k_cache = gpu_layer.k_cache.as_ref().expect("GPU k_cache allocated");
             let v_cache = gpu_layer.v_cache.as_ref().expect("GPU v_cache allocated");
+            let layer_lora_metal = active_lora_metal.map(|(ad, reg)| (&ad.layers[layer_idx], reg));
 
             // 2a. Pre-attention RMSNorm (GGUF Gemma 3 weights already have +1.0 baked in).
             batch.encode_rmsnorm_region(
@@ -6360,6 +6778,46 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                let l_tmp = md.lora_tmp.as_ref().expect("Metal lora_tmp allocated");
+                let l_delta = md.lora_delta.as_ref().expect("Metal lora_delta allocated");
+                if let Some(p) = &ll.attn_q {
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.norm,
+                        &md.q,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+                if let Some(p) = &ll.attn_k {
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.norm,
+                        &md.k,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+                if let Some(p) = &ll.attn_v {
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.norm,
+                        &md.v,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
 
             // 2c. Per-head Q/K RMSNorm + dual-theta NeoX RoPE + SWA/Global GPU KV write.
             let (rope_theta, rope_scaling_factor) = if gpu_layer.is_global {
@@ -6517,6 +6975,22 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                if let Some(p) = &ll.attn_o {
+                    let l_tmp = md.lora_tmp.as_ref().expect("Metal lora_tmp allocated");
+                    let l_delta = md.lora_delta.as_ref().expect("Metal lora_delta allocated");
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.attn_out,
+                        &md.proj,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
             batch.encode_rmsnorm_region(
                 &md.proj,
                 0,
@@ -6568,6 +7042,34 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                let l_tmp = md.lora_tmp.as_ref().expect("Metal lora_tmp allocated");
+                let l_delta = md.lora_delta.as_ref().expect("Metal lora_delta allocated");
+                if let Some(p) = &ll.ffn_gate {
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.norm,
+                        &md.ffn_gate,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+                if let Some(p) = &ll.ffn_up {
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.norm,
+                        &md.ffn_up,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
             batch.encode_geglu_mul(&md.ffn_gate, 0, &md.ffn_up, 0, &md.ffn_hidden, 0, n_ff)?;
             batch.memory_barrier()?;
             batch.encode_matvec_quant(
@@ -6582,6 +7084,22 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                if let Some(p) = &ll.ffn_down {
+                    let l_tmp = md.lora_tmp.as_ref().expect("Metal lora_tmp allocated");
+                    let l_delta = md.lora_delta.as_ref().expect("Metal lora_delta allocated");
+                    encode_metal_lora_delta(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        &md.ffn_hidden,
+                        &md.proj,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
             batch.encode_rmsnorm_region(
                 &md.proj,
                 0,
@@ -7880,6 +8398,26 @@ impl NativeGemma3Engine {
 
         md.ensure_kv_allocated(metal)?;
         md.ensure_prefill_scratch(metal, &self.config, batch_size)?;
+        let active_lora_metal: Option<(&Gemma3LoraAdapter, &MetalWeightRegion)> =
+            if let Some(active_id) = self.active_lora_id.as_deref() {
+                let loaded = self.lora_adapters.get(active_id).ok_or_else(|| {
+                    anyhow::anyhow!("active LoRA adapter `{active_id}` missing from registry")
+                })?;
+                let lora_region = loaded.metal_region.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("active LoRA adapter `{active_id}` has no Metal weight slab")
+                })?;
+                let max_out_dim = (self.config.n_head * self.config.head_dim_k)
+                    .max(self.config.n_head_kv * self.config.head_dim_k)
+                    .max(self.config.n_embd)
+                    .max(self.config.n_ff);
+                md.prefill
+                    .as_mut()
+                    .expect("prefill scratch allocated")
+                    .ensure_lora_scratch(metal, loaded.adapter.rank, max_out_dim)?;
+                Some((&loaded.adapter, lora_region))
+            } else {
+                None
+            };
 
         let n_embd = self.config.n_embd;
         let n_ff = self.config.n_ff;
@@ -7923,6 +8461,7 @@ impl NativeGemma3Engine {
         {
             let k_cache = gpu_layer.k_cache.as_ref().expect("GPU k_cache allocated");
             let v_cache = gpu_layer.v_cache.as_ref().expect("GPU v_cache allocated");
+            let layer_lora_metal = active_lora_metal.map(|(ad, reg)| (&ad.layers[layer_idx], reg));
 
             // 2a. Concurrent pre-attention RMSNorm across all B tokens.
             batch.encode_rmsnorm_region_batch(
@@ -7977,6 +8516,55 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                let l_tmp = pf
+                    .lora_tmp
+                    .as_ref()
+                    .expect("Metal prefill lora_tmp allocated");
+                let l_delta = pf
+                    .lora_delta
+                    .as_ref()
+                    .expect("Metal prefill lora_delta allocated");
+                if let Some(p) = &ll.attn_q {
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.norm,
+                        &pf.q,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+                if let Some(p) = &ll.attn_k {
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.norm,
+                        &pf.k,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+                if let Some(p) = &ll.attn_v {
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.norm,
+                        &pf.v,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
 
             // 2c & 2d. QK-norm + RoPE + KV write + causal FlashAttention-2.
             //
@@ -8279,6 +8867,29 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                if let Some(p) = &ll.attn_o {
+                    let l_tmp = pf
+                        .lora_tmp
+                        .as_ref()
+                        .expect("Metal prefill lora_tmp allocated");
+                    let l_delta = pf
+                        .lora_delta
+                        .as_ref()
+                        .expect("Metal prefill lora_delta allocated");
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.attn_out,
+                        &pf.proj,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
             batch.encode_rmsnorm_region_batch(
                 &pf.proj,
                 0,
@@ -8334,6 +8945,42 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                let l_tmp = pf
+                    .lora_tmp
+                    .as_ref()
+                    .expect("Metal prefill lora_tmp allocated");
+                let l_delta = pf
+                    .lora_delta
+                    .as_ref()
+                    .expect("Metal prefill lora_delta allocated");
+                if let Some(p) = &ll.ffn_gate {
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.norm,
+                        &pf.ffn_gate,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+                if let Some(p) = &ll.ffn_up {
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.norm,
+                        &pf.ffn_up,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
             batch.encode_geglu_mul(
                 &pf.ffn_gate,
                 0,
@@ -8357,6 +9004,29 @@ impl NativeGemma3Engine {
                 0,
             )?;
             batch.memory_barrier()?;
+            if let Some((ll, lora_region)) = layer_lora_metal {
+                if let Some(p) = &ll.ffn_down {
+                    let l_tmp = pf
+                        .lora_tmp
+                        .as_ref()
+                        .expect("Metal prefill lora_tmp allocated");
+                    let l_delta = pf
+                        .lora_delta
+                        .as_ref()
+                        .expect("Metal prefill lora_delta allocated");
+                    encode_metal_lora_delta_batch(
+                        &mut batch,
+                        lora_region,
+                        p,
+                        batch_size,
+                        &pf.ffn_hidden,
+                        &pf.proj,
+                        l_tmp,
+                        l_delta,
+                    )?;
+                    batch.memory_barrier()?;
+                }
+            }
             batch.encode_rmsnorm_region_batch(
                 &pf.proj,
                 0,
@@ -8494,6 +9164,7 @@ impl NativeGemma3Engine {
                         );
                     } else {
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                     }
                     self.gpu_dispatches_any = false;
                     self.metal_decode = None;
@@ -8531,6 +9202,7 @@ impl NativeGemma3Engine {
                             );
                         } else {
                             self.gpu_runtime_fallback.store(true, Ordering::Release);
+                            super::compute_backend::notify_runtime_cpu_fallback_observer();
                         }
                         self.gpu_dispatches_any = false;
                         self.vulkan_decode = None;
@@ -8546,8 +9218,7 @@ impl NativeGemma3Engine {
             }
         }
 
-        if self.opencl_decode.is_some()
-            && !self.gpu_runtime_fallback.load(Ordering::Acquire)
+        if self.uses_opencl_single_queue()
             && self
                 .gpu
                 .as_ref()
@@ -8573,6 +9244,7 @@ impl NativeGemma3Engine {
                         );
                     } else {
                         self.gpu_runtime_fallback.store(true, Ordering::Release);
+                        super::compute_backend::notify_runtime_cpu_fallback_observer();
                     }
                     self.gpu_dispatches_any = false;
                     self.opencl_decode = None;
@@ -8649,8 +9321,20 @@ impl NativeGemma3Engine {
         }
 
         // 2. Transformer blocks 0..n_layers.
+        let active_lora = self
+            .active_lora_id
+            .as_deref()
+            .and_then(|id| self.lora_adapters.get(id))
+            .map(|loaded| &loaded.adapter);
+        if let Some(lora) = active_lora {
+            if self.scratch.lora_tmp.len() < lora.rank {
+                self.scratch.lora_tmp.resize(lora.rank, 0.0);
+            }
+        }
+        let lora_active = active_lora.is_some();
         for l in 0..self.config.n_layers {
             let layer = &self.layers[l];
+            let layer_lora = active_lora.map(|lora| &lora.layers[l]);
             let is_global = self.config.is_global_layer(l);
 
             // 2a. Pre-attention RMSNorm + batched Q/K/V projections.
@@ -8660,7 +9344,8 @@ impl NativeGemma3Engine {
                 rms_norm_into(x_t, &layer.attn_norm, rms_eps, norm_t);
             }
 
-            let qkv_on_gpu = self.gpu_dispatches_any
+            let qkv_on_gpu = !lora_active
+                && self.gpu_dispatches_any
                 && self.gpu.as_ref().is_some_and(|exec| {
                     can_dispatch_gpu_group(
                         exec,
@@ -8744,6 +9429,32 @@ impl NativeGemma3Engine {
                     isa,
                     num_threads,
                 )?;
+                if let Some(ll) = layer_lora {
+                    if let Some(p) = &ll.attn_q {
+                        p.add_matmul_batch(
+                            &self.prefill_scratch.normed,
+                            batch_size,
+                            &mut self.prefill_scratch.q,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                    if let Some(p) = &ll.attn_k {
+                        p.add_matmul_batch(
+                            &self.prefill_scratch.normed,
+                            batch_size,
+                            &mut self.prefill_scratch.k,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                    if let Some(p) = &ll.attn_v {
+                        p.add_matmul_batch(
+                            &self.prefill_scratch.normed,
+                            batch_size,
+                            &mut self.prefill_scratch.v,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                }
             }
 
             // 2b & 2c. Strictly causal per-token Q/K norm + RoPE + KV append + GQA attention.
@@ -8798,7 +9509,8 @@ impl NativeGemma3Engine {
             }
 
             // 2d. Batched output projection + post-attention RMSNorm + residual add.
-            let attn_out_on_gpu = self.gpu_dispatches_any
+            let attn_out_on_gpu = !lora_active
+                && self.gpu_dispatches_any
                 && self.gpu.as_ref().is_some_and(|exec| {
                     can_dispatch_gpu_group(
                         exec,
@@ -8844,6 +9556,14 @@ impl NativeGemma3Engine {
                     isa,
                     num_threads,
                 )?;
+                if let Some(p) = layer_lora.and_then(|ll| ll.attn_o.as_ref()) {
+                    p.add_matmul_batch(
+                        &self.prefill_scratch.attn_ctx,
+                        batch_size,
+                        &mut self.prefill_scratch.proj,
+                        &mut self.scratch.lora_tmp,
+                    );
+                }
             }
             for t in 0..batch_size {
                 let proj_t = &self.prefill_scratch.proj[t * n_embd..(t + 1) * n_embd];
@@ -8860,7 +9580,8 @@ impl NativeGemma3Engine {
                 rms_norm_into(x_t, &layer.ffn_norm, rms_eps, norm_t);
             }
 
-            let ffn_on_gpu = self.gpu_dispatches_any
+            let ffn_on_gpu = !lora_active
+                && self.gpu_dispatches_any
                 && self.gpu.as_ref().is_some_and(|exec| {
                     can_dispatch_gpu_group(
                         exec,
@@ -8933,6 +9654,24 @@ impl NativeGemma3Engine {
                     isa,
                     num_threads,
                 )?;
+                if let Some(ll) = layer_lora {
+                    if let Some(p) = &ll.ffn_gate {
+                        p.add_matmul_batch(
+                            &self.prefill_scratch.normed,
+                            batch_size,
+                            &mut self.prefill_scratch.gate,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                    if let Some(p) = &ll.ffn_up {
+                        p.add_matmul_batch(
+                            &self.prefill_scratch.normed,
+                            batch_size,
+                            &mut self.prefill_scratch.up,
+                            &mut self.scratch.lora_tmp,
+                        );
+                    }
+                }
                 for t in 0..batch_size {
                     let off = t * n_ff;
                     geglu_tanh_mul_inplace(
@@ -8950,6 +9689,14 @@ impl NativeGemma3Engine {
                     isa,
                     num_threads,
                 )?;
+                if let Some(p) = layer_lora.and_then(|ll| ll.ffn_down.as_ref()) {
+                    p.add_matmul_batch(
+                        &self.prefill_scratch.gate,
+                        batch_size,
+                        &mut self.prefill_scratch.proj,
+                        &mut self.scratch.lora_tmp,
+                    );
+                }
             }
             for t in 0..batch_size {
                 let proj_t = &self.prefill_scratch.proj[t * n_embd..(t + 1) * n_embd];
@@ -9825,6 +10572,29 @@ impl NativeCausalModel for NativeGemma3Engine {
 
     fn reset_kv(&mut self) {
         self.reset_kv();
+    }
+
+    fn register_lora_adapter_dir(
+        &mut self,
+        adapter_id: &str,
+        dir: &Path,
+    ) -> Result<LoraAdapterSummary> {
+        NativeGemma3Engine::register_lora_adapter_dir(self, adapter_id, dir)
+    }
+
+    fn loaded_lora_adapters(&self) -> Vec<LoraAdapterSummary> {
+        NativeGemma3Engine::loaded_lora_adapters(self)
+    }
+
+    fn active_lora_adapter(&self) -> Option<LoraAdapterSummary> {
+        NativeGemma3Engine::active_lora_adapter(self)
+    }
+
+    fn set_active_lora_adapter(
+        &mut self,
+        adapter_id: Option<&str>,
+    ) -> Result<Option<LoraAdapterSummary>> {
+        NativeGemma3Engine::set_active_lora_adapter(self, adapter_id)
     }
 
     fn supports_native_prefill_cancellation(&self) -> bool {
@@ -13149,5 +13919,573 @@ pub(super) mod tests {
         );
         assert_eq!(res.text, expected);
         assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn gemma3_lora_hot_swap_changes_logits_resets_kv_and_matches_cpu_metal_parity() {
+        let td = tempfile::tempdir().unwrap();
+        let gguf_path = td.path().join("micro_fg.gguf");
+        std::fs::write(&gguf_path, build_micro_functiongemma_bytes_for_test()).unwrap();
+
+        let mut cpu_engine = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(&gguf_path).unwrap(),
+            128,
+            Some(KvPrecision::GsqQ4_0),
+            ComputeDevicePreference::Cpu,
+            1,
+        )
+        .expect("load CPU micro gemma3");
+
+        let geom = cpu_engine.lora_geometry();
+        let dir_a = td.path().join("cap_a");
+        let dir_b = td.path().join("cap_b");
+        super::super::lora::tests::write_synthetic_gemma3_mlx_lora_dir(&dir_a, geom, 4, 2.0, 101);
+        super::super::lora::tests::write_synthetic_gemma3_mlx_lora_dir(&dir_b, geom, 4, 2.0, 202);
+
+        let sum_a = cpu_engine
+            .register_lora_adapter_dir("cap_a", &dir_a)
+            .expect("register cap_a");
+        let sum_b = cpu_engine
+            .register_lora_adapter_dir("cap_b", &dir_b)
+            .expect("register cap_b");
+        assert_eq!(sum_a.tensor_count, geom.n_layers * 14);
+        assert_ne!(sum_a.sha256, sum_b.sha256);
+        assert!(
+            cpu_engine
+                .register_lora_adapter_dir("cap_a", &dir_a)
+                .is_err(),
+            "duplicate adapter registration must fail closed"
+        );
+        assert!(
+            cpu_engine
+                .set_active_lora_adapter(Some("nonexistent"))
+                .is_err(),
+            "unknown adapter activation must fail closed"
+        );
+
+        let prompt_ids: [u32; 5] = [2, 9, 11, 12, 10];
+        let decode_tok = 13u32;
+
+        // 1. Base logits (None).
+        cpu_engine.reset_kv();
+        cpu_engine.prefill_tokens(&prompt_ids, 0, false).unwrap();
+        cpu_engine
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let base_logits = cpu_engine.scratch.logits.clone();
+        assert_eq!(cpu_engine.live_seq_len(), prompt_ids.len() + 1);
+
+        // 2. Activate cap_a: KV must reset immediately, logits must diverge from base.
+        let active_a = cpu_engine
+            .set_active_lora_adapter(Some("cap_a"))
+            .unwrap()
+            .expect("active cap_a");
+        assert_eq!(active_a.adapter_id, "cap_a");
+        assert_eq!(
+            cpu_engine.live_seq_len(),
+            0,
+            "switching LoRA adapter MUST clear KV state"
+        );
+        cpu_engine.prefill_tokens(&prompt_ids, 0, false).unwrap();
+        cpu_engine
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let cap_a_cpu_logits = cpu_engine.scratch.logits.clone();
+        let diff_base_a = base_logits
+            .iter()
+            .zip(cap_a_cpu_logits.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_base_a > 1e-3,
+            "cap_a LoRA must measurably change logits (max diff {diff_base_a})"
+        );
+
+        // 3. Activate cap_b: logits must differ from both base and cap_a.
+        cpu_engine.set_active_lora_adapter(Some("cap_b")).unwrap();
+        assert_eq!(cpu_engine.live_seq_len(), 0);
+        cpu_engine.prefill_tokens(&prompt_ids, 0, false).unwrap();
+        cpu_engine
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let cap_b_cpu_logits = cpu_engine.scratch.logits.clone();
+        let diff_a_b = cap_a_cpu_logits
+            .iter()
+            .zip(cap_b_cpu_logits.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_a_b > 1e-3,
+            "cap_b LoRA must differ from cap_a (max diff {diff_a_b})"
+        );
+
+        // 4. Restore base (None): must reproduce exact base logits bit-for-bit.
+        cpu_engine.set_active_lora_adapter(None).unwrap();
+        assert_eq!(cpu_engine.live_seq_len(), 0);
+        cpu_engine.prefill_tokens(&prompt_ids, 0, false).unwrap();
+        cpu_engine
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let restored_base_logits = cpu_engine.scratch.logits.clone();
+        let restore_diff = base_logits
+            .iter()
+            .zip(restored_base_logits.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            restore_diff <= 1e-6,
+            "restoring None must reproduce base logits exactly (diff={restore_diff})"
+        );
+
+        // 5. Verify CPU batched prefill == CPU single-step prefill under active LoRA.
+        cpu_engine.set_active_lora_adapter(Some("cap_a")).unwrap();
+        for (i, &tok) in prompt_ids.iter().enumerate() {
+            cpu_engine
+                .forward_step_with_logits_copy(tok, i, false, true)
+                .unwrap();
+        }
+        cpu_engine
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let cap_a_stepwise = cpu_engine.scratch.logits.clone();
+        let batch_vs_step = cap_a_cpu_logits
+            .iter()
+            .zip(cap_a_stepwise.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            batch_vs_step < 1e-4,
+            "CPU batched prefill vs stepwise LoRA diff too large: {batch_vs_step}"
+        );
+
+        // 6. On Apple Silicon Metal hosts, verify single-CB Metal LoRA parity vs CPU LoRA.
+        if let Ok(mut metal_engine) = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(&gguf_path).unwrap(),
+            128,
+            Some(KvPrecision::GsqQ4_0),
+            ComputeDevicePreference::Metal,
+            1,
+        ) {
+            if metal_engine.uses_metal_single_cb() {
+                metal_engine
+                    .register_lora_adapter_dir("cap_a", &dir_a)
+                    .expect("register cap_a on Metal");
+                metal_engine
+                    .register_lora_adapter_dir("cap_b", &dir_b)
+                    .expect("register cap_b on Metal");
+                metal_engine
+                    .set_active_lora_adapter(Some("cap_a"))
+                    .expect("activate cap_a on Metal");
+                assert!(
+                    metal_engine.uses_metal_single_cb(),
+                    "Metal single-CB must stay active with registered Metal LoRA slab"
+                );
+                assert_eq!(
+                    metal_engine.compute_backend(),
+                    ComputeBackendKind::AppleMetal
+                );
+                metal_engine.prefill_tokens(&prompt_ids, 0, false).unwrap();
+                metal_engine
+                    .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+                    .unwrap();
+                let cap_a_metal_logits = metal_engine.scratch.logits.clone();
+                let cpu_metal_diff = cap_a_cpu_logits
+                    .iter()
+                    .zip(cap_a_metal_logits.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    cpu_metal_diff < 5e-2,
+                    "Apple Metal single-CB LoRA must match CPU LoRA (max diff={cpu_metal_diff:.6})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemma3_runtime_lora_matches_explicitly_fused_weights_on_cpu_and_metal() {
+        const ALIGN: usize = 32;
+        let n_layers = 2usize;
+        let n_embd = 64usize;
+        let n_ff = 128usize;
+        let n_head = 2usize;
+        let n_head_kv = 1usize;
+        let head_dim = 32usize;
+        let q_dim = n_head * head_dim;
+        let kv_dim = n_head_kv * head_dim;
+        let vocab_size = 32usize;
+
+        let geom = Gemma3LoraGeometry {
+            n_layers,
+            n_embd,
+            q_dim,
+            kv_dim,
+            o_in_dim: q_dim,
+            n_ff,
+        };
+        let td = tempfile::tempdir().unwrap();
+        let lora_dir = td.path().join("fused_ref_lora");
+        super::super::lora::tests::write_synthetic_gemma3_mlx_lora_dir(
+            &lora_dir, geom, 4, 2.0, 777,
+        );
+        let adapter = Gemma3LoraAdapter::load_mlx_dir("fused_ref", &lora_dir, geom)
+            .expect("load synthetic MLX adapter");
+
+        let build_f32_gguf = |fuse_with: Option<&Gemma3LoraAdapter>| -> Vec<u8> {
+            let mut tokens = vec![
+                "<pad>".to_string(),
+                "<eos>".to_string(),
+                "<bos>".to_string(),
+                "<unk>".to_string(),
+            ];
+            let mut token_types = vec![TOKEN_TYPE_CONTROL; 4];
+            for idx in 4..vocab_size {
+                tokens.push(((b'a' + ((idx - 4) as u8 % 26)) as char).to_string());
+                token_types.push(TOKEN_TYPE_NORMAL);
+            }
+            let scores = vec![0.0f32; vocab_size];
+
+            let mut kv_buf = Vec::new();
+            let mut kv_count = 0u64;
+            push_kv_str(&mut kv_buf, "general.architecture", "gemma3");
+            kv_count += 1;
+            push_kv_str(&mut kv_buf, "general.name", "micro-gemma3-lora-fuse-eq");
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.block_count", n_layers as u32);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.context_length", 128);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.embedding_length", n_embd as u32);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.feed_forward_length", n_ff as u32);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.attention.head_count", n_head as u32);
+            kv_count += 1;
+            push_kv_u32(
+                &mut kv_buf,
+                "gemma3.attention.head_count_kv",
+                n_head_kv as u32,
+            );
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.attention.key_length", head_dim as u32);
+            kv_count += 1;
+            push_kv_u32(
+                &mut kv_buf,
+                "gemma3.attention.value_length",
+                head_dim as u32,
+            );
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.attention.sliding_window", 8);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "gemma3.attention.sliding_window_pattern", 2);
+            kv_count += 1;
+            push_kv_f32(&mut kv_buf, "gemma3.rope.freq_base", 1_000_000.0);
+            kv_count += 1;
+            push_kv_f32(&mut kv_buf, "gemma3.rope.freq_base_swa", 10_000.0);
+            kv_count += 1;
+            push_kv_f32(&mut kv_buf, "gemma3.attention.layer_norm_rms_epsilon", 1e-6);
+            kv_count += 1;
+            push_kv_str(&mut kv_buf, "tokenizer.ggml.model", "llama");
+            kv_count += 1;
+            push_kv_str_arr(&mut kv_buf, "tokenizer.ggml.tokens", &tokens);
+            kv_count += 1;
+            push_kv_i32_arr(&mut kv_buf, "tokenizer.ggml.token_type", &token_types);
+            kv_count += 1;
+            push_kv_f32_arr(&mut kv_buf, "tokenizer.ggml.scores", &scores);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "tokenizer.ggml.bos_token_id", 2);
+            kv_count += 1;
+            push_kv_u32(&mut kv_buf, "tokenizer.ggml.eos_token_id", 1);
+            kv_count += 1;
+            push_kv_bool(&mut kv_buf, "tokenizer.ggml.add_bos_token", true);
+            kv_count += 1;
+
+            let maybe_fuse = |base: Vec<f32>, pair: Option<&LoraLinearPair>| -> Vec<f32> {
+                let mut w = base;
+                if let Some(p) = pair {
+                    assert_eq!(w.len(), p.out_dim * p.in_dim);
+                    for o in 0..p.out_dim {
+                        for i in 0..p.in_dim {
+                            let mut delta = 0.0f32;
+                            for r in 0..p.rank {
+                                delta += p.b_t[o * p.rank + r] * p.a_t[r * p.in_dim + i];
+                            }
+                            w[o * p.in_dim + i] += p.scale * delta;
+                        }
+                    }
+                }
+                w
+            };
+
+            let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+            tensors.push((
+                "token_embd.weight".to_string(),
+                vec![n_embd as u64, vocab_size as u64],
+                GgmlType::F32,
+                encode_f32(&det_weights(vocab_size * n_embd, 1, 0.25)),
+            ));
+            tensors.push((
+                "output_norm.weight".to_string(),
+                vec![n_embd as u64],
+                GgmlType::F32,
+                encode_f32(&vec![1.0f32; n_embd]),
+            ));
+
+            for l in 0..n_layers {
+                let s = (l + 1) * 19;
+                let ll = fuse_with.map(|ad| &ad.layers[l]);
+                tensors.push((
+                    format!("blk.{l}.attn_norm.weight"),
+                    vec![n_embd as u64],
+                    GgmlType::F32,
+                    encode_f32(&vec![1.0f32; n_embd]),
+                ));
+                tensors.push((
+                    format!("blk.{l}.attn_q.weight"),
+                    vec![n_embd as u64, q_dim as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(q_dim * n_embd, s + 1, 0.2),
+                        ll.and_then(|x| x.attn_q.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.attn_k.weight"),
+                    vec![n_embd as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(kv_dim * n_embd, s + 2, 0.2),
+                        ll.and_then(|x| x.attn_k.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.attn_v.weight"),
+                    vec![n_embd as u64, kv_dim as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(kv_dim * n_embd, s + 3, 0.2),
+                        ll.and_then(|x| x.attn_v.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.attn_q_norm.weight"),
+                    vec![head_dim as u64],
+                    GgmlType::F32,
+                    encode_f32(&vec![1.0f32; head_dim]),
+                ));
+                tensors.push((
+                    format!("blk.{l}.attn_k_norm.weight"),
+                    vec![head_dim as u64],
+                    GgmlType::F32,
+                    encode_f32(&vec![1.0f32; head_dim]),
+                ));
+                tensors.push((
+                    format!("blk.{l}.attn_output.weight"),
+                    vec![q_dim as u64, n_embd as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(n_embd * q_dim, s + 4, 0.2),
+                        ll.and_then(|x| x.attn_o.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.post_attention_norm.weight"),
+                    vec![n_embd as u64],
+                    GgmlType::F32,
+                    encode_f32(&vec![0.95f32; n_embd]),
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_norm.weight"),
+                    vec![n_embd as u64],
+                    GgmlType::F32,
+                    encode_f32(&vec![1.0f32; n_embd]),
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_gate.weight"),
+                    vec![n_embd as u64, n_ff as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(n_ff * n_embd, s + 5, 0.15),
+                        ll.and_then(|x| x.ffn_gate.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_up.weight"),
+                    vec![n_embd as u64, n_ff as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(n_ff * n_embd, s + 6, 0.15),
+                        ll.and_then(|x| x.ffn_up.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.ffn_down.weight"),
+                    vec![n_ff as u64, n_embd as u64],
+                    GgmlType::F32,
+                    encode_f32(&maybe_fuse(
+                        det_weights(n_embd * n_ff, s + 7, 0.15),
+                        ll.and_then(|x| x.ffn_down.as_ref()),
+                    )),
+                ));
+                tensors.push((
+                    format!("blk.{l}.post_ffw_norm.weight"),
+                    vec![n_embd as u64],
+                    GgmlType::F32,
+                    encode_f32(&vec![0.95f32; n_embd]),
+                ));
+            }
+
+            let mut offsets = Vec::with_capacity(tensors.len());
+            let mut cursor = 0usize;
+            for (_, _, _, data) in &tensors {
+                let aligned = cursor.div_ceil(ALIGN) * ALIGN;
+                offsets.push(aligned);
+                cursor = aligned + data.len();
+            }
+            let mut out = Vec::new();
+            out.extend_from_slice(&GGUF_MAGIC);
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            out.extend_from_slice(&kv_count.to_le_bytes());
+            out.extend_from_slice(&kv_buf);
+            for ((name, dims, qtype, _), &off) in tensors.iter().zip(offsets.iter()) {
+                write_gguf_str(&mut out, name);
+                out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+                for &d in dims {
+                    out.extend_from_slice(&d.to_le_bytes());
+                }
+                out.extend_from_slice(&qtype.id().to_le_bytes());
+                out.extend_from_slice(&(off as u64).to_le_bytes());
+            }
+            let data_start = out.len().div_ceil(ALIGN) * ALIGN;
+            out.resize(data_start, 0);
+            for ((_, _, _, data), &off) in tensors.iter().zip(offsets.iter()) {
+                let target = data_start + off;
+                if out.len() < target {
+                    out.resize(target, 0);
+                }
+                out.extend_from_slice(data);
+            }
+            out
+        };
+
+        let base_path = td.path().join("base_f32.gguf");
+        let fused_path = td.path().join("fused_f32.gguf");
+        std::fs::write(&base_path, build_f32_gguf(None)).unwrap();
+        std::fs::write(&fused_path, build_f32_gguf(Some(&adapter))).unwrap();
+
+        let prompt_ids: [u32; 19] = [
+            2, 5, 7, 11, 13, 17, 19, 23, 29, 6, 8, 12, 14, 18, 20, 24, 9, 10, 15,
+        ];
+        let decode_tok = 16u32;
+
+        // 1. Reference fused F32 model on CPU (exact F32 KV).
+        let mut fused_cpu = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(&fused_path).unwrap(),
+            128,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            1,
+        )
+        .expect("load fused F32 CPU");
+        fused_cpu.prefill_tokens(&prompt_ids, 0, false).unwrap();
+        fused_cpu
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let fused_logits = fused_cpu.scratch.logits.clone();
+
+        // 2. Runtime LoRA on CPU (batched prefill > 16 tokens + single-step decode).
+        let mut lora_cpu = NativeGemma3Engine::from_gguf_with_kv_and_device(
+            GgufModelFile::open(&base_path).unwrap(),
+            128,
+            Some(KvPrecision::F32),
+            ComputeDevicePreference::Cpu,
+            1,
+        )
+        .expect("load base F32 CPU");
+        lora_cpu
+            .register_lora_adapter_dir("fused_ref", &lora_dir)
+            .unwrap();
+        lora_cpu.set_active_lora_adapter(Some("fused_ref")).unwrap();
+        lora_cpu.prefill_tokens(&prompt_ids, 0, false).unwrap();
+        lora_cpu
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let lora_cpu_batch_logits = lora_cpu.scratch.logits.clone();
+        let diff_cpu_batch = fused_logits
+            .iter()
+            .zip(lora_cpu_batch_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_cpu_batch < 1e-4,
+            "CPU batched runtime LoRA MUST equal explicitly fused weights (max diff={diff_cpu_batch:.8})"
+        );
+
+        // 3. Runtime LoRA on CPU (strictly stepwise decode for every prompt token).
+        lora_cpu.reset_kv();
+        for (pos, &tok) in prompt_ids.iter().enumerate() {
+            lora_cpu
+                .forward_step_with_logits_copy(tok, pos, false, true)
+                .unwrap();
+        }
+        lora_cpu
+            .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+            .unwrap();
+        let diff_cpu_step = fused_logits
+            .iter()
+            .zip(lora_cpu.scratch.logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_cpu_step < 1e-4,
+            "CPU stepwise runtime LoRA MUST equal explicitly fused weights (max diff={diff_cpu_step:.8})"
+        );
+
+        // 4. Apple Metal single-CB batched prefill + decode vs fused Metal single-CB.
+        if let (Ok(mut fused_metal), Ok(mut lora_metal)) = (
+            NativeGemma3Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::open(&fused_path).unwrap(),
+                128,
+                Some(KvPrecision::GsqQ4_0),
+                ComputeDevicePreference::Metal,
+                1,
+            ),
+            NativeGemma3Engine::from_gguf_with_kv_and_device(
+                GgufModelFile::open(&base_path).unwrap(),
+                128,
+                Some(KvPrecision::GsqQ4_0),
+                ComputeDevicePreference::Metal,
+                1,
+            ),
+        ) {
+            if fused_metal.uses_metal_single_cb() && lora_metal.uses_metal_single_cb() {
+                lora_metal
+                    .register_lora_adapter_dir("fused_ref", &lora_dir)
+                    .unwrap();
+                lora_metal
+                    .set_active_lora_adapter(Some("fused_ref"))
+                    .unwrap();
+                fused_metal.prefill_tokens(&prompt_ids, 0, false).unwrap();
+                fused_metal
+                    .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+                    .unwrap();
+                lora_metal.prefill_tokens(&prompt_ids, 0, false).unwrap();
+                lora_metal
+                    .forward_step_with_logits_copy(decode_tok, prompt_ids.len(), true, true)
+                    .unwrap();
+                let diff_metal = fused_metal
+                    .scratch
+                    .logits
+                    .iter()
+                    .zip(lora_metal.scratch.logits.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff_metal < 2e-2,
+                    "Apple Metal single-CB runtime LoRA MUST equal fused Metal weights (max diff={diff_metal:.8})"
+                );
+            }
+        }
     }
 }

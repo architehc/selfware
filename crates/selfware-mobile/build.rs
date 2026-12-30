@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 /// Root engine modules whose `#[cfg(test)]` suites reference `tempfile::`.
 const ENGINE_MODS_WITH_TEST_TEMPFILE: &[&str] = &[
     "gguf_loader",
+    "lora",
     "quant_kernels",
     "gpu_metal",
     "compute_backend",

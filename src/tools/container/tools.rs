@@ -513,20 +513,18 @@ pub(crate) fn extract_offline_dockerfile_external_base_images(
                     }
                 }
             }
-            "ENV" => {
-                if tokens.len() >= 2 {
-                    if tokens[1].contains('=') {
-                        for spec in &tokens[1..] {
-                            if let Some((k, v)) = spec.split_once('=') {
-                                let exp = expand_dockerfile_vars(v, &stage_vars, 0);
-                                stage_vars.insert(k.trim().to_string(), Some(exp));
-                            }
+            "ENV" if tokens.len() >= 2 => {
+                if tokens[1].contains('=') {
+                    for spec in &tokens[1..] {
+                        if let Some((k, v)) = spec.split_once('=') {
+                            let exp = expand_dockerfile_vars(v, &stage_vars, 0);
+                            stage_vars.insert(k.trim().to_string(), Some(exp));
                         }
-                    } else {
-                        let val_joined = tokens[2..].join(" ");
-                        let exp = expand_dockerfile_vars(&val_joined, &stage_vars, 0);
-                        stage_vars.insert(tokens[1].clone(), Some(exp));
                     }
+                } else {
+                    let val_joined = tokens[2..].join(" ");
+                    let exp = expand_dockerfile_vars(&val_joined, &stage_vars, 0);
+                    stage_vars.insert(tokens[1].clone(), Some(exp));
                 }
             }
             "FROM" => {

@@ -266,7 +266,7 @@ pub(crate) fn source_files(
     Ok(walk)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, unix)), allow(dead_code))]
 pub(crate) fn apply_git_visible_filter(
     walk: &mut SourceWalk,
     target: &Path,

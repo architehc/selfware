@@ -780,6 +780,7 @@ impl StreamingResponse {
         let mut latest_raw_prompt_snapshot: Option<(Usage, bool)> = None;
         let mut raw_reported_total: usize = 0;
         let mut finish_reason: Option<String> = None;
+        let mut latest_execution_attribution: Option<types::RuntimeExecutionAttribution> = None;
         let mut logprobs: Option<serde_json::Value> = None;
         let mut saw_events = false;
         let mut saw_done = false;
@@ -865,6 +866,10 @@ impl StreamingResponse {
                 StreamChunk::FinishReason(reason) => {
                     saw_events = true;
                     finish_reason = Some(reason);
+                }
+                StreamChunk::ExecutionAttribution(attr) => {
+                    saw_events = true;
+                    latest_execution_attribution = Some(attr);
                 }
                 StreamChunk::Error(msg) => {
                     // Typed error (AGENTS.md rule 3): a provider error event
@@ -1037,7 +1042,7 @@ impl StreamingResponse {
                 usage: final_usage,
                 effective_max_tokens,
                 max_tokens_clamped,
-                execution_attribution: None,
+                execution_attribution: latest_execution_attribution,
             },
             final_coverage,
             winning_prompt_floor_verified,
@@ -1261,6 +1266,9 @@ pub enum StreamChunk {
     /// the backend includes it on the SSE choice; consumers that don't care
     /// can safely ignore it.
     FinishReason(String),
+    /// Authoritative post-turn runtime execution attribution emitted on the
+    /// terminal SSE chunk (reflecting any mid-prefill or mid-decode GPU->CPU fallback).
+    ExecutionAttribution(types::RuntimeExecutionAttribution),
     /// The provider sent an error event mid-stream (e.g. an OpenAI-style
     /// `{"error": {...}}` object). Carries the error message.
     Error(String),
@@ -1458,6 +1466,16 @@ pub(crate) fn parse_sse_event(
         if let Some(err) = json.get("error") {
             // Gateways can include billable usage with their terminal error.
             // Preserve it before the error causes collection to stop.
+            if let Some(attr_val) = json.get("execution_attribution") {
+                if !attr_val.is_null() {
+                    if let Ok(attr) = serde_json::from_value::<types::RuntimeExecutionAttribution>(
+                        attr_val.clone(),
+                    ) {
+                        chunks.push(StreamChunk::ExecutionAttribution(attr));
+                    }
+                }
+            }
+
             if let Some(usage_val) = json.get("usage") {
                 let coverage = super::usage::UsageCoverage::from_json(usage_val);
                 if let Ok(usage) = serde_json::from_value::<Usage>(usage_val.clone()) {
@@ -1525,6 +1543,16 @@ pub(crate) fn parse_sse_event(
         if let Some(logprobs) = choice.and_then(|c| c.get("logprobs")).cloned() {
             if !logprobs.is_null() {
                 chunks.push(StreamChunk::Logprobs(logprobs));
+            }
+        }
+
+        if let Some(attr_val) = json.get("execution_attribution") {
+            if !attr_val.is_null() {
+                if let Ok(attr) =
+                    serde_json::from_value::<types::RuntimeExecutionAttribution>(attr_val.clone())
+                {
+                    chunks.push(StreamChunk::ExecutionAttribution(attr));
+                }
             }
         }
 

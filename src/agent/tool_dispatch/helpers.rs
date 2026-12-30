@@ -968,13 +968,50 @@ impl ExplicitEditContract {
                 let target_norm = target.replace('\\', "/");
                 let target_clean = target_norm.trim_start_matches("./");
                 let target_base = target_clean.rsplit('/').next().unwrap_or(target_clean);
+                let mut snapshot_found_for_target = false;
+                let expected_post_text = file_snapshots.iter().find_map(|(p, _, post_opt)| {
+                    let pn = p.replace('\\', "/");
+                    let pc = pn.trim_start_matches("./");
+                    let pb = pc.rsplit('/').next().unwrap_or(pc);
+                    let matched = pc == target_clean
+                        || pc.ends_with(&format!("/{target_clean}"))
+                        || target_clean.ends_with(&format!("/{pc}"))
+                        || (!target_clean.contains('/') && pb == target_base);
+                    if !matched {
+                        return None;
+                    }
+                    snapshot_found_for_target = true;
+                    post_opt
+                        .as_ref()
+                        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                        .map(str::to_string)
+                });
+                if snapshot_found_for_target && expected_post_text.is_none() {
+                    return false;
+                }
                 tool_calls[last_edit_idx + 1..].iter().any(|tc| {
                     if !tc.success || tc.tool_name != "file_read" {
                         return false;
                     }
+                    let Some(raw_res) = tc.result.as_deref() else {
+                        return false;
+                    };
+                    let Some((parsed_path, is_whole, read_content)) =
+                        crate::agent::task_runner::parse_verified_file_read_payload(
+                            raw_res,
+                            Some(&tc.arguments),
+                        )
+                    else {
+                        return false;
+                    };
+                    if !is_whole {
+                        return false;
+                    }
                     let args: Value = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
-                    args.get("path")
+                    let path_matches = args
+                        .get("path")
                         .and_then(Value::as_str)
+                        .or(parsed_path.as_deref())
                         .is_some_and(|read_p| {
                             let rn = read_p.replace('\\', "/");
                             let rc = rn.trim_start_matches("./");
@@ -983,7 +1020,22 @@ impl ExplicitEditContract {
                                 || rc.ends_with(&format!("/{target_clean}"))
                                 || target_clean.ends_with(&format!("/{rc}"))
                                 || (!target_clean.contains('/') && rb == target_base)
-                        })
+                        });
+                    if !path_matches {
+                        return false;
+                    }
+                    match expected_post_text.as_deref() {
+                        Some(exp) => {
+                            crate::agent::task_runner::evaluate_output_contract(&read_content, exp)
+                                .exact_bytes_match
+                                || crate::agent::task_runner::evaluate_output_contract(
+                                    read_content.trim_end_matches(['\r', '\n']),
+                                    exp.trim_end_matches(['\r', '\n']),
+                                )
+                                .exact_bytes_match
+                        }
+                        None => true,
+                    }
                 })
             });
 
@@ -2802,7 +2854,7 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
     // `git diff --output=out`, `git diff --ext-diff`, `tree -o out`) never slip
     // past the prefix allowlist below.
     match prog_lower {
-        "find" => {
+        "find"
             if lower_prog_args.iter().any(|w| {
                 matches!(
                     w.as_str(),
@@ -2816,56 +2868,47 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
                         | "-fprintf"
                         | "-fls"
                 )
-            }) {
-                return false;
-            }
+            }) =>
+        {
+            return false;
         }
-        "git" => {
-            if git_invocation_has_write_or_exec_option(raw_prog_args) {
-                return false;
-            }
+        "git" if git_invocation_has_write_or_exec_option(raw_prog_args) => {
+            return false;
         }
-        "tree" => {
+        "tree"
             if has_short_option_char(raw_prog_args, 'o')
                 || has_short_option_char(raw_prog_args, 'R')
-                || has_long_option_or_abbrev(raw_prog_args, "output")
-            {
-                return false;
-            }
+                || has_long_option_or_abbrev(raw_prog_args, "output") =>
+        {
+            return false;
         }
-        "rg" => {
-            if lower_prog_args
-                .iter()
-                .take_while(|t| t.as_str() != "--")
-                .any(|t| t == "--pre" || t.starts_with("--pre=") || t.starts_with("--pre-glob"))
-                || has_long_option_or_abbrev(raw_prog_args, "hostname-bin")
-            {
-                return false;
-            }
+        "rg" if lower_prog_args
+            .iter()
+            .take_while(|t| t.as_str() != "--")
+            .any(|t| t == "--pre" || t.starts_with("--pre=") || t.starts_with("--pre-glob"))
+            || has_long_option_or_abbrev(raw_prog_args, "hostname-bin") =>
+        {
+            return false;
         }
-        "file" => {
+        "file"
             if has_short_option_char(raw_prog_args, 'C')
-                || has_long_option_or_abbrev(raw_prog_args, "compile")
-            {
-                return false;
-            }
+                || has_long_option_or_abbrev(raw_prog_args, "compile") =>
+        {
+            return false;
         }
-        "date" => {
+        "date"
             if has_short_option_char(raw_prog_args, 's')
-                || has_long_option_or_abbrev(raw_prog_args, "set")
-            {
-                return false;
-            }
+                || has_long_option_or_abbrev(raw_prog_args, "set") =>
+        {
+            return false;
         }
         "sed" => {
             return sed_args_are_observational(raw_prog_args);
         }
-        "uniq" => {
-            if uniq_non_option_operands(raw_prog_args) >= 2 {
-                return false;
-            }
+        "uniq" if uniq_non_option_operands(raw_prog_args) >= 2 => {
+            return false;
         }
-        "less" | "more" => {
+        "less" | "more"
             if has_short_option_char(raw_prog_args, 'o')
                 || has_short_option_char(raw_prog_args, 'O')
                 || has_long_option_or_abbrev(raw_prog_args, "log-file")
@@ -2874,10 +2917,9 @@ pub(crate) fn shell_command_is_observational(command: &str) -> bool {
                     .iter()
                     .map(String::as_str)
                     .take_while(|t| *t != "--")
-                    .any(|t| t.starts_with('+'))
-            {
-                return false;
-            }
+                    .any(|t| t.starts_with('+')) =>
+        {
+            return false;
         }
         "xdotool" => {
             let Some(sub) = lower_prog_args.first().map(String::as_str) else {
@@ -5563,7 +5605,17 @@ mod p0_2_contract_classifier_tests {
                 r#"{"path":"app.py","old_str":"return 1","new_str":"return 2"}"#,
                 true,
             ),
-            log_call("file_read", r#"{"path":"app.py"}"#, true),
+            ToolCallLog {
+                timestamp: chrono::Utc::now(),
+                tool_name: "file_read".to_string(),
+                arguments: r#"{"path":"app.py"}"#.to_string(),
+                result: Some(
+                    r#"{"path":"app.py","content":"def answer():\n    return 2\n","lines_returned":2,"total_lines":2}"#
+                        .to_string(),
+                ),
+                success: true,
+                duration_ms: Some(1),
+            },
         ];
         let slq_snap = vec![(
             "app.py".to_string(),

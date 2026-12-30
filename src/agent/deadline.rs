@@ -249,6 +249,10 @@ fn carries_tool_markup(line: &str) -> bool {
 pub const PARTIAL_REVIEW_LABEL: &str = "PARTIAL — NOT A COMPLETED REVIEW";
 /// Label carried by the partial result of any other run.
 pub const PARTIAL_TASK_LABEL: &str = "PARTIAL — NOT A COMPLETED TASK";
+/// Label carried by a timeout/call-cap partial result after filesystem mutations were
+/// observed and reconciled against disk (`P0.5` & `P1.5`).
+pub const PARTIAL_RECONCILED_TIMEOUT_LABEL: &str =
+    "PARTIAL_RECONCILED_TIMEOUT — NOT A COMPLETED TASK";
 
 /// Bound on the last assistant text carried in a partial result.
 const PARTIAL_TEXT_MAX_CHARS: usize = 16_000;
@@ -337,13 +341,32 @@ impl Agent {
 
     /// The forecast of the next call and the final answer from this run's
     /// measured calls ([`CallForecast`]).
+    ///
+    /// When the task requests a short/exact completion response (`P0.4b`),
+    /// caps the forecasted final-answer token count to `<= 24` tokens so a
+    /// 1-token `EDIT_OK` / `SELFWARE_BENCH_OK` reply is never forecast as a
+    /// ~6,526-token (~554s) full report.
     pub(super) fn call_forecast(&self) -> CallForecast {
         let draft = self
             .wrap_up
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .draft_completion_tokens;
-        CallForecast::from_calls(&self.client.call_shapes(), draft)
+        let mut forecast = CallForecast::from_calls(&self.client.call_shapes(), draft);
+        let task = self
+            .current_checkpoint
+            .as_ref()
+            .map(|c| c.task_description.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.current_task_context.as_str());
+        if !task.is_empty()
+            && (super::verification::exact_response_target(task).is_some()
+                || super::task_runner::task_requests_exact_output(task)
+                || super::task_runner::extract_explicit_exact_literal(task).is_some())
+        {
+            forecast.answer_completion_tokens = forecast.answer_completion_tokens.min(24);
+        }
+        forecast
     }
 
     /// Remaining wall seconds, tokens and dollars for each configured limit.
@@ -529,11 +552,20 @@ impl Agent {
             detail = %window.detail,
             "wrap-up directive injected"
         );
+        let pending_post_edit_readback =
+            self.total_mutating_tool_calls() > 0 && !self.post_mutation_readback_verified();
+        let stop_instruction = if pending_post_edit_readback {
+            "Stop broad exploration: do not start unrelated searches or new approaches (finish \
+             any pending `file_read` verification on modified file(s), then write your FINAL \
+             ANSWER NOW)."
+        } else {
+            "Stop exploring: do not start new reads, searches or approaches. \
+             Write your FINAL ANSWER NOW from what you already have."
+        };
         self.messages.push(Message::user(format!(
             "<selfware_system_directive>\n\
              {headline}: {left} — there is room for one more answer, not for more \
-             exploration. Stop exploring: do not start new reads, searches or approaches. \
-             Write your FINAL ANSWER NOW from what you already have. Label every area you did \
+             exploration. {stop_instruction} Label every area you did \
              not finish as UNFINISHED (not checked), and do not present unchecked areas as \
              reviewed.\n\
              </selfware_system_directive>"
@@ -773,12 +805,14 @@ impl Agent {
         // or the token/cost budget: each ends the run mid-work with no
         // answer. (Replay of val083 b2_163840 on the fixed build hit the 3M
         // token cap at 678 s with areas 1–6 written up and carried nothing.)
-        let stopped_mid_work = self.last_run_failure_mode().is_some_and(|fm| {
-            matches!(
-                fm.kind,
-                FailureKind::Timeout | FailureKind::CallTimeCap | FailureKind::BudgetExhausted
-            )
-        });
+        let is_timeout_or_call_cap = self
+            .last_run_failure_mode()
+            .is_some_and(|fm| matches!(fm.kind, FailureKind::Timeout | FailureKind::CallTimeCap))
+            || crate::errors::is_timeout_error_chain(err);
+        let stopped_mid_work = is_timeout_or_call_cap
+            || self
+                .last_run_failure_mode()
+                .is_some_and(|fm| fm.kind == FailureKind::BudgetExhausted);
         if !stopped_mid_work {
             return None;
         }
@@ -790,7 +824,13 @@ impl Agent {
             .compressor
             .render_work_ledger(PARTIAL_LEDGER_TOKEN_CAP)
             .filter(|l| !l.trim().is_empty());
-        let label = if self.task_is_read_only {
+        let has_mutations = self.total_mutating_tool_calls() > 0
+            || !self.reconciled_mutation_receipts().is_empty()
+            || !self.written_paths().is_empty()
+            || self.shell_write_evidence();
+        let label = if is_timeout_or_call_cap && has_mutations {
+            PARTIAL_RECONCILED_TIMEOUT_LABEL
+        } else if self.task_is_read_only {
             PARTIAL_REVIEW_LABEL
         } else {
             PARTIAL_TASK_LABEL

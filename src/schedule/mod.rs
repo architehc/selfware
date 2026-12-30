@@ -2067,7 +2067,7 @@ pub fn parse_linux_power_supply_dir(dir: &Path) -> Result<bool, String> {
     Ok(saw_mains_online && !any_battery_discharging)
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn parse_pmset_ac_power_output(
     out: &std::process::Output,
 ) -> Result<bool, ScheduleValidationError> {

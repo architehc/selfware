@@ -273,11 +273,17 @@ async fn run_cmd_outcome(program: &str, args: &[&str]) -> CmdProbeOutcome {
     run_cmd_outcome_with_preserve(program, args, &[]).await
 }
 
-async fn run_container_probe_cmd(program: &str, args: &[&str]) -> Option<String> {
-    match run_cmd_outcome_with_preserve(
+async fn run_container_probe_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    match run_cmd_outcome_with_preserve_and_semaphore(
         program,
         args,
         crate::safety::process_env::CONTAINER_RUNTIME_ENV,
+        timeout,
+        &DOCTOR_PROBE_SEMAPHORE,
     )
     .await
     {
@@ -638,9 +644,14 @@ pub(crate) fn evaluate_container_runtime_probe(
 }
 
 async fn check_container_runtime(name: &str, bin: &str) -> DoctorCheck {
-    let version_output = run_container_probe_cmd(bin, &["--version"]).await;
+    // Keep daemon `info` probe bounded to 2s so an installed `docker` CLI with
+    // Docker Desktop stopped never stalls `selfware doctor` for 15+ seconds.
+    const CONTAINER_DAEMON_INFO_TIMEOUT: Duration = Duration::from_secs(2);
+    let version_output =
+        run_container_probe_cmd_with_timeout(bin, &["--version"], CONTAINER_DAEMON_INFO_TIMEOUT)
+            .await;
     let info_output = if version_output.is_some() {
-        run_container_probe_cmd(bin, &["info"]).await
+        run_container_probe_cmd_with_timeout(bin, &["info"], CONTAINER_DAEMON_INFO_TIMEOUT).await
     } else {
         None
     };
@@ -654,7 +665,10 @@ async fn check_container_compose(
     fallback: (&str, &[&str]),
     hint_key: &str,
 ) -> DoctorCheck {
-    if let Some(output) = run_container_probe_cmd(primary.0, primary.1).await {
+    const COMPOSE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    if let Some(output) =
+        run_container_probe_cmd_with_timeout(primary.0, primary.1, COMPOSE_PROBE_TIMEOUT).await
+    {
         return DoctorCheck {
             name: name.to_string(),
             category: Category::ContainerTools,
@@ -664,7 +678,9 @@ async fn check_container_compose(
             fix_hint: None,
         };
     }
-    if let Some(output) = run_container_probe_cmd(fallback.0, fallback.1).await {
+    if let Some(output) =
+        run_container_probe_cmd_with_timeout(fallback.0, fallback.1, COMPOSE_PROBE_TIMEOUT).await
+    {
         return DoctorCheck {
             name: fallback_name.to_string(),
             category: Category::ContainerTools,
@@ -778,7 +794,16 @@ async fn check_tool(
 
 /// Check a tool that uses direct `<tool> --version` or `npx --no-install <tool> --version`.
 async fn check_npx_tool(name: &str, category: Category, tool: &str) -> DoctorCheck {
-    if let Some(output) = run_cmd(tool, &["--version"]).await {
+    const NPX_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+    if let CmdProbeOutcome::Ok(output) = run_cmd_outcome_with_preserve_and_semaphore(
+        tool,
+        &["--version"],
+        &[],
+        NPX_PROBE_TIMEOUT,
+        &DOCTOR_PROBE_SEMAPHORE,
+    )
+    .await
+    {
         let version = extract_version(&output);
         return DoctorCheck {
             name: name.to_string(),
@@ -789,10 +814,22 @@ async fn check_npx_tool(name: &str, category: Category, tool: &str) -> DoctorChe
             fix_hint: None,
         };
     }
-    let npx_output = if is_doctor_offline_active() {
-        run_cmd("npx", &["--offline", "--no-install", tool, "--version"]).await
+    let npx_args: &[&str] = if is_doctor_offline_active() {
+        &["--offline", "--no-install", tool, "--version"]
     } else {
-        run_cmd("npx", &["--no-install", tool, "--version"]).await
+        &["--no-install", tool, "--version"]
+    };
+    let npx_output = match run_cmd_outcome_with_preserve_and_semaphore(
+        "npx",
+        npx_args,
+        &[],
+        NPX_PROBE_TIMEOUT,
+        &DOCTOR_PROBE_SEMAPHORE,
+    )
+    .await
+    {
+        CmdProbeOutcome::Ok(out) => Some(out),
+        _ => None,
     };
     if let Some(output) = npx_output {
         let version = extract_version(&output);
@@ -1328,17 +1365,43 @@ pub fn config_checks(config: &crate::config::Config) -> Vec<DoctorCheck> {
                 fix_hint: None,
             });
         }
-        None => out.push(DoctorCheck {
-            name: "config file".to_string(),
-            category: Category::Configuration,
-            status: CheckStatus::Ok,
-            version: Some("none found — built-in defaults".to_string()),
-            message: "none found — using built-in defaults".to_string(),
-            fix_hint: Some(
-                "Run `selfware init` to create a config, or write ~/.config/selfware/config.toml."
-                    .to_string(),
-            ),
-        }),
+        None => {
+            let defaults = crate::config::Config::default();
+            let has_explicit_provider = !matches!(
+                config.source_of("endpoint"),
+                crate::config::ConfigSource::Default
+            ) || !matches!(
+                config.source_of("model"),
+                crate::config::ConfigSource::Default
+            ) || config.endpoint != defaults.endpoint
+                || config.model != defaults.model;
+            if has_explicit_provider {
+                out.push(DoctorCheck {
+                    name: "config file".to_string(),
+                    category: Category::Configuration,
+                    status: CheckStatus::Warning,
+                    version: Some("none found — explicit CLI/env overrides".to_string()),
+                    message: "none found — using explicit CLI/env overrides without a config file"
+                        .to_string(),
+                    fix_hint: Some(
+                        "Run `selfware init` to create a config, or write ~/.config/selfware/config.toml."
+                            .to_string(),
+                    ),
+                });
+            } else {
+                out.push(DoctorCheck {
+                    name: "config file".to_string(),
+                    category: Category::Configuration,
+                    status: CheckStatus::Missing,
+                    version: Some("none found — unconfigured".to_string()),
+                    message: "no config file found and no explicit provider configured".to_string(),
+                    fix_hint: Some(
+                        "Run `selfware init` or `selfware guide --use lfm3 --yes` to create a config, or write ~/.config/selfware/config.toml."
+                            .to_string(),
+                    ),
+                });
+            }
+        }
     }
 
     // Endpoint URL parses and uses an HTTP(S) scheme with a host.
@@ -1405,12 +1468,12 @@ pub fn config_checks(config: &crate::config::Config) -> Vec<DoctorCheck> {
             status: CheckStatus::Ok,
             version: None,
             message: format!(
-                "{} entr{} resolve",
+                "{} {}",
                 config.safety.allowed_paths.len(),
                 if config.safety.allowed_paths.len() == 1 {
-                    "y"
+                    "entry resolves"
                 } else {
-                    "ies"
+                    "entries resolve"
                 }
             ),
             fix_hint: None,

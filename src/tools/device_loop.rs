@@ -832,7 +832,7 @@ fn resolve_python_executable() -> &'static str {
     #[cfg(windows)]
     {
         static PY: OnceLock<&'static str> = OnceLock::new();
-        *PY.get_or_init(|| {
+        PY.get_or_init(|| {
             use crate::safety::process_env::SanitizedEnvExt;
             if std::process::Command::new("python3")
                 .sanitized_env()

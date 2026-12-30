@@ -10,7 +10,7 @@
 //! documentation from the current checkout.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -8113,30 +8113,32 @@ fn normalize_boot_piped_line(raw: &str) -> String {
 }
 
 fn next_boot_chat_question(
-    editor: Option<&mut crate::input::SelfwareEditor>,
-    stdin: &std::io::Stdin,
+    editor: &mut Option<crate::input::SelfwareEditor>,
+    _stdin: &std::io::Stdin,
     is_tty: bool,
 ) -> Result<Option<String>> {
-    if let Some(ed) = editor {
+    if let Some(ed) = editor.as_mut() {
         loop {
-            match crate::maybe_block_in_place(|| ed.read_line())? {
-                crate::input::ReadlineResult::Line(s) => return Ok(Some(s)),
-                crate::input::ReadlineResult::Interrupt
-                | crate::input::ReadlineResult::HostCommand(_) => continue,
-                crate::input::ReadlineResult::Eof => return Ok(None),
+            match crate::maybe_block_in_place(|| ed.read_line()) {
+                Ok(crate::input::ReadlineResult::Line(s)) => return Ok(Some(s)),
+                Ok(
+                    crate::input::ReadlineResult::Interrupt
+                    | crate::input::ReadlineResult::HostCommand(_),
+                ) => continue,
+                Ok(crate::input::ReadlineResult::Eof) => return Ok(None),
+                Err(_) => {
+                    // Graceful fallback when `TERM=dumb` or a minimal PTY does not
+                    // respond to reedline's VT100 cursor-position DSR (`\x1b[6n`).
+                    *editor = None;
+                    break;
+                }
             }
         }
     }
 
-    if is_tty {
-        print!("boot> ");
-        std::io::stdout().flush()?;
-    }
-    let mut line = String::new();
-    if stdin.lock().read_line(&mut line)? == 0 {
-        return Ok(None);
-    }
-    Ok(Some(normalize_boot_piped_line(&line)))
+    let prompt = if is_tty { "boot> " } else { "" };
+    Ok(super::wizard::read_stdin_line_interruptible(prompt, true)?
+        .map(|line| normalize_boot_piped_line(&line)))
 }
 
 pub(crate) async fn ensure_verified_boot_chat_engine_with<Boot, BootFut, KindFn, ShutdownFn>(
@@ -8176,8 +8178,14 @@ where
 /// `llama-server` required unless `SELFWARE_USE_LLAMA_SERVER=1`), print the
 /// measured hardware & capability banner, and run the interactive Q&A REPL.
 pub async fn run_boot_chat() -> Result<()> {
+    run_boot_chat_for_path(None).await
+}
+
+/// Variant of [`run_boot_chat`] honoring an explicit `--config <path>` target.
+pub async fn run_boot_chat_for_path(explicit_config_path: Option<PathBuf>) -> Result<()> {
     let boot_dir = model::boot_dir();
     let mut env = probe_boot_chat_environment(&boot_dir);
+    let target_cfg_path = explicit_config_path.unwrap_or_else(super::wizard::default_config_path);
 
     println!(
         "  Booting FunctionGemma 270M hardware-guided onboarding (pure-Rust backend: {})...",
@@ -8204,7 +8212,10 @@ pub async fn run_boot_chat() -> Result<()> {
         .build()?;
     let stdin = std::io::stdin();
     let is_tty = stdin.is_terminal();
-    let mut editor = if is_tty {
+    let term_is_dumb = std::env::var("TERM")
+        .ok()
+        .is_some_and(|t| t.trim().is_empty() || t.trim().eq_ignore_ascii_case("dumb"));
+    let mut editor = if is_tty && !term_is_dumb {
         crate::input::SelfwareEditor::with_custom_prompt(
             crate::input::InputConfig {
                 history_path: None,
@@ -8225,7 +8236,7 @@ pub async fn run_boot_chat() -> Result<()> {
         let mut active_model: Option<String> = Some(model::SHIPPED_BOOT_MODEL_ID.to_string());
         let adb_runner = crate::cli::mobile_cmd::SystemAdbRunner;
         loop {
-            let Some(raw_line) = next_boot_chat_question(editor.as_mut(), &stdin, is_tty)? else {
+            let Some(raw_line) = next_boot_chat_question(&mut editor, &stdin, is_tty)? else {
                 break; // EOF
             };
             let question = raw_line.trim();
@@ -8247,7 +8258,7 @@ pub async fn run_boot_chat() -> Result<()> {
                             "model_slug": parts[1],
                             "target": "guide"
                         });
-                        let cfg_path = super::wizard::default_config_path();
+                        let cfg_path = target_cfg_path.clone();
                         let proposal = classify_boot_tool_capability_proposal_with_paths(
                             "switch_model",
                             &tool_args,
@@ -8295,7 +8306,7 @@ pub async fn run_boot_chat() -> Result<()> {
                     } else {
                         ("probe_mobile_device", serde_json::json!({ "platform": "auto" }))
                     };
-                    let cfg_path = super::wizard::default_config_path();
+                    let cfg_path = target_cfg_path.clone();
                     let proposal = classify_boot_tool_capability_proposal_with_paths(
                         tool,
                         &args,
@@ -8333,7 +8344,7 @@ pub async fn run_boot_chat() -> Result<()> {
                 continue;
             }
 
-            let snippet = retrieve_bundled_snippet(question);
+            let _snippet = retrieve_bundled_snippet(question);
             let body = build_boot_chat_routing_request(question);
             match ask_once_structured(&client, &base_url, &body).await {
                 Ok(reply) => {
@@ -8353,7 +8364,7 @@ pub async fn run_boot_chat() -> Result<()> {
                     };
 
                     if let Some((tool_name, tool_args)) = resolved_call {
-                        let cfg_path = super::wizard::default_config_path();
+                        let cfg_path = target_cfg_path.clone();
                         let proposal = classify_boot_tool_capability_proposal_with_paths(
                             &tool_name,
                             &tool_args,
@@ -8385,34 +8396,16 @@ pub async fn run_boot_chat() -> Result<()> {
                                 proposal.capabilities.display_bracketed()
                             )
                         };
-                        let follow_up_question = format!(
-                            "{question}\n\n[FunctionGemma tool `{tool_name}` result]\n{tool_output}\n\nSummarize this clearly and concisely for the user.",
+                        // Return the deterministic tool summary directly rather than
+                        // feeding `tool_output` back into FunctionGemma 270M with
+                        // `tool_choice: "none"` (FunctionGemma is a function-router,
+                        // not a prose summarizer, and emitted canned safety refusals
+                        // that hid valid hardware/config outcomes).
+                        let safe = crate::safety::redact::redact_secrets(&tool_output);
+                        println!(
+                            "\n{}\n",
+                            crate::output::live::escape_controls(&safe)
                         );
-                        let mut follow_body = build_hardware_guided_messages_with_tools(
-                            &follow_up_question,
-                            snippet.as_deref(),
-                            &env,
-                            functiongemma_desktop_tools_json(),
-                        );
-                        follow_body["tool_choice"] = serde_json::json!("none");
-                        match ask_once_structured(&client, &base_url, &follow_body).await {
-                            Ok(final_reply)
-                                if !final_reply.content.is_empty()
-                                    && !final_reply.content.contains("<start_function_call>") =>
-                            {
-                                let safe = crate::safety::redact::redact_secrets(&final_reply.content);
-                                println!(
-                                    "\n{}\n",
-                                    crate::output::live::escape_controls(&safe)
-                                );
-                            }
-                            _ => {
-                                println!(
-                                    "\n{}\n",
-                                    crate::output::live::escape_controls(&tool_output)
-                                );
-                            }
-                        }
                     } else if !reply.content.is_empty() {
                         let safe = crate::safety::redact::redact_secrets(&reply.content);
                         println!(

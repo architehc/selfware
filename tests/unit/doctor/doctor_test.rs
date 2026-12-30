@@ -621,3 +621,54 @@ async fn doctor_explicit_endpoint_and_model_override_updates_configuration_check
         "http://127.0.0.1:59999/v1"
     );
 }
+
+#[test]
+fn doctor_with_no_config_file_never_reports_pass_or_healthy_and_exits_nonzero() {
+    let bare = crate::config::Config::default();
+    assert!(bare.loaded_config_path().is_none());
+    let checks = config_checks(&bare);
+    let cfg_file_check = checks
+        .iter()
+        .find(|c| c.name == "config file")
+        .expect("config file check present");
+    assert_eq!(
+        cfg_file_check.status,
+        CheckStatus::Missing,
+        "missing config file with default provider must be CheckStatus::Missing ([FAIL]), never [PASS]"
+    );
+
+    let report = DoctorReport {
+        checks,
+        health: OverallHealth::Broken,
+        languages: vec![ProjectLanguage::Rust],
+        skipped_other_languages: 0,
+    };
+    assert_eq!(
+        report.exit_code(),
+        i32::from(crate::errors::EXIT_CONFIG_ERROR)
+    );
+    let json = report.to_json_value(None);
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["health"], "broken");
+    assert_eq!(
+        json["exit_code"],
+        i32::from(crate::errors::EXIT_CONFIG_ERROR)
+    );
+
+    // Even with an explicit CLI `--endpoint` override and no config file on disk,
+    // `config file` is Warning ([WARN], degraded), never [PASS] or healthy.
+    let mut cli_ep_cfg = crate::config::Config {
+        endpoint: "http://127.0.0.1:1234/v1".to_string(),
+        ..crate::config::Config::default()
+    };
+    cli_ep_cfg.sources.set(
+        "endpoint",
+        crate::config::ConfigSource::CliArg("--endpoint".to_string()),
+    );
+    let cli_checks = config_checks(&cli_ep_cfg);
+    let cli_file_check = cli_checks
+        .iter()
+        .find(|c| c.name == "config file")
+        .expect("config file check present");
+    assert_eq!(cli_file_check.status, CheckStatus::Warning);
+}

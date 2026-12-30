@@ -809,9 +809,9 @@ fn classify_calibrated_visual_change(
 /// also contains a source/unknown mutation, so source-code completion gates
 /// continue to apply even after the artifact readback succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NonCodeArtifactReadback {
-    missing_paths: Vec<String>,
-    artifact_only: bool,
+pub(super) struct NonCodeArtifactReadback {
+    pub(super) missing_paths: Vec<String>,
+    pub(super) artifact_only: bool,
     /// Checkpoint index of the most recent write among `missing_paths`
     /// (`None` when nothing is missing). Accept-with-proof only covers a
     /// missing readback when the proving verification ran AFTER this write.
@@ -2065,7 +2065,7 @@ impl Agent {
     /// 4. a Python test file this run wrote → `python3 -m unittest discover`.
     ///
     /// Advice only: nothing about what COUNTS as verification changes here.
-    fn task_test_command(&self) -> Option<String> {
+    pub(super) fn task_test_command(&self) -> Option<String> {
         let from_history = self.current_checkpoint.as_ref().and_then(|cp| {
             cp.tool_calls.iter().rev().find_map(|call| {
                 if !matches!(call.tool_name.as_str(), "shell_exec" | "pty_shell") {
@@ -2147,7 +2147,7 @@ impl Agent {
     /// after its latest successful write. Checkpoint order is authoritative:
     /// it naturally handles untracked files and rejects write/read/write as
     /// stale until another read occurs.
-    fn non_code_artifact_readback(&self) -> Option<NonCodeArtifactReadback> {
+    pub(super) fn non_code_artifact_readback(&self) -> Option<NonCodeArtifactReadback> {
         let checkpoint = self.current_checkpoint.as_ref()?;
         let base_root = crate::tools::workspace_root::current_path();
         let task = if self.current_task_context.trim().is_empty() {
@@ -2244,17 +2244,61 @@ impl Agent {
                     let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
                         return false;
                     };
-                    // (a) A full-file `file_read` of the same path.
-                    if call.tool_name == "file_read" && call.result.is_some() {
-                        // A line range proves only a slice, not the complete artifact.
+                    // (a) A full-file `file_read` of the same path that actually returned
+                    // verified whole-file bytes (never an error, `unchanged_since_turn` stub,
+                    // compacted stub, or metadata-only stub) matching disk when on disk.
+                    if call.tool_name == "file_read" {
                         if args.get("line_range").is_some_and(|range| !range.is_null()) {
                             return false;
                         }
-                        return args
+                        let Some(raw_res) = call.result.as_deref() else {
+                            return false;
+                        };
+                        let Some((parsed_path, is_whole, read_content)) =
+                            super::task_runner::parse_verified_file_read_payload(
+                                raw_res,
+                                Some(&call.arguments),
+                            )
+                        else {
+                            return false;
+                        };
+                        if !is_whole {
+                            return false;
+                        }
+                        let path_matches = args
                             .get("path")
                             .and_then(Value::as_str)
+                            .or(parsed_path.as_deref())
                             .and_then(|p| normalize_checkpoint_path_with_root(p, &base_root))
                             .is_some_and(|read_path| read_path == normalized_write);
+                        if !path_matches {
+                            return false;
+                        }
+                        if std::fs::symlink_metadata(&normalized_write).is_ok() {
+                            let Ok(disk_text) = std::fs::read_to_string(&normalized_write) else {
+                                return false;
+                            };
+                            let strict_eq = super::task_runner::evaluate_output_contract(
+                                &read_content,
+                                &disk_text,
+                            )
+                            .exact_bytes_match;
+                            let eof_eq = super::task_runner::evaluate_output_contract(
+                                read_content
+                                    .strip_suffix("\r\n")
+                                    .or_else(|| read_content.strip_suffix('\n'))
+                                    .unwrap_or(&read_content),
+                                disk_text
+                                    .strip_suffix("\r\n")
+                                    .or_else(|| disk_text.strip_suffix('\n'))
+                                    .unwrap_or(&disk_text),
+                            )
+                            .exact_bytes_match;
+                            if !strict_eq && !eof_eq {
+                                return false;
+                            }
+                        }
+                        return true;
                     }
                     // (b) A shell/PTY read of the same file (cat/grep/head/tail/…)
                     // counts as content-verification for a NON-CODE artifact — the
@@ -2269,7 +2313,43 @@ impl Agent {
                             let mentions_file = (!write_basename.is_empty()
                                 && cmd.contains(&write_basename))
                                 || cmd.contains(&write_full);
-                            return is_reader && mentions_file;
+                            if !(is_reader && mentions_file) {
+                                return false;
+                            }
+                            let Some(raw_res) = call.result.as_deref() else {
+                                return false;
+                            };
+                            if raw_res.trim().is_empty() {
+                                return false;
+                            }
+                            let disk_text_opt =
+                                if std::fs::symlink_metadata(&normalized_write).is_ok() {
+                                    let Ok(dt) = std::fs::read_to_string(&normalized_write) else {
+                                        return false;
+                                    };
+                                    Some(dt)
+                                } else {
+                                    None
+                                };
+                            if let Ok(v) = serde_json::from_str::<Value>(raw_res) {
+                                if v.get("error").is_some() {
+                                    return false;
+                                }
+                                if v.get("exit_code")
+                                    .and_then(Value::as_i64)
+                                    .is_some_and(|code| code != 0)
+                                {
+                                    return false;
+                                }
+                                if disk_text_opt.as_ref().is_some_and(|dt| !dt.is_empty())
+                                    && v.get("stdout")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(str::is_empty)
+                                {
+                                    return false;
+                                }
+                            }
+                            return true;
                         }
                     }
                     false
@@ -2367,8 +2447,8 @@ impl Agent {
             )),
             Ok(eval)
                 if !eval.post_edit_readback_satisfied
-                    && !(self.has_successful_verification_tool_call()
-                        && self.has_fresh_successful_verification())
+                    && (!self.has_successful_verification_tool_call()
+                        || !self.has_fresh_successful_verification())
                     && self.completion_gate_step_aside().is_none() =>
             {
                 let targets = if eval.edited_paths.is_empty() {
@@ -2394,31 +2474,46 @@ impl Agent {
         {
             return None;
         }
-        let has_read_call = self.current_checkpoint.as_ref().is_some_and(|cp| {
-            cp.tool_calls.iter().any(|tc| {
-                tc.success
-                    && (matches!(
-                        tc.tool_name.as_str(),
-                        "file_read"
-                            | "grep_search"
+        if self.is_exact_output_readonly_task(gate_task) {
+            let (_, all_reads) = self.verified_file_read_payloads_for_task(gate_task);
+            if !all_reads.is_empty() {
+                return None;
+            }
+        }
+        let has_read_call = !self.is_exact_output_readonly_task(gate_task)
+            && (self.current_checkpoint.as_ref().is_some_and(|cp| {
+                cp.tool_calls.iter().any(|tc| {
+                    tc.success
+                        && (match tc.tool_name.as_str() {
+                            "file_read" => tc.result.as_deref().is_some_and(|res| {
+                                super::task_runner::parse_verified_file_read_payload(
+                                    res,
+                                    Some(&tc.arguments),
+                                )
+                                .is_some()
+                            }),
+                            "grep_search"
                             | "directory_tree"
                             | "glob_find"
                             | "symbol_search"
-                            | "context_load_skeleton"
-                    ) || (matches!(tc.tool_name.as_str(), "shell_exec" | "pty_shell")
-                        && serde_json::from_str::<Value>(&tc.arguments)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("command").and_then(Value::as_str).map(str::to_string)
-                            })
-                            .is_some_and(|cmd| {
-                                super::tool_dispatch::shell_command_is_reader(&cmd)
-                            })))
-            })
-        }) || self
-            .messages
-            .iter()
-            .any(|m| m.role == "tool" && !m.content.text_all().trim().is_empty());
+                            | "context_load_skeleton" => true,
+                            "shell_exec" | "pty_shell" => {
+                                serde_json::from_str::<Value>(&tc.arguments)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("command").and_then(Value::as_str).map(str::to_string)
+                                    })
+                                    .is_some_and(|cmd| {
+                                        super::tool_dispatch::shell_command_is_reader(&cmd)
+                                    })
+                            }
+                            _ => false,
+                        })
+                })
+            }) || !self
+                .verified_file_read_payloads_for_task(gate_task)
+                .1
+                .is_empty());
         if has_read_call {
             return None;
         }
@@ -3235,10 +3330,31 @@ impl Agent {
         }
         let checkpoint_read = self.current_checkpoint.as_ref().is_some_and(|cp| {
             cp.tool_calls.iter().any(|tc| {
-                tc.success && matches!(tc.tool_name.as_str(), "file_read" | "context_bulk_read")
+                if !tc.success {
+                    return false;
+                }
+                match tc.tool_name.as_str() {
+                    "file_read" => tc.result.as_deref().is_some_and(|res| {
+                        super::task_runner::parse_verified_file_read_payload(
+                            res,
+                            Some(&tc.arguments),
+                        )
+                        .is_some()
+                    }),
+                    "context_bulk_read" => tc
+                        .result
+                        .as_deref()
+                        .is_some_and(|res| !res.trim().is_empty()),
+                    _ => false,
+                }
             })
         });
-        checkpoint_read || !self.delivered_read_results.is_empty() || self.content_read_count() > 0
+        let (_, verified_reads) =
+            self.verified_file_read_payloads_for_task(&self.active_readonly_task_text());
+        checkpoint_read
+            || !verified_reads.is_empty()
+            || !self.delivered_read_results.is_empty()
+            || self.content_read_count() > 0
     }
 
     /// Loop-12 verification deadline: once the run passes
@@ -5242,94 +5358,103 @@ impl Agent {
             Some(&evidence_outcome.text),
             prompt_token_budget,
         );
-        let messages = built_prompt.messages;
-        // Bounded side call (streamed, small output budget, lowered
-        // reasoning effort, hard wall cap): sent non-streaming with the
-        // session's xhigh/64k settings it sat silent past ngrok's 300 s
-        // cut-off and was re-sent identically three times (kvstore_nat).
-        let spec = crate::api::client::SideCall::new("requirements_audit")
-            .max_tokens(REQUIREMENTS_AUDIT_MAX_TOKENS)
-            .time_cap_secs(REQUIREMENTS_AUDIT_CAP_SECS)
-            .thinking_from(crate::config::TurnWorkload::Planning);
-        if self.is_cancelled() {
-            return Some("cancelled".to_string());
-        }
-        let attempts_before = self.client.usage_attempts().len();
-        let response = match self.cancelable_side_chat(messages, spec).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                if self.is_cancelled() || super::is_cancellation_or_hard_budget_error(&e) {
-                    return Some("cancelled".to_string());
-                }
-                // Advisory on infra failure: completion is allowed, but the
-                // run must say the audit did NOT run (AGENTS.md rule 3).
-                let reason = requirements_audit_failure_reason(&e);
-                warn!("requirements audit call failed ({e}) — advisory gate stays open");
-                self.record_requirements_audit(RequirementsAuditStatus::NotPerformed(reason));
-                return None;
+        let mut messages = built_prompt.messages;
+        // Bounded side call with thinking disabled (`v4 Item 6`): looped/reasoning
+        // models (`LFM3-Omni-2B`, `LFM3-1.7B`, `Inkling`, `Bonsai`) otherwise burn
+        // `REQUIREMENTS_AUDIT_MAX_TOKENS` inside `<think>` or emit markdown-wrapped
+        // `AUDIT:` verdicts. Retry once on `RequirementsAudit::Unparseable` (matching
+        // `done_check_ask`) while metering every real call.
+        let mut audit = RequirementsAudit::Unparseable;
+        for attempt in 0..2 {
+            let spec = crate::api::client::SideCall::new("requirements_audit")
+                .max_tokens(REQUIREMENTS_AUDIT_MAX_TOKENS)
+                .time_cap_secs(REQUIREMENTS_AUDIT_CAP_SECS)
+                .thinking(crate::api::ThinkingMode::Disabled);
+            if self.is_cancelled() {
+                return Some("cancelled".to_string());
             }
-        };
-        if self.is_cancelled() {
-            return Some("cancelled".to_string());
-        }
-        // Meter the audit call (external review of 6e231e2e, finding #5): the
-        // audit burns a real request every run, and discarding its usage made
-        // reported totals incomplete. Feed the session token counter and the
-        // event stream like any other model call. The API attempt ledger also
-        // retains it for hard budgets and checkpoint/run-summary accounting.
-        crate::output::record_tokens(
-            response.usage.prompt_tokens as u64,
-            response.usage.completion_tokens as u64,
-        );
-        let all_attempts = self.client.usage_attempts();
-        let side_attempts = all_attempts.get(attempts_before..).unwrap_or(&[]);
-        let usage_complete = !side_attempts.is_empty()
-            && side_attempts
-                .iter()
-                .all(|a| a.reported_fields.is_complete() && a.estimated_usage.is_none())
-            && response.usage.total_tokens > 0
-            && response.usage.is_complete_for_budget();
-        if usage_complete {
-            self.emit_event(AgentEvent::TokenUsageWithTotal {
-                prompt_tokens: response.usage.prompt_tokens as u64,
-                completion_tokens: response.usage.completion_tokens as u64,
-                total_tokens: response.usage.total_tokens as u64,
-            });
-        } else {
-            let (acct_prompt, acct_completion) = if side_attempts.is_empty() {
-                (
-                    response.usage.prompt_tokens as u64,
-                    response.usage.completion_tokens as u64,
-                )
-            } else {
-                side_attempts.iter().fold((0u64, 0u64), |(p, c), a| {
-                    let rep_p = a.usage.as_ref().map_or(0, |u| u.prompt_tokens as u64);
-                    let rep_c = a.usage.as_ref().map_or(0, |u| u.completion_tokens as u64);
-                    let est_p = a
-                        .estimated_usage
-                        .as_ref()
-                        .map_or(0, |u| u.prompt_tokens as u64);
-                    let est_c = a
-                        .estimated_usage
-                        .as_ref()
-                        .map_or(0, |u| u.completion_tokens as u64);
-                    (
-                        p.saturating_add(rep_p).saturating_add(est_p),
-                        c.saturating_add(rep_c).saturating_add(est_c),
-                    )
-                })
+            let attempts_before = self.client.usage_attempts().len();
+            let response = match self.cancelable_side_chat(messages.clone(), spec).await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if self.is_cancelled() || super::is_cancellation_or_hard_budget_error(&e) {
+                        return Some("cancelled".to_string());
+                    }
+                    let reason = requirements_audit_failure_reason(&e);
+                    warn!("requirements audit call failed ({e}) — advisory gate stays open");
+                    self.record_requirements_audit(RequirementsAuditStatus::NotPerformed(reason));
+                    return None;
+                }
             };
-            self.emit_event(AgentEvent::TokenUsageIncomplete {
-                prompt_tokens: acct_prompt,
-                completion_tokens: acct_completion,
-            });
+            if self.is_cancelled() {
+                return Some("cancelled".to_string());
+            }
+            crate::output::record_tokens(
+                response.usage.prompt_tokens as u64,
+                response.usage.completion_tokens as u64,
+            );
+            let all_attempts = self.client.usage_attempts();
+            let side_attempts = all_attempts.get(attempts_before..).unwrap_or(&[]);
+            let usage_complete = !side_attempts.is_empty()
+                && side_attempts
+                    .iter()
+                    .all(|a| a.reported_fields.is_complete() && a.estimated_usage.is_none())
+                && response.usage.total_tokens > 0
+                && response.usage.is_complete_for_budget();
+            if usage_complete {
+                self.emit_event(AgentEvent::TokenUsageWithTotal {
+                    prompt_tokens: response.usage.prompt_tokens as u64,
+                    completion_tokens: response.usage.completion_tokens as u64,
+                    total_tokens: response.usage.total_tokens as u64,
+                });
+            } else {
+                let (acct_prompt, acct_completion) = if side_attempts.is_empty() {
+                    (
+                        response.usage.prompt_tokens as u64,
+                        response.usage.completion_tokens as u64,
+                    )
+                } else {
+                    side_attempts.iter().fold((0u64, 0u64), |(p, c), a| {
+                        let rep_p = a.usage.as_ref().map_or(0, |u| u.prompt_tokens as u64);
+                        let rep_c = a.usage.as_ref().map_or(0, |u| u.completion_tokens as u64);
+                        let est_p = a
+                            .estimated_usage
+                            .as_ref()
+                            .map_or(0, |u| u.prompt_tokens as u64);
+                        let est_c = a
+                            .estimated_usage
+                            .as_ref()
+                            .map_or(0, |u| u.completion_tokens as u64);
+                        (
+                            p.saturating_add(rep_p).saturating_add(est_p),
+                            c.saturating_add(rep_c).saturating_add(est_c),
+                        )
+                    })
+                };
+                self.emit_event(AgentEvent::TokenUsageIncomplete {
+                    prompt_tokens: acct_prompt,
+                    completion_tokens: acct_completion,
+                });
+            }
+            let text = response
+                .choices
+                .first()
+                .map(|c| c.message.content.text_all())
+                .unwrap_or_default();
+            audit = parse_requirements_audit(&text);
+            if !matches!(audit, RequirementsAudit::Unparseable) || attempt == 1 {
+                break;
+            }
+            info!("requirements audit reply lacked `AUDIT:` verdict on attempt 1 — retrying once");
+            let clipped: String = text.chars().take(1_500).collect();
+            messages.push(Message::assistant(clipped));
+            messages.push(Message::user(
+                "Your previous reply omitted the required final verdict line. \
+                 Reply with ONLY any `- UNADDRESSED [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines \
+                 (if any) followed by a final line `AUDIT: ALL ADDRESSED` or `AUDIT: UNADDRESSED <n>`."
+                    .to_string(),
+            ));
         }
-        let text = response
-            .choices
-            .first()
-            .map(|c| c.message.content.text_all())
-            .unwrap_or_default();
-        let audit = parse_requirements_audit(&text);
         let mut partial_reasons = Vec::new();
         for reason in evidence_outcome
             .reasons
@@ -6634,7 +6759,7 @@ fn evidence_is_valid(
 }
 
 /// Parsed outcome of the completion-time requirements audit.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequirementsAudit {
     AllAddressed,
     Unaddressed(Vec<String>),
@@ -6751,20 +6876,66 @@ pub(crate) fn audit_finding_is_unverified(item: &str) -> bool {
 /// Parse the audit response: bullet lines carry per-requirement verdicts and a
 /// final `AUDIT:` line carries the overall verdict. The verdict line is
 /// authoritative; bullets are collected for the blocking directive.
+///
+/// Tolerates reasoning blocks (`<think>`, `<|content_thinking|>`), markdown code
+/// spans (`` `AUDIT: ALL ADDRESSED` ``), bold/heading/bullet wrappers,
+/// `ALL_ADDRESSED`, and explicit zero counts (`AUDIT: UNADDRESSED 0` with zero
+/// bullet findings) (`v4 Item 6`).
 pub(crate) fn parse_requirements_audit(response: &str) -> RequirementsAudit {
+    let stripped = super::recovery::strip_think_blocks(response);
     let mut items = Vec::new();
     let mut verdict: Option<bool> = None; // Some(true) = all addressed
-    for line in response.lines() {
-        let t = line.trim().trim_start_matches('*').trim();
-        let upper = t.to_uppercase();
-        if upper.starts_with("AUDIT:") {
-            if upper.contains("ALL ADDRESSED") {
+    const DECOR: &[char] = &['*', '_', '`', '#', '>', '"', '\'', ' ', '\t'];
+    for line in stripped.lines() {
+        let trimmed_raw = line.trim();
+        if trimmed_raw.is_empty()
+            || trimmed_raw.starts_with("```")
+            || trimmed_raw.starts_with("~~~")
+        {
+            continue;
+        }
+        let bullet_stripped = trimmed_raw
+            .strip_prefix("- ")
+            .or_else(|| trimmed_raw.strip_prefix("* "))
+            .or_else(|| trimmed_raw.strip_prefix("• "))
+            .unwrap_or(trimmed_raw)
+            .trim();
+        let clean = bullet_stripped.trim_matches(DECOR);
+        let upper = clean.to_uppercase();
+        let normalized_upper = upper
+            .strip_prefix("FINAL VERDICT:")
+            .or_else(|| upper.strip_prefix("VERDICT:"))
+            .map(str::trim)
+            .unwrap_or(upper.as_str())
+            .trim_matches(DECOR);
+
+        let audit_body = normalized_upper
+            .strip_prefix("AUDIT:")
+            .or_else(|| normalized_upper.strip_prefix("AUDIT :"))
+            .map(|s| s.trim().trim_matches(DECOR));
+
+        if let Some(body) = audit_body {
+            let norm_body = body.replace('_', " ");
+            if norm_body.contains("ALL ADDRESSED") || norm_body == "NONE UNADDRESSED" {
                 verdict = Some(true);
-            } else if upper.contains("UNADDRESSED") {
-                verdict = Some(false);
+            } else if let Some(unaddr_idx) = norm_body.find("UNADDRESSED") {
+                let before = norm_body[..unaddr_idx].trim_matches(&[':', '(', ')', '-', ' '][..]);
+                let after = norm_body[unaddr_idx + "UNADDRESSED".len()..]
+                    .trim_matches(&[':', '(', ')', '-', '.', ' '][..]);
+                let explicit_zero =
+                    before == "0" || after == "0" || after.starts_with("0 ") || after == "NONE";
+                if explicit_zero && items.is_empty() {
+                    verdict = Some(true);
+                } else {
+                    verdict = Some(false);
+                }
             }
-        } else if upper.starts_with("- UNADDRESSED") || upper.starts_with("UNADDRESSED:") {
-            items.push(t.trim_start_matches("- ").trim().to_string());
+        } else if upper.starts_with("UNADDRESSED ")
+            || upper.starts_with("UNADDRESSED:")
+            || upper.starts_with("UNADDRESSED[")
+        {
+            let cleaned_item = clean.replace("**", "").replace('`', "");
+            items.push(cleaned_item.trim().to_string());
         }
     }
     match verdict {
@@ -11562,5 +11733,40 @@ mod m4_completion_gate_tests {
             None,
             "genuine exact grounded value must clear completion gate"
         );
+    }
+
+    #[test]
+    fn w44_item6_parse_requirements_audit_handles_omni_think_backticks_and_zero_unaddressed() {
+        // 1. `<think>` + backtick-wrapped `` `AUDIT: ALL ADDRESSED` `` (as quoted in system prompt)
+        let omni_backticked = "<think>\nChecking discount.py and checkout.py: both return 500 and discounted + tax_cents.\n</think>\nNo hidden test failures remain.\n`AUDIT: ALL ADDRESSED`";
+        assert_eq!(
+            parse_requirements_audit(omni_backticked),
+            RequirementsAudit::AllAddressed
+        );
+
+        // 2. Markdown heading / bold / underscore `ALL_ADDRESSED`
+        for variant in [
+            "### **AUDIT:** ALL_ADDRESSED",
+            "- `AUDIT : ALL ADDRESSED`",
+            "Final verdict: `AUDIT: ALL ADDRESSED`",
+            "AUDIT: UNADDRESSED 0",
+            "`AUDIT: 0 UNADDRESSED`",
+        ] {
+            assert_eq!(
+                parse_requirements_audit(variant),
+                RequirementsAudit::AllAddressed,
+                "failed to parse clean verdict variant: {variant}"
+            );
+        }
+
+        // 3. Real deliverable finding with markdown decorations remains `Unaddressed`
+        let with_finding = "- **UNADDRESSED [DELIVERABLE]**: `checkout.py` omits `tax_cents` — line 6\n`AUDIT: UNADDRESSED 1`";
+        match parse_requirements_audit(with_finding) {
+            RequirementsAudit::Unaddressed(items) => {
+                assert_eq!(items.len(), 1);
+                assert!(items[0].contains("UNADDRESSED [DELIVERABLE]"));
+            }
+            other => panic!("expected Unaddressed(1), got {other:?}"),
+        }
     }
 }

@@ -123,7 +123,11 @@ async fn grep_search_delivers_matching_lines_verbatim() {
 async fn shell_exec_delivers_command_output_verbatim() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = write_fixture(dir.path(), "slugify.py", FIXTURE);
-    let args = serde_json::json!({"command": format!("cat '{}'", path.display())});
+    let args = if cfg!(windows) {
+        serde_json::json!({"command": format!("type \"{}\"", path.display())})
+    } else {
+        serde_json::json!({"command": format!("cat '{}'", path.display())})
+    };
     let result = crate::tools::shell_exec::ShellExec
         .execute(args.clone())
         .await

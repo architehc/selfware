@@ -127,6 +127,8 @@ where
         })
     })?;
     let pid = child.id();
+    #[cfg(not(unix))]
+    let _ = pid;
     // `kill_on_drop` reaches only the direct child: if this future is dropped
     // (tool cancel/timeout upstream), the guard terminates the whole Unix
     // process group or Windows Job Object so `rustc`/test binaries/npm workers

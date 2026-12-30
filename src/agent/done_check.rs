@@ -772,22 +772,23 @@ fn verify_item(
                         );
                     }
                 }
-                RequirementKind::Read if !sub_paths.is_empty() => {
-                    if !sub_paths.iter().any(|(p, _)| {
-                        let k = key(p);
-                        ledger.read.contains(&k) || ledger.changed.contains_key(&k)
-                    }) {
-                        let missing = sub_paths
-                            .iter()
-                            .map(|(p, _)| p.as_str())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        return ItemVerdict::Unverified(format!(
-                            "folded requirement names file(s) not read this task ({missing})"
-                        ));
-                    }
+                RequirementKind::Read
+                    if !sub_paths.is_empty()
+                        && !sub_paths.iter().any(|(p, _)| {
+                            let k = key(p);
+                            ledger.read.contains(&k) || ledger.changed.contains_key(&k)
+                        }) =>
+                {
+                    let missing = sub_paths
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return ItemVerdict::Unverified(format!(
+                        "folded requirement names file(s) not read this task ({missing})"
+                    ));
                 }
                 RequirementKind::Check if current_pass.is_empty() => {
                     return ItemVerdict::Unverified(

@@ -964,6 +964,19 @@ impl Agent {
         checkpoint.session_taint = agent.session_taint.clone();
         agent.messages = restored_messages;
         agent.loop_control = restored_loop;
+        agent.turn_attributions = checkpoint.turn_attributions.clone();
+        agent.requested_model_turns_completed = checkpoint
+            .turn_attributions
+            .iter()
+            .filter(|t| {
+                t.fallback_reason.is_none()
+                    && crate::boot::wizard::served_model_matches_requested_family(
+                        &t.requested_model,
+                        Some(&t.actual_model),
+                    )
+            })
+            .count();
+        agent.reconciled_mutation_receipts = checkpoint.reconciled_mutations.clone();
         agent.current_checkpoint = Some(checkpoint.clone());
         agent.checkpoint_manager = checkpoint_manager;
         agent.propagate_session_taint_handles();
@@ -1895,8 +1908,8 @@ impl Agent {
             verification_fingerprint: self.verification_fingerprint(),
             last_not_run_verification_mutation_sequence: self
                 .last_not_run_verification_mutation_sequence,
-            mutating_tool_call_count: Some(self.mutating_tool_call_count),
-            total_tool_call_count: Some(self.total_tool_call_count),
+            mutating_tool_call_count: Some(self.total_mutating_tool_calls()),
+            total_tool_call_count: Some(self.total_tool_call_count()),
             consecutive_stale_verification: self.consecutive_stale_verification,
             progress_guard_fire_count: self.progress_guard_fire_count,
             rigor_mode: self.rigor_mode,

@@ -48,6 +48,7 @@ import bounded_router as br
 import contract
 import run_bounded_router_eval as bre
 import sealed_leakage_registry as slr
+import train_functiongemma_unified_v7 as v7_trainer
 
 SCHEMA_VERSION = "selfware.bounded_router_declaration_aligned_dataset.v1"
 MAX_SFT_TOKENS = 4096
@@ -704,6 +705,11 @@ def build_bounded_router_dataset(
         else:
             chosen_wire = str(spec["chosen_reply"])
 
+        if v7_trainer._text_violates_served_kv_contract(chosen_wire, check_bare_tokens=False):
+            raise ValueError(f"Served 3-4 bit KV contract violation in chosen completion for {spec['id']}: {chosen_wire!r}")
+        if "chosen_call" in spec and v7_trainer._call_violates_served_kv_contract(spec["chosen_call"][1]):
+            raise ValueError(f"Served 3-4 bit KV contract violation in chosen_call args for {spec['id']}")
+
         def _oracle(_p: str, _s: Dict[str, Dict[str, Any]], _h: Optional[str]) -> Dict[str, Any]:
             return {"content": chosen_wire, "tool_calls": [], "usage": {"completion_tokens": 24}}
 
@@ -717,6 +723,8 @@ def build_bounded_router_dataset(
                 f"Execution verification failed for {spec['id']}: "
                 f"full={ev_full['violations']} reduced={ev_red['violations']}"
             )
+        kv_check_verified = True
+        row_exec_verified = bool(ev_full["passed"] and ev_red["passed"] and kv_check_verified)
 
         for surface_mode in ("reduced_surface", "expanded_16_surface"):
             ev = ev_red
@@ -761,7 +769,7 @@ def build_bounded_router_dataset(
                     notes=f"Declaration-aligned {surface_mode} trajectory.",
                     canonical_schema_version=schema_ver,
                     canonical_schema_sha256=schema_sha,
-                    execution_verified=True,
+                    execution_verified=row_exec_verified,
                 )
             )
 
@@ -775,7 +783,8 @@ def build_bounded_router_dataset(
                 "is_anchor": True,
                 "measured": False,
                 "sha256_verified": False,
-                "execution_verified": True,
+                "kv_check_verified": kv_check_verified,
+                "execution_verified": row_exec_verified,
                 "canonical_schema_version": schema_ver,
                 "canonical_schema_sha256": schema_sha,
                 "user_text": task.user_prompt,
@@ -797,7 +806,8 @@ def build_bounded_router_dataset(
                         "surface_mode": surface_mode,
                         "measured": False,
                         "sha256_verified": False,
-                        "execution_verified": True,
+                        "kv_check_verified": kv_check_verified,
+                        "execution_verified": row_exec_verified,
                         "prompt": prompt_t1,
                         "chosen": comp_t1,
                         "rejected": f"{spec['rejected_str']}<end_of_turn>\n",
@@ -816,6 +826,8 @@ def build_bounded_router_dataset(
                     openai_tools,
                 )
                 comp_t2 = f"{ev['final_answer']}<end_of_turn>\n"
+                if v7_trainer._text_violates_served_kv_contract(str(ev["final_answer"]), check_bare_tokens=False):
+                    raise ValueError(f"Served 3-4 bit KV contract violation in multi-turn completion for {spec['id']}")
                 tot_tok2 = _estimate_tokens_conservative(prompt_t2) + _estimate_tokens_conservative(comp_t2)
                 max_observed_tokens = max(max_observed_tokens, tot_tok2)
                 if tot_tok2 > MAX_SFT_TOKENS:
@@ -830,7 +842,8 @@ def build_bounded_router_dataset(
                     "is_anchor": True,
                     "measured": False,
                     "sha256_verified": False,
-                    "execution_verified": True,
+                    "kv_check_verified": kv_check_verified,
+                    "execution_verified": row_exec_verified,
                     "canonical_schema_version": schema_ver,
                     "canonical_schema_sha256": schema_sha,
                     "user_text": task.user_prompt,
@@ -871,7 +884,8 @@ def build_bounded_router_dataset(
                         "is_anchor": True,
                         "measured": False,
                         "sha256_verified": False,
-                        "execution_verified": True,
+                        "kv_check_verified": kv_check_verified,
+                        "execution_verified": row_exec_verified,
                         "canonical_schema_version": schema_ver,
                         "canonical_schema_sha256": schema_sha,
                         "user_text": task.user_prompt,
@@ -899,6 +913,17 @@ def build_bounded_router_dataset(
         contract.atomic_write_text_safe(fpath, blob, allow_overwrite=True)
         sha_map[fname] = hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
+    all_sft_rows = train_sft + valid_sft
+    exec_verified_pct = round(
+        100.0 * sum(1 for r in all_sft_rows if r.get("execution_verified") is True and r.get("kv_check_verified") is True)
+        / max(1, len(all_sft_rows)),
+        2,
+    )
+    decl_aligned_pct = round(
+        100.0 * sum(1 for r in all_sft_rows if "<start_function_declaration>" in str(r.get("prompt") or ""))
+        / max(1, len(all_sft_rows)),
+        2,
+    )
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -909,8 +934,8 @@ def build_bounded_router_dataset(
             "train_sft": len(train_sft),
             "valid_sft": len(valid_sft),
             "dpo_pairs": len(dpo_pairs),
-            "declaration_aligned_pct": 100.0,
-            "execution_verified_pct": 100.0,
+            "declaration_aligned_pct": decl_aligned_pct,
+            "execution_verified_pct": exec_verified_pct,
         },
         "gates": {
             "token_count_method": "conservative_utf8_byte_upper_bound",

@@ -1719,13 +1719,13 @@ fn check_boot_tool_safety(
 
     let lower = tool_name.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "download_model" => {
-            if arguments.get("verify_sha256").and_then(Value::as_bool) == Some(false) {
-                return Err(
-                    "Refused `download_model` with `verify_sha256=false`: SHA-256 verification is mandatory"
-                        .to_string(),
-                );
-            }
+        "download_model"
+            if arguments.get("verify_sha256").and_then(Value::as_bool) == Some(false) =>
+        {
+            return Err(
+                "Refused `download_model` with `verify_sha256=false`: SHA-256 verification is mandatory"
+                    .to_string(),
+            );
         }
         "clean_model_cache" => {
             if let Some(target) = arguments.get("target").and_then(Value::as_str) {
@@ -1906,13 +1906,11 @@ pub(crate) fn validate_value_against_schema(
 
     if let Some(type_val) = schema_obj.get("type") {
         match type_val {
-            Value::String(expected) => {
-                if !value_matches_json_type(val, expected) {
-                    return Err(format!(
-                        "{path}: expected type '{expected}', got {}",
-                        json_type_name(val)
-                    ));
-                }
+            Value::String(expected) if !value_matches_json_type(val, expected) => {
+                return Err(format!(
+                    "{path}: expected type '{expected}', got {}",
+                    json_type_name(val)
+                ));
             }
             Value::Array(allowed) => {
                 let allowed_strs: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();

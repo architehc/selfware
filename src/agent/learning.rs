@@ -715,8 +715,14 @@ impl Agent {
         }
 
         // 3. LLM Functional Reflection (Every 5 steps)
+        // Skip on single-slot local GGUF engines (`max_streams <= 1`) where an
+        // out-of-band side-chat reflection evicts the main conversation's KV
+        // prefix cache (`stateless_resets`) and forces a full prompt re-prefill.
+        let is_single_slot_local_gguf = self.config.concurrency.max_streams <= 1
+            && crate::boot::model::find_boot_model_spec(&self.config.model).is_some();
         if step > 0
             && step.is_multiple_of(5)
+            && !is_single_slot_local_gguf
             && self.reflection_failures < super::MAX_SIDE_CALL_FAILURES_PER_TASK
         {
             info!("Triggering functional reflection for step {}", step);

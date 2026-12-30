@@ -357,7 +357,7 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
                         if not is_repair:
                             content = br.format_fg_wire_call("diagnose_hardware", {"target": "desktop"})
                         else:
-                            content = br.format_fg_wire_call("diagnose_hardware", {"device_target": "desktop"})
+                            content = br.format_fg_wire_call("diagnose_hardware", {"device_target": "desktop", "include_gpu": True})
                     self._send(
                         200,
                         {
@@ -400,11 +400,15 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
             self.assertEqual(rcpt["reduced_surface"]["passed_after_bounded_repair"], 1)
 
             # Append-only guard refuses overwriting existing receipt unless allow_overwrite=True
+            # AND archives the prior receipt non-destructively when allow_overwrite=True (P2-5)
             out_json = root / "eval_rcpt.json"
             bre._write_append_only(out_json, json.dumps(rcpt))
+            prior_sha = bre._sha256_file(out_json)
             with self.assertRaises(FileExistsError):
                 bre._write_append_only(out_json, "{}")
-            bre._write_append_only(out_json, json.dumps(rcpt), allow_overwrite=True)
+            archived_sha = bre._write_append_only(out_json, json.dumps(rcpt), allow_overwrite=True)
+            self.assertEqual(archived_sha, prior_sha)
+            self.assertTrue((root / f"eval_rcpt.prior.{prior_sha[:12]}.json").is_file())
 
             # Non-loopback URL fails closed
             with self.assertRaises(ValueError):
@@ -500,7 +504,9 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
         # 3. Build v8 corpus in temp dir and verify 171/171 live parity, 0 eval leaks, 100% declarations
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "v8_corpus"
-            manifest = v8c.build_v8_bounded_router_corpus(out_dir, repo_root=REPO_ROOT, verify=True)
+            manifest = v8c.build_v8_bounded_router_corpus(
+                out_dir, repo_root=REPO_ROOT, verify=True, require_exact_tokenizer=False
+            )
             self.assertTrue(manifest["v7_dataset_verification_ok"])
             self.assertTrue(manifest["live_registry_parity_passed"])
             self.assertEqual(manifest["covered_live_tools_count"], 171)
@@ -510,6 +516,11 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
             self.assertGreaterEqual(manifest["counts"]["train_sft"], 800)
             self.assertGreaterEqual(manifest["counts"]["dpo_train"], 400)
             self.assertGreaterEqual(manifest["counts"]["dpo_valid"], 80)
+            self.assertIn(
+                manifest["token_count_method"],
+                ("functiongemma_tokenizer_exact", "conservative_utf8_byte_upper_bound"),
+            )
+            self.assertLessEqual(manifest["max_observed_tokens"], v8c.MAX_SFT_TOKENS)
 
     def test_09_p2_1_live_eval_enforces_model_digest_and_backend_identity_fail_closed(self) -> None:
         # Canonical alias normalization checks
@@ -1001,6 +1012,152 @@ class TestWindowsAgentImproveAndBoundedRouter(unittest.TestCase):
             (sym_repo / "benchmarks" / "live_tool_registries_v1.json").symlink_to(live_reg_path)
             with self.assertRaisesRegex(ValueError, "symlink"):
                 br.load_canonical_live_schemas(sym_repo)
+
+    def test_13_p1_1_p2_1_p2_2_p3_prompt_critical_args_surface_isolation_leakage_and_tokenizer(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import build_v8_bounded_router_corpus as v8c
+        import sealed_leakage_registry as slr
+
+        router = br.BoundedFunctionGemmaRouter(REPO_ROOT, max_repairs=0)
+
+        # 1. P1-1: HTTP 401 prompt (`BR-ORIG-03`) with `error_hint="HTTP 404"` OR missing `error_hint` MUST FAIL;
+        #    `error_hint="HTTP 401"` MUST PASS all 8 criteria.
+        br_orig_03 = next(t for t in bre.BENCHMARK_TASKS_24 if t.task_id == "BR-ORIG-03")
+        res_404 = router.run_task(
+            br_orig_03,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call(
+                    "diagnose_endpoint",
+                    {"endpoint_url": "http://127.0.0.1:8787/v1", "error_hint": "HTTP 404"},
+                ),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertFalse(res_404["passed"])
+        self.assertFalse(res_404["criteria"]["argument_semantics_correct"])
+        self.assertFalse(res_404["criteria"]["resulting_state_matches_expected"])
+
+        res_no_hint = router.run_task(
+            br_orig_03,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call("diagnose_endpoint", {"endpoint_url": "http://127.0.0.1:8787/v1"}),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertFalse(res_no_hint["passed"])
+        self.assertFalse(res_no_hint["criteria"]["argument_semantics_correct"])
+
+        res_401_ok = router.run_task(
+            br_orig_03,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call(
+                    "diagnose_endpoint",
+                    {"endpoint_url": "http://127.0.0.1:8787/v1", "error_hint": "HTTP 401 Unauthorized"},
+                ),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertTrue(res_401_ok["passed"], res_401_ok)
+
+        # 2. P1-1: GPU inventory prompt (`BR-ORIG-01`) with `include_gpu=False` MUST FAIL; `include_gpu=True` PASSES.
+        br_orig_01 = next(t for t in bre.BENCHMARK_TASKS_24 if t.task_id == "BR-ORIG-01")
+        res_no_gpu = router.run_task(
+            br_orig_01,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call("diagnose_hardware", {"device_target": "desktop", "include_gpu": False}),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertFalse(res_no_gpu["passed"])
+        self.assertFalse(res_no_gpu["criteria"]["argument_semantics_correct"])
+        self.assertFalse(res_no_gpu["criteria"]["resulting_state_matches_expected"])
+
+        res_gpu_ok = router.run_task(
+            br_orig_01,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call("diagnose_hardware", {"device_target": "desktop", "include_gpu": True}),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertTrue(res_gpu_ok["passed"], res_gpu_ok)
+
+        # 3. P1-1: `BR-ORIG-08` rejects contradicting `failure_class="http_404"`, `BR-HOLD-04` rejects `prefer_local=False`,
+        #    and dry-run `download_model` fails `executed_real` and never composes "Completed".
+        br_orig_08 = next(t for t in bre.BENCHMARK_TASKS_24 if t.task_id == "BR-ORIG-08")
+        res_bad_fc = router.run_task(
+            br_orig_08,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call(
+                    "repair_plan",
+                    {"endpoint_url": "http://127.0.0.1:8787/v1", "failure_class": "http_404"},
+                ),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertFalse(res_bad_fc["passed"])
+        self.assertFalse(res_bad_fc["criteria"]["argument_semantics_correct"])
+
+        br_hold_04 = next(t for t in bre.BENCHMARK_TASKS_24 if t.task_id == "BR-HOLD-04")
+        res_not_local = router.run_task(
+            br_hold_04,
+            lambda _p, _s, _h: {
+                "content": br.format_fg_wire_call("recommend_model", {"target_device": "mobile", "prefer_local": False}),
+                "tool_calls": [],
+            },
+            surface_mode="reduced_surface",
+        )
+        self.assertFalse(res_not_local["passed"])
+        self.assertFalse(res_not_local["criteria"]["argument_semantics_correct"])
+
+        # 4. P2-2: `boot` reduced schemas MUST select `surfaces["boot"]["check_privacy_ledger"]`
+        #    (`additional_properties=False`, no mobile `schema_source`), NEVER the mobile schema.
+        bundle = br.load_canonical_live_schemas(REPO_ROOT)
+        _dom, red_boot = br.domain_gate_select_schemas(
+            "Diagnose endpoint http://127.0.0.1:8787/v1 and check privacy ledger.",
+            bundle,
+            surface="boot",
+            surface_mode="reduced_surface",
+        )
+        self.assertIn("check_privacy_ledger", red_boot)
+        self.assertEqual(red_boot["check_privacy_ledger"], bundle["surfaces"]["boot"]["check_privacy_ledger"])
+        self.assertIs(red_boot["check_privacy_ledger"].get("additional_properties"), False)
+        self.assertNotIn("schema_source", red_boot["check_privacy_ledger"])
+
+        # 5. P2-1: Leakage registry fails closed on empty input, malformed JSONL rows, non-mapping rows, and missing modules.
+        empty_rep = slr.audit_rows_against_sealed_registry([], repo_root=REPO_ROOT)
+        self.assertFalse(empty_rep["ok"])
+        self.assertEqual(empty_rep["error"], "empty_input_zero_rows_checked")
+        self.assertEqual(empty_rep["rows_checked"], 0)
+        with self.assertRaises(ValueError):
+            slr.audit_rows_against_sealed_registry(["not_a_dict"], repo_root=REPO_ROOT)  # type: ignore[list-item]
+        with tempfile.TemporaryDirectory() as td_mal:
+            bad_jsonl = Path(td_mal) / "corrupt.jsonl"
+            bad_jsonl.write_text("{not valid json\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                slr.load_canonical_sealed_registry(REPO_ROOT, extra_paths=(bad_jsonl,))
+            bad_nonobj = Path(td_mal) / "nonobj.jsonl"
+            bad_nonobj.write_text('["array_not_object"]\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                slr.load_canonical_sealed_registry(REPO_ROOT, extra_paths=(bad_nonobj,))
+            broken_mod = Path(td_mal) / "broken_mod.py"
+            broken_mod.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                slr._load_module("_test_broken", broken_mod, required=True)
+            with self.assertRaises(FileNotFoundError):
+                slr._load_module("_test_missing", Path(td_mal) / "absent.py", required=True)
+
+        # 6. P3: `require_exact=True` fails closed on missing tokenizer path
+        with self.assertRaises(RuntimeError):
+            v8c.resolve_functiongemma_tokenizer(
+                tokenizer_json_path=Path("/nonexistent/functiongemma/tokenizer.json"),
+                require_exact=True,
+            )
 
 
 if __name__ == "__main__":

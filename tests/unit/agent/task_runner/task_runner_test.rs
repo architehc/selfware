@@ -3262,7 +3262,12 @@ async fn shell_passthrough_marks_truncation_and_exit_codes() {
         .await
         .unwrap();
 
-    let rendered = agent.shell_passthrough("seq 1 2000").await;
+    let long_cmd = if cfg!(windows) {
+        "for /L %i in (1,1,2000) do @echo %i"
+    } else {
+        "seq 1 2000"
+    };
+    let rendered = agent.shell_passthrough(long_cmd).await;
     assert!(
         rendered.contains("…[truncated]"),
         "display shows truncation"
@@ -5242,7 +5247,11 @@ async fn finalize_rechecks_a_stale_post_edit_failure_before_classifying() {
             tmp.path(),
             crate::testing::verification::VerificationConfig {
                 exclude_patterns: Vec::new(),
-                post_edit_test_command: Some("test -f installed.marker".to_string()),
+                post_edit_test_command: Some(if cfg!(windows) {
+                    "if exist installed.marker (exit 0) else (exit 1)".to_string()
+                } else {
+                    "test -f installed.marker".to_string()
+                }),
                 ..Default::default()
             },
         );
@@ -5347,7 +5356,11 @@ async fn finalize_rechecks_a_stale_post_edit_pass_before_classifying() {
             tmp.path(),
             crate::testing::verification::VerificationConfig {
                 exclude_patterns: Vec::new(),
-                post_edit_test_command: Some("test -f installed.marker".to_string()),
+                post_edit_test_command: Some(if cfg!(windows) {
+                    "if exist installed.marker (exit 0) else (exit 1)".to_string()
+                } else {
+                    "test -f installed.marker".to_string()
+                }),
                 ..Default::default()
             },
         );

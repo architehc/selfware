@@ -451,3 +451,90 @@ fn emit_config_preserves_existing_safety_without_auto_trusting_untrusted_config(
         "emit_config must not auto-trust pre-existing untrusted config"
     );
 }
+
+#[test]
+fn interview_rejects_invalid_menu_choices_and_cancel_tokens_on_api_key_prompt() {
+    // 1. Invalid main-menu choices (`99`, `abc`) re-prompt instead of silently falling
+    //    into `[3] Nothing yet`, then `q` cancels cleanly.
+    let mut io_invalid = ScriptedIo::new(["99", "abc", "q"]);
+    assert!(interview(&mut io_invalid, &no_detect()).unwrap().is_none());
+    let joined = io_invalid.said.join("\n");
+    assert!(joined.contains("Invalid selection `99`"), "{joined}");
+    assert!(joined.contains("Invalid selection `abc`"), "{joined}");
+
+    // 2. Typing `q` / `cancel` at the OpenRouter API key prompt cancels cleanly
+    //    instead of saving `"q"` as an API key.
+    let mut io_cancel_key = ScriptedIo::new(["1", "1", "q"]);
+    assert!(interview(&mut io_cancel_key, &no_detect())
+        .unwrap()
+        .is_none());
+
+    // 3. Invalid local-server submenu choice `99` re-prompts instead of silently selecting Ollama.
+    let mut io_local_invalid = ScriptedIo::new(["2", "99", "4"]);
+    let plan = interview(&mut io_local_invalid, &no_detect())
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.card.name, "local-bundled");
+    assert!(io_local_invalid
+        .said
+        .iter()
+        .any(|l| l.contains("Invalid selection `99`")));
+}
+
+#[tokio::test]
+async fn verify_loop_reprompts_on_non_numeric_context_length_and_avoids_stays_on_disk_lie() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = plan_in(&dir, "ollama");
+    emit_config(&plan).unwrap();
+
+    // Non-numeric context `abc` re-prompts instead of aborting, then accepts `65536`.
+    let mut io = ScriptedIo::new(["e", "qwen3:8b", "abc", "65536", "q"]);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let doctor = |_p: std::path::PathBuf| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { Ok(fail_outcome("connection refused")) }
+    };
+    let ok = verify_loop(&mut io, &mut plan, &doctor).await.unwrap();
+    assert!(!ok);
+    assert_eq!(plan.context_override, Some(65_536));
+    let joined = io.said.join("\n");
+    assert!(
+        joined.contains("Context length must be a positive integer"),
+        "{joined}"
+    );
+    assert!(
+        !joined.contains("The config stays on disk"),
+        "verify_loop must not claim unverified config stays on disk when rollback runs: {joined}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn emit_config_allows_macos_tmp_root_firmlink_parent_file() {
+    let unique = format!("/tmp/selfware_ux_firmlink_{}.toml", uuid::Uuid::new_v4());
+    let target = std::path::PathBuf::from(&unique);
+    let plan = WizardPlan {
+        card: find_card("local-bundled").unwrap(),
+        model_override: None,
+        context_override: None,
+        api_key: None,
+        config_path: target.clone(),
+    };
+    let res = emit_config(&plan);
+    let _ = std::fs::remove_file(&target);
+    let written = res.expect("writing `/tmp/<file>.toml` on macOS must succeed");
+    assert_eq!(written, target);
+}
+
+#[test]
+fn openrouter_branch_option_3_supports_custom_paid_slug_with_safe_131k_context() {
+    let mut io = ScriptedIo::new(["1", "3", "deepseek/deepseek-chat", "sk-paid-key"]);
+    let plan = interview(&mut io, &no_detect()).unwrap().unwrap();
+    assert_eq!(plan.card.name, "openrouter-free");
+    assert_eq!(
+        plan.model_override.as_deref(),
+        Some("deepseek/deepseek-chat")
+    );
+    assert_eq!(plan.context_override, Some(131_072));
+    assert_eq!(plan.api_key.as_deref(), Some("sk-paid-key"));
+}

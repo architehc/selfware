@@ -1117,7 +1117,10 @@ async fn simulated_and_unbacked_access_set_never_report_applied_across_all_domai
     // 4. Simulated Proxy --apply -> SimulatedNoOp (nothing written); unbacked/unwritable Proxy -> Unapplied;
     //    live writable Proxy --apply genuinely persists `.selfware/proxy_env.json` on disk (`0600`),
     //    even on Linux/Ubuntu hosts whose inherited environment defines a symlinked `SSL_CERT_DIR`.
+    #[cfg(unix)]
     let mut inherited_ubuntu_env = BTreeMap::new();
+    #[cfg(not(unix))]
+    let inherited_ubuntu_env = BTreeMap::new();
     #[cfg(unix)]
     {
         let sys_certs_real = dir.path().join("etc_ssl_certs");

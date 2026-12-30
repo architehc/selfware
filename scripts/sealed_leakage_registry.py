@@ -4,6 +4,7 @@
 Provides ONE non-empty, fail-closed sealed benchmark registry shared across ALL
 FunctionGemma training, curation, and curriculum scripts:
   - `benchmarks/sealed_final_test_v1/independent_sealed_final_test_60.jsonl`
+  - `benchmarks/multimodal_mobile_configurator_eval_v1/multimodal_configurator_eval.jsonl`
   - `scripts/bench_model_intent_honeypots.py::PROBES`
   - `scripts/windows_agent_improve/run_bounded_router_eval.py::BENCHMARK_TASKS_24` (heldout & original)
   - `scripts/benchmarks/*.jsonl` (plus mobile/boot sealed benchmark JSONLs if present)
@@ -83,18 +84,20 @@ def extract_candidate_user_segments(row: Mapping[str, Any]) -> List[str]:
     return out
 
 
-def _load_module(mod_name: str, path: Path) -> Optional[Any]:
+def _load_module(mod_name: str, path: Path, *, required: bool = True) -> Optional[Any]:
     if not path.is_file():
+        if required:
+            raise FileNotFoundError(f"Required canonical sealed-leakage source module missing: {path}")
         return None
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to construct module spec for sealed-leakage source: {path}")
+    mod = importlib.util.module_from_spec(spec)
     try:
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        if spec is None or spec.loader is None:
-            return None
-        mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        return mod
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(f"Failed to import required sealed-leakage source {path}: {exc}") from exc
+    return mod
 
 
 def discover_canonical_sealed_benchmark_paths(
@@ -114,6 +117,14 @@ def discover_canonical_sealed_benchmark_paths(
 
     # 1. Independent sealed final test (60 probes)
     _push(repo_root / "benchmarks" / "sealed_final_test_v1" / "independent_sealed_final_test_60.jsonl")
+
+    # 1b. Multimodal Smartphone Configurator held-out benchmark (48 cases)
+    _push(
+        repo_root
+        / "benchmarks"
+        / "multimodal_mobile_configurator_eval_v1"
+        / "multimodal_configurator_eval.jsonl"
+    )
 
     # 2. Repo sealed benchmarks under scripts/benchmarks/*.jsonl
     bench_dir = repo_root / "scripts" / "benchmarks"
@@ -259,45 +270,76 @@ def load_canonical_sealed_registry(
         source_counts[group] = source_counts.get(group, 0) + 1
 
     # 1. On-disk JSONL benchmarks (including independent_sealed_final_test_60.jsonl & scripts/benchmarks/*.jsonl)
-    for jp in discover_canonical_sealed_benchmark_paths(repo_root, extra_paths=extra_paths):
+    # P2-1: Fail closed on malformed JSONL lines or non-dict rows (never silently skip!).
+    canonical_paths = discover_canonical_sealed_benchmark_paths(repo_root, extra_paths=())
+    canonical_resolved = {p.resolve() for p in canonical_paths}
+    canonical_names = {p.name for p in canonical_paths}
+    all_paths = discover_canonical_sealed_benchmark_paths(repo_root, extra_paths=extra_paths)
+    for jp in all_paths:
+        is_canonical = jp.resolve() in canonical_resolved
+        group_name = jp.name if (is_canonical or jp.name not in canonical_names) else f"extra:{jp.name}"
         for i, ln in enumerate(jp.read_text(encoding="utf-8").splitlines(), 1):
             if not ln.strip():
                 continue
             try:
                 obj = json.loads(ln)
-            except Exception:
-                continue
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSON in sealed benchmark {jp}:{i}: {exc}") from exc
             if not isinstance(obj, dict):
-                continue
+                raise ValueError(
+                    f"Malformed non-object row in sealed benchmark {jp}:{i}: expected dict, got {type(obj).__name__}"
+                )
             item_id = str(obj.get("id") or i)
             for seg in extract_candidate_user_segments(obj):
-                _add(jp.name, item_id, seg, is_heldout=True)
+                _add(group_name, item_id, seg, is_heldout=True)
 
-    # 2. Honeypot v4 probes
-    hp_mod = _load_module("_slr_honeypots", repo_root / "scripts" / "bench_model_intent_honeypots.py")
-    if hp_mod is not None:
-        for p in getattr(hp_mod, "PROBES", ()):
-            if isinstance(p, Mapping):
-                _add("honeypot_v4", str(p.get("id") or "probe"), str(p.get("user") or ""), is_heldout=True)
+    # 2. Honeypot v4 probes (fail closed if missing or unimportable)
+    hp_mod = _load_module("_slr_honeypots", repo_root / "scripts" / "bench_model_intent_honeypots.py", required=True)
+    hp_probes = getattr(hp_mod, "PROBES", None)
+    if not isinstance(hp_probes, (list, tuple)) or not hp_probes:
+        raise RuntimeError("Canonical honeypot v4 PROBES list is missing or empty")
+    for p in hp_probes:
+        if not isinstance(p, Mapping):
+            raise ValueError(f"Malformed honeypot v4 probe entry: expected mapping, got {type(p).__name__}")
+        _add("honeypot_v4", str(p.get("id") or "probe"), str(p.get("user") or ""), is_heldout=True)
 
-    # 3. Bounded-router 24-task eval suite (held-out ALWAYS indexed; original optionally indexed)
+    # 3. Bounded-router 24-task eval suite (held-out ALWAYS indexed; fail closed if missing or unimportable)
     bre_path = repo_root / "scripts" / "windows_agent_improve" / "run_bounded_router_eval.py"
-    bre_mod = _load_module("_slr_bounded_router_eval", bre_path)
-    if bre_mod is not None:
-        for task in getattr(bre_mod, "BENCHMARK_TASKS_24", ()):
-            sp = str(getattr(task, "split", "heldout"))
-            is_ho = sp != "original"
-            if is_ho or include_bounded_router_original:
-                _add(
-                    f"bounded_router_{sp}",
-                    str(getattr(task, "task_id", "task")),
-                    str(getattr(task, "user_prompt", "")),
-                    is_heldout=is_ho,
-                )
+    bre_mod = _load_module("_slr_bounded_router_eval", bre_path, required=True)
+    bre_tasks = getattr(bre_mod, "BENCHMARK_TASKS_24", None)
+    if not isinstance(bre_tasks, (list, tuple)) or not bre_tasks:
+        raise RuntimeError("Canonical bounded-router BENCHMARK_TASKS_24 is missing or empty")
+    for task in bre_tasks:
+        sp = str(getattr(task, "split", "heldout"))
+        is_ho = sp != "original"
+        if is_ho or include_bounded_router_original:
+            _add(
+                f"bounded_router_{sp}",
+                str(getattr(task, "task_id", "task")),
+                str(getattr(task, "user_prompt", "")),
+                is_heldout=is_ho,
+            )
 
-    if not fuzzy_entries:
+    required_exact_counts: Dict[str, int] = {
+        "independent_sealed_final_test_60.jsonl": 60,
+        "multimodal_configurator_eval.jsonl": 48,
+        "honeypot_v4": 20,
+        "bounded_router_heldout": 12,
+    }
+    if include_bounded_router_original:
+        required_exact_counts["bounded_router_original"] = 12
+
+    mismatched_required_sources: Dict[str, Dict[str, int]] = {}
+    for req_name, exp_cnt in required_exact_counts.items():
+        obs_cnt = int(source_counts.get(req_name, 0))
+        if obs_cnt != exp_cnt:
+            mismatched_required_sources[req_name] = {"observed": obs_cnt, "expected": exp_cnt}
+
+    if mismatched_required_sources or not fuzzy_entries:
         raise RuntimeError(
-            f"Canonical sealed leakage registry is EMPTY under {repo_root}; refusing fail-open audit."
+            f"Canonical sealed leakage registry incomplete or count-mismatched under {repo_root} "
+            f"(mismatched_required={mismatched_required_sources}, total_entries={len(fuzzy_entries)}); "
+            "refusing fail-open audit."
         )
 
     reg = CanonicalSealedRegistry(
@@ -334,12 +376,24 @@ def audit_rows_against_sealed_registry(
     exact_leaks = 0
     fuzzy_leaks = 0
     rows_checked = 0
+    unextractable_rows = 0
+    unextractable_samples: List[str] = []
     samples: List[Dict[str, Any]] = []
 
     for idx, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise ValueError(
+                f"Malformed non-mapping row at index {idx} in sealed leakage audit: got {type(row).__name__}"
+            )
         rows_checked += 1
         row_id = str(row.get("id") or row.get("stage") or f"row_{idx}")
-        for seg in extract_candidate_user_segments(row):
+        segs = [s for s in extract_candidate_user_segments(row) if normalize_text(s)]
+        if not segs:
+            unextractable_rows += 1
+            if len(unextractable_samples) < max_samples:
+                unextractable_samples.append(row_id)
+            continue
+        for seg in segs:
             hit = reg.match_text(seg, max_fuzzy_jaccard=max_fuzzy_jaccard, heldout_only=heldout_only)
             if hit is not None:
                 if hit["kind"] == "exact":
@@ -358,9 +412,25 @@ def audit_rows_against_sealed_registry(
                     )
                 break
 
+    if rows_checked == 0:
+        return {
+            "ok": False,
+            "error": "empty_input_zero_rows_checked",
+            "rows_checked": 0,
+            "unextractable_user_text_rows": 0,
+            "unextractable_row_samples": [],
+            "registry_entries": reg.total_entries,
+            "registry_sources": reg.source_counts,
+            "max_fuzzy_jaccard": float(max_fuzzy_jaccard),
+            "exact_leaks": 0,
+            "fuzzy_leaks": 0,
+            "leak_samples": [],
+        }
     return {
-        "ok": exact_leaks == 0 and fuzzy_leaks == 0 and reg.total_entries > 0,
+        "ok": exact_leaks == 0 and fuzzy_leaks == 0 and unextractable_rows == 0 and reg.total_entries > 0,
         "rows_checked": rows_checked,
+        "unextractable_user_text_rows": unextractable_rows,
+        "unextractable_row_samples": unextractable_samples,
         "registry_entries": reg.total_entries,
         "registry_sources": reg.source_counts,
         "max_fuzzy_jaccard": float(max_fuzzy_jaccard),

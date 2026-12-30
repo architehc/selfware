@@ -655,7 +655,10 @@ pub fn existing_private_discovery_subpaths(
                         && child.eq_ignore_ascii_case("keychains"))
             });
         let mask_private = is_maskable_private_entry_name(entry.file_name()) || mask_multi;
+        #[cfg(unix)]
         let mut mask_hardlink = false;
+        #[cfg(not(unix))]
+        let mask_hardlink = false;
         if !mask_private && entry.file_type().is_file() {
             let entry_meta = std::fs::symlink_metadata(entry.path()).map_err(|err| {
                 anyhow::anyhow!(

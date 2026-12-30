@@ -531,7 +531,7 @@ fn run_rg_bounded_in_process_group(
 
     let deadline = std::time::Instant::now() + timeout;
     #[cfg(not(unix))]
-    let mut non_unix_status: Option<std::process::ExitStatus> = None;
+    let mut non_unix_status: Option<std::process::ExitStatus>;
 
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {

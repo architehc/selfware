@@ -390,6 +390,8 @@ pub struct GgufTensorInfo {
 /// Zero-copy memory-mapped GGUF v2/v3 model container.
 pub struct GgufModelFile {
     backing: MmapBacking,
+    source_path: Option<std::path::PathBuf>,
+    cached_sha256: std::sync::OnceLock<String>,
     version: u32,
     alignment: u64,
     data_offset: usize,
@@ -402,9 +404,15 @@ impl GgufModelFile {
     /// Open and memory-map a GGUF v2/v3 file from disk, parsing its KV metadata
     /// and validating every tensor slice against the mapped byte length.
     pub fn open(path: &Path) -> Result<Self> {
+        let preverified_sha = crate::boot::hf_hub::lookup_cached_file_sha256(path);
         let backing = MmapBacking::open_file(path)?;
-        Self::parse_backing(backing)
-            .with_context(|| format!("loading GGUF model {}", path.display()))
+        let mut parsed = Self::parse_backing(backing)
+            .with_context(|| format!("loading GGUF model {}", path.display()))?;
+        parsed.source_path = Some(path.to_path_buf());
+        if let Some(sha) = preverified_sha {
+            let _ = parsed.cached_sha256.set(sha);
+        }
+        Ok(parsed)
     }
 
     /// Parse a GGUF v2/v3 payload directly from an owned byte vector (useful
@@ -433,15 +441,22 @@ impl GgufModelFile {
     /// Used by `/v1/runtime/quant` to cryptographically bind runtime responses
     /// to the exact GGUF artifact loaded in memory.
     pub fn sha256_hex(&self) -> String {
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write as _;
+        self.cached_sha256
+            .get_or_init(|| {
+                use sha2::{Digest, Sha256};
+                use std::fmt::Write as _;
 
-        let digest = Sha256::digest(self.backing.as_slice());
-        let mut out = String::with_capacity(64);
-        for b in digest {
-            let _ = write!(&mut out, "{b:02x}");
-        }
-        out
+                let digest = Sha256::digest(self.backing.as_slice());
+                let mut out = String::with_capacity(64);
+                for b in digest {
+                    let _ = write!(&mut out, "{b:02x}");
+                }
+                if let Some(ref p) = self.source_path {
+                    crate::boot::hf_hub::record_cached_file_sha256(p, &out);
+                }
+                out
+            })
+            .clone()
     }
 
     fn parse_backing(backing: MmapBacking) -> Result<Self> {
@@ -579,6 +594,8 @@ impl GgufModelFile {
 
         Ok(Self {
             backing,
+            source_path: None,
+            cached_sha256: std::sync::OnceLock::new(),
             version,
             alignment,
             data_offset,

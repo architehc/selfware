@@ -1955,7 +1955,7 @@ impl LspClient {
     /// Validate that a server-returned location resolves inside the workspace
     /// root, avoids private discovery trees, and passes the workspace path
     /// safety gate.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     fn filter_trusted_locations(&self, locations: Vec<Location>) -> Vec<Location> {
         self.filter_trusted_locations_counted(locations).0
     }
@@ -3237,7 +3237,7 @@ mod hardlink_discovery_tests {
         );
 
         let claude_uri = LspClient::file_uri(claude_rs.to_str().unwrap());
-        let mut rejected_targets = vec![
+        let rejected_targets = vec![
             ".claude/secret.rs".to_string(),
             claude_rs.to_str().unwrap().to_string(),
             claude_uri,
@@ -3247,9 +3247,10 @@ mod hardlink_discovery_tests {
         ];
 
         #[cfg(unix)]
-        {
+        let rejected_targets = {
             use std::os::unix::fs::symlink;
 
+            let mut rejected_targets = rejected_targets;
             let file_link = ws.path().join("src/link_to_claude.rs");
             symlink(&claude_rs, &file_link).unwrap();
             let dir_link = ws.path().join("src/link_to_git");
@@ -3261,7 +3262,8 @@ mod hardlink_discovery_tests {
             rejected_targets.push(file_link.to_str().unwrap().to_string());
             rejected_targets.push(dir_link.join("inside.rs").to_str().unwrap().to_string());
             rejected_targets.push(dangling_link.to_str().unwrap().to_string());
-        }
+            rejected_targets
+        };
 
         for target in &rejected_targets {
             let def_err = client.goto_definition(target, 0, 0).await.unwrap_err();

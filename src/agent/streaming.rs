@@ -6,6 +6,63 @@ use super::tui_events::AgentEvent;
 use super::*;
 use crate::analysis::vector_store::EmbeddingProvider;
 use crate::session::cache::LlmCacheEntry;
+use std::hash::{Hash, Hasher};
+
+#[derive(Debug, Clone, Default)]
+struct AgentLlmTimingSlot {
+    prev_tools_hash: Option<u64>,
+    prev_system_hash: Option<u64>,
+    prev_message_hashes: Vec<u64>,
+    latest_breakdown: Option<super::llm_wait::LlmTimingBreakdown>,
+}
+
+static AGENT_LLM_TIMING_SLOTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, AgentLlmTimingSlot>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub(crate) fn remove_llm_timing_slot(key: usize) {
+    if let Ok(mut map) = AGENT_LLM_TIMING_SLOTS.lock() {
+        map.remove(&key);
+    }
+}
+
+pub(crate) fn clear_llm_timing_slot(key: usize) {
+    if let Ok(mut map) = AGENT_LLM_TIMING_SLOTS.lock() {
+        map.remove(&key);
+    }
+}
+
+fn hash_message_for_prefix(msg: &Message) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    msg.role.hash(&mut hasher);
+    msg.content.text_all().hash(&mut hasher);
+    msg.tool_call_id.hash(&mut hasher);
+    if let Some(ref calls) = msg.tool_calls {
+        for call in calls {
+            call.id.hash(&mut hasher);
+            call.function.name.hash(&mut hasher);
+            call.function.arguments.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn hash_tools_for_prefix(tools: &Option<Vec<crate::api::types::ToolDefinition>>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match tools {
+        None => 0u8.hash(&mut hasher),
+        Some(defs) => {
+            1u8.hash(&mut hasher);
+            defs.len().hash(&mut hasher);
+            for d in defs {
+                d.function.name.hash(&mut hasher);
+                d.function.description.hash(&mut hasher);
+                d.function.parameters.to_string().hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
 
 /// Providers may repeat cumulative snapshots or briefly send smaller ones.
 /// Session counters and events must add only new tokens, like the run ledger.
@@ -924,6 +981,57 @@ impl Agent {
         }
     }
 
+    fn strip_redundant_turn_context_note_for_prefix_cache(
+        &self,
+        mut messages: Vec<Message>,
+        tools_suppressed: bool,
+    ) -> Vec<Message> {
+        let Some(last) = messages.last() else {
+            return messages;
+        };
+        if last.role != "user" {
+            return messages;
+        }
+        let text = last.content.text();
+        let trimmed = text.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("<selfware_context_note kind=turn_context>")
+            .and_then(|s| s.strip_suffix("</selfware_context_note>"))
+        else {
+            return messages;
+        };
+        let exact_finalization_turn = tools_suppressed
+            && (self.exact_output_readonly_contract_ready()
+                || self.all_mutated_files_read_back_after_last_write());
+        let bounded_short_run = self.turns_run() <= 6
+            && self.review_phase().is_none()
+            && crate::token_count::estimate_messages_tokens(&messages) < 4_000;
+        if !exact_finalization_turn && !bounded_short_run {
+            return messages;
+        }
+        // Never strip turn_context notes carrying review_status, failure guidance,
+        // learning hints, or RAG chunks — only strip redundant `# Project tree` /
+        // `## Work ledger` tails whose underlying read/edit messages are already
+        // verbatim in `messages` (`P0.3` & `P0.4c` KV prefix-cache preservation).
+        let only_tree_or_ledger = inner
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|sec| !sec.is_empty())
+            .all(|sec| {
+                sec.starts_with("# Project tree")
+                    || sec.starts_with("## Work ledger")
+                    || sec.starts_with("- read ")
+                    || sec.starts_with("- wrote ")
+                    || sec.starts_with("- edited ")
+                    || sec.starts_with("- searched ")
+                    || sec.starts_with("- ran ")
+            });
+        if only_tree_or_ledger {
+            messages.pop();
+        }
+        messages
+    }
+
     pub(super) async fn chat_streaming(
         &self,
         messages: Vec<Message>,
@@ -936,6 +1044,9 @@ impl Agent {
         if self.is_cancelled() || crate::is_shutdown_requested() {
             return Err(crate::errors::AgentError::for_current_shutdown().into());
         }
+
+        let messages =
+            self.strip_redundant_turn_context_note_for_prefix_cache(messages, tools.is_none());
 
         // --- Cache Integration: Check for cached response before API call ---
         if let Some(cached) = self.check_llm_cache(&messages, &tools, thinking).await? {
@@ -1052,7 +1163,7 @@ impl Agent {
         // async frame — inlining it overflowed the test-thread stack.
         let attempts_before = self.client.usage_attempts().len();
         let mut send_fut = Box::pin(self.client.chat_stream_with_meta(messages, tools, thinking));
-        let (stream, request_meta) = loop {
+        let (stream, mut request_meta) = loop {
             tokio::select! {
                 biased;
                 _ = async {
@@ -1595,6 +1706,36 @@ impl Agent {
                 StreamChunk::FinishReason(reason) => {
                     captured_finish_reason = Some(reason);
                 }
+                StreamChunk::ExecutionAttribution(attr) => {
+                    let prev = request_meta.runtime_attribution.take().unwrap_or_default();
+                    let non_cuda = attr
+                        .compute_backend
+                        .as_deref()
+                        .is_some_and(|b| b != "nvidia-cuda");
+                    request_meta.runtime_attribution =
+                        Some(crate::api::types::RuntimeExecutionAttribution {
+                            gguf_sha256: attr.gguf_sha256.or(prev.gguf_sha256),
+                            runtime_model_id: attr.runtime_model_id.or(prev.runtime_model_id),
+                            compute_backend: attr.compute_backend.or(prev.compute_backend),
+                            cuda_device_ordinal: if non_cuda {
+                                None
+                            } else {
+                                attr.cuda_device_ordinal.or(prev.cuda_device_ordinal)
+                            },
+                            cuda_device_name: if non_cuda {
+                                None
+                            } else {
+                                attr.cuda_device_name.or(prev.cuda_device_name)
+                            },
+                            chat_template_version: attr
+                                .chat_template_version
+                                .or(prev.chat_template_version),
+                            tool_schema_version: attr
+                                .tool_schema_version
+                                .or(prev.tool_schema_version),
+                            tool_schema_sha256: attr.tool_schema_sha256.or(prev.tool_schema_sha256),
+                        });
+                }
                 StreamChunk::Error(msg) => {
                     return Err(anyhow::anyhow!(
                         "Provider streamed an error mid-response: {}",
@@ -1823,6 +1964,12 @@ impl Agent {
             .unwrap_or(request_meta.elapsed_ms);
         let whole_call_ms =
             time_to_headers_ms.saturating_add(stream_started.elapsed().as_millis() as u64);
+        let ttft_duration = first_token_at.map(|t| t.saturating_duration_since(request_started));
+        let ttft_ms = ttft_duration.map(|d| d.as_millis() as u64);
+        let decode_elapsed_ms = match ttft_ms {
+            Some(ttft) => whole_call_ms.saturating_sub(ttft),
+            None => 0,
+        };
         {
             let final_cached_reused = reported_usage
                 .prompt_tokens_details
@@ -1832,6 +1979,7 @@ impl Agent {
             if reported_usage.prompt_tokens > 0 {
                 prefill_snapshot.estimated_prompt_tokens = reported_usage.prompt_tokens;
             }
+            let effective_prompt_tokens = prefill_snapshot.estimated_prompt_tokens;
             let final_phase = super::llm_wait::LlmWaitPhase::classify(
                 &content,
                 &reasoning,
@@ -1840,11 +1988,42 @@ impl Agent {
             );
             prefill_snapshot.update_decode(
                 std::time::Duration::from_millis(whole_call_ms),
-                first_token_at.map(|t| t.saturating_duration_since(request_started)),
+                ttft_duration,
                 final_cached_reused,
                 final_phase,
             );
             self.memory.set_last_prefill_snapshot(prefill_snapshot);
+
+            // P1.4: Record separated warm prefix reuse, cold prefill evaluation, TTFT,
+            // decode throughput, and prefix-cache eviction reason — never reporting
+            // `total_prompt_tokens / warm_ms` as cold prefill throughput.
+            let eviction_reason = self.record_prefix_cache_observation_and_reason(
+                &messages_for_cache,
+                &tools_for_cache,
+                effective_prompt_tokens,
+                final_cached_reused,
+            );
+            let completion_count = captured_completion_tokens
+                .map(|c| c as usize)
+                .unwrap_or_else(|| {
+                    super::llm_wait::tokens_so_far_with_tools(
+                        None,
+                        &content,
+                        &reasoning,
+                        &native_tool_text,
+                    )
+                    .0
+                });
+            let timing_breakdown = super::llm_wait::LlmTimingBreakdown::compute(
+                effective_prompt_tokens,
+                final_cached_reused,
+                completion_count,
+                ttft_ms,
+                decode_elapsed_ms,
+                eviction_reason,
+            );
+            self.store_latest_llm_timing_breakdown(timing_breakdown.clone());
+            crate::output::print_llm_timing_breakdown(&timing_breakdown);
         }
         self.client.record_call_shape(
             captured_prompt_tokens.unwrap_or(0) as u64,
@@ -1859,18 +2038,19 @@ impl Agent {
             elapsed_ms: whole_call_ms,
         });
 
-        // Feed the endpoint's measured effective speed into the client's
-        // adaptive timeout. Non-streaming calls already do this (client.rs);
-        // streaming calls were invisible to the tracker, so streaming-only
-        // endpoints kept the conservative 3 t/s presumption and a 2h per-call
-        // ceiling instead of a measured one.
-        let stream_elapsed_secs = stream_started.elapsed().as_secs_f64();
-        if stream_elapsed_secs > 0.0 && captured_completion_tokens.unwrap_or(0) > 0 {
+        // Feed the endpoint's measured decode speed into the client's adaptive
+        // timeout (`P1.4`: use post-first-token decode duration when available so
+        // prefill wait after headers does not artificially depress decode `tok/s`).
+        let decode_or_stream_secs = first_token_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .filter(|&s| s >= 0.005)
+            .unwrap_or_else(|| stream_started.elapsed().as_secs_f64());
+        if decode_or_stream_secs > 0.0 && captured_completion_tokens.unwrap_or(0) > 0 {
             self.client
                 .speed_tracker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .record(captured_completion_tokens.unwrap_or(0) as f64 / stream_elapsed_secs);
+                .record(captured_completion_tokens.unwrap_or(0) as f64 / decode_or_stream_secs);
         }
 
         // Recorded before the meta block consumes it below.
@@ -2039,6 +2219,83 @@ impl Agent {
                 Some(tool_calls)
             },
         ))
+    }
+
+    fn record_prefix_cache_observation_and_reason(
+        &self,
+        messages: &[Message],
+        tools: &Option<Vec<crate::api::types::ToolDefinition>>,
+        prompt_tokens: usize,
+        cached_reused_tokens: usize,
+    ) -> Option<String> {
+        let key = self.workspace_baseline_slot.0;
+        let tools_hash = hash_tools_for_prefix(tools);
+        let msg_hashes: Vec<u64> = messages.iter().map(hash_message_for_prefix).collect();
+        let system_hash = messages
+            .first()
+            .filter(|m| m.role == "system")
+            .map(hash_message_for_prefix);
+
+        let mut map = AGENT_LLM_TIMING_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = map.entry(key).or_default();
+
+        let reason = if slot.prev_message_hashes.is_empty() {
+            if cached_reused_tokens == 0 && prompt_tokens > 0 {
+                Some("cold_start".to_string())
+            } else {
+                None
+            }
+        } else {
+            let tools_changed = slot.prev_tools_hash != Some(tools_hash);
+            let system_changed = slot.prev_system_hash != system_hash;
+            let prefix_len = slot.prev_message_hashes.len().min(msg_hashes.len());
+            let prefix_intact = msg_hashes[..prefix_len] == slot.prev_message_hashes[..prefix_len];
+
+            if cached_reused_tokens == 0 && prompt_tokens > 0 {
+                if tools_changed {
+                    Some("tool_schemas_changed".to_string())
+                } else if system_changed {
+                    Some("system_prompt_changed".to_string())
+                } else if !prefix_intact {
+                    Some("mid_history_rewrite".to_string())
+                } else {
+                    Some("server_kv_cache_miss".to_string())
+                }
+            } else if !prefix_intact {
+                Some("mid_history_rewrite".to_string())
+            } else {
+                None
+            }
+        };
+
+        slot.prev_tools_hash = Some(tools_hash);
+        slot.prev_system_hash = system_hash;
+        slot.prev_message_hashes = msg_hashes;
+        reason
+    }
+
+    pub(crate) fn store_latest_llm_timing_breakdown(
+        &self,
+        breakdown: super::llm_wait::LlmTimingBreakdown,
+    ) {
+        let key = self.workspace_baseline_slot.0;
+        let mut map = AGENT_LLM_TIMING_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(key).or_default().latest_breakdown = Some(breakdown);
+    }
+
+    /// Latest turn's separated warm-prefix / cold-prefill / TTFT / decode timing
+    /// breakdown (`P1.4`).
+    pub fn latest_llm_timing_breakdown(&self) -> Option<super::llm_wait::LlmTimingBreakdown> {
+        let key = self.workspace_baseline_slot.0;
+        AGENT_LLM_TIMING_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(|s| s.latest_breakdown.clone())
     }
 }
 

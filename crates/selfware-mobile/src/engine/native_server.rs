@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::compute_backend::ComputeBackendKind;
-use super::kv_cache::KvCacheStats;
+use super::kv_cache::{KvCacheStats, KvPrecision};
 use super::quant_kernels::CpuIsa;
 
 /// Prompt token chunk size between mid-prefill cancellation checks on long prompts (`P1 #6b`).
@@ -479,6 +479,718 @@ pub struct NativeStreamResult {
     pub kv_stats: KvCacheStats,
 }
 
+/// Geometry-fit single-request planning token ceilings across all 8 native KV-cache modes (`P1.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvModeGeometryFit {
+    /// Planning ceiling under uncompressed `F32` KV precision.
+    pub f32: usize,
+    /// Planning ceiling under `F16` KV precision.
+    pub f16: usize,
+    /// Planning ceiling under `Q8_0` KV precision.
+    pub q8_0: usize,
+    /// Planning ceiling under `GsqQ4_0` KV precision.
+    pub gsq: usize,
+    /// Planning ceiling under `RotatedQ4_0` KV precision.
+    pub q4_rot: usize,
+    /// Planning ceiling under `RotatedQ4K2V` KV precision.
+    pub q4k2v: usize,
+    /// Planning ceiling under `TurboQuantK3V2` KV precision.
+    pub turboquant: usize,
+    /// Planning ceiling under `RotatedQ2_0` KV precision.
+    pub q2_rot: usize,
+}
+
+impl KvModeGeometryFit {
+    /// Uniform ceiling across all 8 KV modes.
+    pub const fn uniform(tokens: usize) -> Self {
+        Self {
+            f32: tokens,
+            f16: tokens,
+            q8_0: tokens,
+            gsq: tokens,
+            q4_rot: tokens,
+            q4k2v: tokens,
+            turboquant: tokens,
+            q2_rot: tokens,
+        }
+    }
+
+    /// Planning ceiling corresponding to a specific [`KvPrecision`].
+    pub const fn for_precision(&self, precision: KvPrecision) -> usize {
+        match precision {
+            KvPrecision::F32 => self.f32,
+            KvPrecision::F16 => self.f16,
+            KvPrecision::Q8_0 => self.q8_0,
+            KvPrecision::GsqQ4_0 => self.gsq,
+            KvPrecision::RotatedQ4_0 => self.q4_rot,
+            KvPrecision::RotatedQ4K2V => self.q4k2v,
+            KvPrecision::TurboQuantK3V2 => self.turboquant,
+            KvPrecision::RotatedQ2_0 => self.q2_rot,
+        }
+    }
+}
+
+fn mobile_usable_planning_ceiling_bytes(hw: &super::hardware_probe::HardwareProfile) -> u64 {
+    if !hw.ram_available_measured {
+        return 0;
+    }
+    let ram_reserve_mb = if hw.ram_total_mb >= 24_576 {
+        8_192
+    } else if hw.ram_total_mb > 0 {
+        (hw.ram_total_mb.saturating_mul(15) / 100)
+            .clamp(256, 2_048)
+            .min(hw.ram_total_mb / 2)
+    } else {
+        0
+    };
+    let ram_cap_from_total = if hw.ram_total_mb > 0 {
+        hw.ram_total_mb.saturating_sub(ram_reserve_mb)
+    } else {
+        hw.ram_available_mb
+    };
+    hw.ram_available_mb
+        .min(ram_cap_from_total)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Compute single-request planning token ceilings across all 8 native KV modes from concrete
+/// engine [`super::kv_cache::KvLayerSpec`] descriptors and model weight bytes (`P1.5`).
+pub fn compute_layer_specs_geometry_fit_by_kv_mode(
+    layer_specs: &[super::kv_cache::KvLayerSpec],
+    weight_bytes: u64,
+    native_ctx: usize,
+    hw: &super::hardware_probe::HardwareProfile,
+) -> KvModeGeometryFit {
+    if native_ctx == 0 || !hw.ram_available_measured {
+        return KvModeGeometryFit::default();
+    }
+    let max_pool_bytes = mobile_usable_planning_ceiling_bytes(hw);
+    let recurrent_bytes = super::kv_cache::measure_recurrent_state_bytes(layer_specs);
+    let fixed_bytes = weight_bytes.saturating_add(recurrent_bytes);
+    if fixed_bytes >= max_pool_bytes {
+        return KvModeGeometryFit::default();
+    }
+    let kv_budget_bytes = max_pool_bytes.saturating_sub(fixed_bytes);
+    let solve_for = |precision: KvPrecision| -> usize {
+        if super::kv_cache::measure_kv_bytes(layer_specs, precision, native_ctx) <= kv_budget_bytes
+        {
+            return native_ctx;
+        }
+        if super::kv_cache::measure_kv_bytes(layer_specs, precision, 1) > kv_budget_bytes {
+            return 0;
+        }
+        let mut lo = 1usize;
+        let mut hi = native_ctx;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if super::kv_cache::measure_kv_bytes(layer_specs, precision, mid) <= kv_budget_bytes {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    KvModeGeometryFit {
+        f32: solve_for(KvPrecision::F32),
+        f16: solve_for(KvPrecision::F16),
+        q8_0: solve_for(KvPrecision::Q8_0),
+        gsq: solve_for(KvPrecision::GsqQ4_0),
+        q4_rot: solve_for(KvPrecision::RotatedQ4_0),
+        q4k2v: solve_for(KvPrecision::RotatedQ4K2V),
+        turboquant: solve_for(KvPrecision::TurboQuantK3V2),
+        q2_rot: solve_for(KvPrecision::RotatedQ2_0),
+    }
+}
+
+/// Measured reasoning vs visible token budget accounting captured by reasoning-capable
+/// in-process GGUF decoders (`NativeLfm3Engine`, `NativeBonsaiEngine`,
+/// `NativeInkling2Engine`, `NativeGemma4Engine`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeReasoningTelemetry {
+    /// Tokens generated inside reasoning channels (`<think>...</think>`,
+    /// `<|content_thinking|>...`, `<|channel>thought...<channel|>`), including closing tags.
+    pub reasoning_tokens: usize,
+    /// Visible completion / tool-call tokens counted toward `visible_max_tokens`.
+    pub visible_completion_tokens: usize,
+    /// `true` when the decoder cleanly force-closed an open reasoning block into KV state
+    /// at the reasoning budget boundary (or rumination gate) so visible generation could proceed.
+    pub reasoning_budget_forced_close: bool,
+    /// Which budget terminated decode when `finish_reason == "length"`.
+    pub length_stop_budget: Option<&'static str>,
+    /// Independent hidden-reasoning token budget active for this turn (`P0.2`).
+    #[serde(default)]
+    pub reasoning_token_budget: Option<usize>,
+    /// Independent visible completion token budget (`max_tokens`) active for this turn (`P0.2`).
+    #[serde(default)]
+    pub visible_token_budget: usize,
+    /// `true` when the greedy/low-temperature early-answer termination gate cleanly stopped
+    /// generation after a complete first-line answer before a duplicate echo or file dump (`P0.2`).
+    #[serde(default)]
+    pub early_answer_terminated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisibleEarlyAnswerAction {
+    Continue { safe_emit_bytes: usize },
+    Terminate { truncate_to_bytes: usize },
+}
+
+fn contains_tool_call_marker(text: &str) -> bool {
+    text.contains("<start_function_call>")
+        || text.contains("<end_function_call>")
+        || text.contains("<tool_call>")
+        || text.contains("<|content_invoke_tool_json|>")
+        || text.contains("<|content_xml|>")
+        || text.contains("<tool>")
+        || text.contains("<function=")
+        || text.contains("<|tool_call_begin|>")
+        || text.contains("<｜tool▁call▁begin｜>")
+        || text.contains("<|DSML|invoke")
+        || text.contains("<｜DSML｜invoke")
+}
+
+pub(crate) fn should_early_close_reasoning_rumination(
+    decoded_bytes: &[u8],
+    prompt_preopened_think: bool,
+    reasoning_tokens_used: usize,
+) -> bool {
+    if reasoning_tokens_used < 48 {
+        return false;
+    }
+    if !decoded_bytes
+        .last()
+        .is_some_and(|&b| matches!(b, b'\n' | b'.' | b'!' | b'?'))
+    {
+        return false;
+    }
+    let valid_str = match std::str::from_utf8(decoded_bytes) {
+        Ok(s) => s,
+        Err(e) => match std::str::from_utf8(&decoded_bytes[..e.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
+    };
+    let open_end = [
+        valid_str.rfind("<think>").map(|p| p + "<think>".len()),
+        valid_str
+            .rfind("<|content_thinking|>")
+            .map(|p| p + "<|content_thinking|>".len()),
+        valid_str
+            .rfind("<|content_thought|>")
+            .map(|p| p + "<|content_thought|>".len()),
+        valid_str
+            .rfind("<|channel>thought")
+            .map(|p| p + "<|channel>thought".len()),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let thought_body = match open_end {
+        Some(idx) => &valid_str[idx..],
+        None if prompt_preopened_think => valid_str,
+        None => return false,
+    };
+    let mut seen: Vec<&str> = Vec::with_capacity(16);
+    for clause in thought_body.split(['\n', '.', '!', '?']) {
+        let trimmed = clause.trim();
+        if trimmed.len() >= 28 {
+            if seen.contains(&trimmed) {
+                return true;
+            }
+            seen.push(trimmed);
+        }
+    }
+    false
+}
+
+pub(crate) fn inspect_visible_early_answer_gate(
+    decoded_bytes: &[u8],
+    prompt_preopened_think: bool,
+    at_eog: bool,
+) -> VisibleEarlyAnswerAction {
+    let total_len = decoded_bytes.len();
+    let valid_str = match std::str::from_utf8(decoded_bytes) {
+        Ok(s) => s,
+        Err(e) => match std::str::from_utf8(&decoded_bytes[..e.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => {
+                return VisibleEarlyAnswerAction::Continue {
+                    safe_emit_bytes: total_len,
+                }
+            }
+        },
+    };
+
+    if valid_str.contains("<|content_invoke_tool_json|>")
+        || valid_str.contains("<|content_invoke_tool_text|>")
+        || valid_str.contains("<|content_xml|>")
+    {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let last_close = [
+        valid_str.rfind("</think>").map(|p| p + "</think>".len()),
+        valid_str
+            .rfind("<|content_text|>")
+            .map(|p| p + "<|content_text|>".len()),
+        valid_str
+            .rfind("<channel|>")
+            .map(|p| p + "<channel|>".len()),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let last_open = [
+        valid_str.rfind("<think>"),
+        valid_str.rfind("<|content_thinking|>"),
+        valid_str.rfind("<|content_thought|>"),
+        valid_str.rfind("<|channel>thought"),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    if let Some(open_pos) = last_open {
+        if last_close.is_none_or(|close_end| open_pos >= close_end) {
+            return VisibleEarlyAnswerAction::Continue {
+                safe_emit_bytes: total_len,
+            };
+        }
+    } else if prompt_preopened_think && last_close.is_none() {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let vis_start = last_close.unwrap_or(0);
+    let vis = &valid_str[vis_start..];
+    if vis.is_empty() || vis.contains("```") || contains_tool_call_marker(vis) {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let mut cursor = 0usize;
+    let (line1_start, line1_clean_end, line1_after_nl) = loop {
+        if cursor >= vis.len() {
+            return VisibleEarlyAnswerAction::Continue {
+                safe_emit_bytes: total_len,
+            };
+        }
+        let rest = &vis[cursor..];
+        match rest.find('\n') {
+            Some(rel_nl) => {
+                let line_end = cursor + rel_nl;
+                let clean_end = if line_end > cursor && vis.as_bytes()[line_end - 1] == b'\r' {
+                    line_end - 1
+                } else {
+                    line_end
+                };
+                if !vis[cursor..clean_end].trim().is_empty() {
+                    break (cursor, clean_end, line_end + 1);
+                }
+                cursor = line_end + 1;
+            }
+            None => {
+                return VisibleEarlyAnswerAction::Continue {
+                    safe_emit_bytes: total_len,
+                };
+            }
+        }
+    };
+
+    let l_trimmed = vis[line1_start..line1_clean_end].trim();
+    let l_chars = l_trimmed.chars().count();
+    if !(2..=160).contains(&l_chars) || !l_trimmed.chars().any(char::is_alphanumeric) {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let truncate_to_bytes = vis_start + line1_clean_end;
+    let mut after_nl = &vis[line1_after_nl..];
+    while let Some(stripped) = after_nl.strip_prefix(['\n', '\r']) {
+        after_nl = stripped;
+    }
+
+    if after_nl.is_empty() {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: if at_eog { total_len } else { truncate_to_bytes },
+        };
+    }
+
+    let (line2_raw, has_line2_nl) = match after_nl.find('\n') {
+        Some(idx) => (&after_nl[..idx], true),
+        None => (after_nl, false),
+    };
+    let line2_trimmed = line2_raw.trim();
+    let has_end_msg = line2_trimmed.ends_with("<|end_message|>");
+    let line2_cmp = line2_trimmed
+        .strip_suffix("<|end_message|>")
+        .unwrap_or(line2_trimmed)
+        .trim();
+    let has_boundary = has_line2_nl || at_eog || has_end_msg;
+
+    if !line2_cmp.is_empty() && line2_cmp == l_trimmed && has_boundary {
+        return VisibleEarlyAnswerAction::Terminate { truncate_to_bytes };
+    }
+
+    if let Some(prefix) = line2_cmp.strip_suffix(" contents:") {
+        let p_trim = prefix.trim();
+        let p_chars = p_trim.chars().count();
+        if (1..=160).contains(&p_chars) {
+            return VisibleEarlyAnswerAction::Terminate { truncate_to_bytes };
+        }
+    }
+
+    const TRAILING_TOOL_OUTPUT_DUMP_PREFIXES: &[&str] = &[
+        "<file_read_output>",
+        "</file_read_output>",
+        "<file_edit_output>",
+        "</file_edit_output>",
+        "<tool_output>",
+        "</tool_output>",
+        "<tool_result>",
+        "</tool_result>",
+        "<tool_response>",
+        "</tool_response>",
+        "<function_results>",
+        "</function_results>",
+        "<observation>",
+        "</observation>",
+    ];
+    if TRAILING_TOOL_OUTPUT_DUMP_PREFIXES
+        .iter()
+        .any(|tag| line2_cmp.starts_with(tag))
+    {
+        return VisibleEarlyAnswerAction::Terminate { truncate_to_bytes };
+    }
+
+    if !has_boundary && line2_raw.len() <= 180 {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: truncate_to_bytes,
+        };
+    }
+
+    VisibleEarlyAnswerAction::Continue {
+        safe_emit_bytes: total_len,
+    }
+}
+
+/// Encode a literal reasoning-close delimiter sequence without prepending `<bos>`,
+/// resolving exact special/control tokens directly from `tokenizer.tokens`.
+pub fn encode_exact_reasoning_close_sequence(
+    tokenizer: &super::gguf_loader::GgufTokenizer,
+    segments: &[&str],
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(segments.len() + 2);
+    for &seg in segments {
+        if seg.starts_with('<') && seg.ends_with('>') {
+            if let Some(exact_id) = tokenizer.tokens.iter().position(|t| t == seg) {
+                out.push(exact_id as u32);
+                continue;
+            }
+        }
+        out.extend(tokenizer.encode_with_options(seg, false, true));
+    }
+    out
+}
+
+fn find_tag_outside_markdown_code(text: &str, needle: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut at_line_indent = true;
+    let mut fence: Option<&str> = None;
+
+    while pos < bytes.len() {
+        if let Some(fence_marker) = fence {
+            let line_end = text[pos..]
+                .find('\n')
+                .map(|i| pos + i + 1)
+                .unwrap_or(bytes.len());
+            if at_line_indent && text[pos..line_end].trim_start().starts_with(fence_marker) {
+                fence = None;
+            }
+            at_line_indent = line_end <= bytes.len() && text[pos..line_end].ends_with('\n');
+            pos = line_end;
+            continue;
+        }
+
+        if at_line_indent {
+            let line_end = text[pos..]
+                .find('\n')
+                .map(|i| pos + i + 1)
+                .unwrap_or(bytes.len());
+            let trimmed = text[pos..line_end].trim_start_matches([' ', '\t']);
+            if trimmed.starts_with("```") {
+                fence = Some("```");
+                at_line_indent = text[pos..line_end].ends_with('\n');
+                pos = line_end;
+                continue;
+            }
+            if trimmed.starts_with("~~~") {
+                fence = Some("~~~");
+                at_line_indent = text[pos..line_end].ends_with('\n');
+                pos = line_end;
+                continue;
+            }
+        }
+
+        if bytes[pos] == b'`' {
+            let line_end = text[pos..]
+                .find('\n')
+                .map(|i| pos + i)
+                .unwrap_or(bytes.len());
+            let mut run_end = pos;
+            while run_end < line_end && bytes[run_end] == b'`' {
+                run_end += 1;
+            }
+            let run_len = run_end - pos;
+            let mut scan = run_end;
+            let mut closed = None;
+            while scan < line_end {
+                if bytes[scan] == b'`' {
+                    let close_start = scan;
+                    while scan < line_end && bytes[scan] == b'`' {
+                        scan += 1;
+                    }
+                    if scan - close_start == run_len {
+                        closed = Some(scan);
+                        break;
+                    }
+                } else {
+                    scan += 1;
+                }
+            }
+            at_line_indent = false;
+            pos = closed.unwrap_or(run_end);
+            continue;
+        }
+
+        if text[pos..].starts_with(needle) {
+            return Some(pos);
+        }
+
+        let ch = text[pos..].chars().next().expect("valid char boundary");
+        if ch == '\n' {
+            at_line_indent = true;
+        } else if !ch.is_whitespace() {
+            at_line_indent = false;
+        }
+        pos += ch.len_utf8();
+    }
+    None
+}
+
+fn push_reasoning_segment(segments: &mut Vec<String>, raw_segment: &str) {
+    let trimmed = raw_segment.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+}
+
+/// Separate model reasoning markup (`<think>...</think>`, stray `</think>`, Inkling-2
+/// `<|content_thinking|>...` / `<|content_thought|>...`, and Gemma 4
+/// `<|channel>thought...<channel|>` / `<|thought|>...`) into `(clean_content, reasoning_content)`.
+pub fn separate_reasoning_and_content(
+    raw_text: &str,
+    prompt_preopened_think: bool,
+) -> (String, Option<String>) {
+    let mut text = strip_lfm3_latent_and_empty_think(raw_text);
+    let mut reasoning_segments: Vec<String> = Vec::new();
+    let mut stripped_reasoning = false;
+
+    if let Some(close_pos) = find_tag_outside_markdown_code(&text, "</think>") {
+        let open_pos = find_tag_outside_markdown_code(&text, "<think>");
+        if prompt_preopened_think || open_pos.is_none_or(|op| close_pos < op) {
+            push_reasoning_segment(&mut reasoning_segments, &text[..close_pos]);
+            text = text[close_pos + "</think>".len()..].to_string();
+            stripped_reasoning = true;
+        }
+    } else if prompt_preopened_think && find_tag_outside_markdown_code(&text, "<think>").is_none() {
+        push_reasoning_segment(&mut reasoning_segments, &text);
+        text.clear();
+        stripped_reasoning = true;
+    }
+
+    while let Some(open_pos) = find_tag_outside_markdown_code(&text, "<think>") {
+        let after_open = open_pos + "<think>".len();
+        if let Some(rel_close) = find_tag_outside_markdown_code(&text[after_open..], "</think>") {
+            let close_pos = after_open + rel_close;
+            push_reasoning_segment(&mut reasoning_segments, &text[after_open..close_pos]);
+            let after_close = close_pos + "</think>".len();
+            let mut rebuilt = String::with_capacity(text.len());
+            rebuilt.push_str(&text[..open_pos]);
+            rebuilt.push_str(&text[after_close..]);
+            text = rebuilt;
+            stripped_reasoning = true;
+        } else {
+            push_reasoning_segment(&mut reasoning_segments, &text[after_open..]);
+            text.truncate(open_pos);
+            stripped_reasoning = true;
+            break;
+        }
+    }
+
+    while let Some(close_pos) = find_tag_outside_markdown_code(&text, "</think>") {
+        if reasoning_segments.is_empty() && close_pos > 0 {
+            push_reasoning_segment(&mut reasoning_segments, &text[..close_pos]);
+            text = text[close_pos + "</think>".len()..].to_string();
+        } else {
+            text.drain(close_pos..close_pos + "</think>".len());
+        }
+        stripped_reasoning = true;
+    }
+
+    loop {
+        let next_open = [
+            find_tag_outside_markdown_code(&text, "<|content_thinking|>")
+                .map(|p| (p, "<|content_thinking|>".len())),
+            find_tag_outside_markdown_code(&text, "<|content_thought|>")
+                .map(|p| (p, "<|content_thought|>".len())),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(pos, _)| *pos);
+        let Some((open_pos, open_len)) = next_open else {
+            break;
+        };
+        let after_open = open_pos + open_len;
+        let rest = &text[after_open..];
+        let next_end_msg = rest
+            .find("<|end_message|>")
+            .map(|p| (p, "<|end_message|>".len()));
+        let next_text = rest.find("<|content_text|>").map(|p| (p, 0usize));
+        let next_tool = rest
+            .find("<|content_invoke_tool_json|>")
+            .map(|p| (p, 0usize));
+        let next_tool_text = rest
+            .find("<|content_invoke_tool_text|>")
+            .map(|p| (p, 0usize));
+        let next_xml = rest.find("<|content_xml|>").map(|p| (p, 0usize));
+        let earliest = [next_end_msg, next_text, next_tool, next_tool_text, next_xml]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(pos, _)| *pos);
+        match earliest {
+            Some((rel_close, consume_len)) => {
+                let thought_slice = &rest[..rel_close];
+                push_reasoning_segment(&mut reasoning_segments, thought_slice);
+                let after_close = after_open + rel_close + consume_len;
+                let prefix_trim = text[..open_pos]
+                    .strip_suffix("<|message_model|>")
+                    .map(str::len)
+                    .unwrap_or(open_pos);
+                let mut rebuilt = String::with_capacity(text.len());
+                rebuilt.push_str(&text[..prefix_trim]);
+                rebuilt.push_str(&text[after_close..]);
+                text = rebuilt;
+                stripped_reasoning = true;
+            }
+            None => {
+                push_reasoning_segment(&mut reasoning_segments, rest);
+                let prefix_trim = text[..open_pos]
+                    .strip_suffix("<|message_model|>")
+                    .map(str::len)
+                    .unwrap_or(open_pos);
+                text.truncate(prefix_trim);
+                stripped_reasoning = true;
+                break;
+            }
+        }
+    }
+
+    while let Some(boundary_pos) =
+        find_tag_outside_markdown_code(&text, "<|end_message|><|message_model|>")
+    {
+        let leading = &text[..boundary_pos];
+        let after_boundary = &text[boundary_pos + "<|end_message|>".len()..];
+        let leading_trimmed = leading
+            .trim_start()
+            .strip_prefix("<|message_model|>")
+            .unwrap_or_else(|| leading.trim_start())
+            .trim_start();
+        let next_has_payload = after_boundary.starts_with("<|message_model|><|content_text|>")
+            || after_boundary.starts_with("<|message_model|><|content_invoke_tool_json|>")
+            || after_boundary.starts_with("<|message_model|><|content_xml|>")
+            || after_boundary
+                .strip_prefix("<|message_model|>")
+                .is_some_and(|s| s.contains("<|content_invoke_tool_json|>"));
+        if let Some(delib_body) = leading_trimmed.strip_prefix("<|content_text|>") {
+            if next_has_payload && !contains_tool_call_marker(delib_body) {
+                push_reasoning_segment(&mut reasoning_segments, delib_body);
+                text = after_boundary.to_string();
+                stripped_reasoning = true;
+                continue;
+            }
+        }
+        break;
+    }
+
+    while let Some(open_pos) = find_tag_outside_markdown_code(&text, "<|channel>thought") {
+        let after_open = open_pos + "<|channel>thought".len();
+        let rest = &text[after_open..];
+        if let Some(rel_close) = rest.find("<channel|>") {
+            push_reasoning_segment(&mut reasoning_segments, &rest[..rel_close]);
+            let after_close = after_open + rel_close + "<channel|>".len();
+            let mut rebuilt = String::with_capacity(text.len());
+            rebuilt.push_str(&text[..open_pos]);
+            rebuilt.push_str(&text[after_close..]);
+            text = rebuilt;
+            stripped_reasoning = true;
+        } else {
+            push_reasoning_segment(&mut reasoning_segments, rest);
+            text.truncate(open_pos);
+            stripped_reasoning = true;
+            break;
+        }
+    }
+    while let Some(open_pos) = find_tag_outside_markdown_code(&text, "<|thought|>") {
+        let after_open = open_pos + "<|thought|>".len();
+        let rest = &text[after_open..];
+        let close_match = rest
+            .find("</|thought|>")
+            .map(|p| (p, "</|thought|>".len()))
+            .into_iter()
+            .chain(
+                rest.find("<|end_thought|>")
+                    .map(|p| (p, "<|end_thought|>".len())),
+            )
+            .min_by_key(|(p, _)| *p);
+        match close_match {
+            Some((rel_close, close_len)) => {
+                push_reasoning_segment(&mut reasoning_segments, &rest[..rel_close]);
+                let after_close = after_open + rel_close + close_len;
+                let mut rebuilt = String::with_capacity(text.len());
+                rebuilt.push_str(&text[..open_pos]);
+                rebuilt.push_str(&text[after_close..]);
+                text = rebuilt;
+                stripped_reasoning = true;
+            }
+            None => {
+                push_reasoning_segment(&mut reasoning_segments, rest);
+                text.truncate(open_pos);
+                stripped_reasoning = true;
+                break;
+            }
+        }
+    }
+
+    if stripped_reasoning {
+        text = text.trim().to_string();
+    }
+    let reasoning_content = if reasoning_segments.is_empty() {
+        None
+    } else {
+        Some(reasoning_segments.join("\n\n"))
+    };
+    (text, reasoning_content)
+}
+
 /// Architecture-agnostic interface implemented by `NativeGemma3Engine`,
 /// `NativeGemma4Engine`, and `NativeLfm3Engine`.
 pub trait NativeCausalModel: std::any::Any + Send + 'static {
@@ -539,6 +1251,58 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// BPE-verified incremental prefill chunk boundaries (`P1 #6b`).
     fn tokenizer(&self) -> Option<&super::gguf_loader::GgufTokenizer> {
         None
+    }
+
+    /// Configure an optional per-request cap on hidden reasoning tokens, independent of
+    /// the caller's visible `max_tokens` completion budget.
+    fn set_max_reasoning_tokens(&mut self, _max_reasoning_tokens: Option<usize>) {}
+
+    /// Drain measured reasoning vs visible token accounting from the most recent turn.
+    fn take_last_reasoning_telemetry(&mut self) -> Option<NativeReasoningTelemetry> {
+        None
+    }
+
+    /// Optional GGUF-measured single-request planning token ceilings across all 8 native KV modes (`P1.5`).
+    fn geometry_fit_by_kv_mode(&self) -> Option<KvModeGeometryFit> {
+        None
+    }
+
+    /// Register an optional dynamic LoRA adapter directory on engines that support hot-swapping.
+    fn register_lora_adapter_dir(
+        &mut self,
+        adapter_id: &str,
+        _dir: &std::path::Path,
+    ) -> Result<super::lora::LoraAdapterSummary> {
+        anyhow::bail!(
+            "LoRA adapter `{adapter_id}` is not supported by `{}` (`{}`)",
+            self.model_id(),
+            self.architecture()
+        )
+    }
+
+    /// List currently registered dynamic LoRA adapters on this engine instance.
+    fn loaded_lora_adapters(&self) -> Vec<super::lora::LoraAdapterSummary> {
+        Vec::new()
+    }
+
+    /// Return the currently active dynamic LoRA adapter, if any.
+    fn active_lora_adapter(&self) -> Option<super::lora::LoraAdapterSummary> {
+        None
+    }
+
+    /// Activate or clear (`None`) a registered dynamic LoRA adapter by ID.
+    fn set_active_lora_adapter(
+        &mut self,
+        adapter_id: Option<&str>,
+    ) -> Result<Option<super::lora::LoraAdapterSummary>> {
+        if let Some(id) = adapter_id {
+            anyhow::bail!(
+                "LoRA adapter `{id}` is not supported by `{}` (`{}`)",
+                self.model_id(),
+                self.architecture()
+            );
+        }
+        Ok(None)
     }
 
     /// Render normalized chat messages and optional OpenAI `tools` definitions

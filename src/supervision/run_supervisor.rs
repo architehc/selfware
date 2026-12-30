@@ -851,12 +851,10 @@ impl RunTelemetry {
 
     fn record_terminal_payload(&self, event: &AgentEvent) {
         match event {
-            AgentEvent::Completed { message } => {
-                if !message.trim().is_empty() {
-                    let mut out = self.final_output.lock().unwrap_or_else(|e| e.into_inner());
-                    if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
-                        *out = Some(message.trim().to_string());
-                    }
+            AgentEvent::Completed { message } if !message.trim().is_empty() => {
+                let mut out = self.final_output.lock().unwrap_or_else(|e| e.into_inner());
+                if out.as_ref().is_none_or(|s| s.trim().is_empty()) {
+                    *out = Some(message.trim().to_string());
                 }
             }
             AgentEvent::CompletedWithCaveat { message, caveat } => {

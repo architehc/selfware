@@ -2,6 +2,7 @@
 //! agent's root, never the process-global cwd.
 
 use super::*;
+#[cfg(unix)]
 use crate::tools::ToolRegistry;
 use std::path::Path;
 
@@ -17,6 +18,7 @@ fn base_with_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, base, wt)
 }
 
+#[cfg(unix)]
 fn canon(p: &Path) -> PathBuf {
     p.canonicalize().unwrap()
 }

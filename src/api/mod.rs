@@ -406,6 +406,9 @@ const ALLOWED_EXTRA_BODY_KEYS: &[&str] = &[
     // with finish_reason=length and zero answer content).
     "reasoning_effort",
     "reasoning",
+    "max_reasoning_tokens",
+    // Selfware native-server dynamic LoRA adapter selection (`lora_adapter`):
+    "lora_adapter",
 ];
 
 pub(crate) fn merge_extra_body(
@@ -442,6 +445,25 @@ pub(crate) fn merge_extra_body(
                 k,
                 ALLOWED_EXTRA_BODY_KEYS.join(", ")
             );
+        }
+        if k == "max_reasoning_tokens" && value.as_u64().is_none() {
+            bail!(
+                "{} extra_body.max_reasoning_tokens must be a non-negative integer, got: {}",
+                context,
+                value
+            );
+        }
+        if k == "lora_adapter" {
+            let Some(adapter_id) = value.as_str() else {
+                bail!(
+                    "{} extra_body.lora_adapter must be a string, got: {}",
+                    context,
+                    value
+                );
+            };
+            if let Err(e) = crate::engine::validate_lora_adapter_id(adapter_id) {
+                bail!("{} extra_body.lora_adapter is invalid: {}", context, e);
+            }
         }
         if k == "reasoning_effort" {
             let Some(val) = value.as_str() else {

@@ -210,10 +210,6 @@ async fn test_agent_run_task_e2e_tool_workflow_with_mock_api() {
 
 #[tokio::test]
 #[ignore = "mock server does not support SSE streaming; test needs updated mock server or a real streaming endpoint"]
-#[cfg_attr(
-    target_os = "windows",
-    ignore = "mock TCP server unreliable under heavy parallelism on Windows CI"
-)]
 async fn test_agent_run_task_streaming_fallback_to_non_streaming() {
     let server = MockLlmServer::builder()
         .with_error(503, r#"{"error":"temporary stream failure"}"#)

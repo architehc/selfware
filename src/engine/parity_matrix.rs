@@ -1845,22 +1845,18 @@ pub fn build_backend_parity_matrix_from_probes_with_model_evals(
                         } else {
                             (
                                 HardwareVerificationStatus::MeasuredOnHost,
-                                BackendAvailability::Ready,
+                                BackendAvailability::Degraded {
+                                    reason: "CUDA kernel DMA parity probe passed, but no GGUF token-generation smoke vector ran on CUDA (pass --gguf to verify CUDA model generation)"
+                                        .to_string(),
+                                },
                                 format!("{} ({})", rep.device_name, rep.compiler_pipeline),
                                 ord,
                                 dev_name,
-                                true,
-                                Some(GenerationOutputSample {
-                                    http_status: None,
-                                    exit_code: None,
-                                    completion_tokens: Some(1),
-                                    content: CANONICAL_KERNEL_SMOKE_MARKER.to_string(),
-                                    reasoning_content: None,
-                                    tool_calls: Vec::new(),
-                                }),
+                                false,
+                                None,
                                 vec![
                                     gguf_note.clone(),
-                                    "Stream-0 DMA ordering and in-process CPU-vs-CUDA kernel smoke parity gate passed on host"
+                                    "Stream-0 DMA ordering and in-process CPU-vs-CUDA kernel parity gate passed on host, but no token-generation smoke vector ran without --gguf"
                                         .to_string(),
                                 ],
                             )
@@ -2864,7 +2860,12 @@ mod tests {
             );
         }
         assert_eq!(kernel_matrix.receipts[0].output_valid, Some(true));
-        assert_eq!(kernel_matrix.receipts[1].output_valid, Some(true));
+        assert!(
+            !kernel_matrix.receipts[1].smoke_vector_verified,
+            "kernel-only CUDA probe without --gguf must not fabricate a 1-token smoke sample"
+        );
+        assert_eq!(kernel_matrix.receipts[1].output_valid, None);
+        assert!(kernel_matrix.receipts[1].availability.is_degraded());
 
         // 2. Probe-only builder with `Some(&dummy_gguf)` (no GGUF smoke eval executed):
         //    MUST set `smoke_vector_verified == false`, `ready_verified_lanes_count == 0`,

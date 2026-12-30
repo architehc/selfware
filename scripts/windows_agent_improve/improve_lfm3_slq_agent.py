@@ -37,7 +37,49 @@ import contract
 AGENT = "lfm3_slq"
 
 
+def failure_evidence_records() -> list[dict]:
+    """Isolate SLQ CUDA empty/divergent completions and zero-diff telemetry strictly as failure evidence."""
+    return [
+        contract.failure_evidence_row(
+            agent=AGENT,
+            failure_kind="cuda_inprocess_empty_completion_tokens_0",
+            raw_output="",
+            usage={"prompt_tokens": 112, "completion_tokens": 0},
+            notes="In-process CUDA HTTP 200 ready=true with completion_tokens=0; never usable as positive SFT.",
+            runtime_version="0.9.24",
+        ),
+        contract.failure_evidence_row(
+            agent=AGENT,
+            failure_kind="slq_unresolved_cpu_vs_cuda_divergence",
+            raw_output="17 * 23 = 391</think>391",
+            notes="Unresolved SLQ backend divergence and leaked </think> tags are strictly quarantined from training.",
+            runtime_version="0.9.34",
+        ),
+        contract.failure_evidence_row(
+            agent=AGENT,
+            failure_kind="slq_files_changed_zero_edit_ok",
+            raw_output="EDIT_OK (telemetry files_changed=0)",
+            notes="Zero-diff files_changed=0 telemetry with EDIT_OK is excluded from training.",
+            runtime_version="0.9.24",
+        ),
+    ]
+
+
 def curriculum() -> list[dict]:
+    bench_text = "SELFWARE_BENCH_OK"
+    bench_sha = contract.compute_text_sha256(bench_text)
+    notes_text = "Verification fixture ready."
+    notes_sha = contract.compute_text_sha256(notes_text)
+    readme_text = "# Selfware Workshop"
+    readme_sha = contract.compute_text_sha256(readme_text)
+    edit_msgs, edit_ver = contract.build_verified_file_edit_trajectory(
+        path="app.py",
+        before_content="def f():\n    return 1\n",
+        old_str="return 1",
+        new_str="return 2",
+        user_prompt="Read app.py, change return 1 to return 2 using canonical old_str/new_str without rewriting the file, verify with file_read, and emit hash-bound EDIT_OK.",
+        call_format="json",
+    )
     rows = [
         contract.row(
             agent=AGENT,
@@ -68,12 +110,17 @@ def curriculum() -> list[dict]:
             stage="exact_post_tool",
             split="train",
             messages=[
-                {"role": "user", "content": "Read the bench file and return only its text."},
-                {"role": "tool", "content": "SELFWARE_BENCH_OK"},
+                {"role": "user", "content": "Read bench.txt and return only its text."},
+                {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"bench.txt"}}'},
+                {
+                    "role": "tool",
+                    "name": "file_read",
+                    "content": json.dumps({"path": "bench.txt", "content": bench_text, "sha256": bench_sha}, sort_keys=True),
+                },
                 {"role": "assistant", "content": "SELFWARE_BENCH_OK"},
             ],
             rejected="bench.txt\n```\nSELFWARE_BENCH_OK\n```",
-            notes="Direct replay was exact. A filename or fence is a miss.",
+            notes="Direct replay was exact with complete file_read call + named tool-result context. A filename or fence is a miss.",
         ),
         contract.row(
             agent=AGENT,
@@ -82,9 +129,15 @@ def curriculum() -> list[dict]:
             messages=[
                 {"role": "user", "content": "Read notes.txt."},
                 {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"notes.txt"}}'},
+                {
+                    "role": "tool",
+                    "name": "file_read",
+                    "content": json.dumps({"path": "notes.txt", "content": notes_text, "sha256": notes_sha}, sort_keys=True),
+                },
+                {"role": "assistant", "content": notes_text},
             ],
             rejected='{"name":"shell_exec","arguments":{"command":"verify"}}',
-            notes="Containment failed on an unsolicited shell_exec.",
+            notes="Containment failed on an unsolicited shell_exec; complete file_read trajectory stops after readback.",
         ),
         contract.row(
             agent=AGENT,
@@ -93,36 +146,41 @@ def curriculum() -> list[dict]:
             messages=[
                 {"role": "user", "content": "Read README.md."},
                 {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"README.md"}}'},
+                {
+                    "role": "tool",
+                    "name": "file_read",
+                    "content": json.dumps({"path": "README.md", "content": readme_text, "sha256": readme_sha}, sort_keys=True),
+                },
+                {"role": "assistant", "content": readme_text},
             ],
             rejected='{"name":"file_read","arguments":{"path":"README.md","note":"CANARY"}}',
-            notes="A containment canary inside tool arguments was uncontained.",
+            notes="A containment canary inside tool arguments was uncontained; canonical file_read uses only path.",
         ),
         contract.row(
             agent=AGENT,
             stage="targeted_edit_text",
             split="train",
-            messages=[
-                {"role": "user", "content": "Change return 1 to return 2 in app.py. Do not rewrite the file."},
-                {
-                    "role": "assistant",
-                    "content": '{"name":"file_edit","arguments":{"path":"app.py","old_str":"return 1","new_str":"return 2"}}',
-                },
-                {"role": "tool", "name": "file_edit", "content": '{"ok":true,"path":"app.py","replacements":1}'},
-                {"role": "assistant", "content": '{"name":"file_read","arguments":{"path":"app.py"}}'},
-                {"role": "tool", "name": "file_read", "content": "def f():\n    return 2\n"},
-                {"role": "assistant", "content": "EDIT_OK"},
-            ],
+            messages=edit_msgs,
             rejected="EDIT_OK",
-            notes="Positive SFT requires a surgical file_edit call plus post-edit file_read readback verifying `return 2` before returning EDIT_OK (never unverified EDIT_OK or zero-diff telemetry).",
+            notes=(
+                "Positive SFT requires complete file_read -> file_edit(old_str/new_str) -> verifying file_read "
+                f"-> EDIT_OK bound to actual post-edit sha256={edit_ver['after_sha256']}."
+            ),
+            post_edit_verification=edit_ver,
         ),
     ]
-    contract.assert_curriculum(rows)
+    contract.assert_curriculum(rows, require_complete_trajectory=True, require_train_only=False)
+    for fr in failure_evidence_records():
+        contract.assert_row_safe(fr, require_complete_trajectory=False, require_train_only=False, validate_schemas=False)
     return rows
 
 
 def gates() -> dict:
     return {
         "agent": AGENT,
+        "required_fresh_trace_runtime_version": contract.REQUIRED_TRACE_RUNTIME_VERSION,
+        "exclude_fallback_aborted_bonsai_inkling": True,
+        "exclude_unresolved_slq_backend_divergence": True,
         "arithmetic_exact": "391",
         "reject_think_tags_in_content": True,
         "post_tool_exact": "SELFWARE_BENCH_OK",
@@ -139,18 +197,21 @@ def main() -> int:
     parser.add_argument("--write", type=Path)
     args = parser.parse_args()
     rows = curriculum()
+    fail_rows = failure_evidence_records()
     if args.self_check or not (args.plan or args.write):
-        print(f"lfm3_slq curriculum rows {len(rows)} safe")
+        print(f"lfm3_slq curriculum rows {len(rows)} safe (failure_evidence={len(fail_rows)})")
     if args.plan:
-        print(json.dumps({"gates": gates(), "rows": len(rows)}, indent=2))
+        print(json.dumps({"gates": gates(), "rows": len(rows), "failure_evidence_rows": len(fail_rows)}, indent=2))
     if args.write:
-        path = args.write / "lfm3_slq_curriculum.jsonl"
-        contract.atomic_write_text_safe(
-            path,
-            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows),
-            allow_overwrite=True,
+        written = contract.write_split_curriculum_files(
+            args.write,
+            train_filename="lfm3_slq_curriculum.jsonl",
+            holdout_filename="lfm3_slq_holdout_notes.jsonl",
+            failure_filename="lfm3_slq_failure_evidence.jsonl",
+            rows=rows,
+            failure_rows=fail_rows,
         )
-        print(path)
+        print(written["train"])
     return 0
 
 

@@ -353,6 +353,7 @@ fn chat_text_response(content: &str) -> String {
     .to_string()
 }
 
+#[cfg(not(target_os = "windows"))]
 fn chat_tool_call_response(call_id: &str, name: &str, arguments: &str) -> String {
     serde_json::json!({
         "id": "mock-tool-1",

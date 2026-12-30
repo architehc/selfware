@@ -205,7 +205,10 @@ pub fn prune_report_dirs(
                 return None;
             }
 
+            #[cfg(unix)]
             let mut held_lease: Option<std::fs::File> = None;
+            #[cfg(not(unix))]
+            let held_lease: Option<std::fs::File> = None;
             if std::fs::symlink_metadata(&lease_path).is_ok() {
                 #[cfg(unix)]
                 {
@@ -232,10 +235,12 @@ pub fn prune_report_dirs(
 
 fn prune_leased_report_dir(
     path: &Path,
-    mut held_lease: Option<std::fs::File>,
+    held_lease: Option<std::fs::File>,
     mut before_unlock: impl FnMut(Option<&std::fs::File>, &Path),
 ) {
     let lease_path = path.join(".lease");
+    #[cfg(unix)]
+    let mut held_lease = held_lease;
     #[cfg(unix)]
     if held_lease.is_none() && std::fs::symlink_metadata(&lease_path).is_ok() {
         match try_lock_verified_lease(&lease_path) {
@@ -584,7 +589,7 @@ struct SabProcessGroupGuard {
 }
 
 impl SabProcessGroupGuard {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn new(child: std::process::Child) -> Self {
         let pg_guard = crate::tools::process_guard::ProcessGroupGuard::from_std_child(&child);
         Self::from_contained(child, pg_guard)

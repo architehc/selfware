@@ -35,6 +35,69 @@ pub const PREFILL_ALTERNATIVES_THRESHOLD: Duration = Duration::from_secs(10);
 /// Maximum cancel polling interval (`25ms << 2s` hard ack ceiling, `P1.7`).
 pub const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Structured per-turn / run-end LLM timing telemetry separating warm KV-prefix
+/// reuse, cold prefill evaluation, time-to-first-token, and decode throughput (`P1.4`).
+///
+/// Never reports `total_prompt_tokens / warm_ms` as cold prefill throughput.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct LlmTimingBreakdown {
+    pub warm_prefix_reused_tokens: usize,
+    pub cold_prefill_evaluated_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_prefill_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_eviction_reason: Option<String>,
+}
+
+impl LlmTimingBreakdown {
+    /// Compute separated prefill / warm-prefix / decode metrics (`P1.4`).
+    ///
+    /// - `cold_prefill_tok_s` divides ONLY `cold_prefill_evaluated_tokens` (never
+    ///   `total_prompt_tokens`) by `ttft_ms`, and is `None` when `cold_prefill_evaluated_tokens == 0`
+    ///   (100% warm prefix hit) or `ttft_ms == 0`.
+    /// - `decode_tok_s` divides `completion_tokens` strictly by `decode_elapsed_ms`
+    ///   (after first token), never by `whole_call_ms`.
+    pub fn compute(
+        total_prompt_tokens: usize,
+        cached_prompt_tokens: usize,
+        completion_tokens: usize,
+        ttft_ms: Option<u64>,
+        decode_elapsed_ms: u64,
+        prefix_cache_eviction_reason: Option<String>,
+    ) -> Self {
+        let warm_prefix_reused_tokens = cached_prompt_tokens.min(total_prompt_tokens);
+        let cold_prefill_evaluated_tokens =
+            total_prompt_tokens.saturating_sub(warm_prefix_reused_tokens);
+        let cold_prefill_tok_s = match ttft_ms {
+            Some(ms) if ms > 0 && cold_prefill_evaluated_tokens > 0 => {
+                let secs = (ms as f64) / 1000.0;
+                let rate = (cold_prefill_evaluated_tokens as f64) / secs;
+                rate.is_finite().then_some((rate * 10.0).round() / 10.0)
+            }
+            _ => None,
+        };
+        let decode_tok_s = if completion_tokens > 0 && decode_elapsed_ms > 0 {
+            let secs = (decode_elapsed_ms as f64) / 1000.0;
+            let rate = (completion_tokens as f64) / secs;
+            rate.is_finite().then_some((rate * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+        Self {
+            warm_prefix_reused_tokens,
+            cold_prefill_evaluated_tokens,
+            cold_prefill_tok_s,
+            ttft_ms,
+            decode_tok_s,
+            prefix_cache_eviction_reason,
+        }
+    }
+}
+
 /// Structured prefill and first-token timing telemetry (`P1.7`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefillProgressSnapshot {
@@ -55,15 +118,18 @@ pub fn selectable_faster_alternatives(current_model: &str, elapsed: Duration) ->
         return Vec::new();
     }
     let family = crate::memory::normalize_model_id(current_model);
-    let mut alts = Vec::with_capacity(3);
-    if family != "inkling" {
-        alts.push("/model inkling (lighter local tier)".to_string());
+    let mut alts = Vec::with_capacity(4);
+    if family != "functiongemma" {
+        alts.push("/model functiongemma (270M fast tool router)".to_string());
+    }
+    if !family.starts_with("lfm3") {
+        alts.push("/model lfm3 (1.7B fast local coder)".to_string());
     }
     if family != "bonsai" {
-        alts.push("/model bonsai (compact local tier)".to_string());
+        alts.push("/model bonsai (27B ternary local tier)".to_string());
     }
-    if family != "functiongemma" && alts.len() < 2 {
-        alts.push("/model functiongemma (fast tool router)".to_string());
+    if family != "inkling" {
+        alts.push("/model inkling (looped MoE local tier)".to_string());
     }
     alts.push("/model <external-runtime> (faster remote/vLLM endpoint)".to_string());
     alts
@@ -131,7 +197,7 @@ impl PrefillProgressSnapshot {
                 .saturating_sub(self.prefix_cache_reused_tokens);
             let uncached_compact = crate::output::live::compact_count(uncached);
             parts.push(format!(
-                "~{prompt_compact} prompt ({cached_compact} prefix-cached, ~{uncached_compact} prefill)"
+                "~{prompt_compact} prompt ({cached_compact} warm prefix-cached, ~{uncached_compact} cold prefill)"
             ));
         }
         if include_elapsed {

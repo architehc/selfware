@@ -1946,6 +1946,85 @@ pub(crate) fn check_verified_catalog_spec_cached(path: &Path, spec: &BootModelSp
     check_verified_gguf_cached(path, spec.sha256.trim(), Some(spec.size_bytes))
 }
 
+/// Fast stat-fingerprint lookup (`(canonical_path, len, mtime_sec, mtime_nsec, dev, ino)`)
+/// in the in-process memo and owner-only `.verified_gguf_digests.json` sidecar without hashing.
+pub(crate) fn lookup_cached_file_sha256(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return None;
+    }
+    let (canonical_path, fp) = resolve_canonical_regular_gguf_identity(path, &meta)?;
+    let key = (
+        PathBuf::from(&canonical_path),
+        fp.len,
+        fp.mtime_sec,
+        fp.mtime_nsec,
+        fp.dev,
+        fp.ino,
+    );
+    if let Ok(guard) = gguf_sha256_memo_cache().lock() {
+        if let Some(cached_sha) = guard.get(&key) {
+            return Some(cached_sha.clone());
+        }
+    }
+    let sidecar_path = verified_gguf_digest_table_path_for(path)?;
+    let persisted_sha = lookup_persisted_gguf_digest(&sidecar_path, &canonical_path, fp)?;
+    if let Ok(mut guard) = gguf_sha256_memo_cache().lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(key, persisted_sha.clone());
+    }
+    Some(persisted_sha)
+}
+
+/// Record a freshly computed lowercase SHA-256 for a regular non-symlink file in the
+/// stat-fingerprint in-process memo (and `.verified_gguf_digests.json` when `path` is a valid GGUF).
+pub(crate) fn record_cached_file_sha256(path: &Path, sha_lower: &str) {
+    let normalized = sha_lower.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&normalized) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if crate::boot::model::metadata_is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return;
+    }
+    let Some((canonical_path, fp)) = resolve_canonical_regular_gguf_identity(path, &meta) else {
+        return;
+    };
+    let key = (
+        PathBuf::from(&canonical_path),
+        fp.len,
+        fp.mtime_sec,
+        fp.mtime_nsec,
+        fp.dev,
+        fp.ino,
+    );
+    if let Ok(mut guard) = gguf_sha256_memo_cache().lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(key, normalized.clone());
+    }
+    if inspect_gguf_file(path).is_ok() {
+        if let Some(sp) = verified_gguf_digest_table_path_for(path) {
+            let _ = persist_verified_gguf_digest(&sp, canonical_path, fp, &normalized);
+        }
+    }
+}
+
+/// Compute or retrieve the stat-fingerprint-verified SHA-256 of a regular non-symlink file.
+pub(crate) fn sha256_regular_file_cached(path: &Path) -> anyhow::Result<String> {
+    if let Some(cached) = lookup_cached_file_sha256(path) {
+        return Ok(cached);
+    }
+    let sha = sha256_file(path)?.to_ascii_lowercase();
+    record_cached_file_sha256(path, &sha);
+    Ok(sha)
+}
+
 fn check_verified_gguf_cached(path: &Path, expected_sha: &str, expected_size: Option<u64>) -> bool {
     let expected = expected_sha.trim();
     if !is_valid_sha256_hex(expected) {

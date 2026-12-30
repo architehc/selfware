@@ -866,6 +866,7 @@ fn parse_tsv_scores(tsv_content: &str) -> (f64, usize) {
     (total_score, count)
 }
 
+#[cfg(unix)]
 fn create_rsi_fixture_project() -> tempfile::TempDir {
     create_rsi_fixture_project_with_lib(
         r#"pub fn demo() -> usize {

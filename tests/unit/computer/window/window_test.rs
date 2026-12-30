@@ -345,6 +345,8 @@ async fn test_list_windows_does_not_panic() {
     let wm = WindowManager::new();
     // Should not panic regardless of platform; unsupported/headless platforms return Err honestly.
     let result = wm.list_windows().await;
+    #[cfg(target_os = "windows")]
+    let _ = result;
     #[cfg(target_os = "macos")]
     if let Err(err) = result {
         let msg = err.to_string();

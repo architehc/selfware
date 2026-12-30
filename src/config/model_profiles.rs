@@ -645,7 +645,7 @@ pub const LFM3_MEASURED: &[MeasuredQuota] = &[
     MeasuredQuota {
         name: "concurrency.max_streams",
         value: "1",
-        basis: "single-slot (-np 1) local llama-server keeps KV cache within <2 GiB RAM across 64k/128k/256k",
+        basis: "single-slot (-np 1) pure-Rust / llama-server engine keeps KV cache within <2 GiB RAM across 64k/128k/256k with `enable_thinking = false` prefix continuity",
     },
 ];
 

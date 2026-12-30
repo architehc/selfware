@@ -61,6 +61,9 @@ fn test_session_result_round_trip() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     let de: SessionResult = serde_json::from_str(&json).unwrap();
@@ -107,6 +110,9 @@ fn test_session_result_with_failure_mode() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     let de: SessionResult = serde_json::from_str(&json).unwrap();
@@ -144,6 +150,9 @@ fn test_session_result_json_fields() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -406,6 +415,9 @@ fn test_emit_result_does_not_panic() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     emit_result(&result, None);
 }
@@ -442,6 +454,9 @@ fn test_session_result_serializes_final_answer() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -486,6 +501,9 @@ fn test_session_result_omits_answer_when_none() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(
@@ -1113,6 +1131,9 @@ fn cost_field_is_omitted_when_provider_reported_no_pricing() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     assert!(
@@ -1154,6 +1175,9 @@ fn cost_field_is_present_when_provider_priced_usage() {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     };
     let json = serde_json::to_string(&result).unwrap();
     let v: Value = serde_json::from_str(&json).unwrap();
@@ -1474,6 +1498,9 @@ fn grounding_result() -> SessionResult {
         backend_changes: Vec::new(),
         queued_work_pending: Vec::new(),
         queued_work_restored: Vec::new(),
+        completion_detail: None,
+        partial_reconciled_timeout: None,
+        llm_timing: None,
     }
 }
 

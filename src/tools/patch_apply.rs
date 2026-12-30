@@ -781,6 +781,7 @@ pub(crate) fn extract_authoritative_patch_targets(
         }
 
         let mut cur = canon_root.clone();
+        #[cfg(unix)]
         let mut deepest_existing_dir = canon_root.clone();
         let mut missing_ancestor = false;
         for seg in &normal_parts[..normal_parts.len() - 1] {
@@ -801,7 +802,10 @@ pub(crate) fn extract_authoritative_patch_targets(
                                 rel
                             );
                         }
-                        deepest_existing_dir = cur.clone();
+                        #[cfg(unix)]
+                        {
+                            deepest_existing_dir = cur.clone();
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         missing_ancestor = true;

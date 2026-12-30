@@ -5248,3 +5248,159 @@ steps:
     )
     .is_err());
 }
+
+#[tokio::test]
+async fn test_standalone_empty_live_workflow_fails_closed_while_dry_run_previews() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_wf = Workflow {
+        name: "empty_root_workflow".into(),
+        description: "Workflow with zero steps".into(),
+        version: "1.0.0".into(),
+        author: String::new(),
+        category: String::new(),
+        inputs: vec![],
+        outputs: vec![],
+        steps: vec![],
+        tags: vec![],
+    };
+
+    let mut live_exec = WorkflowExecutor::new();
+    live_exec.register(empty_wf.clone());
+    let live_res = live_exec
+        .execute(
+            "empty_root_workflow",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_res.status, WorkflowStatus::Failed);
+    assert!(live_res.has_zero_completed_live_steps());
+    assert!(!live_res.is_terminal_ok_for_mode(false));
+    let line = crate::cli::workflow_completion_line(&live_res);
+    assert!(
+        !line.contains("Workflow completed successfully"),
+        "empty live workflow must never print 'Workflow completed successfully': {line}"
+    );
+    assert!(
+        line.contains("Workflow failed"),
+        "expected failure completion line for empty live workflow, got: {line}"
+    );
+    assert!(
+        crate::cli::verify_live_workflow_completion("empty_root_workflow", &live_res).is_err(),
+        "empty live workflow must fail verify_live_workflow_completion (non-zero exit)"
+    );
+
+    let mut dry_exec = WorkflowExecutor::new_dry_run();
+    dry_exec.register(empty_wf);
+    let dry_res = dry_exec
+        .execute(
+            "empty_root_workflow",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_res.status, WorkflowStatus::DryRun);
+    assert!(dry_res.is_terminal_ok_for_mode(true));
+}
+
+#[tokio::test]
+async fn empty_do_loop_until_and_condition_never_print_completed_successfully_or_exit_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "empty_req_loop",
+            r#"
+name: empty_req_loop
+steps:
+  - id: lp
+    name: Empty Loop
+    type: loop
+    for: x
+    in: "a,b"
+    do: []
+    required: true
+"#,
+        ),
+        (
+            "empty_opt_loop",
+            r#"
+name: empty_opt_loop
+steps:
+  - id: lp
+    name: Empty Optional Loop
+    type: loop
+    for: x
+    in: "a,b"
+    do: []
+    required: false
+"#,
+        ),
+        (
+            "empty_req_until",
+            r#"
+name: empty_req_until
+steps:
+  - id: ut
+    name: Empty Until
+    type: until
+    do: []
+    until: "true"
+    max_iterations: 2
+    required: true
+"#,
+        ),
+        (
+            "empty_continue_until",
+            r#"
+name: empty_continue_until
+steps:
+  - id: ut
+    name: Empty Until Continue
+    type: until
+    do: []
+    until: "false"
+    max_iterations: 2
+    on_exhausted: continue
+    required: false
+"#,
+        ),
+        (
+            "empty_req_condition",
+            r#"
+name: empty_req_condition
+steps:
+  - id: cd
+    name: Empty Condition
+    type: condition
+    if: "true"
+    then: []
+    required: true
+"#,
+        ),
+    ];
+
+    for (wf_name, yaml) in cases {
+        let mut exec = WorkflowExecutor::new();
+        exec.load_yaml(yaml).expect(wf_name);
+        let res = exec
+            .execute(wf_name, HashMap::new(), dir.path().to_path_buf())
+            .await
+            .expect(wf_name);
+        assert!(
+            !res.is_terminal_ok_for_mode(false),
+            "{wf_name}: empty body live workflow must not be terminal ok: {:?}",
+            res.status
+        );
+        let line = crate::cli::workflow_completion_line(&res);
+        assert!(
+            !line.contains("Workflow completed successfully"),
+            "{wf_name}: must never print 'Workflow completed successfully': {line}"
+        );
+        assert!(
+            crate::cli::verify_live_workflow_completion(wf_name, &res).is_err(),
+            "{wf_name}: must fail verify_live_workflow_completion (non-zero exit)"
+        );
+    }
+}

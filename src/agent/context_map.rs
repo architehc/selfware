@@ -333,6 +333,13 @@ impl ContextMap {
         self.sync_budget();
     }
 
+    /// Clear all registered file entries while preserving token budget and modality.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.total_tokens = 0;
+        self.sync_budget();
+    }
+
     // ── Budget queries ──────────────────────────────────────────────────
 
     /// Content budget (the 75% zone).

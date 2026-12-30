@@ -38,7 +38,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle as ThreadJoinHandle};
@@ -66,6 +66,7 @@ use uuid::Uuid;
 
 use super::compute_backend::{ComputeBackendKind, ComputeDevicePreference};
 use super::kv_cache::{KvCacheStats, KvPrecision};
+use super::lora::LoraAdapterSummary;
 use super::quant_kernels::CpuIsa;
 use super::quant_repack::QuantRepackMode;
 use super::EngineKind;
@@ -207,6 +208,373 @@ impl PrefixCacheShape {
     }
 }
 
+/// Structured reason why a turn did not reuse cached KV prefix tokens (`P1.4` / `P1.6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PrefixCacheEvictionReason {
+    /// No eviction occurred (either warm prefix reuse succeeded or initial cold turn).
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    /// Prefix caching was explicitly disabled via [`NativeServerConfig::prefix_cache`].
+    #[serde(rename = "prefix_cache_disabled")]
+    Disabled,
+    /// Active [`NativeCausalModel`] does not support stateful KV prefix retention.
+    #[serde(rename = "engine_stateless")]
+    EngineStateless,
+    /// Retained KV prefix was evicted after exceeding [`NativeServerConfig::prefix_cache_idle_timeout`].
+    #[serde(rename = "idle_ttl_expired")]
+    IdleTtlExpired,
+    /// Declared OpenAI `tools` schema SHA-256 changed relative to the retained turn.
+    #[serde(rename = "tool_schema_changed")]
+    ToolSchemaChanged,
+    /// Leading prompt messages diverged from the retained conversation prefix.
+    #[serde(rename = "message_prefix_diverged")]
+    MessagePrefixDiverged,
+    /// Prior turn was cancelled, disconnected, or errored, requiring a clean KV reset.
+    #[serde(rename = "prior_turn_cancelled_or_errored")]
+    PriorTurnCancelledOrErrored,
+    /// Prior turn exceeded the engine context window, forcing a clean KV reset.
+    #[serde(rename = "context_overflow_reset")]
+    ContextOverflowReset,
+    /// Shared prefix existed, but SWA/recurrent checkpoint rollback required a full KV reset.
+    #[serde(rename = "kv_rollback_reset")]
+    KvRollbackReset,
+    /// Active dynamic LoRA adapter changed relative to the retained turn.
+    #[serde(rename = "lora_adapter_changed")]
+    LoraAdapterChanged,
+}
+
+impl PrefixCacheEvictionReason {
+    /// Canonical wire string for this prefix-cache eviction reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Disabled => "prefix_cache_disabled",
+            Self::EngineStateless => "engine_stateless",
+            Self::IdleTtlExpired => "idle_ttl_expired",
+            Self::ToolSchemaChanged => "tool_schema_changed",
+            Self::MessagePrefixDiverged => "message_prefix_diverged",
+            Self::PriorTurnCancelledOrErrored => "prior_turn_cancelled_or_errored",
+            Self::ContextOverflowReset => "context_overflow_reset",
+            Self::KvRollbackReset => "kv_rollback_reset",
+            Self::LoraAdapterChanged => "lora_adapter_changed",
+        }
+    }
+}
+
+/// Geometry-fit single-request planning token ceilings across all 8 native KV-cache modes (`P1.5`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KvModeGeometryFit {
+    pub f32: usize,
+    pub f16: usize,
+    pub q8_0: usize,
+    pub gsq: usize,
+    pub q4_rot: usize,
+    pub q4k2v: usize,
+    pub turboquant: usize,
+    pub q2_rot: usize,
+}
+
+impl KvModeGeometryFit {
+    /// Uniform ceiling across all 8 KV modes (used for synthetic/mock models without GGUF headers).
+    pub const fn uniform(tokens: usize) -> Self {
+        Self {
+            f32: tokens,
+            f16: tokens,
+            q8_0: tokens,
+            gsq: tokens,
+            q4_rot: tokens,
+            q4k2v: tokens,
+            turboquant: tokens,
+            q2_rot: tokens,
+        }
+    }
+
+    /// Planning ceiling corresponding to a specific [`KvPrecision`].
+    pub const fn for_precision(&self, precision: KvPrecision) -> usize {
+        match precision {
+            KvPrecision::F32 => self.f32,
+            KvPrecision::F16 => self.f16,
+            KvPrecision::Q8_0 => self.q8_0,
+            KvPrecision::GsqQ4_0 => self.gsq,
+            KvPrecision::RotatedQ4_0 => self.q4_rot,
+            KvPrecision::RotatedQ4K2V => self.q4k2v,
+            KvPrecision::TurboQuantK3V2 => self.turboquant,
+            KvPrecision::RotatedQ2_0 => self.q2_rot,
+        }
+    }
+}
+
+/// Four-level context & KV capacity evidence block (`P1.5`, `AGENTS.md` Rules 3 & 4)
+/// distinguishing static GGUF geometry fit, lazy server allocation, exercised prompt tokens,
+/// and turn-completed quality evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapacityEvidenceReport {
+    /// Planning token ceiling for the active/default KV precision given GGUF geometry and RAM/VRAM reserves.
+    pub geometry_fit_tokens: usize,
+    /// Per-KV-mode planning token ceilings across all 8 native KV precisions.
+    pub geometry_fit_by_kv_mode: KvModeGeometryFit,
+    /// Configured `max_context` on a live server (`0` in offline preflight).
+    pub server_allocated_tokens: usize,
+    /// `true` when attention KV pages are demand-allocated lazily rather than pre-faulted up front.
+    pub lazy_kv_paging: bool,
+    /// Highest measured native-tokenizer prompt token count exercised on this server (`0` in preflight).
+    pub prompt_exercised_tokens: usize,
+    /// Highest prompt token count on a turn that completed cleanly (`0` in offline preflight).
+    pub quality_validated_tokens: usize,
+    /// Honest provenance scope for `quality_validated_tokens`
+    /// (`"none"` or `"server_turn_completed_not_external_oracle"`).
+    pub quality_validation_scope: &'static str,
+    /// Highest achieved evidence level (`"geometry_fit"`, `"server_allocated"`,
+    /// `"prompt_exercised"`, or `"quality_validated"`).
+    pub highest_evidence_level: &'static str,
+}
+
+impl CapacityEvidenceReport {
+    /// Construct an offline GGUF preflight capacity report where `server_allocated_tokens`,
+    /// `prompt_exercised_tokens`, and `quality_validated_tokens` are strictly `0` and
+    /// `highest_evidence_level` is `"geometry_fit"` (never `"quality_validated"`).
+    pub const fn for_offline_preflight(
+        by_mode: KvModeGeometryFit,
+        active_precision: KvPrecision,
+    ) -> Self {
+        Self {
+            geometry_fit_tokens: by_mode.for_precision(active_precision),
+            geometry_fit_by_kv_mode: by_mode,
+            server_allocated_tokens: 0,
+            lazy_kv_paging: true,
+            prompt_exercised_tokens: 0,
+            quality_validated_tokens: 0,
+            quality_validation_scope: "none",
+            highest_evidence_level: "geometry_fit",
+        }
+    }
+
+    /// Construct a live server capacity report from observed turn watermarks.
+    pub const fn for_live_server(
+        by_mode: KvModeGeometryFit,
+        active_precision: KvPrecision,
+        server_allocated_tokens: usize,
+        prompt_exercised_tokens: usize,
+        quality_validated_tokens: usize,
+    ) -> Self {
+        let (highest_evidence_level, quality_validation_scope) = if quality_validated_tokens > 0 {
+            (
+                "quality_validated",
+                "server_turn_completed_not_external_oracle",
+            )
+        } else if prompt_exercised_tokens > 0 {
+            ("prompt_exercised", "none")
+        } else if server_allocated_tokens > 0 {
+            ("server_allocated", "none")
+        } else {
+            ("geometry_fit", "none")
+        };
+        Self {
+            geometry_fit_tokens: by_mode.for_precision(active_precision),
+            geometry_fit_by_kv_mode: by_mode,
+            server_allocated_tokens,
+            lazy_kv_paging: true,
+            prompt_exercised_tokens,
+            quality_validated_tokens,
+            quality_validation_scope,
+            highest_evidence_level,
+        }
+    }
+}
+
+#[inline]
+fn exact_kv_bytes_for_elements(precision: KvPrecision, kv_elems: u64) -> u64 {
+    let k_elems = kv_elems / 2;
+    let v_elems = kv_elems.saturating_sub(k_elems);
+    match precision {
+        KvPrecision::F32 => kv_elems.saturating_mul(4),
+        KvPrecision::F16 => kv_elems.saturating_mul(2),
+        KvPrecision::Q8_0 => kv_elems.div_ceil(32).saturating_mul(34),
+        KvPrecision::GsqQ4_0 => kv_elems.div_ceil(64).saturating_mul(42),
+        KvPrecision::RotatedQ4_0 => kv_elems.div_ceil(32).saturating_mul(18),
+        KvPrecision::RotatedQ4K2V => k_elems
+            .div_ceil(32)
+            .saturating_mul(18)
+            .saturating_add(v_elems.div_ceil(64).saturating_mul(18)),
+        KvPrecision::TurboQuantK3V2 => k_elems
+            .div_ceil(64)
+            .saturating_mul(28)
+            .saturating_add(v_elems.div_ceil(64).saturating_mul(18)),
+        KvPrecision::RotatedQ2_0 => kv_elems.div_ceil(64).saturating_mul(18),
+    }
+}
+
+fn usable_planning_ceilings_bytes(hw: &super::hardware_probe::HardwareProfile) -> (u64, u64) {
+    if !hw.ram_available_measured {
+        return (0, 0);
+    }
+    let ram_reserve_mb = if hw.ram_total_mb >= 24_576 {
+        8_192
+    } else if hw.ram_total_mb > 0 {
+        (hw.ram_total_mb.saturating_mul(15) / 100)
+            .clamp(256, 2_048)
+            .min(hw.ram_total_mb / 2)
+    } else {
+        0
+    };
+    let ram_cap_from_total = if hw.ram_total_mb > 0 {
+        hw.ram_total_mb.saturating_sub(ram_reserve_mb)
+    } else {
+        hw.ram_available_mb
+    };
+    let usable_ram_mb = hw.ram_available_mb.min(ram_cap_from_total);
+    let usable_ram_bytes = usable_ram_mb.saturating_mul(1024 * 1024);
+
+    let usable_vram_bytes = if let Some(gpu) = hw.primary_gpu() {
+        if gpu.unified_memory {
+            hw.effective_accelerator_memory_mb()
+                .min(usable_ram_mb)
+                .saturating_mul(1024 * 1024)
+        } else if gpu.vram_free_measured && gpu.vram_total_mb > 0 {
+            let vram_reserve_mb = if gpu.vram_total_mb >= 8_192 {
+                2_048
+            } else {
+                (gpu.vram_total_mb.saturating_mul(15) / 100)
+                    .clamp(256, 2_048)
+                    .min(gpu.vram_total_mb / 2)
+            };
+            let vram_cap_total = gpu.vram_total_mb.saturating_sub(vram_reserve_mb);
+            gpu.vram_free_mb
+                .min(vram_cap_total)
+                .min(hw.usable_discrete_vram_mb())
+                .saturating_mul(1024 * 1024)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    (usable_ram_bytes, usable_vram_bytes)
+}
+
+/// Compute single-request planning token ceilings across all 8 native KV modes from an inspected
+/// [`super::gguf_preflight::GgufPreflight`] header and [`super::hardware_probe::HardwareProfile`]
+/// with 8 GiB host RAM / 2 GiB discrete VRAM reserves (`P1.5`).
+pub fn compute_gguf_geometry_fit_by_kv_mode(
+    pf: &super::gguf_preflight::GgufPreflight,
+    hw: &super::hardware_probe::HardwareProfile,
+) -> KvModeGeometryFit {
+    if pf.tensor_count == 0 || pf.total_tensor_bytes == 0 || !hw.ram_available_measured {
+        return KvModeGeometryFit::default();
+    }
+    let native_ctx = if pf.context_length > 0 {
+        pf.context_length as usize
+    } else {
+        32_768
+    };
+    let swa_full = !pf.is_inkling2_loop();
+    let (usable_ram_bytes, usable_vram_bytes) = usable_planning_ceilings_bytes(hw);
+    let solve_for = |precision: KvPrecision| -> usize {
+        let fits_at = |ctx: usize| -> bool {
+            let b_f16 = pf.estimate_memory_budget(
+                ctx,
+                super::gguf_preflight::KvCacheDtype::F16,
+                1,
+                swa_full,
+                512,
+            );
+            let kv_elems = b_f16.kv_cache_bytes / 2;
+            let kv_bytes = exact_kv_bytes_for_elements(precision, kv_elems);
+            let non_kv_total = b_f16.total_bytes.saturating_sub(b_f16.kv_cache_bytes);
+            let non_kv_vram = b_f16.gpu_vram_bytes.saturating_sub(b_f16.kv_cache_bytes);
+            let total_bytes = non_kv_total.saturating_add(kv_bytes);
+            let vram_bytes = non_kv_vram.saturating_add(kv_bytes);
+            let cpu_fits = total_bytes <= usable_ram_bytes;
+            let gpu_fits = usable_vram_bytes > 0
+                && vram_bytes <= usable_vram_bytes
+                && non_kv_total.saturating_sub(non_kv_vram) <= usable_ram_bytes;
+            cpu_fits || gpu_fits
+        };
+        if !fits_at(1) {
+            return 0;
+        }
+        if fits_at(native_ctx) {
+            return native_ctx;
+        }
+        let mut lo = 1usize;
+        let mut hi = native_ctx;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits_at(mid) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    KvModeGeometryFit {
+        f32: solve_for(KvPrecision::F32),
+        f16: solve_for(KvPrecision::F16),
+        q8_0: solve_for(KvPrecision::Q8_0),
+        gsq: solve_for(KvPrecision::GsqQ4_0),
+        q4_rot: solve_for(KvPrecision::RotatedQ4_0),
+        q4k2v: solve_for(KvPrecision::RotatedQ4K2V),
+        turboquant: solve_for(KvPrecision::TurboQuantK3V2),
+        q2_rot: solve_for(KvPrecision::RotatedQ2_0),
+    }
+}
+
+/// Compute single-request planning token ceilings across all 8 native KV modes from concrete
+/// engine [`super::kv_cache::KvLayerSpec`] descriptors and model weight bytes (`P1.5`).
+pub fn compute_layer_specs_geometry_fit_by_kv_mode(
+    layer_specs: &[super::kv_cache::KvLayerSpec],
+    weight_bytes: u64,
+    native_ctx: usize,
+    hw: &super::hardware_probe::HardwareProfile,
+) -> KvModeGeometryFit {
+    if native_ctx == 0 || !hw.ram_available_measured {
+        return KvModeGeometryFit::default();
+    }
+    let (usable_ram_bytes, usable_vram_bytes) = usable_planning_ceilings_bytes(hw);
+    let max_pool_bytes = usable_ram_bytes.max(usable_vram_bytes);
+    let recurrent_bytes = super::kv_cache::measure_recurrent_state_bytes(layer_specs);
+    let fixed_bytes = weight_bytes.saturating_add(recurrent_bytes);
+    if fixed_bytes >= max_pool_bytes {
+        return KvModeGeometryFit::default();
+    }
+    let kv_budget_bytes = max_pool_bytes.saturating_sub(fixed_bytes);
+    let solve_for = |precision: KvPrecision| -> usize {
+        if super::kv_cache::measure_kv_bytes(layer_specs, precision, native_ctx) <= kv_budget_bytes
+        {
+            return native_ctx;
+        }
+        if super::kv_cache::measure_kv_bytes(layer_specs, precision, 1) > kv_budget_bytes {
+            return 0;
+        }
+        let mut lo = 1usize;
+        let mut hi = native_ctx;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if super::kv_cache::measure_kv_bytes(layer_specs, precision, mid) <= kv_budget_bytes {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    KvModeGeometryFit {
+        f32: solve_for(KvPrecision::F32),
+        f16: solve_for(KvPrecision::F16),
+        q8_0: solve_for(KvPrecision::Q8_0),
+        gsq: solve_for(KvPrecision::GsqQ4_0),
+        q4_rot: solve_for(KvPrecision::RotatedQ4_0),
+        q4k2v: solve_for(KvPrecision::RotatedQ4K2V),
+        turboquant: solve_for(KvPrecision::TurboQuantK3V2),
+        q2_rot: solve_for(KvPrecision::RotatedQ2_0),
+    }
+}
+
 /// Measured telemetry for multi-turn KV prefix reuse and idle eviction exposed
 /// via `GET /health`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +593,9 @@ pub struct PrefixCacheTelemetry {
     /// Measured leading prompt tokens shared with the retained prior turn (`P2.1`).
     #[serde(default)]
     pub shared_prefix_tokens: usize,
+    /// Structured eviction / non-reuse reason observed on the most recent turn or idle sweep (`P1.4`).
+    #[serde(default)]
+    pub last_eviction_reason: PrefixCacheEvictionReason,
     /// Total completed requests that reused at least one cached prefix token.
     pub total_hits: u64,
     /// Total completed requests that reused zero cached prefix tokens.
@@ -386,6 +757,13 @@ pub enum NativeInferenceError {
         /// Why the generated output failed validation.
         detail: String,
     },
+    /// Strict `response_format` JSON / JSON Schema validation failed (`HTTP 422`).
+    StructuredJsonValidationFailed {
+        /// Schema label or `"json_object"`.
+        schema_name: String,
+        /// Validation failure detail (e.g. extra property when `strict: true` / `additionalProperties: false`).
+        detail: String,
+    },
     /// Prompt or requested generation exceeded model context length (`HTTP 400`).
     ContextLengthExceeded(String),
     /// Generation aborted due to request drop, disconnect, timeout, or server shutdown (`HTTP 408`).
@@ -421,9 +799,9 @@ impl NativeInferenceError {
     /// Canonical HTTP status code for unary responses.
     pub const fn http_status(&self) -> StatusCode {
         match self {
-            Self::GrammarMaskFailed(_) | Self::ToolChoiceUnsatisfied { .. } => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            Self::GrammarMaskFailed(_)
+            | Self::ToolChoiceUnsatisfied { .. }
+            | Self::StructuredJsonValidationFailed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ContextLengthExceeded(_) => StatusCode::BAD_REQUEST,
             Self::Cancelled(_) => StatusCode::REQUEST_TIMEOUT,
             Self::SubprocessFailed { .. } => StatusCode::BAD_GATEWAY,
@@ -439,6 +817,7 @@ impl NativeInferenceError {
         match self {
             Self::GrammarMaskFailed(_) => "grammar_mask_failed",
             Self::ToolChoiceUnsatisfied { .. } => "tool_choice_unsatisfied",
+            Self::StructuredJsonValidationFailed { .. } => "structured_json_unsatisfied",
             Self::ContextLengthExceeded(_) => "invalid_request_error",
             Self::Cancelled(_) => "request_cancelled",
             Self::SubprocessFailed { .. } => "subprocess_error",
@@ -454,6 +833,7 @@ impl NativeInferenceError {
         match self {
             Self::GrammarMaskFailed(_) => "grammar_mask_failed",
             Self::ToolChoiceUnsatisfied { .. } => "tool_choice_unsatisfied",
+            Self::StructuredJsonValidationFailed { .. } => "structured_json_schema_violation",
             Self::ContextLengthExceeded(_) => "context_length_exceeded",
             Self::Cancelled(_) => "cancelled",
             Self::SubprocessFailed { .. } => "subprocess_failed",
@@ -499,6 +879,15 @@ impl fmt::Display for NativeInferenceError {
             Self::GrammarMaskFailed(err) => write!(f, "constrained grammar masking failed: {err}"),
             Self::ToolChoiceUnsatisfied { expected, detail } => {
                 write!(f, "tool_choice unsatisfied (expected {expected}): {detail}")
+            }
+            Self::StructuredJsonValidationFailed {
+                schema_name,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "structured JSON validation failed for `{schema_name}`: {detail}"
+                )
             }
             Self::ContextLengthExceeded(msg) => f.write_str(msg),
             Self::Cancelled(msg) => write!(f, "inference cancelled: {msg}"),
@@ -602,6 +991,309 @@ pub struct NativeStreamResult {
     pub kv_stats: KvCacheStats,
 }
 
+/// Measured reasoning vs visible token budget accounting captured by reasoning-capable
+/// in-process GGUF decoders (`NativeLfm3Engine`, `NativeBonsaiEngine`,
+/// `NativeInkling2Engine`, `NativeGemma4Engine`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeReasoningTelemetry {
+    /// Tokens generated inside reasoning channels (`<think>...</think>`,
+    /// `<|content_thinking|>...`, `<|channel>thought...<channel|>`), including closing tags.
+    pub reasoning_tokens: usize,
+    /// Visible completion / tool-call tokens counted toward `visible_max_tokens`.
+    pub visible_completion_tokens: usize,
+    /// `true` when the decoder cleanly force-closed an open reasoning block into KV state
+    /// at the reasoning budget boundary (or rumination gate) so visible generation could proceed.
+    pub reasoning_budget_forced_close: bool,
+    /// Which budget terminated decode when `finish_reason == "length"`
+    /// (`"visible_max_tokens"`, `"context_window"`, or `"max_total_tokens"`).
+    pub length_stop_budget: Option<&'static str>,
+    /// Independent hidden-reasoning token budget active for this turn (`P0.2`).
+    #[serde(default)]
+    pub reasoning_token_budget: Option<usize>,
+    /// Independent visible completion token budget (`max_tokens`) active for this turn (`P0.2`).
+    #[serde(default)]
+    pub visible_token_budget: usize,
+    /// `true` when the greedy/low-temperature early-answer termination gate cleanly stopped
+    /// generation after a complete first-line answer before a duplicate echo or file dump (`P0.2`).
+    #[serde(default)]
+    pub early_answer_terminated: bool,
+}
+
+/// Action returned by [`inspect_visible_early_answer_gate`] during greedy/low-temperature decode (`P0.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisibleEarlyAnswerAction {
+    /// Continue decoding; stream up to `safe_emit_bytes` (`<= decoded_bytes.len()`).
+    Continue { safe_emit_bytes: usize },
+    /// Truncate `decoded_bytes` back to `truncate_to_bytes` (the clean first line `L`) and stop cleanly.
+    Terminate { truncate_to_bytes: usize },
+}
+
+/// Returns `true` while `in_thinking` (after `>= 48` reasoning tokens at a sentence boundary
+/// `\n`, `.`, `!`, or `?`) when the accumulated thought block repeats an identical non-trivial
+/// clause/sentence (`>= 28` trimmed bytes appearing at least twice), signaling immediate
+/// force-close of the reasoning channel into KV state (`P0.2a`).
+pub(crate) fn should_early_close_reasoning_rumination(
+    decoded_bytes: &[u8],
+    prompt_preopened_think: bool,
+    reasoning_tokens_used: usize,
+) -> bool {
+    if reasoning_tokens_used < 48 {
+        return false;
+    }
+    if !decoded_bytes
+        .last()
+        .is_some_and(|&b| matches!(b, b'\n' | b'.' | b'!' | b'?'))
+    {
+        return false;
+    }
+    let valid_str = match std::str::from_utf8(decoded_bytes) {
+        Ok(s) => s,
+        Err(e) => match std::str::from_utf8(&decoded_bytes[..e.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => return false,
+        },
+    };
+    let open_end = [
+        valid_str.rfind("<think>").map(|p| p + "<think>".len()),
+        valid_str
+            .rfind("<|content_thinking|>")
+            .map(|p| p + "<|content_thinking|>".len()),
+        valid_str
+            .rfind("<|content_thought|>")
+            .map(|p| p + "<|content_thought|>".len()),
+        valid_str
+            .rfind("<|channel>thought")
+            .map(|p| p + "<|channel>thought".len()),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let thought_body = match open_end {
+        Some(idx) => &valid_str[idx..],
+        None if prompt_preopened_think => valid_str,
+        None => return false,
+    };
+    let mut seen: Vec<&str> = Vec::with_capacity(16);
+    for clause in thought_body.split(['\n', '.', '!', '?']) {
+        let trimmed = clause.trim();
+        if trimmed.len() >= 28 {
+            if seen.contains(&trimmed) {
+                return true;
+            }
+            seen.push(trimmed);
+        }
+    }
+    false
+}
+
+/// Inspect the visible portion of `decoded_bytes` (once outside thinking) during greedy/low-temp
+/// (`temperature <= 0.2`) unconstrained decode to detect and truncate duplicate single-line
+/// answers (`L\nL` / `L\n\nL`) or trailing file-header echoes (`L\n\n<file> contents:`) (`P0.2b`).
+pub(crate) fn inspect_visible_early_answer_gate(
+    decoded_bytes: &[u8],
+    prompt_preopened_think: bool,
+    at_eog: bool,
+) -> VisibleEarlyAnswerAction {
+    let total_len = decoded_bytes.len();
+    let valid_str = match std::str::from_utf8(decoded_bytes) {
+        Ok(s) => s,
+        Err(e) => match std::str::from_utf8(&decoded_bytes[..e.valid_up_to()]) {
+            Ok(s) => s,
+            Err(_) => {
+                return VisibleEarlyAnswerAction::Continue {
+                    safe_emit_bytes: total_len,
+                }
+            }
+        },
+    };
+
+    if valid_str.contains("<|content_invoke_tool_json|>")
+        || valid_str.contains("<|content_invoke_tool_text|>")
+        || valid_str.contains("<|content_xml|>")
+    {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let last_close = [
+        valid_str.rfind("</think>").map(|p| p + "</think>".len()),
+        valid_str
+            .rfind("<|content_text|>")
+            .map(|p| p + "<|content_text|>".len()),
+        valid_str
+            .rfind("<channel|>")
+            .map(|p| p + "<channel|>".len()),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let last_open = [
+        valid_str.rfind("<think>"),
+        valid_str.rfind("<|content_thinking|>"),
+        valid_str.rfind("<|content_thought|>"),
+        valid_str.rfind("<|channel>thought"),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    if let Some(open_pos) = last_open {
+        if last_close.is_none_or(|close_end| open_pos >= close_end) {
+            return VisibleEarlyAnswerAction::Continue {
+                safe_emit_bytes: total_len,
+            };
+        }
+    } else if prompt_preopened_think && last_close.is_none() {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let vis_start = last_close.unwrap_or(0);
+    let vis = &valid_str[vis_start..];
+    if vis.is_empty() || vis.contains("```") || contains_tool_call_marker(vis) {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    // Locate the first non-empty visible line `L`.
+    let mut cursor = 0usize;
+    let (line1_start, line1_clean_end, line1_after_nl) = loop {
+        if cursor >= vis.len() {
+            return VisibleEarlyAnswerAction::Continue {
+                safe_emit_bytes: total_len,
+            };
+        }
+        let rest = &vis[cursor..];
+        match rest.find('\n') {
+            Some(rel_nl) => {
+                let line_end = cursor + rel_nl;
+                let clean_end = if line_end > cursor && vis.as_bytes()[line_end - 1] == b'\r' {
+                    line_end - 1
+                } else {
+                    line_end
+                };
+                if !vis[cursor..clean_end].trim().is_empty() {
+                    break (cursor, clean_end, line_end + 1);
+                }
+                cursor = line_end + 1;
+            }
+            None => {
+                // Still on the first non-empty line without any trailing newline yet.
+                return VisibleEarlyAnswerAction::Continue {
+                    safe_emit_bytes: total_len,
+                };
+            }
+        }
+    };
+
+    let l_trimmed = vis[line1_start..line1_clean_end].trim();
+    let l_chars = l_trimmed.chars().count();
+    if !(2..=160).contains(&l_chars) || !l_trimmed.chars().any(char::is_alphanumeric) {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: total_len,
+        };
+    }
+
+    let truncate_to_bytes = vis_start + line1_clean_end;
+    let mut after_nl = &vis[line1_after_nl..];
+    while let Some(stripped) = after_nl.strip_prefix(['\n', '\r']) {
+        after_nl = stripped;
+    }
+
+    if after_nl.is_empty() {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: if at_eog { total_len } else { truncate_to_bytes },
+        };
+    }
+
+    let (line2_raw, has_line2_nl) = match after_nl.find('\n') {
+        Some(idx) => (&after_nl[..idx], true),
+        None => (after_nl, false),
+    };
+    let line2_trimmed = line2_raw.trim();
+    let has_end_msg = line2_trimmed.ends_with("<|end_message|>");
+    let line2_cmp = line2_trimmed
+        .strip_suffix("<|end_message|>")
+        .unwrap_or(line2_trimmed)
+        .trim();
+    let has_boundary = has_line2_nl || at_eog || has_end_msg;
+
+    // 1) Exact duplicate line `L` followed by `\n` or EOG/boundary.
+    if !line2_cmp.is_empty() && line2_cmp == l_trimmed && has_boundary {
+        return VisibleEarlyAnswerAction::Terminate { truncate_to_bytes };
+    }
+
+    // 2) Trailing file-contents header line `<something> contents:`.
+    if let Some(prefix) = line2_cmp.strip_suffix(" contents:") {
+        let p_trim = prefix.trim();
+        let p_chars = p_trim.chars().count();
+        if (1..=160).contains(&p_chars) {
+            return VisibleEarlyAnswerAction::Terminate { truncate_to_bytes };
+        }
+    }
+
+    // 3) Hallucinated tool-output / XML result dump tag after a complete first-line answer
+    //    (e.g. `SELFWARE_BENCH_OK\n<file_read_output>\n{...}` on LFM3-SLQ).
+    const TRAILING_TOOL_OUTPUT_DUMP_PREFIXES: &[&str] = &[
+        "<file_read_output>",
+        "</file_read_output>",
+        "<file_edit_output>",
+        "</file_edit_output>",
+        "<tool_output>",
+        "</tool_output>",
+        "<tool_result>",
+        "</tool_result>",
+        "<tool_response>",
+        "</tool_response>",
+        "<function_results>",
+        "</function_results>",
+        "<observation>",
+        "</observation>",
+    ];
+    if TRAILING_TOOL_OUTPUT_DUMP_PREFIXES
+        .iter()
+        .any(|tag| line2_cmp.starts_with(tag))
+    {
+        return VisibleEarlyAnswerAction::Terminate { truncate_to_bytes };
+    }
+
+    // Hold line 2 from streaming while it is still an incomplete single line (`<= 180` bytes)
+    // that could complete into a duplicate `L` or `<something> contents:` header.
+    if !has_boundary && line2_raw.len() <= 180 {
+        return VisibleEarlyAnswerAction::Continue {
+            safe_emit_bytes: truncate_to_bytes,
+        };
+    }
+
+    VisibleEarlyAnswerAction::Continue {
+        safe_emit_bytes: total_len,
+    }
+}
+
+/// Encode a literal reasoning-close delimiter sequence (such as `&["</think>", "\n"]`,
+/// `&["<|end_message|>", "<|message_model|>", "<|content_text|>"]`, or `&["<channel|>"]`)
+/// without prepending `<bos>`, resolving exact special/control tokens directly from
+/// `tokenizer.tokens` even if their GGUF token type was marked normal.
+pub fn encode_exact_reasoning_close_sequence(
+    tokenizer: &super::gguf_loader::GgufTokenizer,
+    segments: &[&str],
+) -> Vec<u32> {
+    let mut out = Vec::with_capacity(segments.len() + 2);
+    for &seg in segments {
+        if seg.starts_with('<') && seg.ends_with('>') {
+            if let Some(exact_id) = tokenizer.tokens.iter().position(|t| t == seg) {
+                out.push(exact_id as u32);
+                continue;
+            }
+        }
+        out.extend(tokenizer.encode_with_options(seg, false, true));
+    }
+    out
+}
+
 /// Architecture-agnostic interface for in-process pure-Rust causal language
 /// models served by [`spawn_native_openai_server`] and
 /// [`spawn_native_openai_server_with_config`].
@@ -672,6 +1364,20 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// rather than exact native tokenizer counts (`false`, default for in-process GGUF engines).
     fn usage_is_estimated(&self) -> bool {
         false
+    }
+
+    /// Configure an optional per-request cap on hidden reasoning tokens, independent of
+    /// the caller's visible `max_tokens` completion budget.
+    fn set_max_reasoning_tokens(&mut self, _max_reasoning_tokens: Option<usize>) {}
+
+    /// Drain measured reasoning vs visible token accounting from the most recent turn.
+    fn take_last_reasoning_telemetry(&mut self) -> Option<NativeReasoningTelemetry> {
+        None
+    }
+
+    /// Optional GGUF-measured single-request planning token ceilings across all 8 native KV modes (`P1.5`).
+    fn geometry_fit_by_kv_mode(&self) -> Option<KvModeGeometryFit> {
+        None
     }
 
     /// Render normalized chat messages and optional OpenAI `tools` definitions
@@ -826,6 +1532,44 @@ pub trait NativeCausalModel: std::any::Any + Send + 'static {
     /// without quadratic re-prefill.
     fn uses_stepwise_prefill(&self) -> bool {
         false
+    }
+
+    /// Register an optional dynamic LoRA adapter directory on engines that support hot-swapping.
+    fn register_lora_adapter_dir(
+        &mut self,
+        adapter_id: &str,
+        _dir: &std::path::Path,
+    ) -> Result<super::lora::LoraAdapterSummary> {
+        anyhow::bail!(
+            "LoRA adapter `{adapter_id}` is not supported by `{}` (`{}`)",
+            self.model_id(),
+            self.architecture()
+        )
+    }
+
+    /// List currently registered dynamic LoRA adapters on this engine instance.
+    fn loaded_lora_adapters(&self) -> Vec<super::lora::LoraAdapterSummary> {
+        Vec::new()
+    }
+
+    /// Return the currently active dynamic LoRA adapter, if any.
+    fn active_lora_adapter(&self) -> Option<super::lora::LoraAdapterSummary> {
+        None
+    }
+
+    /// Activate or clear (`None`) a registered dynamic LoRA adapter by ID.
+    fn set_active_lora_adapter(
+        &mut self,
+        adapter_id: Option<&str>,
+    ) -> Result<Option<super::lora::LoraAdapterSummary>> {
+        if let Some(id) = adapter_id {
+            anyhow::bail!(
+                "LoRA adapter `{id}` is not supported by `{}` (`{}`)",
+                self.model_id(),
+                self.architecture()
+            );
+        }
+        Ok(None)
     }
 
     /// Cooperative incremental prefill hook for custom [`NativeCausalModel`]
@@ -2764,13 +3508,27 @@ struct PrefixCacheTurnObservation {
     reused_tokens: usize,
     shape: PrefixCacheShape,
     shared_prefix_tokens: usize,
+    eviction_reason: PrefixCacheEvictionReason,
     prompt_preopened_think: bool,
+    reasoning_telemetry: Option<NativeReasoningTelemetry>,
+    reasoning_policy: Option<&'static str>,
+    reasoning_policy_source: Option<&'static str>,
+    visible_token_budget: usize,
+    reasoning_token_budget: Option<usize>,
+    early_answer_terminated: bool,
 }
 
 enum StreamTokenEvent {
-    PromptMeta { preopened_think: bool },
+    PromptMeta {
+        preopened_think: bool,
+    },
     Piece(String),
-    Finished(NativeStreamResult, PrefixCacheTurnObservation),
+    Finished(
+        Box<NativeStreamResult>,
+        PrefixCacheTurnObservation,
+        ComputeBackendKind,
+        (Option<u32>, Option<String>),
+    ),
     Error(NativeInferenceError),
 }
 
@@ -2783,7 +3541,10 @@ enum JobSink {
             >,
         >,
     ),
-    Stream(mpsc::Sender<StreamTokenEvent>),
+    Stream {
+        event_tx: mpsc::Sender<StreamTokenEvent>,
+        headers_ready_tx: oneshot::Sender<()>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -2791,12 +3552,14 @@ enum StructuredResponseFormat {
     JsonObject,
     JsonSchema {
         name: Option<String>,
+        strict: bool,
         schema: Option<Value>,
     },
 }
 
 struct InferenceJob {
     raw_prompt: Option<String>,
+    lora_adapter: Option<String>,
     messages: Vec<NativeChatMessage>,
     tools: Option<Value>,
     tool_choice: NativeToolChoice,
@@ -2805,6 +3568,9 @@ struct InferenceJob {
     allowed_chips: Option<Vec<String>>,
     enable_thinking: Option<bool>,
     reasoning_effort: Option<f32>,
+    max_reasoning_tokens: Option<usize>,
+    reasoning_policy: Option<&'static str>,
+    reasoning_policy_source: Option<&'static str>,
     response_format: Option<StructuredResponseFormat>,
     max_tokens: usize,
     temperature: f32,
@@ -3469,11 +4235,19 @@ fn parse_structured_response_format(raw: Option<&Value>) -> Option<StructuredRes
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let strict = js
+            .and_then(|m| m.get("strict"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let schema = js
             .and_then(|m| m.get("schema"))
             .or_else(|| obj.get("schema"))
             .cloned();
-        return Some(StructuredResponseFormat::JsonSchema { name, schema });
+        return Some(StructuredResponseFormat::JsonSchema {
+            name,
+            strict,
+            schema,
+        });
     }
     None
 }
@@ -3483,13 +4257,24 @@ fn build_structured_response_format_directive(fmt: &StructuredResponseFormat) ->
         StructuredResponseFormat::JsonObject => {
             "Response format requirement: Return ONLY a raw valid JSON object (`{...}`). Do NOT wrap the JSON in ```json or ``` markdown fences and do NOT add prose before or after the JSON.".to_string()
         }
-        StructuredResponseFormat::JsonSchema { name, schema } => {
+        StructuredResponseFormat::JsonSchema {
+            name,
+            strict,
+            schema,
+        } => {
             let label = name.as_deref().unwrap_or("response");
             if let Some(schema_val) = schema {
                 let compact_schema =
                     serde_json::to_string(schema_val).unwrap_or_else(|_| "{}".to_string());
+                let strict_note = if *strict
+                    || schema_val.get("additionalProperties") == Some(&Value::Bool(false))
+                {
+                    " Do NOT include any extra keys beyond the declared `properties`."
+                } else {
+                    ""
+                };
                 format!(
-                    "Response format requirement (`{label}` JSON schema): Return ONLY a raw valid JSON value matching this JSON Schema: {compact_schema}. Do NOT wrap the JSON in ```json or ``` markdown fences and do NOT add prose before or after the JSON."
+                    "Response format requirement (`{label}` JSON schema): Return ONLY a raw valid JSON value matching this JSON Schema: {compact_schema}.{strict_note} Do NOT wrap the JSON in ```json or ``` markdown fences and do NOT add prose before or after the JSON."
                 )
             } else {
                 format!(
@@ -3545,12 +4330,430 @@ fn normalize_structured_json_response(content: &str) -> String {
     content.to_string()
 }
 
+fn validate_json_value_against_schema(
+    value: &Value,
+    schema: &Value,
+    strict_default: bool,
+    path: &str,
+) -> std::result::Result<(), String> {
+    let Some(schema_obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if schema_obj
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|enum_vals| !enum_vals.iter().any(|allowed| allowed == value))
+    {
+        return Err(format!("{path}: value {value} is not in allowed enum"));
+    }
+    if let Some(expected_type) = schema_obj.get("type").and_then(Value::as_str) {
+        match expected_type {
+            "object" => {
+                let Some(obj) = value.as_object() else {
+                    return Err(format!("{path}: expected JSON object"));
+                };
+                if let Some(req) = schema_obj.get("required").and_then(Value::as_array) {
+                    for r in req.iter().filter_map(Value::as_str) {
+                        if !obj.contains_key(r) {
+                            return Err(format!("{path}: missing required property `{r}`"));
+                        }
+                    }
+                }
+                let props = schema_obj.get("properties").and_then(Value::as_object);
+                let forbid_extra = match schema_obj.get("additionalProperties") {
+                    Some(Value::Bool(b)) => !*b,
+                    Some(_) => false,
+                    None => strict_default && props.is_some(),
+                };
+                for (k, v) in obj {
+                    let child_path = format!("{path}.{k}");
+                    if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                        validate_json_value_against_schema(
+                            v,
+                            prop_schema,
+                            strict_default,
+                            &child_path,
+                        )?;
+                    } else if forbid_extra {
+                        return Err(format!(
+                            "{path}: unexpected extra JSON property `{k}` rejected under strict schema"
+                        ));
+                    } else if let Some(addl_schema) = schema_obj
+                        .get("additionalProperties")
+                        .filter(|s| s.is_object())
+                    {
+                        validate_json_value_against_schema(
+                            v,
+                            addl_schema,
+                            strict_default,
+                            &child_path,
+                        )?;
+                    }
+                }
+            }
+            "array" => {
+                let Some(arr) = value.as_array() else {
+                    return Err(format!("{path}: expected JSON array"));
+                };
+                if let Some(item_schema) = schema_obj.get("items") {
+                    for (idx, item) in arr.iter().enumerate() {
+                        validate_json_value_against_schema(
+                            item,
+                            item_schema,
+                            strict_default,
+                            &format!("{path}[{idx}]"),
+                        )?;
+                    }
+                }
+            }
+            "string" if !value.is_string() => {
+                return Err(format!("{path}: expected string"));
+            }
+            "integer" if !(value.is_i64() || value.is_u64()) => {
+                return Err(format!("{path}: expected integer"));
+            }
+            "number" if !value.is_number() => {
+                return Err(format!("{path}: expected number"));
+            }
+            "boolean" if !value.is_boolean() => {
+                return Err(format!("{path}: expected boolean"));
+            }
+            "null" if !value.is_null() => {
+                return Err(format!("{path}: expected null"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_structured_response_against_format(
+    fmt: &StructuredResponseFormat,
+    content: &str,
+) -> std::result::Result<(), NativeInferenceError> {
+    match fmt {
+        StructuredResponseFormat::JsonObject => {
+            let parsed: Value = serde_json::from_str(content.trim()).map_err(|e| {
+                NativeInferenceError::StructuredJsonValidationFailed {
+                    schema_name: "json_object".to_string(),
+                    detail: format!("invalid JSON: {e}"),
+                }
+            })?;
+            if !parsed.is_object() {
+                return Err(NativeInferenceError::StructuredJsonValidationFailed {
+                    schema_name: "json_object".to_string(),
+                    detail: "response must be a top-level JSON object".to_string(),
+                });
+            }
+            Ok(())
+        }
+        StructuredResponseFormat::JsonSchema {
+            name,
+            strict,
+            schema,
+        } => {
+            let label = name.as_deref().unwrap_or("json_schema").to_string();
+            let parsed: Value = serde_json::from_str(content.trim()).map_err(|e| {
+                NativeInferenceError::StructuredJsonValidationFailed {
+                    schema_name: label.clone(),
+                    detail: format!("invalid JSON: {e}"),
+                }
+            })?;
+            if let Some(schema_val) = schema {
+                validate_json_value_against_schema(&parsed, schema_val, *strict, "$").map_err(
+                    |detail| NativeInferenceError::StructuredJsonValidationFailed {
+                        schema_name: label,
+                        detail,
+                    },
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Deterministic task-adaptive reasoning policy decision (`P0.1`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TaskAdaptiveReasoningPolicy {
+    pub policy: &'static str,
+    pub source: &'static str,
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<f32>,
+    pub max_reasoning_tokens: Option<usize>,
+}
+
+fn prompt_looks_like_arithmetic(text_lc: &str) -> bool {
+    if text_lc.contains("calculate ")
+        || text_lc.contains("compute ")
+        || text_lc.contains("arithmetic")
+        || text_lc.contains("multiply ")
+        || text_lc.contains("sum of ")
+    {
+        return true;
+    }
+    let bytes = text_lc.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'*' | b'+' | b'/') && idx > 0 && idx + 1 < bytes.len() {
+            let left = text_lc[..idx].trim_end().as_bytes();
+            let right = text_lc[idx + 1..].trim_start().as_bytes();
+            if left.last().is_some_and(u8::is_ascii_digit)
+                && right.first().is_some_and(u8::is_ascii_digit)
+            {
+                return true;
+            }
+        }
+        if b == b'-'
+            && idx >= 2
+            && idx + 2 < bytes.len()
+            && bytes[idx - 1] == b' '
+            && bytes[idx + 1] == b' '
+        {
+            let left = text_lc[..idx - 1].trim_end().as_bytes();
+            let right = text_lc[idx + 2..].trim_start().as_bytes();
+            if left.last().is_some_and(u8::is_ascii_digit)
+                && right.first().is_some_and(u8::is_ascii_digit)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deterministically select reasoning parameters (`enable_thinking`, `reasoning_effort`,
+/// `max_reasoning_tokens`) for a turn when the caller did not supply explicit overrides (`P0.1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_task_adaptive_reasoning_policy(
+    architecture: &str,
+    is_lfm3_looped_latent: bool,
+    messages: &[NativeChatMessage],
+    raw_prompt: Option<&str>,
+    tools: Option<&Value>,
+    tools_supplied: bool,
+    declared_tool_count: usize,
+    response_format_present: bool,
+    max_tokens: usize,
+    explicit_enable_thinking: Option<bool>,
+    explicit_reasoning_effort: Option<f32>,
+    explicit_max_reasoning_tokens: Option<usize>,
+) -> TaskAdaptiveReasoningPolicy {
+    let arch_lc = architecture.trim().to_ascii_lowercase();
+    let is_qwen_bonsai = is_qwen3_or_bonsai_arch(&arch_lc);
+    let is_lfm_family = matches!(arch_lc.as_str(), "lfm3" | "lfm2" | "lfm");
+    let is_lfm_omni = is_lfm_family && is_lfm3_looped_latent;
+    let is_lfm_slq = is_lfm_family && !is_lfm3_looped_latent;
+    let is_inkling = is_inkling2_arch(&arch_lc);
+    let is_gemma4 = arch_lc == "gemma4";
+
+    if explicit_enable_thinking.is_some()
+        || explicit_reasoning_effort.is_some()
+        || explicit_max_reasoning_tokens.is_some()
+    {
+        let (derived_enable, derived_budget) = if explicit_max_reasoning_tokens.is_some() {
+            (explicit_enable_thinking, explicit_max_reasoning_tokens)
+        } else if let Some(eff) = explicit_reasoning_effort {
+            if eff <= 0.0 {
+                if is_lfm_slq && explicit_enable_thinking.is_none() {
+                    (None, Some(48))
+                } else {
+                    (explicit_enable_thinking.or(Some(false)), Some(0))
+                }
+            } else if eff <= 0.25 {
+                if is_qwen_bonsai {
+                    if tools_supplied && (max_tokens <= 256 || declared_tool_count <= 4) {
+                        (explicit_enable_thinking.or(Some(false)), Some(0))
+                    } else {
+                        (explicit_enable_thinking, Some(96))
+                    }
+                } else if is_lfm_omni {
+                    (explicit_enable_thinking.or(Some(false)), Some(0))
+                } else if is_inkling {
+                    (explicit_enable_thinking, Some(64))
+                } else if is_lfm_slq || is_gemma4 {
+                    (explicit_enable_thinking, Some(96))
+                } else {
+                    (explicit_enable_thinking, None)
+                }
+            } else {
+                (explicit_enable_thinking, None)
+            }
+        } else if explicit_enable_thinking == Some(false) {
+            (Some(false), Some(0))
+        } else {
+            (explicit_enable_thinking, None)
+        };
+        return TaskAdaptiveReasoningPolicy {
+            policy: "explicit",
+            source: "explicit",
+            enable_thinking: derived_enable,
+            reasoning_effort: explicit_reasoning_effort,
+            max_reasoning_tokens: derived_budget,
+        };
+    }
+
+    let est_prompt_tokens = if let Some(raw) = raw_prompt {
+        crate::token_count::estimate_content_tokens(raw)
+    } else {
+        let msg_toks: usize = messages
+            .iter()
+            .map(|m| crate::token_count::estimate_content_tokens(&m.content).saturating_add(4))
+            .sum();
+        let tool_toks = if tools_supplied {
+            tools
+                .and_then(|t| serde_json::to_string(t).ok())
+                .map(|s| crate::token_count::estimate_content_tokens(&s))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        msg_toks.saturating_add(tool_toks)
+    };
+
+    let last_user_raw = raw_prompt.unwrap_or_else(|| {
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.role.eq_ignore_ascii_case("user"))
+            .or_else(|| messages.last())
+            .map(|m| m.content.as_str())
+            .unwrap_or("")
+    });
+    let last_user_lc = last_user_raw.to_ascii_lowercase();
+
+    let is_exact_trivial = [
+        "reply with exactly ok",
+        "reply with exactly saved",
+        "reply with exactly edit_ok",
+        "return only this json",
+        "using only the tool result, reply with exactly",
+    ]
+    .iter()
+    .any(|needle| last_user_lc.contains(needle));
+
+    // (a) `exact_or_schema_fast`
+    if response_format_present || is_exact_trivial {
+        let (enable_thinking, max_reasoning_tokens) = if is_qwen_bonsai || is_lfm_omni {
+            (Some(false), Some(0))
+        } else if is_lfm_slq || is_inkling || is_gemma4 {
+            (None, Some(64))
+        } else {
+            (None, None)
+        };
+        return TaskAdaptiveReasoningPolicy {
+            policy: "exact_or_schema_fast",
+            source: "task_adaptive",
+            enable_thinking,
+            reasoning_effort: None,
+            max_reasoning_tokens,
+        };
+    }
+
+    // (b) `bounded_tool_turn`
+    if tools_supplied && est_prompt_tokens < 2_500 {
+        let (enable_thinking, max_reasoning_tokens) = if is_qwen_bonsai {
+            if max_tokens <= 256 || declared_tool_count <= 4 {
+                (Some(false), Some(0))
+            } else {
+                (None, Some(96))
+            }
+        } else if is_lfm_omni {
+            (Some(false), Some(0))
+        } else if is_inkling {
+            (None, Some(64))
+        } else if is_lfm_slq || is_gemma4 {
+            (None, Some(96))
+        } else {
+            (None, None)
+        };
+        return TaskAdaptiveReasoningPolicy {
+            policy: "bounded_tool_turn",
+            source: "task_adaptive",
+            enable_thinking,
+            reasoning_effort: None,
+            max_reasoning_tokens,
+        };
+    }
+
+    // Check explicit retrieval markers before multi-turn recall so 3+-message retrieval prompts
+    // with `TARGET-RECORD` or `find ... return only` always classify as `long_context_retrieval`.
+    let has_retrieval_marker = last_user_raw.contains("TARGET-RECORD")
+        || last_user_lc.contains("target-record")
+        || (last_user_lc.contains("find ") && last_user_lc.contains("return only"));
+
+    // (c) `multi_turn_or_math`
+    if !has_retrieval_marker
+        && est_prompt_tokens < 1_500
+        && (messages.len() >= 3 || prompt_looks_like_arithmetic(&last_user_lc))
+    {
+        let (enable_thinking, max_reasoning_tokens) = if is_lfm_slq {
+            (Some(true), Some(128))
+        } else if is_lfm_omni {
+            (Some(false), Some(0))
+        } else if is_inkling || is_gemma4 {
+            (None, Some(96))
+        } else if is_qwen_bonsai {
+            if max_tokens > 128 {
+                (None, Some(96))
+            } else {
+                (None, Some(0))
+            }
+        } else {
+            (None, None)
+        };
+        return TaskAdaptiveReasoningPolicy {
+            policy: "multi_turn_or_math",
+            source: "task_adaptive",
+            enable_thinking,
+            reasoning_effort: None,
+            max_reasoning_tokens,
+        };
+    }
+
+    // (d) `long_context_retrieval`
+    if est_prompt_tokens >= 1_500 || has_retrieval_marker {
+        let (enable_thinking, max_reasoning_tokens) = if is_lfm_slq {
+            (Some(true), Some(192))
+        } else if is_lfm_omni {
+            (Some(false), Some(0))
+        } else if is_qwen_bonsai || is_inkling || is_gemma4 {
+            (Some(true), Some(128))
+        } else {
+            (None, None)
+        };
+        return TaskAdaptiveReasoningPolicy {
+            policy: "long_context_retrieval",
+            source: "task_adaptive",
+            enable_thinking,
+            reasoning_effort: None,
+            max_reasoning_tokens,
+        };
+    }
+
+    // (e) `general`
+    let max_reasoning_tokens = if is_lfm_family || is_qwen_bonsai || is_gemma4 {
+        Some(320)
+    } else if is_inkling {
+        Some(256)
+    } else {
+        None
+    };
+    TaskAdaptiveReasoningPolicy {
+        policy: "general",
+        source: "task_adaptive",
+        enable_thinking: None,
+        reasoning_effort: None,
+        max_reasoning_tokens,
+    }
+}
+
 fn build_prompt_for_job(
     model: &dyn NativeCausalModel,
     job: &InferenceJob,
     effective_tools: Option<&Value>,
 ) -> (String, Option<String>) {
-    let effective_enable_thinking = if job.response_format.is_some() {
+    let effective_enable_thinking = if job.reasoning_policy.is_some() {
+        job.enable_thinking
+    } else if job.response_format.is_some() {
         job.enable_thinking.or(Some(false))
     } else {
         job.enable_thinking
@@ -4268,10 +5471,10 @@ fn execute_model_generation_with_hint(
     std::result::Result<(NativeStreamResult, usize), NativeInferenceError>,
     bool,
 ) {
-    if cancel.is_cancelled() || shutdown.is_cancelled() {
+    if shutdown.is_cancelled() && !cancel.is_cancelled() {
         return (
             Err(NativeInferenceError::Cancelled(
-                "request cancelled before prefill".to_string(),
+                "server shutting down before prefill".to_string(),
             )),
             prefix_cache_active,
         );
@@ -4591,6 +5794,7 @@ fn prompt_preopens_think(prompt: &str) -> bool {
     trimmed.ends_with("<think>")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evict_idle_prefix(
     model: &mut dyn NativeCausalModel,
     live_compute_backend: &AtomicU8,
@@ -4599,6 +5803,7 @@ fn evict_idle_prefix(
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     has_retained_prefix: &mut bool,
     retained_ctx: &mut RetainedPrefixContext,
+    last_eviction_reason: &mut PrefixCacheEvictionReason,
 ) {
     if !*has_retained_prefix {
         return;
@@ -4607,6 +5812,7 @@ fn evict_idle_prefix(
     model.reset_kv();
     *has_retained_prefix = false;
     retained_ctx.clear();
+    *last_eviction_reason = PrefixCacheEvictionReason::IdleTtlExpired;
     refresh_health_telemetry(
         model,
         live_compute_backend,
@@ -4615,14 +5821,99 @@ fn evict_idle_prefix(
         prefix_telemetry,
         |t, cached| {
             t.cached_tokens = cached;
+            t.last_eviction_reason = PrefixCacheEvictionReason::IdleTtlExpired;
         },
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prefix_cache_turn_observation(
+    prefix_cache_active: bool,
+    reuse_prior_kv: bool,
+    preclassified_miss_shape: PrefixCacheShape,
+    preclassified_eviction: PrefixCacheEvictionReason,
+    tools_changed: bool,
+    measured_shared_hint: usize,
+    hit_tokens: usize,
+    preopened_think: bool,
+    reasoning_telemetry: Option<NativeReasoningTelemetry>,
+    reasoning_policy: Option<&'static str>,
+    reasoning_policy_source: Option<&'static str>,
+    visible_token_budget: usize,
+    reasoning_token_budget: Option<usize>,
+    early_answer_terminated: bool,
+) -> PrefixCacheTurnObservation {
+    if !prefix_cache_active {
+        PrefixCacheTurnObservation {
+            reused_tokens: 0,
+            shape: PrefixCacheShape::StatelessReset,
+            shared_prefix_tokens: 0,
+            eviction_reason: preclassified_eviction,
+            prompt_preopened_think: preopened_think,
+            reasoning_telemetry,
+            reasoning_policy,
+            reasoning_policy_source,
+            visible_token_budget,
+            reasoning_token_budget,
+            early_answer_terminated,
+        }
+    } else if !reuse_prior_kv {
+        PrefixCacheTurnObservation {
+            reused_tokens: 0,
+            shape: preclassified_miss_shape,
+            shared_prefix_tokens: 0,
+            eviction_reason: preclassified_eviction,
+            prompt_preopened_think: preopened_think,
+            reasoning_telemetry,
+            reasoning_policy,
+            reasoning_policy_source,
+            visible_token_budget,
+            reasoning_token_budget,
+            early_answer_terminated,
+        }
+    } else if hit_tokens > 0 {
+        PrefixCacheTurnObservation {
+            reused_tokens: hit_tokens,
+            shape: PrefixCacheShape::AppendedTurnReuse,
+            shared_prefix_tokens: measured_shared_hint.max(hit_tokens),
+            eviction_reason: PrefixCacheEvictionReason::None,
+            prompt_preopened_think: preopened_think,
+            reasoning_telemetry,
+            reasoning_policy,
+            reasoning_policy_source,
+            visible_token_budget,
+            reasoning_token_budget,
+            early_answer_terminated,
+        }
+    } else {
+        let miss_reason = if tools_changed {
+            PrefixCacheEvictionReason::ToolSchemaChanged
+        } else if measured_shared_hint > 0 {
+            PrefixCacheEvictionReason::KvRollbackReset
+        } else {
+            PrefixCacheEvictionReason::MessagePrefixDiverged
+        };
+        PrefixCacheTurnObservation {
+            reused_tokens: 0,
+            shape: PrefixCacheShape::PrefixMismatch,
+            shared_prefix_tokens: 0,
+            eviction_reason: miss_reason,
+            prompt_preopened_think: preopened_think,
+            reasoning_telemetry,
+            reasoning_policy,
+            reasoning_policy_source,
+            visible_token_budget,
+            reasoning_token_budget,
+            early_answer_terminated,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_turn_kv_and_telemetry(
     model: &mut dyn NativeCausalModel,
     prefix_cache_active: bool,
+    disabled_eviction_reason: PrefixCacheEvictionReason,
     outcome: &std::result::Result<
         (NativeStreamResult, PrefixCacheTurnObservation),
         NativeInferenceError,
@@ -4634,6 +5925,7 @@ fn finalize_turn_kv_and_telemetry(
     prefix_telemetry: &Arc<RwLock<PrefixCacheTelemetry>>,
     has_retained_prefix: &mut bool,
     last_activity: &mut Instant,
+    last_eviction_reason: &mut PrefixCacheEvictionReason,
 ) {
     match outcome {
         Ok((_res, obs)) if prefix_cache_active && !was_cancelled => {
@@ -4642,9 +5934,11 @@ fn finalize_turn_kv_and_telemetry(
             // observing completion deterministically see updated prefix stats.
             *has_retained_prefix = true;
             *last_activity = Instant::now();
+            *last_eviction_reason = PrefixCacheEvictionReason::None;
             let hit = obs.reused_tokens;
             let shape = obs.shape;
             let shared = obs.shared_prefix_tokens;
+            let ev_reason = obs.eviction_reason;
             refresh_health_telemetry(
                 model,
                 live_compute_backend,
@@ -4656,6 +5950,7 @@ fn finalize_turn_kv_and_telemetry(
                     t.prefix_cache_reused_tokens = hit;
                     t.prefix_cache_shape = shape;
                     t.shared_prefix_tokens = shared;
+                    t.last_eviction_reason = ev_reason;
                     if hit > 0 {
                         t.total_hits = t.total_hits.saturating_add(1);
                         t.saved_prefill_tokens = t.saved_prefill_tokens.saturating_add(hit as u64);
@@ -4685,6 +5980,15 @@ fn finalize_turn_kv_and_telemetry(
             model.reset_kv();
             *has_retained_prefix = false;
             let is_ok_non_cached = outcome.is_ok() && !was_cancelled;
+            let reset_reason =
+                if matches!(outcome, Err(NativeInferenceError::ContextLengthExceeded(_))) {
+                    PrefixCacheEvictionReason::ContextOverflowReset
+                } else if was_cancelled || outcome.is_err() {
+                    PrefixCacheEvictionReason::PriorTurnCancelledOrErrored
+                } else {
+                    disabled_eviction_reason
+                };
+            *last_eviction_reason = reset_reason;
             refresh_health_telemetry(
                 model,
                 live_compute_backend,
@@ -4696,6 +6000,7 @@ fn finalize_turn_kv_and_telemetry(
                     t.prefix_cache_reused_tokens = 0;
                     t.prefix_cache_shape = PrefixCacheShape::StatelessReset;
                     t.shared_prefix_tokens = 0;
+                    t.last_eviction_reason = reset_reason;
                     if is_ok_non_cached {
                         t.stateless_resets = t.stateless_resets.saturating_add(1);
                     }
@@ -4710,11 +6015,13 @@ fn finalize_turn_kv_and_telemetry(
 fn run_inference_worker(
     mut model: Box<dyn NativeCausalModel>,
     job_rx: std_mpsc::Receiver<InferenceJob>,
+    worker_ready_tx: oneshot::Sender<()>,
     live_compute_backend: Arc<AtomicU8>,
     live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     active_progress: Arc<RwLock<ActiveInferenceProgress>>,
+    active_lora: Arc<RwLock<Option<(String, String)>>>,
     worker_health: Arc<WorkerHealthTracker>,
     active_job_cancel: Arc<std::sync::Mutex<Option<NativeCancellationToken>>>,
     global_shutdown: NativeCancellationToken,
@@ -4725,7 +6032,27 @@ fn run_inference_worker(
         health: Arc::clone(&worker_health),
         shutdown: global_shutdown.clone(),
     };
+    let fallback_live_backend = Arc::clone(&live_compute_backend);
+    let fallback_live_cuda = Arc::clone(&live_cuda_device);
+    let _cpu_fallback_observer =
+        super::compute_backend::ScopedRuntimeCpuFallbackObserver::install(Arc::new(move || {
+            fallback_live_backend.store(
+                encode_compute_backend(ComputeBackendKind::CpuSimd),
+                Ordering::Release,
+            );
+            let mut cuda_guard = fallback_live_cuda
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cuda_guard = (None, None);
+        }));
     let prefix_cache_active = config.prefix_cache && model.supports_prefix_cache();
+    let disabled_eviction_reason = if !config.prefix_cache {
+        PrefixCacheEvictionReason::Disabled
+    } else if !model.supports_prefix_cache() {
+        PrefixCacheEvictionReason::EngineStateless
+    } else {
+        PrefixCacheEvictionReason::None
+    };
     let usage_estimated = model.usage_is_estimated();
     let idle_timeout = config.prefix_cache_idle_timeout;
     let fg_vocab: Option<Arc<FunctionGemmaGrammarVocab>> =
@@ -4740,7 +6067,11 @@ fn run_inference_worker(
         });
     let mut has_retained_prefix = false;
     let mut retained_ctx = RetainedPrefixContext::default();
+    let mut current_lora_id: Option<String> = model.active_lora_adapter().map(|a| a.adapter_id);
+    let mut last_eviction_reason = disabled_eviction_reason;
     let mut last_activity = Instant::now();
+    let _ = crate::token_count::estimate_content_tokens("warmup");
+    let _ = worker_ready_tx.send(());
 
     loop {
         let job = if prefix_cache_active && has_retained_prefix && !idle_timeout.is_zero() {
@@ -4754,6 +6085,7 @@ fn run_inference_worker(
                     &prefix_telemetry,
                     &mut has_retained_prefix,
                     &mut retained_ctx,
+                    &mut last_eviction_reason,
                 );
                 continue;
             }
@@ -4771,6 +6103,7 @@ fn run_inference_worker(
                         &prefix_telemetry,
                         &mut has_retained_prefix,
                         &mut retained_ctx,
+                        &mut last_eviction_reason,
                     );
                     continue;
                 }
@@ -4794,13 +6127,63 @@ fn run_inference_worker(
                 JobSink::Unary(reply_tx) => {
                     let _ = reply_tx.send(Err(cancel_err));
                 }
-                JobSink::Stream(event_tx) => {
+                JobSink::Stream {
+                    event_tx,
+                    headers_ready_tx,
+                } => {
+                    let _ = headers_ready_tx.send(());
                     if !global_shutdown.is_cancelled() && !event_tx.is_closed() {
                         let _ = event_tx.try_send(StreamTokenEvent::Error(cancel_err));
                     }
                 }
             }
             continue;
+        }
+
+        if current_lora_id.as_deref() != job.lora_adapter.as_deref() {
+            match model.set_active_lora_adapter(job.lora_adapter.as_deref()) {
+                Ok(summary) => {
+                    current_lora_id = summary.as_ref().map(|s| s.adapter_id.clone());
+                    if has_retained_prefix {
+                        last_eviction_reason = PrefixCacheEvictionReason::LoraAdapterChanged;
+                    }
+                    has_retained_prefix = false;
+                    retained_ctx.clear();
+                    *active_lora.write().unwrap_or_else(|p| p.into_inner()) =
+                        summary.map(|s| (s.adapter_id, s.sha256));
+                    live_compute_backend.store(
+                        encode_compute_backend(model.compute_backend()),
+                        Ordering::Release,
+                    );
+                    *latest_kv_stats.write().unwrap_or_else(|p| p.into_inner()) = model.kv_stats();
+                }
+                Err(err) => {
+                    let native_err = NativeInferenceError::ExecutionFailed(format!(
+                        "LoRA adapter activation failed: {err}"
+                    ));
+                    match job.sink {
+                        JobSink::Unary(reply_tx) => {
+                            let _ = reply_tx.send(Err(native_err));
+                        }
+                        JobSink::Stream {
+                            event_tx,
+                            headers_ready_tx,
+                        } => {
+                            let _ = headers_ready_tx.send(());
+                            if !global_shutdown.is_cancelled() && !event_tx.is_closed() {
+                                let _ = send_stream_event_bounded(
+                                    rt_handle.as_ref(),
+                                    &event_tx,
+                                    StreamTokenEvent::Error(native_err),
+                                    &job.cancel,
+                                    &global_shutdown,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
         }
 
         let (prompt, envelope_mode, grammar_mask, effective_max_tokens, cur_tools_sha) =
@@ -4811,7 +6194,11 @@ fn run_inference_worker(
                         JobSink::Unary(reply_tx) => {
                             let _ = reply_tx.send(Err(err));
                         }
-                        JobSink::Stream(event_tx) => {
+                        JobSink::Stream {
+                            event_tx,
+                            headers_ready_tx,
+                        } => {
+                            let _ = headers_ready_tx.send(());
                             if !global_shutdown.is_cancelled() && !event_tx.is_closed() {
                                 if job.cancel.is_cancelled() {
                                     let _ = event_tx.try_send(StreamTokenEvent::Error(
@@ -4864,46 +6251,84 @@ fn run_inference_worker(
             0
         };
         let tools_match = retained_ctx.tools_sha256 == cur_tools_sha;
+        let tools_changed = had_retained_before
+            && !tools_match
+            && (retained_ctx.tools_sha256.is_some() || cur_tools_sha.is_some());
         let has_shared_tools = cur_tools_sha.is_some() && tools_match;
         let tools_precede_messages = is_inkling2_arch(model.architecture())
             && (retained_ctx.tools_sha256.is_some() || cur_tools_sha.is_some());
-        let (reuse_prior_kv, preclassified_miss_shape, measured_shared_hint) =
-            if !had_retained_before {
-                (false, PrefixCacheShape::StatelessReset, 0usize)
-            } else if tools_precede_messages && !tools_match {
-                model.reset_kv();
-                has_retained_prefix = false;
-                retained_ctx.clear();
-                (false, PrefixCacheShape::PrefixMismatch, 0usize)
-            } else if leading_shared_messages == 0 && !has_shared_tools {
-                model.reset_kv();
-                has_retained_prefix = false;
-                retained_ctx.clear();
-                let miss_shape = if cur_has_history {
-                    PrefixCacheShape::PrefixMismatch
-                } else {
-                    PrefixCacheShape::StatelessReset
-                };
-                (false, miss_shape, 0usize)
+        let (
+            reuse_prior_kv,
+            preclassified_miss_shape,
+            preclassified_eviction,
+            measured_shared_hint,
+        ) = if !prefix_cache_active {
+            (
+                false,
+                PrefixCacheShape::StatelessReset,
+                disabled_eviction_reason,
+                0usize,
+            )
+        } else if !had_retained_before {
+            (
+                false,
+                PrefixCacheShape::StatelessReset,
+                last_eviction_reason,
+                0usize,
+            )
+        } else if tools_precede_messages && !tools_match {
+            model.reset_kv();
+            has_retained_prefix = false;
+            retained_ctx.clear();
+            (
+                false,
+                PrefixCacheShape::PrefixMismatch,
+                PrefixCacheEvictionReason::ToolSchemaChanged,
+                0usize,
+            )
+        } else if leading_shared_messages == 0 && !has_shared_tools {
+            model.reset_kv();
+            has_retained_prefix = false;
+            retained_ctx.clear();
+            let miss_shape = if cur_has_history {
+                PrefixCacheShape::PrefixMismatch
             } else {
-                let shared = match (&retained_ctx.prompt_tokens, &cur_prompt_tokens) {
-                    (Some(prev_ids), Some(cur_ids)) => prev_ids
-                        .iter()
-                        .zip(cur_ids.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                        .min(cur_ids.len().saturating_sub(1)),
-                    _ => retained_ctx
-                        .prompt_words
-                        .iter()
-                        .zip(cur_prompt_words.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count()
-                        .min(cur_prompt_words.len().saturating_sub(1)),
-                };
-                (true, PrefixCacheShape::PrefixMismatch, shared)
+                PrefixCacheShape::StatelessReset
             };
+            let ev_reason = if tools_changed {
+                PrefixCacheEvictionReason::ToolSchemaChanged
+            } else {
+                PrefixCacheEvictionReason::MessagePrefixDiverged
+            };
+            (false, miss_shape, ev_reason, 0usize)
+        } else {
+            let shared = match (&retained_ctx.prompt_tokens, &cur_prompt_tokens) {
+                (Some(prev_ids), Some(cur_ids)) => prev_ids
+                    .iter()
+                    .zip(cur_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(cur_ids.len().saturating_sub(1)),
+                _ => retained_ctx
+                    .prompt_words
+                    .iter()
+                    .zip(cur_prompt_words.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(cur_prompt_words.len().saturating_sub(1)),
+            };
+            (
+                true,
+                PrefixCacheShape::PrefixMismatch,
+                PrefixCacheEvictionReason::None,
+                shared,
+            )
+        };
         let cached_prefix_hint = reuse_prior_kv.then_some(measured_shared_hint);
+        let had_grammar_mask = grammar_mask.is_some();
+        let job_reasoning_policy = job.reasoning_policy;
+        let job_reasoning_policy_source = job.reasoning_policy_source;
+        let job_max_reasoning_tokens = job.max_reasoning_tokens;
 
         let buffer_for_tool_extraction =
             matches!(
@@ -4925,6 +6350,7 @@ fn run_inference_worker(
         let active_prog_for_piece = Arc::clone(&active_progress);
         let shutdown_tok = global_shutdown.clone();
         let job_messages_for_retention = job.messages;
+        model.set_max_reasoning_tokens(job.max_reasoning_tokens);
 
         match job.sink {
             JobSink::Unary(reply_tx) => {
@@ -5012,42 +6438,47 @@ fn run_inference_worker(
                     }
                 }
 
+                let mut post_early_terminated = false;
+                if !was_cancelled && !had_grammar_mask && job.temperature <= 0.2 {
+                    if let Ok((ref mut res, _)) = raw_outcome {
+                        if let VisibleEarlyAnswerAction::Terminate { truncate_to_bytes } =
+                            inspect_visible_early_answer_gate(
+                                res.text.as_bytes(),
+                                preopened_think,
+                                true,
+                            )
+                        {
+                            res.text.truncate(truncate_to_bytes);
+                            res.finish_reason = "stop".to_string();
+                            post_early_terminated = true;
+                        }
+                    }
+                }
+                let reasoning_telemetry = model.take_last_reasoning_telemetry();
                 let outcome = raw_outcome.map(|(res, hit_tokens)| {
-                    let obs = if !prefix_cache_active {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: 0,
-                            shape: PrefixCacheShape::StatelessReset,
-                            shared_prefix_tokens: 0,
-                            prompt_preopened_think: preopened_think,
-                        }
-                    } else if !reuse_prior_kv {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: 0,
-                            shape: preclassified_miss_shape,
-                            shared_prefix_tokens: 0,
-                            prompt_preopened_think: preopened_think,
-                        }
-                    } else if hit_tokens > 0 {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: hit_tokens,
-                            shape: PrefixCacheShape::AppendedTurnReuse,
-                            shared_prefix_tokens: measured_shared_hint.max(hit_tokens),
-                            prompt_preopened_think: preopened_think,
-                        }
-                    } else {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: 0,
-                            shape: PrefixCacheShape::PrefixMismatch,
-                            shared_prefix_tokens: 0,
-                            prompt_preopened_think: preopened_think,
-                        }
-                    };
+                    let obs = build_prefix_cache_turn_observation(
+                        prefix_cache_active,
+                        reuse_prior_kv,
+                        preclassified_miss_shape,
+                        preclassified_eviction,
+                        tools_changed,
+                        measured_shared_hint,
+                        hit_tokens,
+                        preopened_think,
+                        reasoning_telemetry,
+                        job_reasoning_policy,
+                        job_reasoning_policy_source,
+                        effective_max_tokens,
+                        job_max_reasoning_tokens,
+                        post_early_terminated,
+                    );
                     (res, obs)
                 });
 
                 finalize_turn_kv_and_telemetry(
                     model.as_mut(),
                     retain_kv,
+                    disabled_eviction_reason,
                     &outcome,
                     was_cancelled,
                     &live_compute_backend,
@@ -5056,6 +6487,7 @@ fn run_inference_worker(
                     &prefix_telemetry,
                     &mut has_retained_prefix,
                     &mut last_activity,
+                    &mut last_eviction_reason,
                 );
                 if has_retained_prefix {
                     retained_ctx.messages = job_messages_for_retention;
@@ -5071,7 +6503,18 @@ fn run_inference_worker(
                     ActiveInferenceProgress::default();
                 let _ = reply_tx.send(outcome);
             }
-            JobSink::Stream(event_tx) => {
+            JobSink::Stream {
+                event_tx,
+                headers_ready_tx,
+            } => {
+                let mut headers_ready_tx = Some(headers_ready_tx);
+                let mut streamed_pieces = 0usize;
+                let has_native_tokenizer = model.tokenizer().is_some();
+                let flush_flush_threshold = if has_native_tokenizer {
+                    2usize
+                } else {
+                    (NATIVE_SSE_CHANNEL_CAPACITY / 2).max(1)
+                };
                 let mut aborted = false;
                 let rt_ref = rt_handle.as_ref();
                 if preopened_think
@@ -5098,17 +6541,23 @@ fn run_inference_worker(
                             aborted = true;
                             return false;
                         }
-                        if !buffer_for_tool_extraction
-                            && !send_stream_event_bounded(
+                        if !buffer_for_tool_extraction {
+                            streamed_pieces = streamed_pieces.saturating_add(1);
+                            if streamed_pieces >= flush_flush_threshold {
+                                if let Some(tx) = headers_ready_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            if !send_stream_event_bounded(
                                 rt_ref,
                                 &event_tx,
                                 StreamTokenEvent::Piece(piece.to_owned()),
                                 &job_cancel,
                                 &shutdown_tok,
-                            )
-                        {
-                            aborted = true;
-                            return false;
+                            ) {
+                                aborted = true;
+                                return false;
+                            }
                         }
                         true
                     };
@@ -5137,6 +6586,9 @@ fn run_inference_worker(
                             panic_payload_to_string(&panic_payload)
                         );
                         worker_health.record_worker_dead(panic_msg.clone());
+                        if let Some(tx) = headers_ready_tx.take() {
+                            let _ = tx.send(());
+                        }
                         let _ = send_stream_event_bounded(
                             rt_ref,
                             &event_tx,
@@ -5179,42 +6631,47 @@ fn run_inference_worker(
                     }
                 }
 
+                let mut post_early_terminated = false;
+                if !was_cancelled && !had_grammar_mask && job.temperature <= 0.2 {
+                    if let Ok((ref mut res, _)) = raw_outcome {
+                        if let VisibleEarlyAnswerAction::Terminate { truncate_to_bytes } =
+                            inspect_visible_early_answer_gate(
+                                res.text.as_bytes(),
+                                preopened_think,
+                                true,
+                            )
+                        {
+                            res.text.truncate(truncate_to_bytes);
+                            res.finish_reason = "stop".to_string();
+                            post_early_terminated = true;
+                        }
+                    }
+                }
+                let reasoning_telemetry = model.take_last_reasoning_telemetry();
                 let outcome = raw_outcome.map(|(res, hit_tokens)| {
-                    let obs = if !prefix_cache_active {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: 0,
-                            shape: PrefixCacheShape::StatelessReset,
-                            shared_prefix_tokens: 0,
-                            prompt_preopened_think: preopened_think,
-                        }
-                    } else if !reuse_prior_kv {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: 0,
-                            shape: preclassified_miss_shape,
-                            shared_prefix_tokens: 0,
-                            prompt_preopened_think: preopened_think,
-                        }
-                    } else if hit_tokens > 0 {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: hit_tokens,
-                            shape: PrefixCacheShape::AppendedTurnReuse,
-                            shared_prefix_tokens: measured_shared_hint.max(hit_tokens),
-                            prompt_preopened_think: preopened_think,
-                        }
-                    } else {
-                        PrefixCacheTurnObservation {
-                            reused_tokens: 0,
-                            shape: PrefixCacheShape::PrefixMismatch,
-                            shared_prefix_tokens: 0,
-                            prompt_preopened_think: preopened_think,
-                        }
-                    };
+                    let obs = build_prefix_cache_turn_observation(
+                        prefix_cache_active,
+                        reuse_prior_kv,
+                        preclassified_miss_shape,
+                        preclassified_eviction,
+                        tools_changed,
+                        measured_shared_hint,
+                        hit_tokens,
+                        preopened_think,
+                        reasoning_telemetry,
+                        job_reasoning_policy,
+                        job_reasoning_policy_source,
+                        effective_max_tokens,
+                        job_max_reasoning_tokens,
+                        post_early_terminated,
+                    );
                     (res, obs)
                 });
 
                 finalize_turn_kv_and_telemetry(
                     model.as_mut(),
                     retain_kv,
+                    disabled_eviction_reason,
                     &outcome,
                     was_cancelled,
                     &live_compute_backend,
@@ -5223,6 +6680,7 @@ fn run_inference_worker(
                     &prefix_telemetry,
                     &mut has_retained_prefix,
                     &mut last_activity,
+                    &mut last_eviction_reason,
                 );
                 if has_retained_prefix {
                     retained_ctx.messages = job_messages_for_retention;
@@ -5236,9 +6694,16 @@ fn run_inference_worker(
                 *active_job_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *active_progress.write().unwrap_or_else(|p| p.into_inner()) =
                     ActiveInferenceProgress::default();
+                let post_backend = model.compute_backend();
+                let post_cuda = sample_model_cuda_identity(model.as_ref());
+                if let Some(tx) = headers_ready_tx.take() {
+                    let _ = tx.send(());
+                }
                 if !was_cancelled {
                     let terminal_event = match outcome {
-                        Ok((res, obs)) => StreamTokenEvent::Finished(res, obs),
+                        Ok((res, obs)) => {
+                            StreamTokenEvent::Finished(Box::new(res), obs, post_backend, post_cuda)
+                        }
                         Err(err) => StreamTokenEvent::Error(err),
                     };
                     let _ = send_stream_event_bounded(
@@ -5280,6 +6745,7 @@ struct ModelMetadata {
     prefix_cache_enabled: bool,
     usage_estimated: bool,
     accepted_aliases: RwLock<Vec<String>>,
+    loaded_lora_adapters: Vec<LoraAdapterSummary>,
 }
 
 const NATIVE_CHAT_TEMPLATE_VERSION: &str = "selfware-native-chat-template-v2";
@@ -5303,18 +6769,21 @@ struct ActiveRequestTelemetry {
 
 #[derive(Debug, Clone, Serialize)]
 struct NativeExecutionAttribution {
-    #[serde(skip_serializing_if = "Option::is_none")]
     gguf_sha256: Option<String>,
     runtime_model_id: String,
+    actual_model: String,
+    requested_model: String,
     compute_backend: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     cuda_device_ordinal: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     cuda_device_name: Option<String>,
     chat_template_version: &'static str,
     tool_schema_version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_schema_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lora_adapter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lora_sha256: Option<String>,
 }
 
 fn attach_execution_attribution_headers(
@@ -5346,54 +6815,150 @@ fn attach_execution_attribution_headers(
     if let Some(ref tsha) = attr.tool_schema_sha256 {
         set_hdr("x-selfware-tool-schema-sha256", tsha);
     }
+    if let Some(ref aid) = attr.lora_adapter {
+        set_hdr("x-selfware-lora-adapter", aid);
+    }
+    if let Some(ref asha) = attr.lora_sha256 {
+        set_hdr("x-selfware-lora-sha256", asha);
+    }
     resp
 }
 
-fn snapshot_execution_attribution(
-    state: &ServerState,
+fn execution_attribution_from_observed_backend(
+    meta: &ModelMetadata,
+    requested_model: Option<&str>,
+    live_backend: ComputeBackendKind,
+    cuda_id: (Option<u32>, Option<String>),
     tool_schema_sha256: Option<String>,
+    req_lora: Option<(String, String)>,
 ) -> NativeExecutionAttribution {
-    let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
     let (cuda_device_ordinal, cuda_device_name) = if live_backend == ComputeBackendKind::NvidiaCuda
     {
-        state
-            .live_cuda_device
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        cuda_id
     } else {
         (None, None)
     };
+    let (lora_adapter, lora_sha256) = match req_lora {
+        Some((id, sha)) => (Some(id), Some(sha)),
+        None => (None, None),
+    };
+    let actual = meta.model_id.clone();
+    let requested = requested_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| actual.clone());
     NativeExecutionAttribution {
-        gguf_sha256: state.meta.model_sha256.clone(),
-        runtime_model_id: state.meta.model_id.clone(),
+        gguf_sha256: meta.model_sha256.clone(),
+        runtime_model_id: actual.clone(),
+        actual_model: actual,
+        requested_model: requested,
         compute_backend: live_backend.as_str(),
         cuda_device_ordinal,
         cuda_device_name,
         chat_template_version: NATIVE_CHAT_TEMPLATE_VERSION,
         tool_schema_version: NATIVE_TOOL_SCHEMA_VERSION,
         tool_schema_sha256,
+        lora_adapter,
+        lora_sha256,
     }
+}
+
+fn snapshot_execution_attribution(
+    state: &ServerState,
+    requested_model: Option<&str>,
+    tool_schema_sha256: Option<String>,
+    req_lora: Option<(String, String)>,
+) -> NativeExecutionAttribution {
+    let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
+    let cuda_id = state
+        .live_cuda_device
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    execution_attribution_from_observed_backend(
+        &state.meta,
+        requested_model,
+        live_backend,
+        cuda_id,
+        tool_schema_sha256,
+        req_lora,
+    )
+}
+
+fn validate_requested_lora_adapter(
+    requested: Option<&str>,
+    meta: &ModelMetadata,
+) -> std::result::Result<Option<(String, String)>, (StatusCode, &'static str, String)> {
+    let Some(raw) = requested else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unknown_lora_adapter",
+            "lora_adapter must be omitted/null for base weights or name a registered adapter"
+                .to_string(),
+        ));
+    }
+    if let Some(found) = meta
+        .loaded_lora_adapters
+        .iter()
+        .find(|a| a.adapter_id == trimmed)
+    {
+        return Ok(Some((found.adapter_id.clone(), found.sha256.clone())));
+    }
+    let available: Vec<&str> = meta
+        .loaded_lora_adapters
+        .iter()
+        .map(|a| a.adapter_id.as_str())
+        .collect();
+    Err((
+        StatusCode::BAD_REQUEST,
+        "unknown_lora_adapter",
+        format!("unknown lora_adapter `{trimmed}` (loaded: {available:?})"),
+    ))
 }
 
 #[derive(Clone)]
 struct ServerState {
     meta: Arc<ModelMetadata>,
+    is_lfm3_looped_latent: bool,
+    geometry_fit_by_kv_mode: KvModeGeometryFit,
+    max_prompt_tokens_exercised: Arc<AtomicUsize>,
+    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
     live_compute_backend: Arc<AtomicU8>,
     live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
     prefix_telemetry: Arc<RwLock<PrefixCacheTelemetry>>,
     active_progress: Arc<RwLock<ActiveInferenceProgress>>,
+    active_lora: Arc<RwLock<Option<(String, String)>>>,
     quant_repack: QuantRepackMode,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
     job_tx: std_mpsc::SyncSender<InferenceJob>,
 }
 
+impl ServerState {
+    fn snapshot_capacity_evidence(&self, kv_cache: &KvCacheStats) -> CapacityEvidenceReport {
+        CapacityEvidenceReport::for_live_server(
+            self.geometry_fit_by_kv_mode,
+            kv_cache.precision,
+            self.meta.max_context,
+            self.max_prompt_tokens_exercised.load(Ordering::Acquire),
+            self.max_prompt_tokens_quality_validated
+                .load(Ordering::Acquire),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ChatCompletionRequest {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    lora_adapter: Option<String>,
     messages: Vec<OpenAiInputMessage>,
     #[serde(default)]
     tools: Option<Value>,
@@ -5418,6 +6983,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     reasoning_effort: Option<Value>,
     #[serde(default)]
+    max_reasoning_tokens: Option<usize>,
+    #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     response_format: Option<Value>,
@@ -5432,6 +6999,9 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
+    #[allow(dead_code)]
+    stream_options: Option<Value>,
+    #[serde(default)]
     timeout_ms: Option<u64>,
 }
 
@@ -5440,6 +7010,8 @@ struct TextCompletionRequest {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    lora_adapter: Option<String>,
+    #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
     max_tokens: Option<usize>,
@@ -5447,6 +7019,8 @@ struct TextCompletionRequest {
     max_completion_tokens: Option<usize>,
     #[serde(default)]
     n_predict: Option<usize>,
+    #[serde(default)]
+    max_reasoning_tokens: Option<usize>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -5457,6 +7031,9 @@ struct TextCompletionRequest {
     seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    stream_options: Option<Value>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -5470,6 +7047,7 @@ struct TextCompletionResponse {
     choices: Vec<TextCompletionChoice>,
     usage: UsageResponse,
     timings: TimingsResponse,
+    execution_attribution: NativeExecutionAttribution,
 }
 
 #[derive(Debug, Serialize)]
@@ -5516,7 +7094,14 @@ struct HealthResponse {
     active_request: Option<ActiveRequestTelemetry>,
     kv_cache: KvCacheStats,
     prefix_cache: PrefixCacheTelemetry,
+    capacity_evidence: CapacityEvidenceReport,
     usage_estimated: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loaded_lora_adapters: Vec<LoraAdapterSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_lora_adapter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_lora_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -5579,22 +7164,55 @@ struct OpenAiToolFunction {
 }
 
 #[derive(Debug, Serialize)]
+struct CompletionTokensDetailsResponse {
+    reasoning_tokens: usize,
+    visible_completion_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
 struct UsageResponse {
     prompt_tokens: usize,
+    evaluated_prompt_tokens: usize,
+    cold_prefill_tokens: usize,
+    cold_prefill_per_second: f64,
     completion_tokens: usize,
     total_tokens: usize,
+    reasoning_tokens: usize,
+    visible_completion_tokens: usize,
+    completion_tokens_details: CompletionTokensDetailsResponse,
+    reasoning_token_budget: Option<usize>,
+    visible_token_budget: usize,
+    total_token_ceiling: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_policy: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_policy_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_budget_forced_close: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    early_answer_terminated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length_stop_budget: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminated_by_budget: Option<&'static str>,
     usage_estimated: bool,
     token_count_source: &'static str,
     prefix_cache_reused_tokens: usize,
     prefix_cache_shape: PrefixCacheShape,
+    prefix_cache_mode: &'static str,
+    prefix_cache_eviction_reason: PrefixCacheEvictionReason,
+    cache_win_credited: bool,
     shared_prefix_tokens: usize,
 }
 
 #[derive(Debug, Serialize)]
 struct TimingsResponse {
     prompt_n: usize,
+    evaluated_prompt_tokens: usize,
+    cold_prefill_tokens: usize,
     prompt_ms: f64,
     prompt_per_second: f64,
+    cold_prefill_per_second: f64,
     predicted_n: usize,
     predicted_ms: f64,
     predicted_per_second: f64,
@@ -5603,6 +7221,9 @@ struct TimingsResponse {
     prefix_cache_hit_tokens: usize,
     prefix_cache_reused_tokens: usize,
     prefix_cache_shape: PrefixCacheShape,
+    prefix_cache_mode: &'static str,
+    prefix_cache_eviction_reason: PrefixCacheEvictionReason,
+    cache_win_credited: bool,
     shared_prefix_tokens: usize,
     usage_estimated: bool,
 }
@@ -5610,6 +7231,8 @@ struct TimingsResponse {
 #[derive(Debug, Serialize)]
 struct OpenAiErrorEnvelope<'a> {
     error: OpenAiErrorBody<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_attribution: Option<&'a NativeExecutionAttribution>,
 }
 
 #[derive(Debug, Serialize)]
@@ -5619,6 +7242,10 @@ struct OpenAiErrorBody<'a> {
     error_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_response_text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
 }
 
 fn error_response(
@@ -5632,19 +7259,32 @@ fn error_response(
             message,
             error_type,
             code,
+            raw_response_text: None,
+            reasoning_content: None,
         },
+        execution_attribution: None,
     };
     (status, Json(body)).into_response()
 }
 
-fn native_error_response(err: &NativeInferenceError) -> Response {
+fn attributed_native_error_response(
+    err: &NativeInferenceError,
+    attr: &NativeExecutionAttribution,
+    raw_response_text: Option<&str>,
+    reasoning_content: Option<&str>,
+) -> Response {
     let msg = err.to_string();
-    error_response(
-        err.http_status(),
-        &msg,
-        err.error_type(),
-        Some(err.error_code()),
-    )
+    let body = OpenAiErrorEnvelope {
+        error: OpenAiErrorBody {
+            message: &msg,
+            error_type: err.error_type(),
+            code: Some(err.error_code()),
+            raw_response_text,
+            reasoning_content,
+        },
+        execution_attribution: Some(attr),
+    };
+    attach_execution_attribution_headers((err.http_status(), Json(body)).into_response(), attr)
 }
 
 fn make_sse_error_event(err: &NativeInferenceError) -> Event {
@@ -5691,16 +7331,131 @@ fn resolve_completion_tokens(res: &NativeStreamResult, usage_estimated: bool) ->
     }
 }
 
+async fn await_streaming_headers_ready(
+    live_compute_backend: &AtomicU8,
+    headers_ready_rx: oneshot::Receiver<()>,
+    request_timeout: Option<Duration>,
+    worker_shutdown: &NativeCancellationToken,
+) {
+    if decode_compute_backend(live_compute_backend.load(Ordering::Acquire))
+        == ComputeBackendKind::CpuSimd
+    {
+        return;
+    }
+    let wait_fut = async {
+        tokio::select! {
+            _ = headers_ready_rx => {}
+            _ = async {
+                while !worker_shutdown.is_cancelled() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {}
+        }
+    };
+    if let Some(timeout_dur) = request_timeout {
+        let _ = tokio::time::timeout(timeout_dur, wait_fut).await;
+    } else {
+        wait_fut.await;
+    }
+}
+
 fn build_usage(
     res: &NativeStreamResult,
     prefix_obs: PrefixCacheTurnObservation,
     usage_estimated: bool,
 ) -> UsageResponse {
     let completion_tokens = resolve_completion_tokens(res, usage_estimated);
+    let (
+        reasoning_tokens,
+        visible_completion_tokens,
+        reasoning_budget_forced_close,
+        length_stop_budget,
+        reasoning_token_budget,
+        visible_token_budget,
+        early_terminated,
+    ) = if let Some(rt) = prefix_obs.reasoning_telemetry {
+        let r_toks = rt.reasoning_tokens.min(completion_tokens);
+        let v_toks = completion_tokens.saturating_sub(r_toks);
+        let stop_budget = if res.finish_reason == "length" {
+            rt.length_stop_budget.or(Some("visible_max_tokens"))
+        } else {
+            None
+        };
+        let r_budget = rt
+            .reasoning_token_budget
+            .or(prefix_obs.reasoning_token_budget);
+        let v_budget = if rt.visible_token_budget > 0 {
+            rt.visible_token_budget
+        } else {
+            prefix_obs.visible_token_budget
+        };
+        (
+            r_toks,
+            v_toks,
+            rt.reasoning_budget_forced_close.then_some(true),
+            stop_budget,
+            r_budget,
+            v_budget,
+            rt.early_answer_terminated || prefix_obs.early_answer_terminated,
+        )
+    } else {
+        let r_toks = if res.text.is_empty() {
+            0
+        } else {
+            let (_, reasoning_opt) =
+                separate_reasoning_and_content(&res.text, prefix_obs.prompt_preopened_think);
+            reasoning_opt
+                .as_deref()
+                .map(|r| crate::token_count::estimate_content_tokens(r).min(completion_tokens))
+                .unwrap_or(0)
+        };
+        let v_toks = completion_tokens.saturating_sub(r_toks);
+        let stop_budget = (res.finish_reason == "length").then_some("visible_max_tokens");
+        (
+            r_toks,
+            v_toks,
+            None,
+            stop_budget,
+            prefix_obs.reasoning_token_budget,
+            prefix_obs.visible_token_budget,
+            prefix_obs.early_answer_terminated,
+        )
+    };
+    let evaluated_prompt_tokens = res.prompt_tokens.saturating_sub(prefix_obs.reused_tokens);
+    let cold_prefill_per_second = if evaluated_prompt_tokens > 0 {
+        finite_or_zero(res.prompt_tps)
+    } else {
+        0.0
+    };
+    let cache_win_credited = prefix_obs.reused_tokens > 0;
+    let prefix_cache_mode = if cache_win_credited {
+        "warm_prefix_reuse"
+    } else {
+        "cold_prefill"
+    };
     UsageResponse {
         prompt_tokens: res.prompt_tokens,
+        evaluated_prompt_tokens,
+        cold_prefill_tokens: evaluated_prompt_tokens,
+        cold_prefill_per_second,
         completion_tokens,
         total_tokens: res.prompt_tokens.saturating_add(completion_tokens),
+        reasoning_tokens,
+        visible_completion_tokens,
+        completion_tokens_details: CompletionTokensDetailsResponse {
+            reasoning_tokens,
+            visible_completion_tokens,
+        },
+        reasoning_token_budget,
+        visible_token_budget,
+        total_token_ceiling: visible_token_budget
+            .saturating_add(reasoning_token_budget.unwrap_or(0)),
+        reasoning_policy: prefix_obs.reasoning_policy,
+        reasoning_policy_source: prefix_obs.reasoning_policy_source,
+        reasoning_budget_forced_close,
+        early_answer_terminated: early_terminated.then_some(true),
+        length_stop_budget,
+        terminated_by_budget: length_stop_budget,
         usage_estimated,
         token_count_source: if usage_estimated {
             "estimated_content_tokens"
@@ -5709,6 +7464,9 @@ fn build_usage(
         },
         prefix_cache_reused_tokens: prefix_obs.reused_tokens,
         prefix_cache_shape: prefix_obs.shape,
+        prefix_cache_mode,
+        prefix_cache_eviction_reason: prefix_obs.eviction_reason,
+        cache_win_credited,
         shared_prefix_tokens: prefix_obs.shared_prefix_tokens,
     }
 }
@@ -5719,10 +7477,25 @@ fn build_timings(
     usage_estimated: bool,
 ) -> TimingsResponse {
     let predicted_n = resolve_completion_tokens(res, usage_estimated);
+    let evaluated_prompt_tokens = res.prompt_tokens.saturating_sub(prefix_obs.reused_tokens);
+    let cold_prefill_per_second = if evaluated_prompt_tokens > 0 {
+        finite_or_zero(res.prompt_tps)
+    } else {
+        0.0
+    };
+    let cache_win_credited = prefix_obs.reused_tokens > 0;
+    let prefix_cache_mode = if cache_win_credited {
+        "warm_prefix_reuse"
+    } else {
+        "cold_prefill"
+    };
     TimingsResponse {
-        prompt_n: res.prompt_tokens,
+        prompt_n: evaluated_prompt_tokens,
+        evaluated_prompt_tokens,
+        cold_prefill_tokens: evaluated_prompt_tokens,
         prompt_ms: finite_or_zero(res.prefill_ms),
-        prompt_per_second: finite_or_zero(res.prompt_tps),
+        prompt_per_second: cold_prefill_per_second,
+        cold_prefill_per_second,
         predicted_n,
         predicted_ms: finite_or_zero(res.decode_ms),
         predicted_per_second: finite_or_zero(res.decode_tps),
@@ -5731,6 +7504,9 @@ fn build_timings(
         prefix_cache_hit_tokens: prefix_obs.reused_tokens,
         prefix_cache_reused_tokens: prefix_obs.reused_tokens,
         prefix_cache_shape: prefix_obs.shape,
+        prefix_cache_mode,
+        prefix_cache_eviction_reason: prefix_obs.eviction_reason,
+        cache_win_credited,
         shared_prefix_tokens: prefix_obs.shared_prefix_tokens,
         usage_estimated,
     }
@@ -6981,6 +8757,16 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         })
     };
 
+    let capacity_evidence = state.snapshot_capacity_evidence(&kv_cache);
+    let (active_lora_adapter, active_lora_sha256) = match state
+        .active_lora
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        Some((id, sha)) => (Some(id), Some(sha)),
+        None => (None, None),
+    };
     let payload = HealthResponse {
         status: status_str,
         engine: NATIVE_ENGINE_LABEL,
@@ -6999,7 +8785,11 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
         active_request,
         kv_cache,
         prefix_cache,
+        capacity_evidence,
         usage_estimated: state.meta.usage_estimated,
+        loaded_lora_adapters: state.meta.loaded_lora_adapters.clone(),
+        active_lora_adapter,
+        active_lora_sha256,
     };
     (http_status, Json(payload))
 }
@@ -7024,6 +8814,13 @@ struct RuntimeQuantResponse {
     kv_seq_len: usize,
     kv_swa_saved_bytes: usize,
     prefix_cache_enabled: bool,
+    capacity_evidence: CapacityEvidenceReport,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    loaded_lora_adapters: Vec<LoraAdapterSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_lora_adapter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_lora_sha256: Option<String>,
 }
 
 async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoResponse {
@@ -7058,6 +8855,16 @@ async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoRes
         KvPrecision::TurboQuantK3V2 => 5.57,
         KvPrecision::RotatedQ2_0 => 7.11,
     };
+    let capacity_evidence = state.snapshot_capacity_evidence(&kv_cache);
+    let (active_lora_adapter, active_lora_sha256) = match state
+        .active_lora
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+    {
+        Some((id, sha)) => (Some(id), Some(sha)),
+        None => (None, None),
+    };
     let payload = RuntimeQuantResponse {
         status: "ok",
         model: state.meta.model_id.clone(),
@@ -7086,6 +8893,10 @@ async fn runtime_quant_handler(State(state): State<ServerState>) -> impl IntoRes
         kv_seq_len: kv_cache.seq_len,
         kv_swa_saved_bytes: kv_cache.swa_saved_bytes,
         prefix_cache_enabled: prefix_cache.enabled,
+        capacity_evidence,
+        loaded_lora_adapters: state.meta.loaded_lora_adapters.clone(),
+        active_lora_adapter,
+        active_lora_sha256,
     };
     (StatusCode::OK, Json(payload))
 }
@@ -7121,8 +8932,20 @@ async fn chat_completions_handler(
         }
     };
 
+    let requested_model_raw = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let response_model = match validate_requested_model(req.model.as_deref(), &state.meta) {
         Ok(model_name) => model_name,
+        Err((status, code, msg)) => {
+            return error_response(status, &msg, "invalid_request_error", Some(code));
+        }
+    };
+    let req_lora = match validate_requested_lora_adapter(req.lora_adapter.as_deref(), &state.meta) {
+        Ok(lora) => lora,
         Err((status, code, msg)) => {
             return error_response(status, &msg, "invalid_request_error", Some(code));
         }
@@ -7212,13 +9035,13 @@ async fn chat_completions_handler(
         .map(|p| p.min(1.0))
         .unwrap_or(0.95);
     let seed = req.seed.unwrap_or(42);
-    let enable_thinking = req.enable_thinking.or_else(|| {
+    let explicit_enable_thinking = req.enable_thinking.or_else(|| {
         req.chat_template_kwargs
             .as_ref()
             .and_then(|kw| kw.get("enable_thinking"))
             .and_then(Value::as_bool)
     });
-    let reasoning_effort = req
+    let explicit_reasoning_effort = req
         .reasoning_effort
         .as_ref()
         .and_then(parse_reasoning_effort_value)
@@ -7229,6 +9052,30 @@ async fn chat_completions_handler(
                     .and_then(parse_reasoning_effort_value)
             })
         });
+    let explicit_max_reasoning_tokens = req.max_reasoning_tokens.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|kw| kw.get("max_reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+    });
+    let adaptive_reasoning = select_task_adaptive_reasoning_policy(
+        &state.meta.architecture,
+        state.is_lfm3_looped_latent,
+        &messages,
+        None,
+        effective_tools.as_ref(),
+        tools_supplied,
+        declared_tool_names.len(),
+        structured_json_requested,
+        max_tokens,
+        explicit_enable_thinking,
+        explicit_reasoning_effort,
+        explicit_max_reasoning_tokens,
+    );
+    let enable_thinking = adaptive_reasoning.enable_thinking;
+    let reasoning_effort = adaptive_reasoning.reasoning_effort;
+    let max_reasoning_tokens = adaptive_reasoning.max_reasoning_tokens;
     let stream_requested = req.stream.unwrap_or(false);
     let request_timeout = resolve_request_timeout(req.timeout_ms);
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
@@ -7239,9 +9086,11 @@ async fn chat_completions_handler(
     let req_tools_sha = canonical_tools_sha256(effective_tools.as_ref());
     if stream_requested {
         let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
+        let (headers_ready_tx, headers_ready_rx) = oneshot::channel::<()>();
         let sse_tool_choice = tool_choice.clone();
         let job = InferenceJob {
             raw_prompt: None,
+            lora_adapter: req_lora.as_ref().map(|(id, _)| id.clone()),
             messages,
             tools: effective_tools,
             tool_choice,
@@ -7250,6 +9099,9 @@ async fn chat_completions_handler(
             allowed_chips: effective_allowed_chips,
             enable_thinking,
             reasoning_effort,
+            max_reasoning_tokens,
+            reasoning_policy: Some(adaptive_reasoning.policy),
+            reasoning_policy_source: Some(adaptive_reasoning.source),
             response_format: response_format.clone(),
             max_tokens,
             temperature,
@@ -7257,7 +9109,10 @@ async fn chat_completions_handler(
             top_p,
             seed,
             cancel: cancel.clone(),
-            sink: JobSink::Stream(event_tx),
+            sink: JobSink::Stream {
+                event_tx,
+                headers_ready_tx,
+            },
         };
 
         match state.job_tx.try_send(job) {
@@ -7283,21 +9138,41 @@ async fn chat_completions_handler(
             }
         }
 
+        let cancel_guard = CancelOnDrop::new(cancel, request_timeout);
+        await_streaming_headers_ready(
+            &state.live_compute_backend,
+            headers_ready_rx,
+            request_timeout,
+            &state.worker_shutdown,
+        )
+        .await;
+        let sse_attr = snapshot_execution_attribution(
+            &state,
+            requested_model_raw.as_deref(),
+            req_tools_sha.clone(),
+            req_lora.clone(),
+        );
         let sse_stream = build_sse_stream(
             event_rx,
-            CancelOnDrop::new(cancel, request_timeout),
+            cancel_guard,
             completion_id,
             created,
             response_model,
+            requested_model_raw,
+            temperature,
             sse_mode,
             sse_tool_choice,
             declared_tool_names,
             state.meta.usage_estimated,
-            structured_json_requested,
+            response_format,
+            Arc::clone(&state.meta),
+            req_tools_sha,
+            req_lora,
+            Arc::clone(&state.max_prompt_tokens_exercised),
+            Arc::clone(&state.max_prompt_tokens_quality_validated),
             Arc::clone(&state.worker_health),
             state.worker_shutdown.clone(),
         );
-        let sse_attr = snapshot_execution_attribution(&state, req_tools_sha);
         let sse_resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -7307,8 +9182,10 @@ async fn chat_completions_handler(
     let (reply_tx, reply_rx) = oneshot::channel();
     let skip_tool_extraction = is_tool_none;
     let expected_tool_choice = tool_choice.clone();
+    let expected_response_format = response_format.clone();
     let job = InferenceJob {
         raw_prompt: None,
+        lora_adapter: req_lora.as_ref().map(|(id, _)| id.clone()),
         messages,
         tools: effective_tools,
         tool_choice,
@@ -7317,6 +9194,9 @@ async fn chat_completions_handler(
         allowed_chips: effective_allowed_chips,
         enable_thinking,
         reasoning_effort,
+        max_reasoning_tokens,
+        reasoning_policy: Some(adaptive_reasoning.policy),
+        reasoning_policy_source: Some(adaptive_reasoning.source),
         response_format,
         max_tokens,
         temperature,
@@ -7355,13 +9235,25 @@ async fn chat_completions_handler(
         Ok(Ok(pair)) => pair,
         Ok(Err(native_err)) => {
             warn!(error = %native_err, "native inference generation failed");
-            return native_error_response(&native_err);
+            let err_attr = snapshot_execution_attribution(
+                &state,
+                requested_model_raw.as_deref(),
+                req_tools_sha,
+                req_lora,
+            );
+            return attributed_native_error_response(&native_err, &err_attr, None, None);
         }
         Err(_) => {
+            let err_attr = snapshot_execution_attribution(
+                &state,
+                requested_model_raw.as_deref(),
+                req_tools_sha,
+                req_lora,
+            );
             if cancel_guard.token.is_cancelled() && !state.worker_shutdown.is_cancelled() {
                 let cancelled =
                     NativeInferenceError::Cancelled("request cancelled or timed out".to_string());
-                return native_error_response(&cancelled);
+                return attributed_native_error_response(&cancelled, &err_attr, None, None);
             }
             let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
             let msg = recorded.unwrap_or_else(|| {
@@ -7369,10 +9261,13 @@ async fn chat_completions_handler(
             });
             state.worker_health.record_worker_dead(msg.clone());
             let fault = NativeInferenceError::WorkerFaulted(msg);
-            return native_error_response(&fault);
+            return attributed_native_error_response(&fault, &err_attr, None, None);
         }
     };
     drop(cancel_guard);
+    state
+        .max_prompt_tokens_exercised
+        .fetch_max(result.prompt_tokens, Ordering::AcqRel);
 
     let (mut content, reasoning_content, tool_calls) = if skip_tool_extraction {
         let (clean, reasoning) =
@@ -7387,13 +9282,40 @@ async fn chat_completions_handler(
     };
     if structured_json_requested && tool_calls.is_none() {
         content = normalize_structured_json_response(&content);
+        if let Some(ref fmt) = expected_response_format {
+            if let Err(schema_err) = validate_structured_response_against_format(fmt, &content) {
+                let err_attr = snapshot_execution_attribution(
+                    &state,
+                    requested_model_raw.as_deref(),
+                    req_tools_sha,
+                    req_lora,
+                );
+                return attributed_native_error_response(
+                    &schema_err,
+                    &err_attr,
+                    Some(&content),
+                    reasoning_content.as_deref(),
+                );
+            }
+        }
     }
     if let Err(unsatisfied) = validate_tool_choice_satisfaction(
         &expected_tool_choice,
         &declared_tool_names,
         tool_calls.as_deref(),
     ) {
-        return native_error_response(&unsatisfied);
+        let err_attr = snapshot_execution_attribution(
+            &state,
+            requested_model_raw.as_deref(),
+            req_tools_sha,
+            req_lora,
+        );
+        return attributed_native_error_response(
+            &unsatisfied,
+            &err_attr,
+            Some(&content),
+            reasoning_content.as_deref(),
+        );
     }
     let usage = build_usage(&result, prefix_obs, state.meta.usage_estimated);
     if usage.completion_tokens == 0
@@ -7410,7 +9332,13 @@ async fn chat_completions_handler(
             },
             detail: "completion produced 0 tokens, empty content, and zero tool calls".to_string(),
         };
-        return native_error_response(&zero_err);
+        let err_attr = snapshot_execution_attribution(
+            &state,
+            requested_model_raw.as_deref(),
+            req_tools_sha,
+            req_lora,
+        );
+        return attributed_native_error_response(&zero_err, &err_attr, Some(&content), None);
     }
     let finish_reason = if tool_calls.is_some() {
         "tool_calls".to_string()
@@ -7419,8 +9347,20 @@ async fn chat_completions_handler(
     } else {
         result.finish_reason.clone()
     };
+    if (finish_reason == "stop" || finish_reason == "tool_calls")
+        && (!content.trim().is_empty() || tool_calls.is_some())
+    {
+        state
+            .max_prompt_tokens_quality_validated
+            .fetch_max(result.prompt_tokens, Ordering::AcqRel);
+    }
 
-    let exec_attr = snapshot_execution_attribution(&state, req_tools_sha);
+    let exec_attr = snapshot_execution_attribution(
+        &state,
+        requested_model_raw.as_deref(),
+        req_tools_sha,
+        req_lora,
+    );
     let response = ChatCompletionResponse {
         id: completion_id,
         object: "chat.completion",
@@ -7479,8 +9419,20 @@ async fn completions_handler(
         }
     };
 
+    let requested_model_raw = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let response_model = match validate_requested_model(req.model.as_deref(), &state.meta) {
         Ok(model_name) => model_name,
+        Err((status, code, msg)) => {
+            return error_response(status, &msg, "invalid_request_error", Some(code));
+        }
+    };
+    let req_lora = match validate_requested_lora_adapter(req.lora_adapter.as_deref(), &state.meta) {
+        Ok(lora) => lora,
         Err((status, code, msg)) => {
             return error_response(status, &msg, "invalid_request_error", Some(code));
         }
@@ -7521,20 +9473,39 @@ async fn completions_handler(
     let created = unix_timestamp_now();
     let cancel = NativeCancellationToken::new();
     let marker_messages = vec![NativeChatMessage::new("__raw_completion__", &prompt_str)];
+    let adaptive_reasoning = select_task_adaptive_reasoning_policy(
+        &state.meta.architecture,
+        state.is_lfm3_looped_latent,
+        &marker_messages,
+        Some(&prompt_str),
+        None,
+        false,
+        0,
+        false,
+        max_tokens,
+        None,
+        None,
+        req.max_reasoning_tokens,
+    );
 
     let req_tools_sha: Option<String> = None;
     if stream_requested {
         let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
+        let (headers_ready_tx, headers_ready_rx) = oneshot::channel::<()>();
         let job = InferenceJob {
             raw_prompt: Some(prompt_str),
+            lora_adapter: req_lora.as_ref().map(|(id, _)| id.clone()),
             messages: marker_messages,
             tools: None,
             tool_choice: NativeToolChoice::None,
             parallel_tool_calls: None,
             fast_chip_active: false,
             allowed_chips: None,
-            enable_thinking: None,
-            reasoning_effort: None,
+            enable_thinking: adaptive_reasoning.enable_thinking,
+            reasoning_effort: adaptive_reasoning.reasoning_effort,
+            max_reasoning_tokens: adaptive_reasoning.max_reasoning_tokens,
+            reasoning_policy: Some(adaptive_reasoning.policy),
+            reasoning_policy_source: Some(adaptive_reasoning.source),
             response_format: None,
             max_tokens,
             temperature,
@@ -7542,7 +9513,10 @@ async fn completions_handler(
             top_p,
             seed,
             cancel: cancel.clone(),
-            sink: JobSink::Stream(event_tx),
+            sink: JobSink::Stream {
+                event_tx,
+                headers_ready_tx,
+            },
         };
 
         match state.job_tx.try_send(job) {
@@ -7568,17 +9542,36 @@ async fn completions_handler(
             }
         }
 
+        let cancel_guard = CancelOnDrop::new(cancel, request_timeout);
+        await_streaming_headers_ready(
+            &state.live_compute_backend,
+            headers_ready_rx,
+            request_timeout,
+            &state.worker_shutdown,
+        )
+        .await;
+        let sse_attr = snapshot_execution_attribution(
+            &state,
+            requested_model_raw.as_deref(),
+            req_tools_sha.clone(),
+            req_lora.clone(),
+        );
         let sse_stream = build_text_completion_sse_stream(
             event_rx,
-            CancelOnDrop::new(cancel, request_timeout),
+            cancel_guard,
             completion_id,
             created,
             response_model,
+            requested_model_raw,
             state.meta.usage_estimated,
+            Arc::clone(&state.meta),
+            req_tools_sha,
+            req_lora,
+            Arc::clone(&state.max_prompt_tokens_exercised),
+            Arc::clone(&state.max_prompt_tokens_quality_validated),
             Arc::clone(&state.worker_health),
             state.worker_shutdown.clone(),
         );
-        let sse_attr = snapshot_execution_attribution(&state, req_tools_sha);
         let sse_resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
@@ -7588,14 +9581,18 @@ async fn completions_handler(
     let (reply_tx, reply_rx) = oneshot::channel();
     let job = InferenceJob {
         raw_prompt: Some(prompt_str),
+        lora_adapter: req_lora.as_ref().map(|(id, _)| id.clone()),
         messages: marker_messages,
         tools: None,
         tool_choice: NativeToolChoice::None,
         parallel_tool_calls: None,
         fast_chip_active: false,
         allowed_chips: None,
-        enable_thinking: None,
-        reasoning_effort: None,
+        enable_thinking: adaptive_reasoning.enable_thinking,
+        reasoning_effort: adaptive_reasoning.reasoning_effort,
+        max_reasoning_tokens: adaptive_reasoning.max_reasoning_tokens,
+        reasoning_policy: Some(adaptive_reasoning.policy),
+        reasoning_policy_source: Some(adaptive_reasoning.source),
         response_format: None,
         max_tokens,
         temperature,
@@ -7634,13 +9631,25 @@ async fn completions_handler(
         Ok(Ok(pair)) => pair,
         Ok(Err(native_err)) => {
             warn!(error = %native_err, "native text completion generation failed");
-            return native_error_response(&native_err);
+            let err_attr = snapshot_execution_attribution(
+                &state,
+                requested_model_raw.as_deref(),
+                req_tools_sha,
+                req_lora,
+            );
+            return attributed_native_error_response(&native_err, &err_attr, None, None);
         }
         Err(_) => {
+            let err_attr = snapshot_execution_attribution(
+                &state,
+                requested_model_raw.as_deref(),
+                req_tools_sha,
+                req_lora,
+            );
             if cancel_guard.token.is_cancelled() && !state.worker_shutdown.is_cancelled() {
                 let cancelled =
                     NativeInferenceError::Cancelled("request cancelled or timed out".to_string());
-                return native_error_response(&cancelled);
+                return attributed_native_error_response(&cancelled, &err_attr, None, None);
             }
             let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
             let msg = recorded.unwrap_or_else(|| {
@@ -7648,10 +9657,13 @@ async fn completions_handler(
             });
             state.worker_health.record_worker_dead(msg.clone());
             let fault = NativeInferenceError::WorkerFaulted(msg);
-            return native_error_response(&fault);
+            return attributed_native_error_response(&fault, &err_attr, None, None);
         }
     };
     drop(cancel_guard);
+    state
+        .max_prompt_tokens_exercised
+        .fetch_max(result.prompt_tokens, Ordering::AcqRel);
 
     let usage = build_usage(&result, prefix_obs, state.meta.usage_estimated);
     if usage.completion_tokens == 0 && result.text.trim().is_empty() {
@@ -7664,14 +9676,31 @@ async fn completions_handler(
             },
             detail: "completion produced 0 tokens and empty text".to_string(),
         };
-        return native_error_response(&zero_err);
+        let err_attr = snapshot_execution_attribution(
+            &state,
+            requested_model_raw.as_deref(),
+            req_tools_sha,
+            req_lora,
+        );
+        return attributed_native_error_response(&zero_err, &err_attr, Some(&result.text), None);
     }
     let finish_reason = if result.finish_reason.trim().is_empty() {
         "stop".to_string()
     } else {
         result.finish_reason.clone()
     };
+    if finish_reason == "stop" && !result.text.trim().is_empty() {
+        state
+            .max_prompt_tokens_quality_validated
+            .fetch_max(result.prompt_tokens, Ordering::AcqRel);
+    }
 
+    let exec_attr = snapshot_execution_attribution(
+        &state,
+        requested_model_raw.as_deref(),
+        req_tools_sha,
+        req_lora,
+    );
     let response = TextCompletionResponse {
         id: completion_id,
         object: "text_completion",
@@ -7685,9 +9714,13 @@ async fn completions_handler(
         }],
         usage,
         timings: build_timings(&result, prefix_obs, state.meta.usage_estimated),
+        execution_attribution: exec_attr.clone(),
     };
 
-    (StatusCode::OK, Json(response)).into_response()
+    attach_execution_attribution_headers(
+        (StatusCode::OK, Json(response)).into_response(),
+        &exec_attr,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7697,7 +9730,13 @@ fn build_text_completion_sse_stream(
     id: String,
     created: u64,
     model: String,
+    requested_model: Option<String>,
     usage_estimated: bool,
+    meta: Arc<ModelMetadata>,
+    tool_schema_sha256: Option<String>,
+    req_lora: Option<(String, String)>,
+    max_prompt_tokens_exercised: Arc<AtomicUsize>,
+    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
@@ -7707,7 +9746,13 @@ fn build_text_completion_sse_stream(
         id: String,
         created: u64,
         model: String,
+        requested_model: Option<String>,
         usage_estimated: bool,
+        meta: Arc<ModelMetadata>,
+        tool_schema_sha256: Option<String>,
+        req_lora: Option<(String, String)>,
+        max_prompt_tokens_exercised: Arc<AtomicUsize>,
+        max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
         worker_health: Arc<WorkerHealthTracker>,
         worker_shutdown: NativeCancellationToken,
         pending_events: VecDeque<Event>,
@@ -7720,7 +9765,13 @@ fn build_text_completion_sse_stream(
         id,
         created,
         model,
+        requested_model,
         usage_estimated,
+        meta,
+        tool_schema_sha256,
+        req_lora,
+        max_prompt_tokens_exercised,
+        max_prompt_tokens_quality_validated,
         worker_health,
         worker_shutdown,
         pending_events: VecDeque::new(),
@@ -7755,12 +9806,26 @@ fn build_text_completion_sse_stream(
                     });
                     return Some((Ok(Event::default().data(chunk.to_string())), st));
                 }
-                Some(StreamTokenEvent::Finished(res, prefix_obs)) => {
+                Some(StreamTokenEvent::Finished(res, prefix_obs, post_backend, post_cuda)) => {
+                    st.max_prompt_tokens_exercised
+                        .fetch_max(res.prompt_tokens, Ordering::AcqRel);
                     let finish_reason = if res.finish_reason.trim().is_empty() {
                         "stop".to_string()
                     } else {
                         res.finish_reason.clone()
                     };
+                    if finish_reason == "stop" && !res.text.trim().is_empty() {
+                        st.max_prompt_tokens_quality_validated
+                            .fetch_max(res.prompt_tokens, Ordering::AcqRel);
+                    }
+                    let final_attr = execution_attribution_from_observed_backend(
+                        &st.meta,
+                        st.requested_model.as_deref(),
+                        post_backend,
+                        post_cuda,
+                        st.tool_schema_sha256.clone(),
+                        st.req_lora.clone(),
+                    );
                     let final_chunk = json!({
                         "id": st.id,
                         "object": "text_completion",
@@ -7774,6 +9839,7 @@ fn build_text_completion_sse_stream(
                         }],
                         "usage": build_usage(&res, prefix_obs, st.usage_estimated),
                         "timings": build_timings(&res, prefix_obs, st.usage_estimated),
+                        "execution_attribution": final_attr,
                     });
                     st.pending_events
                         .push_back(Event::default().data(final_chunk.to_string()));
@@ -8353,14 +10419,23 @@ struct SseStreamState {
     id: String,
     created: u64,
     model: String,
+    requested_model: Option<String>,
+    temperature: f32,
     mode: SseToolExtractionMode,
     tool_choice: NativeToolChoice,
     declared_tool_names: Vec<String>,
     usage_estimated: bool,
-    structured_json_requested: bool,
+    response_format: Option<StructuredResponseFormat>,
+    meta: Arc<ModelMetadata>,
+    tool_schema_sha256: Option<String>,
+    req_lora: Option<(String, String)>,
+    max_prompt_tokens_exercised: Arc<AtomicUsize>,
+    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
     pending_buf: String,
+    emitted_visible_buf: String,
+    early_sse_truncated: bool,
     prev_char_is_ident: bool,
     at_line_indent: bool,
     in_fence: Option<MarkdownFenceKind>,
@@ -8726,6 +10801,59 @@ fn queue_extracted_sse_chunks(
     );
 }
 
+fn emit_sse_content_with_early_gate(st: &mut SseStreamState, candidate: &str, at_eof: bool) {
+    if candidate.is_empty() || st.early_sse_truncated {
+        return;
+    }
+    if st.temperature > 0.2 || st.in_fence.is_some() || st.in_tool_capture {
+        st.emitted_content = true;
+        let chunk = make_sse_content_chunk(st, candidate);
+        st.pending_events
+            .push_back(Event::default().data(chunk.to_string()));
+        return;
+    }
+    let already_emitted = st.emitted_visible_buf.len();
+    st.emitted_visible_buf.push_str(candidate);
+    match inspect_visible_early_answer_gate(st.emitted_visible_buf.as_bytes(), false, at_eof) {
+        VisibleEarlyAnswerAction::Terminate { truncate_to_bytes } => {
+            st.early_sse_truncated = true;
+            if truncate_to_bytes > already_emitted {
+                let to_send = &st.emitted_visible_buf[already_emitted..truncate_to_bytes];
+                if !to_send.is_empty() {
+                    st.emitted_content = true;
+                    let chunk = make_sse_content_chunk(st, to_send);
+                    st.pending_events
+                        .push_back(Event::default().data(chunk.to_string()));
+                }
+            }
+            st.emitted_visible_buf.truncate(truncate_to_bytes);
+            st.pending_buf.clear();
+        }
+        VisibleEarlyAnswerAction::Continue { safe_emit_bytes } => {
+            if safe_emit_bytes > already_emitted {
+                let to_send = st.emitted_visible_buf[already_emitted..safe_emit_bytes].to_string();
+                let held_tail = st.emitted_visible_buf[safe_emit_bytes..].to_string();
+                st.emitted_visible_buf.truncate(safe_emit_bytes);
+                if !held_tail.is_empty() && !at_eof {
+                    st.pending_buf.insert_str(0, &held_tail);
+                }
+                if !to_send.is_empty() {
+                    st.emitted_content = true;
+                    let chunk = make_sse_content_chunk(st, &to_send);
+                    st.pending_events
+                        .push_back(Event::default().data(chunk.to_string()));
+                }
+            } else if !at_eof {
+                let held_tail = st.emitted_visible_buf[already_emitted..].to_string();
+                st.emitted_visible_buf.truncate(already_emitted);
+                if !held_tail.is_empty() {
+                    st.pending_buf.insert_str(0, &held_tail);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_sse_stream(
     rx: mpsc::Receiver<StreamTokenEvent>,
@@ -8733,11 +10861,18 @@ fn build_sse_stream(
     id: String,
     created: u64,
     model: String,
+    requested_model: Option<String>,
+    temperature: f32,
     mode: SseToolExtractionMode,
     tool_choice: NativeToolChoice,
     declared_tool_names: Vec<String>,
     usage_estimated: bool,
-    structured_json_requested: bool,
+    response_format: Option<StructuredResponseFormat>,
+    meta: Arc<ModelMetadata>,
+    tool_schema_sha256: Option<String>,
+    req_lora: Option<(String, String)>,
+    max_prompt_tokens_exercised: Arc<AtomicUsize>,
+    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
@@ -8747,14 +10882,23 @@ fn build_sse_stream(
         id,
         created,
         model,
+        requested_model,
+        temperature,
         mode,
         tool_choice,
         declared_tool_names,
         usage_estimated,
-        structured_json_requested,
+        response_format,
+        meta,
+        tool_schema_sha256,
+        req_lora,
+        max_prompt_tokens_exercised,
+        max_prompt_tokens_quality_validated,
         worker_health,
         worker_shutdown,
         pending_buf: String::new(),
+        emitted_visible_buf: String::new(),
+        early_sse_truncated: false,
         prev_char_is_ident: false,
         at_line_indent: true,
         in_fence: None,
@@ -8819,10 +10963,7 @@ fn build_sse_stream(
                         };
                         if safe_len > 0 {
                             let flush: String = st.pending_buf.drain(..safe_len).collect();
-                            st.emitted_content = true;
-                            let chunk = make_sse_content_chunk(&st, &flush);
-                            st.pending_events
-                                .push_back(Event::default().data(chunk.to_string()));
+                            emit_sse_content_with_early_gate(&mut st, &flush, false);
                         }
                         if let Some(ev) = st.pending_events.pop_front() {
                             return Some((Ok(ev), st));
@@ -8869,10 +11010,7 @@ fn build_sse_stream(
                         }
                         if step.flush_len > 0 {
                             let flush: String = st.pending_buf.drain(..step.flush_len).collect();
-                            st.emitted_content = true;
-                            let chunk = make_sse_content_chunk(&st, &flush);
-                            st.pending_events
-                                .push_back(Event::default().data(chunk.to_string()));
+                            emit_sse_content_with_early_gate(&mut st, &flush, false);
                         }
                         if let Some(ev) = st.pending_events.pop_front() {
                             return Some((Ok(ev), st));
@@ -8880,7 +11018,9 @@ fn build_sse_stream(
                         continue;
                     }
                 },
-                Some(StreamTokenEvent::Finished(res, prefix_obs)) => {
+                Some(StreamTokenEvent::Finished(res, prefix_obs, post_backend, post_cuda)) => {
+                    st.max_prompt_tokens_exercised
+                        .fetch_max(res.prompt_tokens, Ordering::AcqRel);
                     let mut finish_reason = if res.finish_reason.trim().is_empty() {
                         "stop".to_string()
                     } else {
@@ -8910,11 +11050,7 @@ fn build_sse_stream(
                                     strip_inkling2_outer_framing(&tail)
                                 };
                                 if !cleaned.is_empty() {
-                                    st.emitted_content = true;
-                                    let content_chunk = make_sse_content_chunk(&st, &cleaned);
-                                    st.pending_events.push_back(
-                                        Event::default().data(content_chunk.to_string()),
-                                    );
+                                    emit_sse_content_with_early_gate(&mut st, &cleaned, true);
                                 }
                             }
                         }
@@ -8933,8 +11069,16 @@ fn build_sse_stream(
                                     prefix_obs.prompt_preopened_think,
                                 )
                             };
-                            if st.structured_json_requested && tool_calls.is_none() {
-                                content = normalize_structured_json_response(&content);
+                            if let Some(ref fmt) = st.response_format {
+                                if tool_calls.is_none() {
+                                    content = normalize_structured_json_response(&content);
+                                    if let Err(schema_err) =
+                                        validate_structured_response_against_format(fmt, &content)
+                                    {
+                                        st.finished = true;
+                                        return Some((Ok(make_sse_error_event(&schema_err)), st));
+                                    }
+                                }
                             }
                             if let Err(unsatisfied) = validate_tool_choice_satisfaction(
                                 &st.tool_choice,
@@ -8984,11 +11128,10 @@ fn build_sse_stream(
                                             st.pending_buf.drain(..step.flush_len).collect();
                                         let cleaned_flush = strip_inkling2_outer_framing(&flush);
                                         if !cleaned_flush.is_empty() {
-                                            st.emitted_content = true;
-                                            let content_chunk =
-                                                make_sse_content_chunk(&st, &cleaned_flush);
-                                            st.pending_events.push_back(
-                                                Event::default().data(content_chunk.to_string()),
+                                            emit_sse_content_with_early_gate(
+                                                &mut st,
+                                                &cleaned_flush,
+                                                false,
                                             );
                                         }
                                     }
@@ -9009,16 +11152,27 @@ fn build_sse_stream(
                                     strip_inkling2_outer_framing(&buffered)
                                 };
                                 if !cleaned.is_empty() {
-                                    st.emitted_content = true;
-                                    let content_chunk = make_sse_content_chunk(&st, &cleaned);
-                                    st.pending_events.push_back(
-                                        Event::default().data(content_chunk.to_string()),
-                                    );
+                                    emit_sse_content_with_early_gate(&mut st, &cleaned, true);
                                 }
                             }
                         }
                     }
 
+                    if (finish_reason == "stop" || finish_reason == "tool_calls")
+                        && (st.emitted_content || finish_reason == "tool_calls")
+                    {
+                        st.max_prompt_tokens_quality_validated
+                            .fetch_max(res.prompt_tokens, Ordering::AcqRel);
+                    }
+
+                    let final_attr = execution_attribution_from_observed_backend(
+                        &st.meta,
+                        st.requested_model.as_deref(),
+                        post_backend,
+                        post_cuda,
+                        st.tool_schema_sha256.clone(),
+                        st.req_lora.clone(),
+                    );
                     let final_chunk = json!({
                         "id": st.id,
                         "object": "chat.completion.chunk",
@@ -9031,6 +11185,7 @@ fn build_sse_stream(
                         }],
                         "usage": build_usage(&res, prefix_obs, st.usage_estimated),
                         "timings": build_timings(&res, prefix_obs, st.usage_estimated),
+                        "execution_attribution": final_attr,
                     });
                     st.pending_events
                         .push_back(Event::default().data(final_chunk.to_string()));
@@ -9688,10 +11843,36 @@ async fn spawn_native_openai_server_with_config_checked(
         .port();
 
     let prefix_cache_enabled = config.prefix_cache && model.supports_prefix_cache();
+    let initial_eviction_reason = if !config.prefix_cache {
+        PrefixCacheEvictionReason::Disabled
+    } else if !model.supports_prefix_cache() {
+        PrefixCacheEvictionReason::EngineStateless
+    } else {
+        PrefixCacheEvictionReason::None
+    };
+    let is_lfm3_looped_latent = matches!(
+        model.architecture().trim().to_ascii_lowercase().as_str(),
+        "lfm3" | "lfm2" | "lfm"
+    ) && (extract_gguf_tokenizer(model.as_ref())
+        .is_some_and(tokenizer_has_lfm3_latent_registers)
+        || {
+            let id_lc = model.model_id().to_ascii_lowercase();
+            id_lc.contains("looped") || id_lc.contains("omni") || id_lc.contains("latent")
+        });
+    let geometry_fit_by_kv_mode = model.geometry_fit_by_kv_mode().unwrap_or_else(|| {
+        KvModeGeometryFit::uniform(
+            model
+                .measured_max_context()
+                .unwrap_or_else(|| model.max_context()),
+        )
+    });
     let live_compute_backend = Arc::new(AtomicU8::new(encode_compute_backend(
         model.compute_backend(),
     )));
     let live_cuda_device = Arc::new(RwLock::new(sample_model_cuda_identity(model.as_ref())));
+    let initial_active_lora = model
+        .active_lora_adapter()
+        .map(|s| (s.adapter_id, s.sha256));
     let meta = Arc::new(ModelMetadata {
         model_id: model.model_id().to_string(),
         model_sha256: model.model_sha256(),
@@ -9703,6 +11884,7 @@ async fn spawn_native_openai_server_with_config_checked(
         prefix_cache_enabled,
         usage_estimated: model.usage_is_estimated(),
         accepted_aliases: RwLock::new(Vec::new()),
+        loaded_lora_adapters: model.loaded_lora_adapters(),
     });
     let latest_kv_stats = Arc::new(RwLock::new(model.kv_stats()));
     let prefix_telemetry = Arc::new(RwLock::new(PrefixCacheTelemetry {
@@ -9711,6 +11893,7 @@ async fn spawn_native_openai_server_with_config_checked(
         prefix_cache_reused_tokens: 0,
         prefix_cache_shape: PrefixCacheShape::StatelessReset,
         shared_prefix_tokens: 0,
+        last_eviction_reason: initial_eviction_reason,
         total_hits: 0,
         total_misses: 0,
         stateless_resets: 0,
@@ -9727,25 +11910,30 @@ async fn spawn_native_openai_server_with_config_checked(
     let rt_handle = tokio::runtime::Handle::try_current().ok();
 
     let active_progress = Arc::new(RwLock::new(ActiveInferenceProgress::default()));
+    let active_lora = Arc::new(RwLock::new(initial_active_lora));
     let worker_backend = Arc::clone(&live_compute_backend);
     let worker_cuda = Arc::clone(&live_cuda_device);
     let worker_kv = Arc::clone(&latest_kv_stats);
     let worker_prefix = Arc::clone(&prefix_telemetry);
     let worker_prog = Arc::clone(&active_progress);
+    let worker_lora = Arc::clone(&active_lora);
     let worker_health_cl = Arc::clone(&worker_health);
     let worker_active_cancel = Arc::clone(&active_job_cancel);
     let worker_flag = worker_shutdown.clone();
+    let (worker_ready_tx, worker_ready_rx) = oneshot::channel::<()>();
     let worker_thread = thread::Builder::new()
         .name("selfware-native-infer".to_string())
         .spawn(move || {
             run_inference_worker(
                 model,
                 job_rx,
+                worker_ready_tx,
                 worker_backend,
                 worker_cuda,
                 worker_kv,
                 worker_prefix,
                 worker_prog,
+                worker_lora,
                 worker_health_cl,
                 worker_active_cancel,
                 worker_flag,
@@ -9754,6 +11942,7 @@ async fn spawn_native_openai_server_with_config_checked(
             );
         })
         .context("failed to spawn selfware-native-infer worker thread")?;
+    let _ = worker_ready_rx.await;
 
     let quant_repack = std::env::var("SELFWARE_QUANT_REPACK")
         .ok()
@@ -9761,11 +11950,16 @@ async fn spawn_native_openai_server_with_config_checked(
         .unwrap_or_default();
     let state = ServerState {
         meta: Arc::clone(&meta),
+        is_lfm3_looped_latent,
+        geometry_fit_by_kv_mode,
+        max_prompt_tokens_exercised: Arc::new(AtomicUsize::new(0)),
+        max_prompt_tokens_quality_validated: Arc::new(AtomicUsize::new(0)),
         live_compute_backend: Arc::clone(&live_compute_backend),
         live_cuda_device: Arc::clone(&live_cuda_device),
         latest_kv_stats,
         prefix_telemetry,
         active_progress,
+        active_lora,
         quant_repack,
         worker_health: Arc::clone(&worker_health),
         worker_shutdown: worker_shutdown.clone(),
@@ -18955,6 +21149,7 @@ mod tests {
             prefix_cache_enabled: false,
             usage_estimated: false,
             accepted_aliases: RwLock::new(Vec::new()),
+            loaded_lora_adapters: Vec::new(),
         };
         let err = validate_requested_model(Some("ab😀cd"), &meta)
             .expect_err("unknown multibyte UTF-8 model id must return 404 without panicking");
@@ -21112,6 +23307,7 @@ mod tests {
             prefix_cache_enabled: true,
             usage_estimated: false,
             accepted_aliases: RwLock::new(Vec::new()),
+            loaded_lora_adapters: Vec::new(),
         };
 
         for valid_alias in [
@@ -23808,6 +26004,1252 @@ mod tests {
             "expected JSON schema directive in prompt: {}",
             prompts[0]
         );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_x_selfware_compute_backend_header_waits_past_15ms_for_cpu_fallback_and_usage_exposes_reasoning_details(
+    ) {
+        struct DelayedCpuFallbackModel {
+            fell_back: AtomicBool,
+        }
+
+        impl NativeCausalModel for DelayedCpuFallbackModel {
+            fn model_id(&self) -> &str {
+                "delayed-fallback-mock"
+            }
+            fn architecture(&self) -> &str {
+                "lfm3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn compute_backend(&self) -> ComputeBackendKind {
+                if self.fell_back.load(Ordering::Acquire) {
+                    ComputeBackendKind::CpuSimd
+                } else {
+                    ComputeBackendKind::NvidiaCuda
+                }
+            }
+            fn cuda_device_ordinal(&self) -> Option<u32> {
+                if self.fell_back.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(0)
+                }
+            }
+            fn max_context(&self) -> usize {
+                4096
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(8, 256)
+            }
+            fn take_last_reasoning_telemetry(&mut self) -> Option<NativeReasoningTelemetry> {
+                Some(NativeReasoningTelemetry {
+                    reasoning_tokens: 5,
+                    visible_completion_tokens: 2,
+                    reasoning_budget_forced_close: true,
+                    length_stop_budget: None,
+                    reasoning_token_budget: Some(5),
+                    visible_token_budget: 16,
+                    early_answer_terminated: false,
+                })
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                // Sleep 60 ms (> old 15 ms header latch timeout!) before GPU->CPU fallback.
+                thread::sleep(Duration::from_millis(60));
+                self.fell_back.store(true, Ordering::Release);
+                crate::engine::compute_backend::notify_runtime_cpu_fallback_observer();
+                let _ = on_piece("<think>scan</think>\n");
+                let _ = on_piece("QZX-9042");
+                Ok(NativeStreamResult {
+                    text: "<think>scan</think>\nQZX-9042".to_string(),
+                    token_ids: vec![1, 2, 3, 4, 5, 6, 7],
+                    prompt_tokens: 12,
+                    prefill_ms: 60.0,
+                    decode_ms: 4.0,
+                    prompt_tps: 200.0,
+                    decode_tps: 1750.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+            fn reset_kv(&mut self) {}
+        }
+
+        let handle = spawn_native_openai_server(
+            Box::new(DelayedCpuFallbackModel {
+                fell_back: AtomicBool::new(false),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .unwrap();
+        let client = test_http_client();
+
+        // 1. Streaming `/v1/chat/completions`: HTTP header MUST report `cpu-simd` (never stale `nvidia-cuda`),
+        //    and terminal chunk usage MUST expose `reasoning_tokens` + `visible_completion_tokens`.
+        let chat_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Find TARGET-RECORD"}],
+                "max_tokens": 16,
+                "max_reasoning_tokens": 5,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            chat_resp
+                .headers()
+                .get("x-selfware-compute-backend")
+                .and_then(|v| v.to_str().ok()),
+            Some("cpu-simd"),
+            "streaming chat HTTP header must reflect post-60ms CPU fallback, not 15ms pre-fallback snapshot"
+        );
+        assert!(
+            chat_resp
+                .headers()
+                .get("x-selfware-cuda-device-ordinal")
+                .is_none(),
+            "CUDA ordinal header must be cleared after CPU fallback"
+        );
+        let chat_sse = chat_resp.text().await.unwrap();
+        let mut saw_usage = false;
+        for (_ev, data) in parse_sse_frames(&chat_sse) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(&data).unwrap();
+            if !chunk["usage"].is_null() {
+                saw_usage = true;
+                assert_eq!(chunk["usage"]["reasoning_tokens"], 5);
+                assert_eq!(chunk["usage"]["visible_completion_tokens"], 2);
+                assert_eq!(
+                    chunk["usage"]["completion_tokens_details"]["reasoning_tokens"],
+                    5
+                );
+                assert_eq!(chunk["usage"]["reasoning_budget_forced_close"], true);
+                assert_eq!(
+                    chunk["execution_attribution"]["compute_backend"],
+                    "cpu-simd"
+                );
+            }
+        }
+        assert!(saw_usage, "expected final SSE chunk with usage telemetry");
+
+        handle.shutdown().await;
+
+        // 2. Streaming `/v1/completions` (sibling endpoint sweep): MUST ALSO wait past 15ms and report `cpu-simd`.
+        let handle2 = spawn_native_openai_server(
+            Box::new(DelayedCpuFallbackModel {
+                fell_back: AtomicBool::new(false),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .unwrap();
+        let text_resp = client
+            .post(format!("{}/completions", handle2.base_url()))
+            .json(&json!({
+                "prompt": "Find TARGET-RECORD",
+                "max_tokens": 16,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(text_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            text_resp
+                .headers()
+                .get("x-selfware-compute-backend")
+                .and_then(|v| v.to_str().ok()),
+            Some("cpu-simd"),
+            "streaming text completions HTTP header must also reflect post-60ms CPU fallback"
+        );
+        let _ = text_resp.text().await.unwrap();
+        handle2.shutdown().await;
+    }
+
+    #[test]
+    fn wave42_p0_1_task_adaptive_reasoning_policy_matrix() {
+        let one_tool = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_current_weather",
+                "parameters": {"type": "object", "properties": {"location": {"type": "string"}}}
+            }
+        }]);
+
+        // 0. Explicit caller settings ALWAYS win verbatim (`source == "explicit"`).
+        let explicit = select_task_adaptive_reasoning_policy(
+            "qwen35",
+            false,
+            &[NativeChatMessage::new("user", "Reply with exactly OK.")],
+            None,
+            None,
+            false,
+            0,
+            false,
+            64,
+            Some(true),
+            Some(0.5),
+            Some(222),
+        );
+        assert_eq!(explicit.source, "explicit");
+        assert_eq!(explicit.policy, "explicit");
+        assert_eq!(explicit.enable_thinking, Some(true));
+        assert_eq!(explicit.reasoning_effort, Some(0.5));
+        assert_eq!(explicit.max_reasoning_tokens, Some(222));
+
+        // 1. `exact_or_schema_fast`: Bonsai & Omni -> `(Some(false), Some(0))`, LFM3/SLQ & Inkling2 -> `(None, Some(64))`.
+        let exact_msgs = vec![NativeChatMessage::new("user", "Reply with exactly OK.")];
+        let p_bonsai_exact = select_task_adaptive_reasoning_policy(
+            "qwen35",
+            false,
+            &exact_msgs,
+            None,
+            None,
+            false,
+            0,
+            false,
+            256,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_bonsai_exact.policy, "exact_or_schema_fast");
+        assert_eq!(p_bonsai_exact.source, "task_adaptive");
+        assert_eq!(p_bonsai_exact.enable_thinking, Some(false));
+        assert_eq!(p_bonsai_exact.max_reasoning_tokens, Some(0));
+
+        let p_omni_schema = select_task_adaptive_reasoning_policy(
+            "lfm3",
+            true,
+            &[NativeChatMessage::new("user", "Emit status JSON")],
+            None,
+            None,
+            false,
+            0,
+            true,
+            256,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_omni_schema.policy, "exact_or_schema_fast");
+        assert_eq!(p_omni_schema.enable_thinking, Some(false));
+        assert_eq!(p_omni_schema.max_reasoning_tokens, Some(0));
+
+        for arch in ["lfm3", "inkling2_loop"] {
+            let p = select_task_adaptive_reasoning_policy(
+                arch,
+                false,
+                &exact_msgs,
+                None,
+                None,
+                false,
+                0,
+                false,
+                256,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(p.policy, "exact_or_schema_fast", "arch={arch}");
+            assert_eq!(p.enable_thinking, None, "arch={arch}");
+            assert_eq!(p.max_reasoning_tokens, Some(64), "arch={arch}");
+        }
+
+        // 2. `bounded_tool_turn`: Bonsai disables thinking when `max_tokens <= 256` or `<= 4` tools; Inkling=64; LFM3/SLQ=96.
+        let tool_msgs = vec![NativeChatMessage::new("user", "Weather in Paris?")];
+        let p_bonsai_tool = select_task_adaptive_reasoning_policy(
+            "qwen35",
+            false,
+            &tool_msgs,
+            None,
+            Some(&one_tool),
+            true,
+            1,
+            false,
+            256,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_bonsai_tool.policy, "bounded_tool_turn");
+        assert_eq!(p_bonsai_tool.enable_thinking, Some(false));
+        assert_eq!(p_bonsai_tool.max_reasoning_tokens, Some(0));
+
+        let p_inkling_tool = select_task_adaptive_reasoning_policy(
+            "inkling2",
+            false,
+            &tool_msgs,
+            None,
+            Some(&one_tool),
+            true,
+            1,
+            false,
+            512,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_inkling_tool.policy, "bounded_tool_turn");
+        assert_eq!(p_inkling_tool.max_reasoning_tokens, Some(64));
+
+        let p_lfm_tool = select_task_adaptive_reasoning_policy(
+            "lfm3",
+            false,
+            &tool_msgs,
+            None,
+            Some(&one_tool),
+            true,
+            1,
+            false,
+            512,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_lfm_tool.policy, "bounded_tool_turn");
+        assert_eq!(p_lfm_tool.max_reasoning_tokens, Some(96));
+
+        // 3. `multi_turn_or_math`: LFM3/SLQ -> `(Some(true), Some(128))`, Inkling2 & Bonsai (`max_tokens > 128`) -> `Some(96)`.
+        let math_msgs = vec![NativeChatMessage::new(
+            "user",
+            "Calculate 17 * 23. Return only the number.",
+        )];
+        let p_lfm_math = select_task_adaptive_reasoning_policy(
+            "lfm3", false, &math_msgs, None, None, false, 0, false, 64, None, None, None,
+        );
+        assert_eq!(p_lfm_math.policy, "multi_turn_or_math");
+        assert_eq!(p_lfm_math.enable_thinking, Some(true));
+        assert_eq!(p_lfm_math.max_reasoning_tokens, Some(128));
+
+        let recall_msgs = vec![
+            NativeChatMessage::new("user", "Remember codeword ZEBRA-7319."),
+            NativeChatMessage::new("assistant", "Noted."),
+            NativeChatMessage::new("user", "What was the codeword?"),
+        ];
+        let p_bonsai_recall = select_task_adaptive_reasoning_policy(
+            "qwen35",
+            false,
+            &recall_msgs,
+            None,
+            None,
+            false,
+            0,
+            false,
+            256,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_bonsai_recall.policy, "multi_turn_or_math");
+        assert_eq!(p_bonsai_recall.max_reasoning_tokens, Some(96));
+
+        // 4. `long_context_retrieval`: LFM3/SLQ -> 192, Bonsai/Inkling/Gemma4 -> 128 with thinking enabled.
+        let needle_msgs = vec![NativeChatMessage::new(
+            "user",
+            "Scan rows and locate TARGET-RECORD QZX-9042-LONG-HORIZON.",
+        )];
+        let p_lfm_long = select_task_adaptive_reasoning_policy(
+            "lfm3",
+            false,
+            &needle_msgs,
+            None,
+            None,
+            false,
+            0,
+            false,
+            64,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(p_lfm_long.policy, "long_context_retrieval");
+        assert_eq!(p_lfm_long.enable_thinking, Some(true));
+        assert_eq!(p_lfm_long.max_reasoning_tokens, Some(192));
+
+        for arch in ["qwen35", "inkling2", "gemma4"] {
+            let p = select_task_adaptive_reasoning_policy(
+                arch,
+                false,
+                &needle_msgs,
+                None,
+                None,
+                false,
+                0,
+                false,
+                64,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(p.policy, "long_context_retrieval", "arch={arch}");
+            assert_eq!(p.enable_thinking, Some(true), "arch={arch}");
+            assert_eq!(p.max_reasoning_tokens, Some(128), "arch={arch}");
+        }
+
+        // 5. `general`: 320 on LFM3/Bonsai/Gemma4, 256 on Inkling2.
+        let general_msgs = vec![NativeChatMessage::new(
+            "user",
+            "Explain ownership and borrowing.",
+        )];
+        assert_eq!(
+            select_task_adaptive_reasoning_policy(
+                "lfm3",
+                false,
+                &general_msgs,
+                None,
+                None,
+                false,
+                0,
+                false,
+                512,
+                None,
+                None,
+                None,
+            )
+            .max_reasoning_tokens,
+            Some(320)
+        );
+        assert_eq!(
+            select_task_adaptive_reasoning_policy(
+                "inkling2",
+                false,
+                &general_msgs,
+                None,
+                None,
+                false,
+                0,
+                false,
+                512,
+                None,
+                None,
+                None,
+            )
+            .max_reasoning_tokens,
+            Some(256)
+        );
+    }
+
+    #[tokio::test]
+    async fn wave42_p0_2_early_answer_gate_rumination_duplicate_line_and_file_dump_preserve_code_and_tools(
+    ) {
+        // (a) Reasoning rumination early-close gate
+        let repeated_thought = "<think>The user wants me to reply with SELFWARE_BENCH_OK.\nLet me verify the exact string requested.\nThe user wants me to reply with SELFWARE_BENCH_OK.";
+        assert!(
+            !should_early_close_reasoning_rumination(repeated_thought.as_bytes(), false, 32),
+            "must not trigger rumination close before 48 reasoning tokens"
+        );
+        assert!(
+            should_early_close_reasoning_rumination(repeated_thought.as_bytes(), false, 48),
+            "must trigger rumination close at >= 48 tokens on sentence boundary with >= 28-byte repeated clause"
+        );
+
+        // (b) Visible duplicate line and `<something> contents:` truncation
+        let dup_nl = b"<think>done</think>\nSELFWARE_BENCH_OK\nSELFWARE_BENCH_OK\n";
+        assert_eq!(
+            inspect_visible_early_answer_gate(dup_nl, false, false),
+            VisibleEarlyAnswerAction::Terminate {
+                truncate_to_bytes: "<think>done</think>\nSELFWARE_BENCH_OK".len()
+            }
+        );
+
+        let dup_eog = b"SELFWARE_BENCH_OK\n\nSELFWARE_BENCH_OK";
+        assert_eq!(
+            inspect_visible_early_answer_gate(dup_eog, false, true),
+            VisibleEarlyAnswerAction::Terminate {
+                truncate_to_bytes: "SELFWARE_BENCH_OK".len()
+            }
+        );
+
+        let file_dump = b"SELFWARE_BENCH_OK\n\ndeep-read-only-fixture.txt contents:";
+        assert_eq!(
+            inspect_visible_early_answer_gate(file_dump, false, false),
+            VisibleEarlyAnswerAction::Terminate {
+                truncate_to_bytes: "SELFWARE_BENCH_OK".len()
+            }
+        );
+
+        // Never truncate markdown code fences or tool-call markup
+        let fenced = b"```txt\nSELFWARE_BENCH_OK\nSELFWARE_BENCH_OK\n```";
+        assert_eq!(
+            inspect_visible_early_answer_gate(fenced, false, true),
+            VisibleEarlyAnswerAction::Continue {
+                safe_emit_bytes: fenced.len()
+            }
+        );
+        let tool_xml =
+            b"<tool_call>\n{\"name\":\"file_read\"}\n{\"name\":\"file_read\"}\n</tool_call>";
+        assert_eq!(
+            inspect_visible_early_answer_gate(tool_xml, false, true),
+            VisibleEarlyAnswerAction::Continue {
+                safe_emit_bytes: tool_xml.len()
+            }
+        );
+
+        // Live server unary + SSE verification of early-answer truncation & budget ceiling telemetry
+        let mut model = MockNativeModel::new(vec![
+            "SELFWARE_BENCH_OK",
+            "\n\ndeep-read-only-fixture.txt contents:\nunused dump",
+        ]);
+        model.architecture = "lfm3".to_string();
+        model.model_id = "lfm3-early-gate-test".to_string();
+        let handle = spawn_native_openai_server(Box::new(model), "127.0.0.1", 0)
+            .await
+            .unwrap();
+        let client = test_http_client();
+        let url = format!("{}/chat/completions", handle.base_url());
+
+        let unary: Value = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                "max_tokens": 64,
+                "temperature": 0.0,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            unary["choices"][0]["message"]["content"],
+            "SELFWARE_BENCH_OK"
+        );
+        assert_eq!(unary["usage"]["early_answer_terminated"], true);
+        assert_eq!(unary["usage"]["reasoning_policy"], "exact_or_schema_fast");
+        assert_eq!(unary["usage"]["reasoning_token_budget"], 64);
+        assert_eq!(unary["usage"]["visible_token_budget"], 64);
+        assert_eq!(unary["usage"]["total_token_ceiling"], 128);
+
+        let sse_raw = client
+            .post(&url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                "max_tokens": 64,
+                "temperature": 0.0,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut sse_content = String::new();
+        let mut final_usage = Value::Null;
+        for (_ev, data) in parse_sse_frames(&sse_raw) {
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: Value = serde_json::from_str(&data).unwrap();
+            if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+                sse_content.push_str(c);
+            }
+            if !chunk["usage"].is_null() {
+                final_usage = chunk["usage"].clone();
+            }
+        }
+        assert_eq!(sse_content, "SELFWARE_BENCH_OK");
+        assert_eq!(final_usage["early_answer_terminated"], true);
+        assert_eq!(final_usage["total_token_ceiling"], 128);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave42_p1_2_final_sse_chunk_unconditionally_includes_execution_attribution_timings_and_usage_without_stream_options(
+    ) {
+        struct AttributedStreamModel;
+        impl NativeCausalModel for AttributedStreamModel {
+            fn model_id(&self) -> &str {
+                "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"
+            }
+            fn model_sha256(&self) -> Option<String> {
+                Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string())
+            }
+            fn architecture(&self) -> &str {
+                "lfm3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                32_768
+            }
+            fn measured_max_context(&self) -> Option<usize> {
+                Some(32_768)
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(16, 4096)
+            }
+            fn reset_kv(&mut self) {}
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                let _ = on_piece("OK");
+                Ok(NativeStreamResult {
+                    text: "OK".to_string(),
+                    token_ids: vec![42],
+                    prompt_tokens: prompt.split_whitespace().count().max(4),
+                    prefill_ms: 2.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 2000.0,
+                    decode_tps: 1000.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+        }
+
+        let handle = spawn_native_openai_server(Box::new(AttributedStreamModel), "127.0.0.1", 0)
+            .await
+            .unwrap();
+        handle.register_model_alias("lfm3-1.7b-gsq-1gb");
+        let client = test_http_client();
+
+        // 1. `/v1/chat/completions` with `stream: true` and NO `stream_options`
+        let chat_sse = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "model": "lfm3-1.7b-gsq-1gb",
+                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let chat_chunks: Vec<Value> = parse_sse_frames(&chat_sse)
+            .into_iter()
+            .filter(|(_, d)| d != "[DONE]")
+            .map(|(_, d)| serde_json::from_str::<Value>(&d).unwrap())
+            .collect();
+        let final_chat = chat_chunks.last().expect("final chat SSE chunk");
+        assert_eq!(
+            final_chat["execution_attribution"]["compute_backend"],
+            "cpu-simd"
+        );
+        assert_eq!(
+            final_chat["execution_attribution"]["gguf_sha256"],
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            final_chat["execution_attribution"]["actual_model"],
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"
+        );
+        assert_eq!(
+            final_chat["execution_attribution"]["requested_model"],
+            "lfm3-1.7b-gsq-1gb"
+        );
+        assert!(final_chat["execution_attribution"]
+            .as_object()
+            .unwrap()
+            .contains_key("cuda_device_ordinal"));
+        assert!(final_chat["execution_attribution"]
+            .as_object()
+            .unwrap()
+            .contains_key("cuda_device_name"));
+        assert!(final_chat["timings"].is_object(), "{final_chat}");
+        assert!(final_chat["usage"].is_object(), "{final_chat}");
+
+        // 2. `/v1/completions` with `stream: true` and NO `stream_options`
+        let cmpl_sse = client
+            .post(format!("{}/completions", handle.base_url()))
+            .json(&json!({
+                "model": "lfm3-1.7b-gsq-1gb",
+                "prompt": "Hello",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let cmpl_chunks: Vec<Value> = parse_sse_frames(&cmpl_sse)
+            .into_iter()
+            .filter(|(_, d)| d != "[DONE]")
+            .map(|(_, d)| serde_json::from_str::<Value>(&d).unwrap())
+            .collect();
+        let final_cmpl = cmpl_chunks.last().expect("final text completion SSE chunk");
+        assert_eq!(
+            final_cmpl["execution_attribution"]["compute_backend"],
+            "cpu-simd"
+        );
+        assert_eq!(
+            final_cmpl["execution_attribution"]["gguf_sha256"],
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            final_cmpl["execution_attribution"]["actual_model"],
+            "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO.gguf"
+        );
+        assert_eq!(
+            final_cmpl["execution_attribution"]["requested_model"],
+            "lfm3-1.7b-gsq-1gb"
+        );
+        assert!(final_cmpl["timings"].is_object(), "{final_cmpl}");
+        assert!(final_cmpl["usage"].is_object(), "{final_cmpl}");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave42_p1_4_p1_5_p1_6_p1_7_prefix_cache_eviction_reasons_cold_vs_warm_and_capacity_evidence(
+    ) {
+        struct StatefulWave42Model {
+            cached_words: Vec<String>,
+            next_finish_reason: Arc<Mutex<&'static str>>,
+        }
+        impl NativeCausalModel for StatefulWave42Model {
+            fn model_id(&self) -> &str {
+                "wave42-stateful-lfm3"
+            }
+            fn architecture(&self) -> &str {
+                "lfm3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn max_context(&self) -> usize {
+                16_384
+            }
+            fn measured_max_context(&self) -> Option<usize> {
+                Some(16_384)
+            }
+            fn geometry_fit_by_kv_mode(&self) -> Option<KvModeGeometryFit> {
+                Some(KvModeGeometryFit {
+                    f32: 16_384,
+                    f16: 32_768,
+                    q8_0: 65_536,
+                    gsq: 131_072,
+                    q4_rot: 131_072,
+                    q4k2v: 196_608,
+                    turboquant: 229_376,
+                    q2_rot: 262_144,
+                })
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(self.cached_words.len(), 8192)
+            }
+            fn supports_prefix_cache(&self) -> bool {
+                true
+            }
+            fn cached_prefix_len(&self) -> usize {
+                self.cached_words.len()
+            }
+            fn reset_kv(&mut self) {
+                self.cached_words.clear();
+            }
+            fn generate_streaming(
+                &mut self,
+                prompt: &str,
+                max_tokens: usize,
+                temperature: f32,
+                top_k: usize,
+                top_p: f32,
+                seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                self.reset_kv();
+                let (res, _) = self.generate_streaming_with_prefix_reuse(
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed,
+                    on_piece,
+                )?;
+                Ok(res)
+            }
+            fn generate_streaming_with_prefix_reuse(
+                &mut self,
+                prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<(NativeStreamResult, usize)> {
+                let words: Vec<String> = prompt.split_whitespace().map(str::to_string).collect();
+                let reused = self
+                    .cached_words
+                    .iter()
+                    .zip(words.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    .min(words.len().saturating_sub(1));
+                let prefilled = words.len().saturating_sub(reused);
+                self.cached_words = words.clone();
+                let fr = *self.next_finish_reason.lock().unwrap();
+                let _ = on_piece("OK");
+                Ok((
+                    NativeStreamResult {
+                        text: "OK".to_string(),
+                        token_ids: vec![7],
+                        prompt_tokens: words.len().max(1),
+                        prefill_ms: 2.0,
+                        decode_ms: 1.0,
+                        prompt_tps: if prefilled > 0 {
+                            (prefilled as f64) / 0.002
+                        } else {
+                            0.0
+                        },
+                        decode_tps: 1000.0,
+                        finish_reason: fr.to_string(),
+                        kv_stats: self.kv_stats(),
+                    },
+                    reused,
+                ))
+            }
+        }
+
+        let finish_ctrl = Arc::new(Mutex::new("stop"));
+        let handle = spawn_native_openai_server_with_config(
+            Box::new(StatefulWave42Model {
+                cached_words: Vec::new(),
+                next_finish_reason: Arc::clone(&finish_ctrl),
+            }),
+            "127.0.0.1",
+            0,
+            NativeServerConfig {
+                prefix_cache: true,
+                prefix_cache_idle_timeout: Duration::from_millis(80),
+            },
+        )
+        .await
+        .unwrap();
+        let client = test_http_client();
+        let chat_url = format!("{}/chat/completions", handle.base_url());
+        let quant_url = format!("{}/runtime/quant", handle.base_url());
+
+        // Before any request: `server_allocated_tokens == 16384`, `prompt_exercised == 0`, `quality_validated == 0`.
+        let h0: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(h0["capacity_evidence"]["geometry_fit_tokens"], 131_072);
+        assert_eq!(
+            h0["capacity_evidence"]["geometry_fit_by_kv_mode"]["q8_0"],
+            65_536
+        );
+        assert_eq!(
+            h0["capacity_evidence"]["geometry_fit_by_kv_mode"]["turboquant"],
+            229_376
+        );
+        assert_eq!(h0["capacity_evidence"]["server_allocated_tokens"], 16_384);
+        assert_eq!(h0["capacity_evidence"]["lazy_kv_paging"], true);
+        assert_eq!(h0["capacity_evidence"]["prompt_exercised_tokens"], 0);
+        assert_eq!(h0["capacity_evidence"]["quality_validated_tokens"], 0);
+        assert_eq!(
+            h0["capacity_evidence"]["highest_evidence_level"],
+            "server_allocated"
+        );
+
+        // Turn 1 (cold prefill): `reused == 0`, `cache_win_credited == false`, `prefix_cache_mode == "cold_prefill"`.
+        let t1: Value = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "Shared system context alpha beta gamma delta"},
+                    {"role": "user", "content": "Turn one question"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let p1 = t1["usage"]["prompt_tokens"].as_u64().unwrap();
+        assert_eq!(t1["usage"]["prefix_cache_reused_tokens"], 0);
+        assert_eq!(t1["usage"]["evaluated_prompt_tokens"], p1);
+        assert_eq!(t1["usage"]["cold_prefill_tokens"], p1);
+        assert_eq!(t1["timings"]["prompt_n"], p1);
+        assert_eq!(t1["usage"]["prefix_cache_mode"], "cold_prefill");
+        assert_eq!(t1["usage"]["cache_win_credited"], false);
+        assert_eq!(t1["usage"]["prefix_cache_eviction_reason"], "none");
+
+        // Turn 2 (warm prefix reuse): `reused > 0`, `cache_win_credited == true`, `evaluated_prompt_tokens < prompt_tokens`.
+        let t2: Value = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "Shared system context alpha beta gamma delta"},
+                    {"role": "user", "content": "Turn one question"},
+                    {"role": "assistant", "content": "OK"},
+                    {"role": "user", "content": "Turn two follow-up"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let p2 = t2["usage"]["prompt_tokens"].as_u64().unwrap();
+        let reused2 = t2["usage"]["prefix_cache_reused_tokens"].as_u64().unwrap();
+        assert!(reused2 > 0, "{t2}");
+        assert_eq!(t2["usage"]["evaluated_prompt_tokens"], p2 - reused2);
+        assert_eq!(t2["timings"]["prompt_n"], p2 - reused2);
+        assert_eq!(t2["timings"]["evaluated_prompt_tokens"], p2 - reused2);
+        assert_eq!(t2["usage"]["prefix_cache_mode"], "warm_prefix_reuse");
+        assert_eq!(t2["usage"]["cache_win_credited"], true);
+        assert_eq!(t2["timings"]["cache_win_credited"], true);
+
+        // Turn 3 (divergent prefix): `reused == 0`, `cache_win_credited == false`, `message_prefix_diverged`.
+        let t3: Value = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "system", "content": "Completely different system prompt"},
+                    {"role": "user", "content": "Unrelated question"}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t3["usage"]["prefix_cache_reused_tokens"], 0);
+        assert_eq!(t3["usage"]["cache_win_credited"], false);
+        assert_eq!(
+            t3["usage"]["prefix_cache_eviction_reason"],
+            "message_prefix_diverged"
+        );
+
+        // Turn 4 (tool schema changed): `reused == 0`, `cache_win_credited == false`, `tool_schema_changed`.
+        let t4: Value = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [
+                    {"role": "user", "content": "Call weather"}
+                ],
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "get_weather", "parameters": {"type": "object"}}
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t4["usage"]["cache_win_credited"], false);
+        assert_eq!(
+            t4["usage"]["prefix_cache_eviction_reason"],
+            "tool_schema_changed"
+        );
+
+        // Wait past 80ms idle TTL -> Turn 5 reports `idle_ttl_expired` and `finish_reason == "length"`
+        // exercises a larger prompt WITHOUT advancing `quality_validated_tokens`.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let q_before_len: Value = client
+            .get(&quant_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let validated_before = q_before_len["capacity_evidence"]["quality_validated_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(validated_before > 0);
+        assert_eq!(
+            q_before_len["capacity_evidence"]["quality_validation_scope"],
+            "server_turn_completed_not_external_oracle"
+        );
+
+        *finish_ctrl.lock().unwrap() = "length";
+        let long_unvalidated = "word ".repeat(80);
+        let t5: Value = client
+            .post(&chat_url)
+            .json(&json!({
+                "messages": [{"role": "user", "content": long_unvalidated}],
+                "max_tokens": 8
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(t5["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            t5["usage"]["terminated_by_budget"],
+            t5["usage"]["length_stop_budget"]
+        );
+        assert_eq!(t5["usage"]["cache_win_credited"], false);
+        assert_eq!(
+            t5["usage"]["prefix_cache_eviction_reason"],
+            "idle_ttl_expired"
+        );
+
+        let h_after: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let exercised_after = h_after["capacity_evidence"]["prompt_exercised_tokens"]
+            .as_u64()
+            .unwrap();
+        let validated_after = h_after["capacity_evidence"]["quality_validated_tokens"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            exercised_after > validated_after && validated_after == validated_before,
+            "length-stopped turn must advance prompt_exercised_tokens ({exercised_after}) without advancing quality_validated_tokens ({validated_after})"
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_http_lora_adapter_hot_swap_and_runtime_quant_attribution() {
+        struct LoraMockModel {
+            adapters: Vec<LoraAdapterSummary>,
+            active: Option<LoraAdapterSummary>,
+            kv_stats: KvCacheStats,
+        }
+
+        impl NativeCausalModel for LoraMockModel {
+            fn model_id(&self) -> &str {
+                "mock-fg-270m-lora"
+            }
+
+            fn architecture(&self) -> &str {
+                "gemma3"
+            }
+
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+
+            fn max_context(&self) -> usize {
+                32768
+            }
+
+            fn kv_stats(&self) -> KvCacheStats {
+                self.kv_stats.clone()
+            }
+
+            fn loaded_lora_adapters(&self) -> Vec<LoraAdapterSummary> {
+                self.adapters.clone()
+            }
+
+            fn active_lora_adapter(&self) -> Option<LoraAdapterSummary> {
+                self.active.clone()
+            }
+
+            fn set_active_lora_adapter(
+                &mut self,
+                adapter_id: Option<&str>,
+            ) -> Result<Option<LoraAdapterSummary>> {
+                match adapter_id {
+                    None => {
+                        self.active = None;
+                        Ok(None)
+                    }
+                    Some(id) => {
+                        let found = self
+                            .adapters
+                            .iter()
+                            .find(|a| a.adapter_id == id)
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("unknown adapter {id}"))?;
+                        self.active = Some(found.clone());
+                        Ok(Some(found))
+                    }
+                }
+            }
+
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                let reply = match self.active.as_ref() {
+                    Some(a) => format!("lora:{}", a.adapter_id),
+                    None => "base".to_string(),
+                };
+                on_piece(&reply);
+                Ok(NativeStreamResult {
+                    text: reply,
+                    token_ids: vec![1, 2],
+                    prompt_tokens: 4,
+                    prefill_ms: 1.0,
+                    decode_ms: 1.0,
+                    prompt_tps: 4000.0,
+                    decode_tps: 2000.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats.clone(),
+                })
+            }
+
+            fn reset_kv(&mut self) {}
+        }
+
+        let sha_em = "a".repeat(64);
+        let sha_bh = "b".repeat(64);
+        let model = LoraMockModel {
+            adapters: vec![
+                LoraAdapterSummary {
+                    adapter_id: "boot_hw".to_string(),
+                    sha256: sha_bh.clone(),
+                    rank: 16,
+                    scale: 2.0,
+                    num_layers: 18,
+                    tensor_count: 252,
+                    param_count: 3_796_992,
+                    weight_bytes: 15_187_968,
+                },
+                LoraAdapterSummary {
+                    adapter_id: "endpoint_mesh".to_string(),
+                    sha256: sha_em.clone(),
+                    rank: 16,
+                    scale: 2.0,
+                    num_layers: 18,
+                    tensor_count: 252,
+                    param_count: 3_796_992,
+                    weight_bytes: 15_187_968,
+                },
+            ],
+            active: None,
+            kv_stats: KvCacheStats {
+                precision: KvPrecision::GsqQ4_0,
+                seq_len: 0,
+                max_context: 32768,
+                allocated_bytes: 1024,
+                logical_f32_bytes: 4096,
+                swa_saved_bytes: 0,
+                compression_ratio: 3.05,
+                pages_allocated: 1,
+                recurrent_state_bytes: 0,
+            },
+        };
+
+        let handle = spawn_native_openai_server_with_config(
+            Box::new(model),
+            "127.0.0.1",
+            0,
+            NativeServerConfig::default(),
+        )
+        .await
+        .expect("spawn LoRA mock server");
+        let client = reqwest::Client::new();
+
+        // 1. `/v1/runtime/quant` and `/health` expose loaded_lora_adapters with exact sha256s.
+        let quant: Value = client
+            .get(format!("{}/runtime/quant", handle.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let loaded = quant["loaded_lora_adapters"].as_array().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0]["adapter_id"], "boot_hw");
+        assert_eq!(loaded[1]["adapter_id"], "endpoint_mesh");
+        assert_eq!(loaded[1]["sha256"], sha_em);
+
+        // 2. Requesting a loaded `lora_adapter` hot-swaps and attributes both JSON body and headers.
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "model": "mock-fg-270m-lora",
+                "lora_adapter": "endpoint_mesh",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-selfware-lora-adapter")
+                .and_then(|v| v.to_str().ok()),
+            Some("endpoint_mesh")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-selfware-lora-sha256")
+                .and_then(|v| v.to_str().ok()),
+            Some(sha_em.as_str())
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "lora:endpoint_mesh"
+        );
+        assert_eq!(
+            body["execution_attribution"]["lora_adapter"],
+            "endpoint_mesh"
+        );
+        assert_eq!(body["execution_attribution"]["lora_sha256"], sha_em);
+
+        // 3. Unknown `lora_adapter` fails closed with HTTP 400 (`unknown_lora_adapter`).
+        let bad = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "model": "mock-fg-270m-lora",
+                "lora_adapter": "nonexistent_adapter",
+                "messages": [{"role": "user", "content": "ping"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_body: Value = bad.json().await.unwrap();
+        assert_eq!(bad_body["error"]["code"], "unknown_lora_adapter");
 
         handle.shutdown().await;
     }

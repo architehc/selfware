@@ -1084,7 +1084,7 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
 
     #[cfg(not(unix))]
     {
-        return AccessReport {
+        AccessReport {
             ok: false,
             kind: AccessKind::Device,
             status: AccessStatus::Unapplied,
@@ -1098,7 +1098,7 @@ pub fn set_device(req: &AccessSetRequest, ctx: &AccessConfigContext) -> AccessRe
                 "applied": false,
                 "persisted": false,
             }),
-        };
+        }
     }
 
     #[cfg(unix)]

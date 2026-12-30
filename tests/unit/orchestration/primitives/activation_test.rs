@@ -48,6 +48,7 @@ fn plan(assignments: Vec<PrimitiveAssignment>) -> ActivationPlan {
     }
 }
 
+#[cfg(unix)]
 fn permissive_safety() -> SafetyConfig {
     SafetyConfig {
         allowed_paths: vec!["/**".to_string()],
@@ -55,6 +56,7 @@ fn permissive_safety() -> SafetyConfig {
     }
 }
 
+#[cfg(unix)]
 fn write_graph(root: &Path, graph: &Graph) {
     std::fs::create_dir_all(root.join(".selfware")).unwrap();
     std::fs::write(

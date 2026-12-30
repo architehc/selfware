@@ -7249,6 +7249,7 @@ fn resolve_workspace_target_nofollow(
     }
 
     let mut cur = canon_root.to_path_buf();
+    #[cfg(unix)]
     let mut deepest_existing_dir = canon_root.to_path_buf();
     let mut missing_ancestor = false;
     for seg in &normal_parts[..normal_parts.len() - 1] {
@@ -7269,7 +7270,10 @@ fn resolve_workspace_target_nofollow(
                             raw_target.display()
                         ));
                     }
-                    deepest_existing_dir = cur.clone();
+                    #[cfg(unix)]
+                    {
+                        deepest_existing_dir = cur.clone();
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     missing_ancestor = true;
@@ -8343,6 +8347,7 @@ fn resolve_shell_target_nofollow_inner(
     }
 
     let mut cur = canon_root.to_path_buf();
+    #[cfg(unix)]
     let mut deepest_existing = canon_root.to_path_buf();
     let mut missing_ancestor = false;
     for seg in &clean_parts[..clean_parts.len() - 1] {
@@ -8362,7 +8367,10 @@ fn resolve_shell_target_nofollow_inner(
                             cur.display()
                         ));
                     }
-                    deepest_existing = cur.clone();
+                    #[cfg(unix)]
+                    {
+                        deepest_existing = cur.clone();
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     missing_ancestor = true;

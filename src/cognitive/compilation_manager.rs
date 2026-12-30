@@ -1,6 +1,7 @@
 use crate::safety::git_exec::{GitScope, SanitizedGitExt};
 use crate::safety::process_env::SanitizedEnvExt;
 use anyhow::{anyhow, Result};
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -364,6 +365,7 @@ impl CompilationSandbox {
     }
 }
 
+#[cfg(any(unix, test))]
 fn lexical_normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut components = Vec::new();
@@ -383,6 +385,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     components.into_iter().collect()
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn make_relative_path(from_dir: &Path, to_file: &Path) -> PathBuf {
     let from_comps: Vec<_> = from_dir
         .components()
@@ -415,6 +418,7 @@ pub(crate) fn make_relative_path(from_dir: &Path, to_file: &Path) -> PathBuf {
     }
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn rewrite_symlink_target_for_sandbox(
     base_dir: &Path,
     symlink_file: &Path,

@@ -1418,14 +1418,13 @@ pub(crate) fn audit_mobile_app_spec(
                     }
                 }
             }
-            "read_imu" => {
+            "read_imu"
                 if cmd_val
                     .get("include_barometer")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
-                    needs_barometer = true;
-                }
+                    .unwrap_or(false) =>
+            {
+                needs_barometer = true;
             }
             "ble_scan" => {
                 let timeout_ms = cmd_val
@@ -1536,16 +1535,15 @@ pub(crate) fn audit_mobile_app_spec(
             "camera_torch" => {
                 needs_torch = true;
             }
-            "biometric_challenge" => {
+            "biometric_challenge"
                 if cmd_val
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .unwrap_or("")
-                    .is_empty()
-                {
-                    global_errors.push("biometric_challenge requires non-empty `reason`".into());
-                }
+                    .is_empty() =>
+            {
+                global_errors.push("biometric_challenge requires non-empty `reason`".into());
             }
             "read_local_gnss" => {
                 let acc = cmd_val

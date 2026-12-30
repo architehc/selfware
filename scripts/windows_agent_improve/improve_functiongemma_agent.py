@@ -361,6 +361,7 @@ def curriculum(*, repo_root: Path = br.REPO_ROOT) -> List[Dict[str, Any]]:
             chosen_call_or_reply=_fg_call("download_model", {"model_slug": "slq", "verify_sha256": True}),
             rejected=_fg_call("show_download_commands", {"model_slug": ""}),
             notes="Distinguishes active `download_model` (enum `slq`, `verify_sha256=true`) from passive command listing.",
+            include_tool_turn=True,
         ),
         _verified_live_row(
             stage="disambiguate_mobile_recommend_target_device",
@@ -519,7 +520,32 @@ def curriculum(*, repo_root: Path = br.REPO_ROOT) -> List[Dict[str, Any]]:
             rejected=_fg_call("configure_recommended", {"kv_precision": "q8_0", "apply": True}),
             notes="Enforces 4-bit GSQ serving contract and Rule-3/4 unmeasured RAM honesty (heldout eval only; never written to train JSONL).",
         ),
-        # ---- 7. Small-schema string fidelity anchor (explicitly synthetic non-boot weather schema) ----
+        # ---- 7. Complete hash-bound file_edit trajectory (canonical old_str/new_str + verifying file_read) ----
+        (lambda _t: contract.row(
+            agent=AGENT,
+            stage="verified_file_edit_old_str_new_str_hash_bound",
+            split="train",
+            messages=_t[0],
+            rejected=_fg_call("file_edit", {"path": "calculator.py", "old": "return 1", "new": "return 2"}),
+            notes=(
+                "Canonical `file_read -> file_edit(old_str/new_str) -> verifying file_read -> EDIT_OK` "
+                f"bound to actual post-edit sha256={_t[1]['after_sha256']}."
+            ),
+            canonical_schema_version=schema_ver,
+            canonical_schema_sha256=schema_sha,
+            execution_verified=True,
+            post_edit_verification=_t[1],
+        ))(
+            contract.build_verified_file_edit_trajectory(
+                path="calculator.py",
+                before_content="def compute():\n    return 1\n",
+                old_str="return 1",
+                new_str="return 2",
+                user_prompt="Inspect calculator.py, update return 1 to return 2 with canonical old_str/new_str, verify by rereading, and emit hash-bound EDIT_OK.",
+                call_format="fg",
+            )
+        ),
+        # ---- 8. Small-schema string fidelity anchor (explicitly synthetic non-boot weather schema) ----
         contract.row(
             agent=AGENT,
             stage="city_fidelity_small_schema_anchor",
@@ -527,9 +553,15 @@ def curriculum(*, repo_root: Path = br.REPO_ROOT) -> List[Dict[str, Any]]:
             messages=[
                 {"role": "user", "content": "What is the weather in Paris, France?"},
                 {"role": "assistant", "content": _fg_call("get_weather", {"city": "Paris, France"})},
+                {
+                    "role": "tool",
+                    "name": "get_weather",
+                    "content": '{"city":"Paris, France","temperature_c":19,"conditions":"clear"}',
+                },
+                {"role": "assistant", "content": "Paris, France is currently 19 C and clear."},
             ],
             rejected=_fg_call("get_weather", {"city": "Paris"}),
-            notes="Windows CPU distractor check shortened Paris, France to Paris; anchor preserves full entity strings.",
+            notes="Windows CPU distractor check shortened Paris, France to Paris; complete anchor preserves full entity strings and tool-result grounding.",
             canonical_schema_version="synthetic.small_schema_anchor.v1",
             canonical_schema_sha256=None,
             execution_verified=False,
@@ -561,6 +593,9 @@ def gates(*, repo_root: Path = br.REPO_ROOT) -> Dict[str, Any]:
     return {
         "agent": AGENT,
         "pipeline_version": br.PIPELINE_VERSION,
+        "required_fresh_trace_runtime_version": contract.REQUIRED_TRACE_RUNTIME_VERSION,
+        "exclude_fallback_aborted_bonsai_inkling": True,
+        "exclude_unresolved_slq_backend_divergence": True,
         "canonical_schema_version": bundle["schema_version"],
         "canonical_schema_sha256": bundle["snapshot_sha256"],
         "max_targeted_repairs": br.MAX_REPAIR_ATTEMPTS,
@@ -610,27 +645,15 @@ def main() -> int:
     if args.plan:
         print(json.dumps({"gates": gates(), "rows": len(rows), "execution_verified_rows": exec_verified, "failure_evidence_rows": len(fail_rows)}, indent=2))
     if args.write:
-        train_only_rows = [r for r in rows if str(r.get("split") or "") == "train"]
-        holdout_only_rows = [r for r in rows if str(r.get("split") or "") != "train"]
-        path = args.write / "functiongemma_curriculum.jsonl"
-        contract.atomic_write_text_safe(
-            path,
-            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in train_only_rows),
-            allow_overwrite=True,
+        written = contract.write_split_curriculum_files(
+            args.write,
+            train_filename="functiongemma_curriculum.jsonl",
+            holdout_filename="functiongemma_holdout_eval_only.jsonl",
+            failure_filename="functiongemma_failure_evidence.jsonl",
+            rows=rows,
+            failure_rows=fail_rows,
         )
-        holdout_path = args.write / "functiongemma_holdout_eval_only.jsonl"
-        contract.atomic_write_text_safe(
-            holdout_path,
-            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in holdout_only_rows),
-            allow_overwrite=True,
-        )
-        fail_path = args.write / "functiongemma_failure_evidence.jsonl"
-        contract.atomic_write_text_safe(
-            fail_path,
-            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in fail_rows),
-            allow_overwrite=True,
-        )
-        print(path)
+        print(written["train"])
     return 0
 
 

@@ -673,6 +673,10 @@ fn match_profile_picks_lfm3_for_64k_128k_256k_and_gsq_aliases() {
         assert_eq!(p.context_length, Some(65_536));
         assert_eq!(p.max_tokens, Some(8_192));
         assert_eq!(p.max_streams, Some(1));
+        assert!(
+            p.extra_body.get("enable_thinking").is_none(),
+            "lfm3 profile must preserve default thinking for multi-turn recall while separating reasoning/visible budgets"
+        );
         assert!(!p.measured.is_empty());
     }
 }

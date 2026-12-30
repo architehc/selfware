@@ -1626,6 +1626,7 @@ fn resolve_confined_policy_persist_path(
 }
 
 enum PolicyWriteError {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Forbidden(String),
     Internal(String),
 }
@@ -3023,6 +3024,7 @@ mod tests {
         // 2. Store persistence error propagation:
         //    (a) Corrupt `.selfware/phi_projects.json` -> HTTP 500 (never `ok: true`) without mutating in-memory tracker.
         let store_path = ProjectTracker::default_store_path(dir.path());
+        #[cfg(unix)]
         let clean_store_bytes = std::fs::read(&store_path).unwrap();
         std::fs::write(&store_path, b"{corrupt-phi-projects-json").unwrap();
 

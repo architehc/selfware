@@ -46,7 +46,7 @@ use super::gpu_vulkan::{
     VulkanComputeBackend, VulkanMatvecJob, VulkanProbeStatus, VulkanWeightRegion,
 };
 use super::quant_kernels::{
-    cpu_isa_supports_tier, detect_cpu_isa, detect_hw_cpu_isa, parse_requested_cpu_isa, CpuIsa,
+    cpu_isa_supports_tier, detect_hw_cpu_isa, parse_requested_cpu_isa, CpuIsa,
 };
 
 /// User- or auto-selected pure-Rust compute execution target.
@@ -2287,7 +2287,41 @@ impl GpuComputeExecutor {
             Self::OpenCl { .. } => ComputeBackendKind::OpenCl,
         }
     }
+}
 
+thread_local! {
+    static RUNTIME_CPU_FALLBACK_OBSERVER: std::cell::RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct ScopedRuntimeCpuFallbackObserver;
+
+impl ScopedRuntimeCpuFallbackObserver {
+    pub(crate) fn install(cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        RUNTIME_CPU_FALLBACK_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(cb);
+        });
+        Self
+    }
+}
+
+impl Drop for ScopedRuntimeCpuFallbackObserver {
+    fn drop(&mut self) {
+        RUNTIME_CPU_FALLBACK_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn notify_runtime_cpu_fallback_observer() {
+    let cb_opt = RUNTIME_CPU_FALLBACK_OBSERVER.with(|slot| slot.borrow().clone());
+    if let Some(cb) = cb_opt {
+        cb();
+    }
+}
+
+impl GpuComputeExecutor {
     #[inline]
     fn fallback_flag(&self) -> &AtomicBool {
         match self {
@@ -2315,6 +2349,7 @@ impl GpuComputeExecutor {
     #[inline]
     pub fn latch_runtime_fallback(&self) {
         self.fallback_flag().store(true, Ordering::Release);
+        notify_runtime_cpu_fallback_observer();
     }
 
     /// Returns `true` once any runtime GPU dispatch on this executor has failed
@@ -3049,7 +3084,7 @@ fn bench_cpu_matvec_persistent_us(
 #[cfg(unix)]
 fn verify_vulkan_beats_cpu_decode(vk: &VulkanComputeBackend, device_name: &str) -> Result<()> {
     use super::k_quants::BYTES_IQ4_XS;
-    use super::quant_kernels::{f32_to_f16, BYTES_Q4_0, BYTES_Q8_0};
+    use super::quant_kernels::{detect_cpu_isa, f32_to_f16, BYTES_Q4_0, BYTES_Q8_0};
 
     const MIN_VULKAN_AUTO_SPEEDUP: f64 = 1.50;
     let isa = detect_cpu_isa();

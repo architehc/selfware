@@ -434,8 +434,7 @@ pub(crate) fn workflow_completion_caveats(
 pub(crate) fn workflow_completion_line(result: &crate::workflows::WorkflowResult) -> String {
     let (caveats, has_skips) = workflow_completion_caveats(result);
     let has_failed_steps = !result.failed_steps().is_empty();
-    let zero_completed_live =
-        result.status.is_terminal_ok() && result.has_zero_completed_live_steps();
+    let zero_completed_live = result.has_zero_completed_live_steps();
 
     if has_failed_steps
         || zero_completed_live
@@ -506,8 +505,8 @@ pub(crate) fn verify_workflow_dry_run_completion(
             .map(|(name, s)| format!("{}: {}", name, s.error.as_deref().unwrap_or("step failed")))
             .collect();
         failed.sort();
-        if result.status.is_terminal_ok() && result.has_zero_completed_live_steps() {
-            failed.push("0 steps completed (all recorded steps were skipped)".to_string());
+        if result.has_zero_completed_live_steps() {
+            failed.push("0 steps completed".to_string());
         }
         if let Some(reason) = &result.stop_reason {
             failed.push(format!("stopped: {reason}"));
@@ -583,8 +582,8 @@ pub(crate) fn verify_live_workflow_completion(
             .map(|(name, s)| format!("{}: {}", name, s.error.as_deref().unwrap_or("step failed")))
             .collect();
         failed.sort();
-        if result.status.is_terminal_ok() && result.has_zero_completed_live_steps() {
-            failed.push("0 steps completed (all recorded steps were skipped)".to_string());
+        if result.has_zero_completed_live_steps() {
+            failed.push("0 steps completed".to_string());
         }
         if let Some(reason) = &result.stop_reason {
             failed.push(format!("stopped: {reason}"));

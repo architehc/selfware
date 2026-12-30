@@ -5194,7 +5194,7 @@ impl WorkflowExecutor {
                             return false;
                         }
                         match &s.step_type {
-                            StepType::Loop { do_steps, .. } => {
+                            StepType::Loop { do_steps, .. } | StepType::Until { do_steps, .. } => {
                                 do_steps.is_empty()
                                     || !do_steps
                                         .iter()
@@ -5220,6 +5220,7 @@ impl WorkflowExecutor {
                 .any(|s| s.required && !step_has_recorded_result(&s.id));
             let zero_steps_recorded_on_non_empty_workflow =
                 !workflow.steps.is_empty() && context.step_results.is_empty();
+            let empty_live_workflow = !self.dry_run && workflow.steps.is_empty();
             let dry_run_step_failed = self.dry_run
                 && context
                     .step_results
@@ -5233,6 +5234,7 @@ impl WorkflowExecutor {
             context.status = if required_step_failed
                 || unexecuted_required_step
                 || zero_steps_recorded_on_non_empty_workflow
+                || empty_live_workflow
                 || dry_run_step_failed
                 || context.stop_reason.is_some()
             {
@@ -7855,10 +7857,10 @@ impl WorkflowExecutor {
             } else {
                 cur_seg.isolated_stage = false;
                 match items.last_mut() {
-                    Some(ShellItem::ExitSubshell { term_op: prev_op }) => {
-                        if *prev_op == SegTermOp::Seq && term_op != SegTermOp::Seq {
-                            *prev_op = term_op;
-                        }
+                    Some(ShellItem::ExitSubshell { term_op: prev_op })
+                        if *prev_op == SegTermOp::Seq && term_op != SegTermOp::Seq =>
+                    {
+                        *prev_op = term_op;
                     }
                     _ if matches!(term_op, SegTermOp::CaseArmEnd { .. }) => {
                         items.push(ShellItem::Segment(ShellSegment {
@@ -10825,17 +10827,13 @@ impl WorkflowExecutor {
                                 }
                             }
                         }
-                        ("pushd", None) => {
-                            if st.dirstack.len() >= 2 {
-                                let mut next_st = st.clone();
-                                if !has_no_move_flag {
-                                    next_st.oldpwd = Some(cur_dir.clone());
-                                    next_st.dirstack.swap(0, 1);
-                                }
-                                merge_states(&mut moved_states, [next_st])?;
-                            } else {
-                                merge_states(&mut fallible_states, [st.clone()])?;
+                        ("pushd", None) if st.dirstack.len() >= 2 => {
+                            let mut next_st = st.clone();
+                            if !has_no_move_flag {
+                                next_st.oldpwd = Some(cur_dir.clone());
+                                next_st.dirstack.swap(0, 1);
                             }
+                            merge_states(&mut moved_states, [next_st])?;
                         }
                         ("popd", None) if st.dirstack.len() >= 2 => {
                             let mut next_st = st.clone();
@@ -11323,6 +11321,24 @@ impl WorkflowExecutor {
 
                 // Execute the selected branch steps if workflow context is available
                 if let Some(steps) = workflow_steps {
+                    if then_steps.is_empty() && else_steps.as_ref().is_none_or(Vec::is_empty) {
+                        let cond_is_required = current_step_meta.is_none_or(|meta| meta.required);
+                        let cond_id =
+                            current_step_meta.map_or("<condition>", |meta| meta.id.as_str());
+                        if cond_is_required {
+                            return Err(anyhow!(
+                                "Required condition '{}' has an empty `then` body and no `else` body (0 steps executed)",
+                                cond_id
+                            ));
+                        }
+                        if let Some(slot) = step_skip_reason {
+                            *slot = Some(format!(
+                                "condition '{}' skipped: empty `then`/`else` body (0 steps executed)",
+                                cond_id
+                            ));
+                        }
+                        return Ok(VarValue::Null);
+                    }
                     // Build set of all step IDs for dependency validation
                     let all_step_ids: std::collections::HashSet<String> =
                         steps.iter().map(|s| s.id.clone()).collect();
@@ -11978,6 +11994,31 @@ impl WorkflowExecutor {
                 let loop_id = current_step_meta.map_or("<loop>", |meta| meta.id.as_str());
 
                 if let Some(steps) = workflow_steps {
+                    if do_steps.is_empty() {
+                        if loop_is_required {
+                            return Err(anyhow!(
+                                "Required loop '{}' over '{}' has an empty `do` body (0 steps executed)",
+                                loop_id,
+                                variable
+                            ));
+                        }
+                        let skip_msg = format!(
+                            "loop '{}' over '{}' skipped: empty `do` body (0 steps executed)",
+                            loop_id, variable
+                        );
+                        context.log(
+                            LogLevel::Warn,
+                            format!(
+                                "Optional loop '{}' skipped: empty `do` body (0 steps executed)",
+                                loop_id
+                            ),
+                            Some(loop_id.to_string()),
+                        );
+                        if let Some(slot) = step_skip_reason {
+                            *slot = Some(skip_msg);
+                        }
+                        return Ok(VarValue::Null);
+                    }
                     for step_id in do_steps {
                         if !steps.iter().any(|s| &s.id == step_id) {
                             return Err(anyhow!("Loop references unknown step: {}", step_id));
@@ -12909,6 +12950,31 @@ impl WorkflowExecutor {
             steps.iter().map(|s| s.id.clone()).collect();
         let until_is_required = current_step_meta.is_none_or(|meta| meta.required);
         let until_id = current_step_meta.map_or("<until>", |meta| meta.id.as_str());
+        if do_steps.is_empty() {
+            if until_is_required {
+                return Err(anyhow!(
+                    "Required until loop '{}' (until: '{}') has an empty `do` body (0 steps executed)",
+                    until_id,
+                    condition
+                ));
+            }
+            let skip_msg = format!(
+                "until loop '{}' skipped: empty `do` body (0 steps executed)",
+                until_id
+            );
+            context.log(
+                LogLevel::Warn,
+                format!(
+                    "Optional until loop '{}' skipped: empty `do` body (0 steps executed)",
+                    until_id
+                ),
+                Some(until_id.to_string()),
+            );
+            if let Some(slot) = step_skip_reason {
+                *slot = Some(skip_msg);
+            }
+            return Ok(VarValue::Null);
+        }
         let mut completed_body_steps: u32 = 0;
         let mut failed_body_steps: u32 = 0;
         let mut skipped_body_steps: u32 = 0;
@@ -15456,15 +15522,19 @@ impl WorkflowResult {
         self.status.is_terminal_ok() && self.stop_reason.is_none()
     }
 
-    /// True when the run recorded step outcomes (`step_results` or step telemetry)
-    /// yet completed zero live steps (every recorded step was skipped or dry-run).
+    /// True when a non-dry-run execution completed zero live steps (either an
+    /// executed empty workflow marked `Failed` with zero recorded steps or a
+    /// workflow whose recorded steps were all skipped/unexecuted).
     pub fn has_zero_completed_live_steps(&self) -> bool {
-        let has_recorded_steps = !self.step_results.is_empty()
-            || self.telemetry.completed_steps > 0
-            || self.telemetry.failed_steps > 0
-            || self.telemetry.skipped_steps > 0;
-        has_recorded_steps
-            && self.telemetry.completed_steps == 0
+        if self.status == WorkflowStatus::DryRun {
+            return false;
+        }
+        if self.step_results.is_empty() {
+            return self.status == WorkflowStatus::Failed
+                && self.telemetry.completed_steps == 0
+                && self.telemetry.llm_calls == 0;
+        }
+        self.telemetry.completed_steps == 0
             && !self
                 .step_results
                 .values()

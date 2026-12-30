@@ -2526,13 +2526,16 @@ pub fn handle_phi_slash(
 mod tests {
     use super::*;
     use crate::agent::tui_events::AgentEvent;
+    #[cfg(unix)]
     use crate::devops::process_manager::ProcessConfig;
     use crate::resources::driver::LabelledContainer;
     use crate::resources::{
         NewResource, Probe, Resource, ResourceHandle, ResourceKind, SessionRecord,
     };
     use crate::schedule::{add_schedule, ScheduleAddRequest};
-    use std::collections::{HashMap, HashSet};
+    #[cfg(unix)]
+    use std::collections::HashMap;
+    use std::collections::HashSet;
     use std::sync::Mutex;
 
     #[tokio::test]
