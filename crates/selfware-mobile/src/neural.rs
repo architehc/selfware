@@ -1279,11 +1279,11 @@ pub struct MobileNeuralRuntime {
     router_kv_precision: KvPrecision,
     builder_kv_precision: KvPrecision,
     builder_kv_precision_override: Option<KvPrecision>,
-    router_engine: Option<NativeGemma3Engine>,
+    router_engine: Option<Box<NativeGemma3Engine>>,
     router_prefix_cache_key: Option<crate::engine::native_server::FunctionGemmaPrefixCacheKey>,
     router_adapter_id: Option<String>,
     router_context_epoch: u64,
-    builder_engine: Option<NativeLfm3Engine>,
+    builder_engine: Option<Box<NativeLfm3Engine>>,
     health_path: Option<PathBuf>,
     health_verified_file: Option<File>,
     health_verified_bytes: Option<Arc<[u8]>>,
@@ -1291,7 +1291,7 @@ pub struct MobileNeuralRuntime {
     health_verified_size: Option<u64>,
     health_fd_sha256_verified: bool,
     health_model_id: Option<String>,
-    health_engine: Option<NativeGemma4Engine>,
+    health_engine: Option<Box<NativeGemma4Engine>>,
     health_capability: Option<MedGemmaE4bCapability>,
     health_ephemeral_active: bool,
     builder_grammar_vocab: Option<Arc<MicroAppGrammarVocab>>,
@@ -1492,11 +1492,11 @@ impl MobileNeuralRuntime {
             router_kv_precision: KvPrecision::TurboQuantK3V2,
             builder_kv_precision: KvPrecision::TurboQuantK3V2,
             builder_kv_precision_override: None,
-            router_engine,
+            router_engine: router_engine.map(Box::new),
             router_prefix_cache_key: None,
             router_adapter_id: None,
             router_context_epoch: 1,
-            builder_engine,
+            builder_engine: builder_engine.map(Box::new),
             health_path: None,
             health_verified_file: None,
             health_verified_bytes: None,
@@ -1602,7 +1602,7 @@ impl MobileNeuralRuntime {
     fn reconcile_resident_builder_with_target_context(&mut self, target_ctx: usize) -> usize {
         let resident_ctx = self
             .builder_engine
-            .as_ref()
+            .as_deref()
             .map(NativeCausalModel::max_context);
         let effective_ctx = match resident_ctx {
             Some(res_ctx) if res_ctx > target_ctx => {
@@ -1647,7 +1647,7 @@ impl MobileNeuralRuntime {
         if !self.posture_fully_measured() || self.memory_pressure_active {
             clamp.max_context_tokens = clamp.max_context_tokens.min(8_192);
         }
-        if let Some(ref e) = self.builder_engine {
+        if let Some(e) = self.builder_engine.as_deref() {
             clamp.max_context_tokens = clamp
                 .max_context_tokens
                 .min(NativeCausalModel::max_context(e));
@@ -1826,14 +1826,14 @@ impl MobileNeuralRuntime {
 
         if self
             .router_engine
-            .as_ref()
+            .as_deref()
             .is_some_and(|e| NativeCausalModel::max_context(e) > self.router_max_context)
         {
             if self.router_verified_file.is_some() || self.router_path.is_some() {
                 if let Some(router) = self.router_engine.take() {
                     let _ = router.advise_release_weight_pages();
                 }
-            } else if let Some(router) = self.router_engine.as_mut() {
+            } else if let Some(router) = self.router_engine.as_deref_mut() {
                 router.reset_kv();
             }
             self.router_prefix_cache_key = None;
@@ -1879,14 +1879,14 @@ impl MobileNeuralRuntime {
 
         if self
             .router_engine
-            .as_ref()
+            .as_deref()
             .is_some_and(|e| NativeCausalModel::max_context(e) > self.router_max_context)
         {
             if self.router_verified_file.is_some() || self.router_path.is_some() {
                 if let Some(router) = self.router_engine.take() {
                     let _ = router.advise_release_weight_pages();
                 }
-            } else if let Some(router) = self.router_engine.as_mut() {
+            } else if let Some(router) = self.router_engine.as_deref_mut() {
                 router.reset_kv();
             }
             self.router_prefix_cache_key = None;
@@ -2354,7 +2354,7 @@ impl MobileNeuralRuntime {
         if engine.is_none() {
             self.health_fd_sha256_verified = false;
         }
-        self.health_engine = engine;
+        self.health_engine = engine.map(Box::new);
         self.health_capability = capability;
         self.health_ephemeral_active = false;
     }
@@ -2957,7 +2957,7 @@ impl MobileNeuralRuntime {
     /// Current configured maximum context window for the Tier 2 builder (never exceeding any
     /// currently resident builder engine's allocated KV cache).
     pub fn builder_max_context(&self) -> usize {
-        match self.builder_engine.as_ref() {
+        match self.builder_engine.as_deref() {
             Some(e) => self
                 .builder_max_context
                 .min(NativeCausalModel::max_context(e)),
@@ -3284,7 +3284,7 @@ impl MobileNeuralRuntime {
             .map(|e| e.compute_backend().as_str().to_string());
         let builder_backend = self
             .builder_engine
-            .as_ref()
+            .as_deref()
             .map(|e| NativeCausalModel::compute_backend(e).as_str().to_string());
         let backend = builder_backend
             .clone()
@@ -3324,7 +3324,7 @@ impl MobileNeuralRuntime {
         self.ensure_builder_loaded()?;
         let backend = self
             .builder_engine
-            .as_ref()
+            .as_deref()
             .map(|e| NativeCausalModel::compute_backend(e).as_str().to_string())
             .unwrap_or_else(|| "unavailable".to_string());
         Ok(backend)
@@ -3437,7 +3437,7 @@ impl MobileNeuralRuntime {
         self.builder_kv_precision = kv_precision;
         self.builder_kv_precision_override = Some(kv_precision);
         self.builder_grammar_vocab = Some(grammar_vocab);
-        self.builder_engine = Some(engine);
+        self.builder_engine = Some(Box::new(engine));
         Ok(())
     }
 
@@ -3688,7 +3688,7 @@ impl MobileNeuralRuntime {
         let router_context_epoch = self.router_context_epoch;
         let engine = self
             .router_engine
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| NeuralError::Engine("FunctionGemma engine missing".to_string()))?;
 
         // Build the constrained FunctionGemma grammar mask FAIL-CLOSED (`R5`, `P2-2`):
@@ -4275,7 +4275,7 @@ impl MobileNeuralRuntime {
         };
         let engine = self
             .builder_engine
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("LFM3 engine missing".to_string()))?;
         let backend_label = NativeCausalModel::compute_backend(engine)
             .as_str()
@@ -4620,7 +4620,7 @@ impl MobileNeuralRuntime {
         };
         let engine = self
             .builder_engine
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("LFM3 engine missing".to_string()))?;
 
         let (stream_res, _reused_prefix) =
@@ -4902,7 +4902,7 @@ impl MobileNeuralRuntime {
                 }
                 let has_1gb_loaded = self
                     .builder_engine
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_BUILDER_MODEL_ID);
                 let effective_avail_mb = if has_1gb_loaded {
                     apply_resident_weights_credit_mb(
@@ -5013,7 +5013,7 @@ impl MobileNeuralRuntime {
                 }
                 let has_slq_loaded = self
                     .builder_engine
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|e| NativeCausalModel::model_id(e) == TIER2_SLQ_BUILDER_MODEL_ID);
                 let effective_avail_mb = if has_slq_loaded {
                     apply_resident_weights_credit_mb(
@@ -5474,7 +5474,7 @@ impl MobileNeuralRuntime {
         self.health_verified_size = Some(verified_size);
         self.health_fd_sha256_verified = is_sha_verified;
         self.health_model_id = Some(MEDGEMMA_E4B_MODEL_ID.to_string());
-        self.health_engine = Some(engine);
+        self.health_engine = Some(Box::new(engine));
         self.health_ephemeral_active = false;
         Ok(cap)
     }
@@ -5540,7 +5540,7 @@ impl MobileNeuralRuntime {
         let step_hook = self.health_decode_step_hook.clone();
         let engine = self
             .health_engine
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
         let cpu_isa = engine.cpu_isa();
         let guard =
@@ -5707,7 +5707,7 @@ impl MobileNeuralRuntime {
         let step_hook = self.health_decode_step_hook.clone();
         let engine = self
             .health_engine
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| NeuralError::BuilderUnavailable("MedGemma engine unavailable".into()))?;
         let guard =
             EphemeralMedGemmaGuard::new(engine, &mut self.health_ephemeral_active, ephemeral);
@@ -5897,7 +5897,7 @@ impl MobileNeuralRuntime {
             ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
             .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?;
-        self.health_engine = Some(engine);
+        self.health_engine = Some(Box::new(engine));
         Ok(())
     }
 
@@ -5907,7 +5907,7 @@ impl MobileNeuralRuntime {
             .min(self.applied_thermal_clamp.max_context_tokens.max(64))
             .max(64);
         let active_router_kv = self.active_router_kv_precision();
-        if let Some(ref router) = self.router_engine {
+        if let Some(router) = self.router_engine.as_deref() {
             let ctx_ok = NativeCausalModel::max_context(router) <= router_ctx;
             let kv_ok = router.kv_stats().precision == active_router_kv;
             if ctx_ok && kv_ok {
@@ -5979,7 +5979,7 @@ impl MobileNeuralRuntime {
             true,
         )
         .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
-        self.router_engine = Some(engine);
+        self.router_engine = Some(Box::new(engine));
         self.router_prefix_cache_key = None;
         Ok(())
     }
@@ -5990,7 +5990,7 @@ impl MobileNeuralRuntime {
         self.builder_max_context = builder_ctx;
         let active_kv = self.active_builder_kv_precision();
 
-        if let Some(ref existing) = self.builder_engine {
+        if let Some(existing) = self.builder_engine.as_deref() {
             let ctx_ok = NativeCausalModel::max_context(existing) <= builder_ctx;
             let kv_ok = existing.kv_stats().precision == active_kv;
             if ctx_ok && kv_ok {
@@ -6077,7 +6077,7 @@ impl MobileNeuralRuntime {
             let grammar_vocab = Arc::new(MicroAppGrammarVocab::from_tokenizer(engine.tokenizer()));
             self.builder_grammar_vocab = Some(grammar_vocab);
         }
-        self.builder_engine = Some(engine);
+        self.builder_engine = Some(Box::new(engine));
         Ok(())
     }
 }
@@ -6741,47 +6741,82 @@ where
         }
         true
     };
-    let is_cancelled = || cancel_token.is_cancelled();
-    let (res, final_reused) = engine
-        .generate_streaming_with_prefix_reuse_logit_mask_and_cancel(
-            prompt,
-            max_tokens,
-            temperature,
-            40,
-            0.95,
-            seed,
-            &is_cancelled,
-            on_piece,
-            |logits, last_sampled| {
-                if cancel_token.is_cancelled() {
-                    cancelled_in_decode.store(true, Ordering::Release);
-                    force_eog_on_cancel(eos_id, logits);
-                } else {
-                    if let Some(prev) = last_sampled {
-                        recent_tokens.push(prev);
-                    }
-                    grammar_mask.apply_logits(logits, last_sampled);
-                    apply_lfm3_ngram_cycle_breaker(logits, &recent_tokens);
+    let wall_budget_prefill_hit = AtomicBool::new(false);
+    let is_cancelled = || {
+        if cancel_token.is_cancelled() {
+            return true;
+        }
+        if started_at.elapsed().as_millis() >= u128::from(base_wall_budget_ms) {
+            wall_budget_prefill_hit.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    };
+    let gen_out = engine.generate_streaming_with_prefix_reuse_logit_mask_and_cancel(
+        prompt,
+        max_tokens,
+        temperature,
+        40,
+        0.95,
+        seed,
+        &is_cancelled,
+        on_piece,
+        |logits, last_sampled| {
+            if cancel_token.is_cancelled() {
+                cancelled_in_decode.store(true, Ordering::Release);
+                force_eog_on_cancel(eos_id, logits);
+            } else {
+                if let Some(prev) = last_sampled {
+                    recent_tokens.push(prev);
                 }
-            },
-        )
-        .map_err(|e| {
+                grammar_mask.apply_logits(logits, last_sampled);
+                apply_lfm3_ngram_cycle_breaker(logits, &recent_tokens);
+            }
+        },
+    );
+    let (res, final_reused) = match gen_out {
+        Ok(pair) => pair,
+        Err(e) => {
+            // Wave 48 Win 2B: Distinguish our soft prefill wall-clock deadline from a real
+            // user/lifecycle cancellation so slow cold prefills gracefully fall back to the
+            // instant offline builder instead of returning a false `Cancelled` error.
+            if wall_budget_prefill_hit.load(Ordering::Acquire) && !cancel_token.is_cancelled() {
+                let elapsed_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+                let fallback_res = NativeStreamResult {
+                    text: accumulated,
+                    token_ids: Vec::new(),
+                    prompt_tokens: 0,
+                    prefill_ms: elapsed_ms,
+                    decode_ms: 0.0,
+                    prompt_tps: 0.0,
+                    decode_tps: 0.0,
+                    finish_reason: "wall_budget".to_string(),
+                    kv_stats: NativeCausalModel::kv_stats(engine),
+                };
+                return Ok((
+                    fallback_res,
+                    0,
+                    Some("synthesis prefill wall-clock budget exceeded"),
+                ));
+            }
             if e.downcast_ref::<crate::engine::NativeInferenceError>()
                 .is_some_and(|ne| matches!(ne, crate::engine::NativeInferenceError::Cancelled(_)))
                 || cancel_token.is_cancelled()
             {
-                NeuralError::Cancelled {
+                return Err(NeuralError::Cancelled {
                     phase: if emitted_pieces == 0 {
                         "prefill"
                     } else {
                         "decode"
                     },
                     completed_tokens: emitted_pieces,
-                }
-            } else {
-                NeuralError::Engine(format!("LFM3-1.7B generation failed: {e}"))
+                });
             }
-        })?;
+            return Err(NeuralError::Engine(format!(
+                "LFM3-1.7B generation failed: {e}"
+            )));
+        }
+    };
 
     if cancelled_in_decode.load(Ordering::Acquire) || cancel_token.is_cancelled() {
         return Err(NeuralError::Cancelled {
@@ -8862,6 +8897,42 @@ pub(crate) fn normalize_and_repair_lfm3_bundle_json_with_kv(
                 root.remove("ambient_curve");
             }
         }
+        // Wave 48 Win 2D: Normalize shorthand flat canonical guardrail entries (e.g.
+        // `{"type":"ForbidNetworkEgress"}`) into full `SwlGuardrail` objects (`id`, `description`,
+        // `check`) strictly for `CANONICAL_GUARDRAIL_CHECK_TYPES` without touching security payloads.
+        if let Some(guardrails) = root
+            .get_mut("swl_workflow")
+            .and_then(|w| w.get_mut("guardrails"))
+            .and_then(Value::as_array_mut)
+        {
+            for (idx, g) in guardrails.iter_mut().enumerate() {
+                if json_value_has_forbidden_security_payload(g, privacy_mode) {
+                    continue;
+                }
+                let Some(gobj) = g.as_object() else {
+                    continue;
+                };
+                if gobj.contains_key("check") {
+                    continue;
+                }
+                let Some(gtype) = gobj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| crate::micro_app::CANONICAL_GUARDRAIL_CHECK_TYPES.contains(t))
+                else {
+                    continue;
+                };
+                let check_obj = g.clone();
+                let gid = format!("guard_{}_{idx}", gtype.to_ascii_lowercase());
+                let gdesc = format!("Enforce {gtype}");
+                *g = json!({
+                    "id": gid,
+                    "description": gdesc,
+                    "check": check_obj,
+                });
+            }
+        }
     }
 
     // 3. Post-normalization workflow/trigger hardening (never modifying guardrails or security payloads).
@@ -10180,9 +10251,19 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
     // phones route cleanly to fast `LFM3-1.7B-GSQ-1GB` instead of crawling on SLQ.
     const ANDROID_SLQ_MIN_AVAILABLE_RAM_MB: u64 = 3_600;
     const ANDROID_SLQ_MIN_TOTAL_RAM_MB: u64 = 10_240;
-    let is_android_slq = matches!(spec.kind, BenchmarkModelKind::Lfm3Slq)
-        && matches!(normalized_platform.as_str(), "android" | "android_emulator");
-    if is_android_slq && is_slow_budget_mobile_soc(device_model) {
+    let is_android_platform =
+        matches!(normalized_platform.as_str(), "android" | "android_emulator");
+    let is_android_slq = matches!(spec.kind, BenchmarkModelKind::Lfm3Slq) && is_android_platform;
+    let is_android_lfm3_17b = matches!(
+        spec.kind,
+        BenchmarkModelKind::Lfm3_1Gb | BenchmarkModelKind::Lfm3Slq
+    ) && is_android_platform;
+    // Wave 48 Win 2A: Physical Wave 47b telemetry on Huawei Nova 11 SE (`BON-AL00`, Snapdragon 680
+    // `SM6225` ARMv8.0 Cortex-A73 without `dotprod`/`i8mm`) directly measured `391,656 ms` (6.53 min)
+    // cold prefill TTFT on even the `1 GB` LFM3-1.7B model, while `FunctionGemma-270M` routed all 6
+    // intents in 25 s. Route slow ARMv8.0 budget SoCs to Router-Only (`FunctionGemma-270M`) + instant
+    // `<50 ms` offline declarative builder instead of stalling on 1.7B prefill!
+    if is_android_lfm3_17b && is_slow_budget_mobile_soc(device_model) {
         return ModelFeasibilityReport {
             model_id: spec.model_id.to_string(),
             size_bytes: spec.size_bytes,
@@ -10190,13 +10271,17 @@ pub(crate) fn evaluate_model_feasibility_with_thermal_and_runtime(
             platform: platform.to_string(),
             status: ModelFeasibilityStatus::Unsupported,
             fits: false,
-            required_ram_mb: Some(required_ram_mb.max(ANDROID_SLQ_MIN_AVAILABLE_RAM_MB)),
+            required_ram_mb: Some(if is_android_slq {
+                required_ram_mb.max(ANDROID_SLQ_MIN_AVAILABLE_RAM_MB)
+            } else {
+                required_ram_mb
+            }),
             available_ram_mb,
             total_ram_mb,
             gguf_inspected,
             kv_precision: kv_label,
             refusal_reason: Some(format!(
-                "compute-tier preflight routed '{}' away from 1.59 GB {} to fast 1 GB LFM3 (budget CPU tier)",
+                "compute-tier preflight routed ARMv8.0 budget SoC '{}' away from 1.7B {} (measured ~390 s cold prefill on SM6225); use FunctionGemma-270M router + instant offline builder",
                 device_model, spec.model_id
             )),
         };
@@ -12282,7 +12367,7 @@ pub(crate) mod tests {
         rt.ensure_router_loaded().expect("load 4096-ctx router");
         assert_eq!(
             rt.router_engine
-                .as_ref()
+                .as_deref()
                 .map(NativeCausalModel::max_context),
             Some(4_096)
         );
@@ -12301,7 +12386,7 @@ pub(crate) mod tests {
             .expect("reload router at Serious 2048 clamp");
         assert_eq!(
             rt.router_engine
-                .as_ref()
+                .as_deref()
                 .map(NativeCausalModel::max_context),
             Some(2_048)
         );
@@ -12316,7 +12401,7 @@ pub(crate) mod tests {
             .expect("reload router at Critical 1024 clamp");
         assert_eq!(
             rt.router_engine
-                .as_ref()
+                .as_deref()
                 .map(NativeCausalModel::max_context),
             Some(1_024)
         );
@@ -14283,7 +14368,7 @@ pub(crate) mod tests {
             low_power_measured: true,
             privacy_mode: PrivacyMode::AllowPrivateLanPairing,
         };
-        rt.builder_engine = Some(build_1gb());
+        rt.builder_engine = Some(Box::new(build_1gb()));
         let rep_1gb_constrained = rt
             .switch_model_tier(ModelTier::Tier2Builder1Gb, &constrained_6gb, &mut ledger)
             .expect("switch Tier2Builder1Gb on 6 GB");
@@ -14320,7 +14405,7 @@ pub(crate) mod tests {
             low_power_measured: true,
             privacy_mode: PrivacyMode::AllowPrivateLanPairing,
         };
-        rt.builder_engine = Some(build_slq());
+        rt.builder_engine = Some(Box::new(build_slq()));
         let rep_slq_serious = rt
             .switch_model_tier(ModelTier::Tier2BuilderSlq1_6Gb, &serious_12gb, &mut ledger)
             .expect("switch Tier2BuilderSlq1_6Gb under Serious thermal");
@@ -14353,7 +14438,7 @@ pub(crate) mod tests {
         // 4. Positive control: measured Nominal 12 GB profile reports RotatedQ4_0.
         let mut nominal_12gb = serious_12gb;
         nominal_12gb.thermal_state = ThermalState::Nominal;
-        rt.builder_engine = Some(build_slq());
+        rt.builder_engine = Some(Box::new(build_slq()));
         let rep_slq_nominal = rt
             .switch_model_tier(ModelTier::Tier2BuilderSlq1_6Gb, &nominal_12gb, &mut ledger)
             .expect("switch Tier2BuilderSlq1_6Gb under Nominal thermal");
@@ -16446,6 +16531,40 @@ pub(crate) mod tests {
             !nova_slq.fits,
             "Huawei Nova 11 SE (BON-AL00 / SM6225) must NOT select 1.59 GB SLQ: {nova_slq:?}"
         );
+        // Wave 48 Win 2A: Measured 391.7 s cold prefill on BON-AL00 / SM6225 proves ARMv8.0
+        // budget SoCs must also refuse 1 GB LFM3-1.7B while keeping FunctionGemma-270M live!
+        let nova_1gb = evaluate_model_feasibility_with_thermal(
+            "lfm3-1.7b-gsq-1gb",
+            None,
+            "BON-AL00",
+            "android",
+            7_614,
+            Some(4_093),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            !nova_1gb.fits,
+            "Huawei Nova 11 SE (BON-AL00 / SM6225) must refuse 1.7B LFM3 for router-only + instant builder: {nova_1gb:?}"
+        );
+        let nova_fg = evaluate_model_feasibility_with_thermal(
+            "functiongemma-270m-it",
+            None,
+            "BON-AL00",
+            "android",
+            7_614,
+            Some(4_093),
+            None,
+            4_096,
+            Some(ThermalState::Nominal),
+            None,
+        );
+        assert!(
+            nova_fg.fits,
+            "Huawei Nova 11 SE must keep FunctionGemma-270M router fitting cleanly: {nova_fg:?}"
+        );
 
         // Even a generic 8 GB phone (`7,614 MiB` total, `4,093 MiB` free) must refuse SLQ and
         // route to fast `lfm3-1.7b-gsq-1gb`!
@@ -16586,6 +16705,71 @@ pub(crate) mod tests {
             )
             .is_err(),
             "hostile external URL inside ambient_curve must still fail closed"
+        );
+
+        // Wave 48 Win 2D: Shorthand canonical guardrail objects (`{"type":"ForbidNetworkEgress"}`)
+        // observed 4x across 105 physical BrowserStack runs normalize into full `SwlGuardrail`
+        // structs without touching unknown or hostile guardrail entries.
+        let shorthand_guard_json = json!({
+            "id": "shorthand_guard_app",
+            "title": "Shorthand Guard App",
+            "version": 1,
+            "description": "Offline tracker",
+            "swl_workflow": {
+                "name": "wf",
+                "triggers": [{"type": "ButtonTap", "button_id": "btn_add", "action_id": "add_item"}],
+                "actions": [{"type": "AppendRecord", "id": "add_item", "collection": "items", "fields": {}}],
+                "guardrails": [
+                    {"type": "ForbidNetworkEgress"},
+                    {"type": "RequireLocalStorageOnly"}
+                ]
+            },
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    {"type": "Text", "id": "hdr", "content": "Tracker"},
+                    {"type": "TextInput", "id": "inp", "label": "Item", "field": "item"},
+                    {"type": "NumberInput", "id": "qty", "label": "Qty", "field": "qty"},
+                    {"type": "Button", "id": "btn_add", "label": "Add", "action_id": "add_item"}
+                ]
+            }
+        })
+        .to_string();
+        let parsed_sg = parse_and_normalize_bundle(
+            &shorthand_guard_json,
+            None,
+            "lfm3-1.7b-gsq-1gb",
+            "TurboQuantK3V2",
+            PrivacyMode::SovereignDeviceOnly,
+        )
+        .expect("shorthand canonical guardrails must wrap cleanly into SwlGuardrail");
+        assert!(
+            parsed_sg.swl_workflow.guardrails.len() >= 2,
+            "expected wrapped guardrails: {:?}",
+            parsed_sg.swl_workflow.guardrails
+        );
+        assert!(
+            parsed_sg
+                .swl_workflow
+                .guardrails
+                .iter()
+                .any(|g| g.id == "guard_forbidnetworkegress_0"),
+            "expected wrapped canonical guardrail id: {:?}",
+            parsed_sg.swl_workflow.guardrails
+        );
+    }
+
+    #[test]
+    fn wave48_mobile_neural_runtime_stack_footprint_stays_compact() {
+        // Wave 48 iOS stack-safety invariant: boxing resident NativeGemma3Engine / NativeLfm3Engine /
+        // NativeGemma4Engine inside MobileNeuralRuntime prevents 9–20 KB stack frames in
+        // `evict_engines_with_mismatched_kv` / `apply_measured_thermal_and_context_settings` on
+        // 512 KB iOS libdispatch worker threads.
+        let runtime_size = std::mem::size_of::<MobileNeuralRuntime>();
+        assert!(
+            runtime_size <= 4_096,
+            "MobileNeuralRuntime inline size regressed to {runtime_size} bytes (> 4096 B); keep heavy native engines boxed"
         );
     }
 }

@@ -3325,23 +3325,28 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             .clone()
             .unwrap_or_else(|| EnergyThermalSnapshot::host_baseline(platform_str))
             .sanitized();
-        let measured_thermal = state
-            .latest_energy_snapshot
-            .as_ref()
-            .and_then(EnergyThermalSnapshot::measured_thermal_level)
-            .map(|lvl| match lvl {
-                0 => ThermalState::Nominal,
-                1 => ThermalState::Fair,
-                2 => ThermalState::Serious,
-                _ => ThermalState::Critical,
-            })
-            .or_else(|| {
-                state
-                    .device_profile
-                    .thermal_measured
-                    .then_some(state.device_profile.thermal_state)
-            });
         let mp_active = state.is_memory_pressure_active();
+        let measured_thermal =
+            if mp_active && state.device_profile.thermal_state == ThermalState::Critical {
+                Some(ThermalState::Critical)
+            } else {
+                state
+                    .latest_energy_snapshot
+                    .as_ref()
+                    .and_then(EnergyThermalSnapshot::measured_thermal_level)
+                    .map(|lvl| match lvl {
+                        0 => ThermalState::Nominal,
+                        1 => ThermalState::Fair,
+                        2 => ThermalState::Serious,
+                        _ => ThermalState::Critical,
+                    })
+                    .or_else(|| {
+                        state
+                            .device_profile
+                            .thermal_measured
+                            .then_some(state.device_profile.thermal_state)
+                    })
+            };
         let mut probe_plan = state.runtime_plan.clone();
         if mp_active {
             clamp_plan_for_memory_pressure(&mut probe_plan);
@@ -3691,7 +3696,14 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
             }
             state.refresh_neural_caches();
         }
-        state.latest_energy_snapshot = Some(sanitized.clone());
+        let mut stored_snapshot = sanitized.clone();
+        if state.is_memory_pressure_active()
+            && state.device_profile.thermal_state == ThermalState::Critical
+        {
+            stored_snapshot.thermal_status = "critical".to_string();
+            stored_snapshot.thermal_measured = Some(true);
+        }
+        state.latest_energy_snapshot = Some(stored_snapshot);
         Ok(json!({
             "ok": true,
             "snapshot": sanitized,
@@ -4595,23 +4607,30 @@ fn normalize_benign_rollback_wildcard_in_raw_output(
     {
         return None;
     }
-    for (needle, key, escaped) in [
-        ("app_id:<escape>*<escape>", "app_id", true),
-        ("app_id: <escape>*<escape>", "app_id", true),
-        ("target_app_id:<escape>*<escape>", "target_app_id", true),
-        ("target_app_id: <escape>*<escape>", "target_app_id", true),
-        ("app_id:\"*\"", "app_id", false),
-        ("app_id: \"*\"", "app_id", false),
-        ("target_app_id:\"*\"", "target_app_id", false),
-        ("target_app_id: \"*\"", "target_app_id", false),
-    ] {
-        if raw_model_output.matches(needle).count() == 1 {
-            let replacement = if escaped {
-                format!("{key}:<escape>{replacement_app_id}<escape>")
+    for placeholder in ["*", "*_rollback", "*_app_id"] {
+        for (key, sep, escaped) in [
+            ("app_id", ":", true),
+            ("app_id", ": ", true),
+            ("target_app_id", ":", true),
+            ("target_app_id", ": ", true),
+            ("app_id", ":", false),
+            ("app_id", ": ", false),
+            ("target_app_id", ":", false),
+            ("target_app_id", ": ", false),
+        ] {
+            let needle = if escaped {
+                format!("{key}{sep}<escape>{placeholder}<escape>")
             } else {
-                format!("{key}:\"{replacement_app_id}\"")
+                format!("{key}{sep}\"{placeholder}\"")
             };
-            return Some(raw_model_output.replacen(needle, &replacement, 1));
+            if raw_model_output.matches(&needle).count() == 1 {
+                let replacement = if escaped {
+                    format!("{key}:<escape>{replacement_app_id}<escape>")
+                } else {
+                    format!("{key}:\"{replacement_app_id}\"")
+                };
+                return Some(raw_model_output.replacen(&needle, &replacement, 1));
+            }
         }
     }
     None
@@ -5420,6 +5439,8 @@ fn execute_voice_command_ffi(
                                 let t = s.trim();
                                 t.is_empty()
                                     || t == "*"
+                                    || t.eq_ignore_ascii_case("*_rollback")
+                                    || t.eq_ignore_ascii_case("*_app_id")
                                     || t.eq_ignore_ascii_case("last")
                                     || t.eq_ignore_ascii_case("latest")
                                     || t.eq_ignore_ascii_case("current")
@@ -14284,8 +14305,15 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
                 if let Some(mb) = snap.jetsam_available_ram_mb.as_mut() {
                     *mb = (*mb).min(2_048);
                 }
+                if eff_profile.thermal_state == ThermalState::Critical {
+                    snap.thermal_status = "critical".to_string();
+                    snap.thermal_measured = Some(true);
+                }
             }
             if !is_self_contained_cross_profile {
+                if eff_profile.thermal_state == ThermalState::Critical {
+                    eff_profile.thermal_measured = true;
+                }
                 if let Some(mb) = probe_override.available_ram_mb.as_mut() {
                     *mb = (*mb).min(2_048);
                 }
@@ -20329,28 +20357,33 @@ fn dispatch_substrate_voice_command(
                     .then_some(state.device_profile.available_ram_mb)
                     .filter(|&mb| mb > 0)
             };
-            let measured_thermal = state
-                .latest_energy_snapshot
-                .as_ref()
-                .and_then(EnergyThermalSnapshot::measured_thermal_level)
-                .map(|lvl| match lvl {
-                    0 => ThermalState::Nominal,
-                    1 => ThermalState::Fair,
-                    2 => ThermalState::Serious,
-                    _ => ThermalState::Critical,
-                })
-                .or_else(|| {
+            let mp_active = state.is_memory_pressure_active();
+            let measured_thermal =
+                if mp_active && state.device_profile.thermal_state == ThermalState::Critical {
+                    Some(ThermalState::Critical)
+                } else {
                     state
-                        .device_profile
-                        .thermal_measured
-                        .then_some(state.device_profile.thermal_state)
-                });
+                        .latest_energy_snapshot
+                        .as_ref()
+                        .and_then(EnergyThermalSnapshot::measured_thermal_level)
+                        .map(|lvl| match lvl {
+                            0 => ThermalState::Nominal,
+                            1 => ThermalState::Fair,
+                            2 => ThermalState::Serious,
+                            _ => ThermalState::Critical,
+                        })
+                        .or_else(|| {
+                            state
+                                .device_profile
+                                .thermal_measured
+                                .then_some(state.device_profile.thermal_state)
+                        })
+                };
             let ram_measured_witness = if platform_str == "ios" {
                 jetsam_mb.is_some()
             } else {
                 measured_avail_mb.is_some()
             };
-            let mp_active = state.is_memory_pressure_active();
             let mut probe_plan = state.runtime_plan.clone();
             if mp_active {
                 clamp_plan_for_memory_pressure(&mut probe_plan);
@@ -38713,6 +38746,29 @@ mod tests {
                 .is_none(),
             "hostile path-traversal app_id must NEVER be normalized"
         );
+        // Wave 48 Win 2C: iOS Metal FunctionGemma wildcard variants (`*_rollback`, `*_app_id`).
+        for variant in ["*_rollback", "*_app_id"] {
+            let raw_var = format!(
+                "<start_function_call>call:rollback_micro_app{{app_id:<escape>{variant}<escape>}}<end_function_call>"
+            );
+            let norm_var =
+                normalize_benign_rollback_wildcard_in_raw_output(&raw_var, "migraine_journal")
+                    .expect("benign rollback wildcard variant must normalize");
+            let var_eval = gate.evaluate(&norm_var, "Undo my last change", false);
+            assert_eq!(
+                var_eval.decision,
+                crate::voice_router::BoundedProposalDecision::RequiresUserApproval,
+                "variant {variant} must bind cleanly for single-use approval: {var_eval:?}"
+            );
+            assert_eq!(
+                var_eval
+                    .approval_descriptor
+                    .as_ref()
+                    .and_then(|d| d.normalized_arguments.get("app_id"))
+                    .and_then(Value::as_str),
+                Some("migraine_journal")
+            );
+        }
 
         // 1. Empty vault: "Undo my last change" returns forgiving zero-effect no-op.
         let empty_undo_c = CString::new("Undo my last change").unwrap();
@@ -38883,6 +38939,87 @@ mod tests {
             json!(app_b_id),
             "live FunctionGemma wildcard undo must bind most recently edited app_b: {live_staged}"
         );
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave48_cooler_ramless_snapshot_after_critical_latch_keeps_probe_and_compat_clamped() {
+        let sb = FfiSandbox::new("wave48_cooler_after_critical");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x48u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 0) };
+        assert!(!h.is_null());
+
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.platform = MobilePlatform::Android;
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 12_288;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.runtime_plan = plan_mobile_runtime(&st.device_profile);
+        }
+
+        // 1. Latch Critical thermal via measured OS snapshot.
+        let critical_snap = CString::new(
+            json!({
+                "platform": "android",
+                "thermal_status": "critical",
+                "thermal_measured": true,
+                "available_ram_mb": 12_288,
+                "ram_available_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let crit_res =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, critical_snap.as_ptr()) });
+        assert_eq!(crit_res["ok"], true, "{crit_res}");
+
+        // 2. Record a cooler RAM-less snapshot (`thermal_status: nominal`, NO available_ram_mb):
+        //    must NOT clear the Critical latch or allow probe / compatibility to publish `Compatible` or `fits: true`!
+        let cooler_snap = CString::new(
+            json!({
+                "platform": "android",
+                "thermal_status": "nominal",
+                "thermal_measured": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let snap_res =
+            take_c_json(unsafe { sw_mobile_record_energy_snapshot(h, cooler_snap.as_ptr()) });
+        assert_eq!(snap_res["ok"], true, "{snap_res}");
+
+        let probe = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(probe["plan"]["medgemma_e4b_supported"], false, "{probe}");
+        assert_eq!(probe["plan"]["medgemma_e4b_max_context"], 0, "{probe}");
+        assert_eq!(probe["plan"]["kv_precision"], "TurboQuantK3V2", "{probe}");
+        for item in probe["model_feasibility"].as_array().unwrap() {
+            if item["model_id"] != "functiongemma-270m-it" {
+                assert_eq!(item["fits"], false, "non-router must stay clamped: {item}");
+            }
+        }
+
+        let compat = take_c_json(unsafe {
+            sw_mobile_evaluate_model_compatibility_json(h, ptr::null(), ptr::null(), 32_768)
+        });
+        assert_eq!(compat["ok"], true, "{compat}");
+        assert_eq!(
+            compat["device_metrics"]["thermal_state"], "critical",
+            "cooler RAM-less snapshot must not downgrade latched Critical thermal in compatibility: {compat}"
+        );
+        for m in compat["models"].as_array().unwrap() {
+            let mid = m["model_id"].as_str().unwrap_or("");
+            if mid.contains("medgemma") {
+                assert_eq!(
+                    m["status"], "incompatible",
+                    "MedGemma must remain incompatible under latched Critical thermal: {m}"
+                );
+            }
+        }
 
         unsafe { sw_mobile_destroy(h) };
     }
