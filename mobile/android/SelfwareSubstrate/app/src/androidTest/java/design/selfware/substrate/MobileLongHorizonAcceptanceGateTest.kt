@@ -452,6 +452,17 @@ class MobileLongHorizonAcceptanceGateTest {
             // =====================================================================
             val recBefore = JSONObject(client1.reconcileMutationCheckpointsJson())
             val preCrashGen = recBefore.getLong("durable_op_generation")
+            val preCrashStagedApproval = JSONObject(
+                client1.voiceCommandWithContextRawJson(
+                    transcript = "Undo last change to $appId",
+                    activeAppId = appId,
+                    uxContextJson = null
+                )
+            )
+            assertEquals("requires_user_approval", preCrashStagedApproval.optString("decision"))
+            val preCrashApprovalId = preCrashStagedApproval.getString("approval_id")
+            val preCrashApprovalSha = preCrashStagedApproval.getString("approval_binding_sha256")
+            val preCrashApprovalGen = preCrashStagedApproval.getLong("op_generation")
             val bundleObj = JSONObject(client1.getMicroAppRawJson(appId)).getJSONObject("bundle")
             bundleObj.put("title", "Omni Fault Case v1 CommittedUnacked")
             bundleObj.put("version", 3)
@@ -519,7 +530,7 @@ class MobileLongHorizonAcceptanceGateTest {
                 assertTrue(commitNewer.optBoolean("ok", false))
                 val newerGen = commitNewer.getLong("committed_op_generation")
 
-                // Step 5: Stale completion carrying pre-crash `preCrashGen` CANNOT overwrite newer work!
+                // Step 5: Stale completion AND stale pre-crash bound approval carrying `preCrashGen` CANNOT authorize newer work!
                 val staleBundle = JSONObject(bundleObj.toString()).put("title", "STALE OVERWRITE MUST FAIL")
                 val staleAttempt = JSONObject(
                     client2.commitGuardedMutationJson(
@@ -534,6 +545,24 @@ class MobileLongHorizonAcceptanceGateTest {
                 assertEquals("stale_op_generation", staleAttempt.optString("error_code"))
                 assertFalse(staleAttempt.optBoolean("side_effects_executed", true))
 
+                val staleApprovalAttempt = JSONObject(
+                    client2.voiceCommandWithContextRawJson(
+                        transcript = "Undo last change to $appId",
+                        activeAppId = appId,
+                        uxContextJson = JSONObject().put(
+                            "host_approval",
+                            JSONObject()
+                                .put("approved", true)
+                                .put("approval_id", preCrashApprovalId)
+                                .put("approval_binding_sha256", preCrashApprovalSha)
+                                .put("canonical_action", "rollback_micro_app")
+                                .put("op_generation", preCrashApprovalGen)
+                        ).toString()
+                    )
+                )
+                assertFalse("Stale pre-crash bound approval must fail closed after relaunch", staleApprovalAttempt.optBoolean("ok", true))
+                assertFalse("Stale pre-crash approval must execute zero side effects", staleApprovalAttempt.optBoolean("side_effects_executed", true))
+
                 val loadedAfterStale = JSONObject(client2.getMicroAppRawJson(appId)).getJSONObject("bundle")
                 assertEquals("Omni Newer Work v4", loadedAfterStale.getString("title"))
                 assertEquals(4, loadedAfterStale.getInt("version"))
@@ -547,6 +576,7 @@ class MobileLongHorizonAcceptanceGateTest {
                         .put("newer_work_op_generation", newerGen)
                         .put("verified_disk_sha256", v1Sha)
                         .put("stale_completion_rejected", true)
+                        .put("stale_pre_crash_approval_rejected", true)
                         .put("newer_work_preserved", true)
                 )
 
@@ -619,6 +649,35 @@ class MobileLongHorizonAcceptanceGateTest {
                     voiceInstruction = "Post-cancellation recovery check"
                 ) { true }
                 assertEquals(appId, postCancel.appId)
+
+                // Wave 49: Verify unplugged low-battery pressure (`12%`) clamping + 4-tier device context capacity
+                client2.recordEnergySnapshot(
+                    JSONObject()
+                        .put("platform", "android")
+                        .put("battery_percent", 12)
+                        .put("is_charging", false)
+                        .put("low_power_mode", false)
+                        .put("thermal_level", 0)
+                        .put("thermal_measured", true)
+                        .put("available_ram_mb", availRamMb)
+                        .put("ram_available_measured", true)
+                        .toString()
+                )
+                val probeLowBat = client2.probeDeviceRawJson()
+                assertTrue(
+                    "Unplugged 12% battery must activate low_power_mode: $probeLowBat",
+                    probeLowBat.getJSONObject("profile").optBoolean("low_power_mode", false)
+                )
+                assertEquals(
+                    "TurboQuantK3V2",
+                    probeLowBat.getJSONObject("plan").optString("kv_precision")
+                )
+                assertTrue(
+                    "Low battery must cap allocation context <= 8192",
+                    probeLowBat.getJSONObject("plan").optInt("max_context_tokens", 999999) <= 8192
+                )
+                val ctxCap = probeLowBat.getJSONObject("device_context_capacity")
+                assertFalse("Desktop ceiling must never be copied", ctxCap.optBoolean("desktop_ceiling_copied", true))
 
                 val witness2 = client2.recordOsTrafficStatsWitness(airGapHardLock = true)
                 val uidTxEnd = TrafficStats.getUidTxBytes(uid)

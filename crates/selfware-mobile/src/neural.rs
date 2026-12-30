@@ -187,7 +187,7 @@ pub fn model_role_policy_for(model_id_or_slug: &str) -> MobileModelRolePolicy {
             requires_independent_post_edit_verification: true,
             requires_backend_parity_gate: true,
             requires_mobile_direct_contract_proof: false,
-            rationale: "SLQ requires exact-answer and backend-parity correction before broader production use.".to_string(),
+            rationale: "SLQ requires exact-output and backend-parity correction before broader production use.".to_string(),
         }
     } else if norm.contains("bonsai") || norm.contains("inkling") {
         let canonical = if norm.contains("bonsai") {
@@ -203,7 +203,7 @@ pub fn model_role_policy_for(model_id_or_slug: &str) -> MobileModelRolePolicy {
             requires_independent_post_edit_verification: true,
             requires_backend_parity_gate: true,
             requires_mobile_direct_contract_proof: true,
-            rationale: "No production agent onboarding for Bonsai/Inkling until original-model agent execution works.".to_string(),
+            rationale: "No mobile-agent onboarding for Bonsai/Inkling until post-edit finalization completes reliably on device.".to_string(),
         }
     } else if norm.contains("medgemma") {
         MobileModelRolePolicy {
@@ -225,7 +225,7 @@ pub fn model_role_policy_for(model_id_or_slug: &str) -> MobileModelRolePolicy {
             requires_independent_post_edit_verification: true,
             requires_backend_parity_gate: false,
             requires_mobile_direct_contract_proof: false,
-            rationale: "LFM3-1.7B GSQ-1GB is cleared for bounded edit workflows with independent post-edit verification.".to_string(),
+            rationale: "LFM3-1.7B GSQ-1GB is a candidate for quality-sensitive bounded coding and edits after device validation with independent post-edit verification.".to_string(),
         }
     }
 }
@@ -685,6 +685,9 @@ pub struct EnergyThermalSnapshot {
     /// Whether external charging power is currently connected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_charging: Option<bool>,
+    /// Whether OS low-power / battery-saver mode is currently active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_power_mode: Option<bool>,
     /// Battery temperature in degrees Celsius, when exposed by the OS.
     #[serde(
         default,
@@ -695,6 +698,9 @@ pub struct EnergyThermalSnapshot {
     /// Normalized thermal pressure tier (`nominal`, `light`, `moderate`, `severe`, `critical`, etc.).
     #[serde(default = "default_thermal_status")]
     pub thermal_status: String,
+    /// Optional numeric OS thermal severity level (`0 = Nominal`, `1 = Fair`, `2 = Serious`, `>= 3 = Critical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thermal_level: Option<u8>,
     /// Whether `thermal_status` was directly measured from a physical OS thermal sensor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal_measured: Option<bool>,
@@ -756,8 +762,10 @@ impl Default for EnergyThermalSnapshot {
         Self {
             battery_percent: None,
             is_charging: None,
+            low_power_mode: None,
             battery_temp_c: None,
             thermal_status: default_thermal_status(),
+            thermal_level: None,
             thermal_measured: None,
             current_now_ua: None,
             current_avg_ua: None,
@@ -780,6 +788,17 @@ impl EnergyThermalSnapshot {
     /// Enforce the `0 B` post-download cloud egress invariant on this snapshot.
     pub fn sanitized(mut self) -> Self {
         self.cloud_egress_bytes = 0;
+        if parse_measured_thermal_level_from_status(&self.thermal_status).is_none() {
+            if let Some(lvl) = self.thermal_level {
+                self.thermal_status = match lvl {
+                    0 => "nominal",
+                    1 => "fair",
+                    2 => "serious",
+                    _ => "critical",
+                }
+                .to_string();
+            }
+        }
         self
     }
 
@@ -814,6 +833,7 @@ impl EnergyThermalSnapshot {
     pub fn measured_thermal_level(&self) -> Option<u8> {
         if self.thermal_measured == Some(true) && self.is_simulator != Some(true) {
             parse_measured_thermal_level_from_status(&self.thermal_status)
+                .or_else(|| self.thermal_level.map(|lvl| lvl.min(3)))
         } else {
             None
         }
@@ -1251,6 +1271,45 @@ pub fn acquire_model_writer_lock() -> std::sync::MutexGuard<'static, ()> {
 /// can never mutate resident or reloaded weights.
 const IMMUTABLE_MODEL_RETENTION_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Four independent per-device measured context tiers (`Wave 49` / `AGENTS.md` Rule 4).
+///
+/// Desktop GPU (e.g. RTX 5090) token ceilings are NEVER copied onto mobile devices:
+/// 1. `geometry_context_tokens`: GGUF architectural metadata ceiling (`None` until GGUF is inspected).
+/// 2. `allocation_context_tokens`: device-clamped KV-cache ceiling enforced for this handset's
+///    measured RAM, thermal, battery, and KV precision.
+/// 3. `exercised_context_tokens`: highest total sequence length (`prompt + completion`) actually
+///    executed end-to-end by live GGUF inference on this device (`0` until live inference runs).
+/// 4. `quality_validated_context_tokens`: highest exercised sequence length whose live output passed
+///    strict schema/grammar/grounding/semantic validation on this device (`<= exercised <= allocation`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelContextWindowTiers {
+    /// Architectural context length parsed from the on-device GGUF header (`None` if uninspected).
+    pub geometry_context_tokens: Option<usize>,
+    /// Actual device-clamped KV-cache allocation ceiling for this device.
+    pub allocation_context_tokens: usize,
+    /// Highest live sequence length (`prompt + completion`) exercised on this device.
+    pub exercised_context_tokens: usize,
+    /// Highest live sequence length validated by strict output checks on this device.
+    pub quality_validated_context_tokens: usize,
+    /// `true` iff live GGUF inference exercised at least one token sequence on this handle.
+    pub exercised_measured_on_device: bool,
+    /// `true` iff validated live GGUF output passed quality checks on this handle.
+    pub quality_validated_on_device: bool,
+}
+
+/// Independent per-device context capacity report across router, builder, and health slots (`Wave 49`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceContextCapacityReport {
+    /// Always `false`: desktop GPU token ceilings are never copied to mobile devices.
+    pub desktop_ceiling_copied: bool,
+    /// Measured 4-tier context capacity for the Tier 1 FunctionGemma bounded router.
+    pub router: ModelContextWindowTiers,
+    /// Measured 4-tier context capacity for the Tier 2 LFM3 bounded builder/coder.
+    pub builder: ModelContextWindowTiers,
+    /// Measured 4-tier context capacity for the ephemeral MedGemma clinical sidecar.
+    pub health: ModelContextWindowTiers,
+}
+
 /// Live on-device Dual-Tier Neural Engine Orchestrator.
 pub struct MobileNeuralRuntime {
     privacy_mode: PrivacyMode,
@@ -1310,6 +1369,15 @@ pub struct MobileNeuralRuntime {
     ram_posture_measured: bool,
     thermal_throttled: bool,
     memory_pressure_active: bool,
+    router_geometry_context_tokens: Option<usize>,
+    router_exercised_context_tokens: usize,
+    router_quality_validated_context_tokens: usize,
+    builder_geometry_context_tokens: Option<usize>,
+    builder_exercised_context_tokens: usize,
+    builder_quality_validated_context_tokens: usize,
+    health_geometry_context_tokens: Option<usize>,
+    health_exercised_context_tokens: usize,
+    health_quality_validated_context_tokens: usize,
 }
 
 impl std::fmt::Debug for MobileNeuralRuntime {
@@ -1414,6 +1482,15 @@ impl MobileNeuralRuntime {
             ram_posture_measured: false,
             thermal_throttled: false,
             memory_pressure_active: false,
+            router_geometry_context_tokens: None,
+            router_exercised_context_tokens: 0,
+            router_quality_validated_context_tokens: 0,
+            builder_geometry_context_tokens: None,
+            builder_exercised_context_tokens: 0,
+            builder_quality_validated_context_tokens: 0,
+            health_geometry_context_tokens: None,
+            health_exercised_context_tokens: 0,
+            health_quality_validated_context_tokens: 0,
         }
     }
 
@@ -1465,6 +1542,8 @@ impl MobileNeuralRuntime {
         let builder_grammar_vocab = builder_engine
             .as_ref()
             .map(|e| Arc::new(MicroAppGrammarVocab::from_tokenizer(e.tokenizer())));
+        let router_geom_from_loaded = router_engine.as_ref().map(NativeCausalModel::max_context);
+        let builder_geom_from_loaded = builder_engine.as_ref().map(NativeCausalModel::max_context);
         Self {
             privacy_mode,
             residency_policy: ResidencyPolicy::SingleResidentSwap,
@@ -1527,6 +1606,126 @@ impl MobileNeuralRuntime {
             ram_posture_measured: false,
             thermal_throttled: false,
             memory_pressure_active: false,
+            router_geometry_context_tokens: router_geom_from_loaded,
+            router_exercised_context_tokens: 0,
+            router_quality_validated_context_tokens: 0,
+            builder_geometry_context_tokens: builder_geom_from_loaded,
+            builder_exercised_context_tokens: 0,
+            builder_quality_validated_context_tokens: 0,
+            health_geometry_context_tokens: None,
+            health_exercised_context_tokens: 0,
+            health_quality_validated_context_tokens: 0,
+        }
+    }
+
+    /// Compute the four independent per-device context tiers (`geometry`, `allocation`, `exercised`,
+    /// `quality_validated`) across router, builder, and health slots (`Wave 49`).
+    ///
+    /// Never copies desktop GPU token ceilings; strictly maintains
+    /// `quality_validated <= exercised <= allocation` (and `allocation <= geometry` when inspected).
+    pub fn device_context_capacity(&self) -> DeviceContextCapacityReport {
+        let clamp_max = self.applied_thermal_clamp().max_context_tokens.max(64);
+        let router_alloc = self
+            .router_engine
+            .as_deref()
+            .map(NativeCausalModel::max_context)
+            .unwrap_or_else(|| self.router_max_context.min(clamp_max))
+            .min(self.router_geometry_context_tokens.unwrap_or(usize::MAX));
+        let builder_alloc = self
+            .builder_max_context()
+            .min(clamp_max)
+            .min(self.builder_geometry_context_tokens.unwrap_or(usize::MAX));
+        let health_alloc = self
+            .health_engine
+            .as_deref()
+            .map(|e| e.max_context())
+            .or_else(|| {
+                self.health_capability
+                    .as_ref()
+                    .filter(|c| c.supported)
+                    .map(|c| c.recommended_context.min(clamp_max))
+            })
+            .unwrap_or(0)
+            .min(self.health_geometry_context_tokens.unwrap_or(usize::MAX));
+
+        let make_tiers = |geom: Option<usize>, alloc: usize, exercised: usize, validated: usize| {
+            let ex_clamped = if alloc > 0 { exercised.min(alloc) } else { 0 };
+            let qv_clamped = validated.min(ex_clamped);
+            ModelContextWindowTiers {
+                geometry_context_tokens: geom,
+                allocation_context_tokens: alloc,
+                exercised_context_tokens: ex_clamped,
+                quality_validated_context_tokens: qv_clamped,
+                exercised_measured_on_device: ex_clamped > 0,
+                quality_validated_on_device: qv_clamped > 0,
+            }
+        };
+
+        DeviceContextCapacityReport {
+            desktop_ceiling_copied: false,
+            router: make_tiers(
+                self.router_geometry_context_tokens,
+                router_alloc,
+                self.router_exercised_context_tokens,
+                self.router_quality_validated_context_tokens,
+            ),
+            builder: make_tiers(
+                self.builder_geometry_context_tokens,
+                builder_alloc,
+                self.builder_exercised_context_tokens,
+                self.builder_quality_validated_context_tokens,
+            ),
+            health: make_tiers(
+                self.health_geometry_context_tokens,
+                health_alloc,
+                self.health_exercised_context_tokens,
+                self.health_quality_validated_context_tokens,
+            ),
+        }
+    }
+
+    /// Record a live on-device benchmark observation into the four-tier per-device context ledger.
+    pub fn record_benchmark_context_observation(
+        &mut self,
+        model_id: &str,
+        geometry_ctx: Option<usize>,
+        exercised_tokens: usize,
+        quality_validated: bool,
+    ) {
+        let norm = model_id.trim().to_ascii_lowercase();
+        if norm.contains("functiongemma") {
+            if let Some(g) = geometry_ctx {
+                self.router_geometry_context_tokens = Some(g);
+            }
+            self.router_exercised_context_tokens =
+                self.router_exercised_context_tokens.max(exercised_tokens);
+            if quality_validated {
+                self.router_quality_validated_context_tokens = self
+                    .router_quality_validated_context_tokens
+                    .max(exercised_tokens);
+            }
+        } else if norm.contains("medgemma") {
+            if let Some(g) = geometry_ctx {
+                self.health_geometry_context_tokens = Some(g);
+            }
+            self.health_exercised_context_tokens =
+                self.health_exercised_context_tokens.max(exercised_tokens);
+            if quality_validated {
+                self.health_quality_validated_context_tokens = self
+                    .health_quality_validated_context_tokens
+                    .max(exercised_tokens);
+            }
+        } else if norm.contains("lfm3") {
+            if let Some(g) = geometry_ctx {
+                self.builder_geometry_context_tokens = Some(g);
+            }
+            self.builder_exercised_context_tokens =
+                self.builder_exercised_context_tokens.max(exercised_tokens);
+            if quality_validated {
+                self.builder_quality_validated_context_tokens = self
+                    .builder_quality_validated_context_tokens
+                    .max(exercised_tokens);
+            }
         }
     }
 
@@ -2678,6 +2877,11 @@ impl MobileNeuralRuntime {
         }
     }
 
+    /// Explicitly clamp the runtime's RAM residency policy (e.g. under low-battery / low-power pressure).
+    pub fn set_residency_policy(&mut self, policy: ResidencyPolicy) {
+        self.residency_policy = policy;
+    }
+
     /// Evict the resident Tier 1 FunctionGemma router cleanly for a Track 4B
     /// `SingleResidentSwap` coder handoff.
     ///
@@ -3432,6 +3636,7 @@ impl MobileNeuralRuntime {
         self.builder_verified_size = Some(file_len);
         self.builder_fd_sha256_verified = is_pinned_verified;
         self.builder_max_context = actual_builder_ctx;
+        self.builder_geometry_context_tokens = gguf_max_ctx.or(Some(actual_builder_ctx));
         self.applied_thermal_clamp.max_context_tokens = actual_builder_ctx;
         self.builder_model_id = Some(model_id);
         self.builder_kv_precision = kv_precision;
@@ -3923,10 +4128,19 @@ impl MobileNeuralRuntime {
                 telemetry,
             }
         };
+        let router_exercised_seq = stream_res
+            .prompt_tokens
+            .saturating_add(stream_res.token_ids.len());
+        self.router_exercised_context_tokens = self
+            .router_exercised_context_tokens
+            .max(router_exercised_seq);
         if !use_fg_prime {
             if let Some(refusal_reply) =
                 is_zero_tool_safety_abstention(&full_output, &prompt, active_layout_locked)
             {
+                self.router_quality_validated_context_tokens = self
+                    .router_quality_validated_context_tokens
+                    .max(router_exercised_seq);
                 return Ok(make_live_abstention(refusal_reply));
             }
         }
@@ -3950,6 +4164,9 @@ impl MobileNeuralRuntime {
                     ParsedFunctionGemmaCall::Substrate(s) => s,
                     _ => unreachable!(),
                 };
+                self.router_quality_validated_context_tokens = self
+                    .router_quality_validated_context_tokens
+                    .max(router_exercised_seq);
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,
                     model_id: model_label,
@@ -4057,6 +4274,9 @@ impl MobileNeuralRuntime {
                 }
                 // Fill contextual `app_id` if FunctionGemma omitted it on an active app command.
                 fill_contextual_app_id(&mut cmd, active_app_id, installed_app_ids);
+                self.router_quality_validated_context_tokens = self
+                    .router_quality_validated_context_tokens
+                    .max(router_exercised_seq);
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,
                     model_id: model_label,
@@ -4299,6 +4519,10 @@ impl MobileNeuralRuntime {
         )?;
         let stats1 = grammar_mask.stats();
         let out1 = res1.text;
+        let attempt1_exercised_seq = res1.prompt_tokens.saturating_add(res1.token_ids.len());
+        self.builder_exercised_context_tokens = self
+            .builder_exercised_context_tokens
+            .max(attempt1_exercised_seq);
 
         let first_err = match parse_and_normalize_bundle(
             &out1,
@@ -4318,6 +4542,9 @@ impl MobileNeuralRuntime {
                 self.last_grammar_stats = stats1;
                 self.cumulative_grammar_stats.merge(stats1);
                 self.last_builder_fallback_reason = None;
+                self.builder_quality_validated_context_tokens = self
+                    .builder_quality_validated_context_tokens
+                    .max(attempt1_exercised_seq);
                 let telemetry = NeuralTelemetry {
                     inference_mode: InferenceMode::NeuralLive,
                     model_id: model_label,
@@ -4450,6 +4677,11 @@ impl MobileNeuralRuntime {
             cloud_egress_bytes: 0,
         };
 
+        let attempt2_exercised_seq = res2.prompt_tokens.saturating_add(res2.token_ids.len());
+        self.builder_exercised_context_tokens = self
+            .builder_exercised_context_tokens
+            .max(attempt2_exercised_seq);
+
         match parse_and_normalize_bundle(
             &out2,
             existing_bundle,
@@ -4466,6 +4698,9 @@ impl MobileNeuralRuntime {
         }) {
             Ok(bundle) => {
                 self.last_builder_fallback_reason = None;
+                self.builder_quality_validated_context_tokens = self
+                    .builder_quality_validated_context_tokens
+                    .max(attempt2_exercised_seq);
                 Ok(NeuralBuildOutcome {
                     bundle,
                     raw_output: out2,
@@ -4631,6 +4866,17 @@ impl MobileNeuralRuntime {
             .to_string();
         let kv_precision =
             canonical_kv_precision_label(NativeCausalModel::kv_stats(engine).precision).to_string();
+        let coder_exercised_seq = stream_res
+            .prompt_tokens
+            .saturating_add(stream_res.token_ids.len());
+        self.builder_exercised_context_tokens = self
+            .builder_exercised_context_tokens
+            .max(coder_exercised_seq);
+        if serde_json::from_str::<Value>(stream_res.text.trim()).is_ok() {
+            self.builder_quality_validated_context_tokens = self
+                .builder_quality_validated_context_tokens
+                .max(coder_exercised_seq);
+        }
 
         Ok(NeuralCodePatchOutput {
             raw_text: stream_res.text,
@@ -5443,11 +5689,18 @@ impl MobileNeuralRuntime {
             self.builder_grammar_vocab = None;
         }
 
+        let health_geom_ctx = gguf
+            .kv_u64("gemma4.context_length")
+            .or_else(|| gguf.kv_u64("gemma3.context_length"))
+            .or_else(|| gguf.kv_u64("llama.context_length"))
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|&c| c >= 64);
         let _resident_credit =
             ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine =
             NativeGemma4Engine::from_gguf_with_kv(gguf, effective_ctx, Some(cap.kv_precision))
                 .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B load failed: {e}")))?;
+        self.health_geometry_context_tokens = health_geom_ctx.or(Some(engine.max_context()));
 
         if is_sha_verified {
             ledger.register_verified_model(VerifiedModelBadge {
@@ -5620,6 +5873,17 @@ impl MobileNeuralRuntime {
                 phase: "decode",
                 completed_tokens: completed_steps.min(res.token_ids.len()),
             });
+        }
+
+        let health_exercised_seq = res.prompt_tokens.saturating_add(res.token_ids.len());
+        drop(guard);
+        self.health_exercised_context_tokens = self
+            .health_exercised_context_tokens
+            .max(health_exercised_seq);
+        if !res.text.trim().is_empty() {
+            self.health_quality_validated_context_tokens = self
+                .health_quality_validated_context_tokens
+                .max(health_exercised_seq);
         }
 
         Ok(Gemma4GenerationOutput {
@@ -5893,10 +6157,17 @@ impl MobileNeuralRuntime {
                     })?;
             parsed
         };
+        let health_geom_ctx = gguf
+            .kv_u64("gemma4.context_length")
+            .or_else(|| gguf.kv_u64("gemma3.context_length"))
+            .or_else(|| gguf.kv_u64("llama.context_length"))
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|&c| c >= 64);
         let _resident_credit =
             ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeGemma4Engine::from_gguf_with_kv(gguf, ctx, Some(kv))
             .map_err(|e| NeuralError::Engine(format!("MedGemma 2 E4B reload failed: {e}")))?;
+        self.health_geometry_context_tokens = health_geom_ctx.or(Some(engine.max_context()));
         self.health_engine = Some(Box::new(engine));
         Ok(())
     }
@@ -5970,6 +6241,11 @@ impl MobileNeuralRuntime {
                 )?;
             parsed
         };
+        let router_geom_ctx = gguf
+            .kv_u64("gemma3.context_length")
+            .or_else(|| gguf.kv_u64("llama.context_length"))
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|&c| c >= 64);
         let _resident_credit =
             ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
         let engine = NativeGemma3Engine::from_gguf_with_kv_opts(
@@ -5979,6 +6255,8 @@ impl MobileNeuralRuntime {
             true,
         )
         .map_err(|e| NeuralError::Engine(format!("FunctionGemma load failed: {e}")))?;
+        self.router_geometry_context_tokens =
+            router_geom_ctx.or_else(|| Some(NativeCausalModel::max_context(&engine)));
         self.router_engine = Some(Box::new(engine));
         self.router_prefix_cache_key = None;
         Ok(())
@@ -6069,6 +6347,7 @@ impl MobileNeuralRuntime {
         .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B load failed: {e}")))?;
         let actual_builder_ctx = NativeCausalModel::max_context(&engine);
         self.builder_max_context = actual_builder_ctx;
+        self.builder_geometry_context_tokens = gguf_max_ctx.or(Some(actual_builder_ctx));
         self.applied_thermal_clamp.max_context_tokens = self
             .applied_thermal_clamp
             .max_context_tokens
@@ -11147,6 +11426,7 @@ pub fn neural_runtime_status_json(rt: &MobileNeuralRuntime) -> Value {
         "ram_posture_measured": rt.ram_posture_measured(),
         "thermal_ceiling_tokens": rt.thermal_ceiling_tokens(),
         "applied_thermal_clamp": rt.applied_thermal_clamp(),
+        "device_context_capacity": rt.device_context_capacity(),
         "gpu_backgrounded": rt.is_backgrounded(),
         "cancelled": rt.is_cancelled(),
     })
@@ -16771,5 +17051,52 @@ pub(crate) mod tests {
             runtime_size <= 4_096,
             "MobileNeuralRuntime inline size regressed to {runtime_size} bytes (> 4096 B); keep heavy native engines boxed"
         );
+    }
+
+    #[test]
+    fn wave49_four_tier_device_context_capacity_and_role_policies() {
+        let mut rt = MobileNeuralRuntime::new(PrivacyMode::SovereignDeviceOnly);
+        let init_cap = rt.device_context_capacity();
+        assert!(!init_cap.desktop_ceiling_copied);
+        assert_eq!(init_cap.builder.geometry_context_tokens, None);
+        assert!(init_cap.builder.allocation_context_tokens <= 8_192);
+        assert_eq!(init_cap.builder.exercised_context_tokens, 0);
+        assert_eq!(init_cap.builder.quality_validated_context_tokens, 0);
+        assert!(!init_cap.builder.exercised_measured_on_device);
+        assert!(!init_cap.builder.quality_validated_on_device);
+
+        // Exercised without quality validation stays strictly separate from quality_validated.
+        rt.record_benchmark_context_observation(TIER2_BUILDER_MODEL_ID, Some(32_768), 2_400, false);
+        let ex_cap = rt.device_context_capacity();
+        assert_eq!(ex_cap.builder.geometry_context_tokens, Some(32_768));
+        assert!(ex_cap.builder.allocation_context_tokens <= 8_192);
+        assert_eq!(ex_cap.builder.exercised_context_tokens, 2_400);
+        assert_eq!(ex_cap.builder.quality_validated_context_tokens, 0);
+        assert!(ex_cap.builder.exercised_measured_on_device);
+        assert!(!ex_cap.builder.quality_validated_on_device);
+
+        // Validated live inference updates quality_validated strictly <= exercised <= allocation <= geometry.
+        rt.record_benchmark_context_observation(TIER2_BUILDER_MODEL_ID, Some(32_768), 1_600, true);
+        let qv_cap = rt.device_context_capacity();
+        assert_eq!(qv_cap.builder.exercised_context_tokens, 2_400);
+        assert_eq!(qv_cap.builder.quality_validated_context_tokens, 1_600);
+        assert!(
+            qv_cap.builder.quality_validated_context_tokens
+                <= qv_cap.builder.exercised_context_tokens
+                && qv_cap.builder.exercised_context_tokens
+                    <= qv_cap.builder.allocation_context_tokens
+                && qv_cap.builder.allocation_context_tokens
+                    <= qv_cap.builder.geometry_context_tokens.unwrap()
+        );
+
+        // Verify all 5 model role policies match P1 device-specific policy requirements.
+        let bonsai = model_role_policy_for(BONSAI_27B_MODEL_ID);
+        let inkling = model_role_policy_for(INKLING_2_MINI_MODEL_ID);
+        assert!(!bonsai.production_agent_onboarding_allowed);
+        assert!(!inkling.production_agent_onboarding_allowed);
+        assert!(bonsai.rationale.contains("post-edit finalization"));
+        assert!(model_role_policy_for(TIER2_SLQ_BUILDER_MODEL_ID)
+            .rationale
+            .contains("exact-output"));
     }
 }

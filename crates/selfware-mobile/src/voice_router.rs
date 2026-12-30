@@ -7227,6 +7227,10 @@ pub fn plan_mobile_runtime(profile: &MobileDeviceProfile) -> MobileRuntimePlan {
             )
         };
 
+    if profile.low_power_measured && profile.low_power_mode {
+        max_ctx = max_ctx.min(8_192);
+    }
+
     if profile.thermal_measured {
         match profile.thermal_state {
             ThermalState::Nominal | ThermalState::Fair => {}

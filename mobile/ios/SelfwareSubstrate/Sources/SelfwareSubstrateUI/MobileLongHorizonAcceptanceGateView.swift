@@ -366,9 +366,17 @@ public struct MobileLongHorizonAcceptanceGateView: View {
                     && (onRes["pending_task_id"] as? String) == "task_ios_continuity_01"
                 rows.append(("gate2_role_policy_and_continuity", gate2Ok, "consent+continuity"))
 
-                // Gate 3 Phase 1: Commit guarded mutation with `interrupt_before_ack: true`!
+                // Gate 3 Phase 1: Stage pre-crash bound approval AND commit guarded mutation with `interrupt_before_ack: true`!
                 let rec0 = parseJsonDict(try client.reconcileMutationCheckpointsJson())
                 let preCrashGen = (rec0["durable_op_generation"] as? NSNumber)?.uint64Value ?? 1
+                let preCrashStaged = parseJsonDict(try client.voiceCommandWithContextRawJson(
+                    transcript: "Undo last change to \(appId)",
+                    activeAppId: appId,
+                    uxContextJson: nil
+                ))
+                let preCrashApprovalId = (preCrashStaged["approval_id"] as? String) ?? ""
+                let preCrashApprovalSha = (preCrashStaged["approval_binding_sha256"] as? String) ?? ""
+                let preCrashApprovalGen = (preCrashStaged["op_generation"] as? NSNumber)?.uint64Value ?? preCrashGen
                 let rawAppJson = try client.getMicroAppRawJson(appId: appId)
                 let appDoc = parseJsonDict(rawAppJson)
                 var bundleDict = (appDoc["bundle"] as? [String: Any]) ?? [:]
@@ -388,11 +396,15 @@ public struct MobileLongHorizonAcceptanceGateView: View {
                     && (commit1["stage"] as? String) == "committed_unacked"
                     && committedGen == preCrashGen + 1
                     && !v1Sha.isEmpty
+                    && !preCrashApprovalId.isEmpty
                 rows.append(("gate3_phase1_committed_unacked", phase1CommitOk, "gen=\(committedGen)"))
 
                 let handoff: [String: Any] = [
                     "app_id": appId,
                     "pre_crash_gen": preCrashGen,
+                    "pre_crash_approval_id": preCrashApprovalId,
+                    "pre_crash_approval_sha": preCrashApprovalSha,
+                    "pre_crash_approval_gen": preCrashApprovalGen,
                     "committed_gen": committedGen,
                     "v1_sha256": v1Sha,
                     "gate1_ok": gate1Ok,
@@ -421,6 +433,9 @@ public struct MobileLongHorizonAcceptanceGateView: View {
             let handoff = (try JSONSerialization.jsonObject(with: hRaw) as? [String: Any]) ?? [:]
             let appId = (handoff["app_id"] as? String) ?? ""
             let preCrashGen = (handoff["pre_crash_gen"] as? NSNumber)?.uint64Value ?? 1
+            let preCrashApprovalId = (handoff["pre_crash_approval_id"] as? String) ?? ""
+            let preCrashApprovalSha = (handoff["pre_crash_approval_sha"] as? String) ?? ""
+            let preCrashApprovalGen = (handoff["pre_crash_approval_gen"] as? NSNumber)?.uint64Value ?? preCrashGen
             let committedGen = (handoff["committed_gen"] as? NSNumber)?.uint64Value ?? 2
             let v1Sha = (handoff["v1_sha256"] as? String) ?? ""
             let gate1Ok = (handoff["gate1_ok"] as? Bool) == true
@@ -466,7 +481,7 @@ public struct MobileLongHorizonAcceptanceGateView: View {
             ])))
             let newerGen = (commit2["committed_op_generation"] as? NSNumber)?.uint64Value ?? 0
 
-            // Step 5: Stale completion carrying pre-crash `preCrashGen` MUST fail closed!
+            // Step 5: Stale completion AND stale pre-crash bound approval carrying `preCrashGen` MUST fail closed!
             var staleBundle = bundle2
             staleBundle["title"] = "STALE OVERWRITE MUST FAIL"
             let staleRes = parseJsonDict(try client2.commitGuardedMutationJson(requestJson: encodeJson([
@@ -474,6 +489,19 @@ public struct MobileLongHorizonAcceptanceGateView: View {
                 "expected_op_generation": preCrashGen,
                 "bundle": staleBundle,
             ])))
+            let staleApprovalRes = parseJsonDict(try client2.voiceCommandWithContextRawJson(
+                transcript: "Undo last change to \(appId)",
+                activeAppId: appId,
+                uxContextJson: encodeJson([
+                    "host_approval": [
+                        "approved": true,
+                        "approval_id": preCrashApprovalId,
+                        "approval_binding_sha256": preCrashApprovalSha,
+                        "canonical_action": "rollback_micro_app",
+                        "op_generation": preCrashApprovalGen,
+                    ]
+                ])
+            ))
             let loadedFinal = parseJsonDict(try client2.getMicroAppRawJson(appId: appId))
             let finalBundle = (loadedFinal["bundle"] as? [String: Any]) ?? [:]
             let gate3Ok = reconciledOk
@@ -482,6 +510,8 @@ public struct MobileLongHorizonAcceptanceGateView: View {
                 && (staleRes["ok"] as? Bool) == false
                 && (staleRes["error_code"] as? String) == "stale_op_generation"
                 && (staleRes["side_effects_executed"] as? Bool) == false
+                && (staleApprovalRes["ok"] as? Bool) == false
+                && (staleApprovalRes["side_effects_executed"] as? Bool) == false
                 && (finalBundle["title"] as? String) == "Omni iOS Newer Work v4"
             rows.append(("gate3_omni_sigkill_recovery", gate3Ok, "gen=\(committedGen)->\(newerGen)"))
 
@@ -537,8 +567,27 @@ public struct MobileLongHorizonAcceptanceGateView: View {
                 voiceInstruction: "Post-cancel iOS restart verification"
             ) { _ in true }
             let ledger = try client2.privacyLedger()
+            // Wave 49: Verify unplugged low-battery pressure (`12%`) clamping + 4-tier device context capacity
+            _ = try? client2.recordEnergySnapshot(snapshotJson: encodeJson([
+                "platform": "ios",
+                "battery_percent": 12,
+                "is_charging": false,
+                "low_power_mode": false,
+                "thermal_level": 0,
+                "thermal_measured": true,
+                "jetsam_available_ram_mb": readJetsamAvailMb(),
+                "jetsam_available_measured": true,
+            ]))
+            let probeBat = parseJsonDict(try client2.probeDeviceRawJson())
+            let batProf = (probeBat["profile"] as? [String: Any]) ?? [:]
+            let batPlan = (probeBat["plan"] as? [String: Any]) ?? [:]
+            let ctxCap = (probeBat["device_context_capacity"] as? [String: Any]) ?? [:]
+            let batteryPressureOk = ((batProf["low_power_mode"] as? Bool) == true)
+                && ((batPlan["kv_precision"] as? String) == "TurboQuantK3V2")
+                && (((batPlan["max_context_tokens"] as? NSNumber)?.intValue ?? 999999) <= 8192)
+                && ((ctxCap["desktop_ceiling_copied"] as? Bool) == false)
             let gate4Ok = ledger.cloudBytesSent == 0
-            let gate5Ok = cancelOk && cancelMs < 250.0
+            let gate5Ok = cancelOk && cancelMs < 250.0 && batteryPressureOk
             rows.append(("gate4_scoped_offline_ledger", gate4Ok, "cloud_tx=\(ledger.cloudBytesSent)B"))
             rows.append(("gate5_soak_jetsam_cancel", gate5Ok, String(format: "cancel=%.2fms", cancelMs)))
 

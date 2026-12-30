@@ -96,8 +96,10 @@ fn energy_snapshot_and_neural_telemetry_enforce_zero_egress_and_peak_rss() {
     let tampered = EnergyThermalSnapshot {
         battery_percent: Some(74),
         is_charging: Some(true),
+        low_power_mode: None,
         battery_temp_c: Some(31.4),
         thermal_status: "nominal".to_string(),
+        thermal_level: Some(0),
         thermal_measured: Some(true),
         current_now_ua: Some(382_600),
         current_avg_ua: Some(410_000),
