@@ -6628,9 +6628,12 @@ mod tests {
         );
 
         // 4. Non-owner UID check fails closed (`st_uid != geteuid()`).
-        let uid_err =
-            verify_expected_owner_uid(1001, 1000, &user_queue_path).expect_err("UID mismatch");
-        assert!(uid_err.to_string().contains("owned by uid 1001"));
+        #[cfg(unix)]
+        {
+            let uid_err =
+                verify_expected_owner_uid(1001, 1000, &user_queue_path).expect_err("UID mismatch");
+            assert!(uid_err.to_string().contains("owned by uid 1001"));
+        }
     }
 
     #[test]

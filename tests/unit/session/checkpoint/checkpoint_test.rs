@@ -2172,6 +2172,7 @@ fn atomic_replace_refuses_symlink_source() {
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "old bytes");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn direct_atomic_replace_failure_never_moves_destination_aside() {
     let dir = tempdir().unwrap();
