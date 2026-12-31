@@ -935,7 +935,7 @@ fn normalize_checkpoint_path(raw: &str) -> Option<PathBuf> {
     normalize_checkpoint_path_with_root(raw, &base_root)
 }
 
-fn normalize_checkpoint_path_with_root(raw: &str, base_root: &Path) -> Option<PathBuf> {
+pub(super) fn normalize_checkpoint_path_with_root(raw: &str, base_root: &Path) -> Option<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() || raw.contains('\0') {
         return None;
@@ -1048,7 +1048,7 @@ fn basename_is_build_or_dependency_file(basename: &str) -> bool {
 /// Deliberately conservative allow-list for text/document/config artifacts.
 /// Unknown extensions continue through the existing source-code gate rather
 /// than gaining a new completion bypass.
-fn path_is_non_code_artifact(path: &Path) -> bool {
+pub(super) fn path_is_non_code_artifact(path: &Path) -> bool {
     let basename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2149,7 +2149,7 @@ impl Agent {
     /// stale until another read occurs.
     pub(super) fn non_code_artifact_readback(&self) -> Option<NonCodeArtifactReadback> {
         let checkpoint = self.current_checkpoint.as_ref()?;
-        let base_root = crate::tools::workspace_root::current_path();
+        let base_root = self.effective_readback_root();
         let task = if self.current_task_context.trim().is_empty() {
             checkpoint.task_description.as_str()
         } else {
@@ -2224,135 +2224,18 @@ impl Agent {
         let mut missing_paths = Vec::new();
         let mut latest_missing_write_index: Option<usize> = None;
         for (normalized_write, (display_path, write_index)) in latest_writes {
-            // String forms of the written path, used to recognize a shell-based
-            // read of it (normalized_write is a PathBuf).
-            let write_basename = normalized_write
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let write_full = normalized_write.to_string_lossy().to_string();
             let has_fresh_readback = checkpoint
                 .tool_calls
                 .iter()
                 .enumerate()
                 .skip(write_index + 1)
                 .any(|(_, call)| {
-                    if !call.success {
-                        return false;
-                    }
-                    let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
-                        return false;
-                    };
-                    // (a) A full-file `file_read` of the same path that actually returned
-                    // verified whole-file bytes (never an error, `unchanged_since_turn` stub,
-                    // compacted stub, or metadata-only stub) matching disk when on disk.
-                    if call.tool_name == "file_read" {
-                        if args.get("line_range").is_some_and(|range| !range.is_null()) {
-                            return false;
-                        }
-                        let Some(raw_res) = call.result.as_deref() else {
-                            return false;
-                        };
-                        let Some((parsed_path, is_whole, read_content)) =
-                            super::task_runner::parse_verified_file_read_payload(
-                                raw_res,
-                                Some(&call.arguments),
-                            )
-                        else {
-                            return false;
-                        };
-                        if !is_whole {
-                            return false;
-                        }
-                        let path_matches = args
-                            .get("path")
-                            .and_then(Value::as_str)
-                            .or(parsed_path.as_deref())
-                            .and_then(|p| normalize_checkpoint_path_with_root(p, &base_root))
-                            .is_some_and(|read_path| read_path == normalized_write);
-                        if !path_matches {
-                            return false;
-                        }
-                        if std::fs::symlink_metadata(&normalized_write).is_ok() {
-                            let Ok(disk_text) = std::fs::read_to_string(&normalized_write) else {
-                                return false;
-                            };
-                            let strict_eq = super::task_runner::evaluate_output_contract(
-                                &read_content,
-                                &disk_text,
-                            )
-                            .exact_bytes_match;
-                            let eof_eq = super::task_runner::evaluate_output_contract(
-                                read_content
-                                    .strip_suffix("\r\n")
-                                    .or_else(|| read_content.strip_suffix('\n'))
-                                    .unwrap_or(&read_content),
-                                disk_text
-                                    .strip_suffix("\r\n")
-                                    .or_else(|| disk_text.strip_suffix('\n'))
-                                    .unwrap_or(&disk_text),
-                            )
-                            .exact_bytes_match;
-                            if !strict_eq && !eof_eq {
-                                return false;
-                            }
-                        }
-                        return true;
-                    }
-                    // (b) A shell/PTY read of the same file (cat/grep/head/tail/…)
-                    // counts as content-verification for a NON-CODE artifact — the
-                    // model legitimately confirms a docs/markdown/config edit this
-                    // way, and demanding a `file_read` instead caused a doom-loop.
-                    // The command's FIRST shell word must be an actual reader:
-                    // containing a reader token anywhere credited `rm notes.txt`
-                    // as a readback of the file it destroys.
-                    if matches!(call.tool_name.as_str(), "shell_exec" | "pty_shell") {
-                        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-                            let is_reader = super::tool_dispatch::shell_command_is_reader(cmd);
-                            let mentions_file = (!write_basename.is_empty()
-                                && cmd.contains(&write_basename))
-                                || cmd.contains(&write_full);
-                            if !(is_reader && mentions_file) {
-                                return false;
-                            }
-                            let Some(raw_res) = call.result.as_deref() else {
-                                return false;
-                            };
-                            if raw_res.trim().is_empty() {
-                                return false;
-                            }
-                            let disk_text_opt =
-                                if std::fs::symlink_metadata(&normalized_write).is_ok() {
-                                    let Ok(dt) = std::fs::read_to_string(&normalized_write) else {
-                                        return false;
-                                    };
-                                    Some(dt)
-                                } else {
-                                    None
-                                };
-                            if let Ok(v) = serde_json::from_str::<Value>(raw_res) {
-                                if v.get("error").is_some() {
-                                    return false;
-                                }
-                                if v.get("exit_code")
-                                    .and_then(Value::as_i64)
-                                    .is_some_and(|code| code != 0)
-                                {
-                                    return false;
-                                }
-                                if disk_text_opt.as_ref().is_some_and(|dt| !dt.is_empty())
-                                    && v.get("stdout")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(str::is_empty)
-                                {
-                                    return false;
-                                }
-                            }
-                            return true;
-                        }
-                    }
-                    false
+                    verified_post_write_readback_matches_disk(
+                        call,
+                        &normalized_write,
+                        &base_root,
+                        true,
+                    )
                 });
             if !has_fresh_readback {
                 missing_paths.push(display_path);
@@ -7560,6 +7443,110 @@ pub(crate) struct BuiltRequirementsAuditPrompt {
     pub reasons: Vec<String>,
 }
 
+/// Fail-closed post-write readback verifier shared by [`Agent::non_code_artifact_readback`],
+/// [`Agent::post_mutation_readback_verified`], and [`Agent::file_was_read_back_after_last_write`].
+///
+/// Requires `normalized_write` to exist on disk as a regular readable UTF-8 file (never a
+/// missing path, symlink, directory, or unreadable `EACCES` file/parent), and requires the
+/// tool result to carry verified whole-file bytes matching disk (`strict_eq || eof_eq`).
+pub(super) fn verified_post_write_readback_matches_disk(
+    call: &crate::session::checkpoint::ToolCallLog,
+    normalized_write: &Path,
+    base_root: &Path,
+    allow_shell_reader: bool,
+) -> bool {
+    if !call.success {
+        return false;
+    }
+    let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::symlink_metadata(normalized_write) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(disk_text) = std::fs::read_to_string(normalized_write) else {
+        return false;
+    };
+    let bytes_match_disk = |observed: &str| -> bool {
+        let strict_eq =
+            super::task_runner::evaluate_output_contract(observed, &disk_text).exact_bytes_match;
+        let eof_eq = super::task_runner::evaluate_output_contract(
+            observed
+                .strip_suffix("\r\n")
+                .or_else(|| observed.strip_suffix('\n'))
+                .unwrap_or(observed),
+            disk_text
+                .strip_suffix("\r\n")
+                .or_else(|| disk_text.strip_suffix('\n'))
+                .unwrap_or(&disk_text),
+        )
+        .exact_bytes_match;
+        strict_eq || eof_eq
+    };
+
+    if call.tool_name == "file_read" {
+        if args.get("line_range").is_some_and(|range| !range.is_null()) {
+            return false;
+        }
+        let Some(raw_res) = call.result.as_deref() else {
+            return false;
+        };
+        let Some((parsed_path, is_whole, read_content)) =
+            super::task_runner::parse_verified_file_read_payload(raw_res, Some(&call.arguments))
+        else {
+            return false;
+        };
+        if !is_whole {
+            return false;
+        }
+        let path_matches = ["path", "file_path", "file", "filepath"]
+            .iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_str))
+            .or(parsed_path.as_deref())
+            .and_then(|p| normalize_checkpoint_path_with_root(p, base_root))
+            .is_some_and(|read_path| read_path == normalized_write);
+        return path_matches && bytes_match_disk(&read_content);
+    }
+
+    if allow_shell_reader && matches!(call.tool_name.as_str(), "shell_exec" | "pty_shell") {
+        let Some(cmd) = args.get("command").and_then(Value::as_str) else {
+            return false;
+        };
+        let write_basename = normalized_write
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let write_full = normalized_write.to_string_lossy();
+        let is_reader = super::tool_dispatch::shell_command_is_reader(cmd);
+        let mentions_file = (!write_basename.is_empty() && cmd.contains(write_basename))
+            || cmd.contains(&*write_full);
+        if !(is_reader && mentions_file) {
+            return false;
+        }
+        let Some(raw_res) = call.result.as_deref() else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(raw_res) else {
+            return false;
+        };
+        if !v.is_object() || v.get("error").is_some() {
+            return false;
+        }
+        if v.get("exit_code").and_then(Value::as_i64) != Some(0) {
+            return false;
+        }
+        let Some(stdout) = v.get("stdout").and_then(Value::as_str) else {
+            return false;
+        };
+        return bytes_match_disk(stdout);
+    }
+
+    false
+}
+
 const LOCAL_AUDITOR_SYSTEM_PREFIX: &str =
     "CRITICAL INSTRUCTION: DO NOT use <think> blocks, chain-of-thought, self-debate, or prose \
      analysis in your response. You are auditing an ALREADY-COMPLETED coding run; do NOT attempt \
@@ -11664,7 +11651,10 @@ mod m4_completion_gate_tests {
                     timestamp: chrono::Utc::now(),
                     tool_name: "file_read".into(),
                     arguments: r#"{"path":"bench.txt"}"#.into(),
-                    result: Some("SELFWARE_BENCH_OK\n".into()),
+                    result: Some(
+                        r#"{"content":"SELFWARE_BENCH_OK\n","total_lines":1,"truncated":false}"#
+                            .into(),
+                    ),
                     success: true,
                     duration_ms: Some(1),
                 });
@@ -11723,7 +11713,10 @@ mod m4_completion_gate_tests {
                 timestamp: chrono::Utc::now(),
                 tool_name: "file_read".into(),
                 arguments: r#"{"path":"app.py"}"#.into(),
-                result: Some("def answer():\n    return 2".into()),
+                result: Some(
+                    r#"{"content":"def answer():\n    return 2","total_lines":2,"truncated":false}"#
+                        .into(),
+                ),
                 success: true,
                 duration_ms: Some(1),
             });
@@ -11766,7 +11759,10 @@ mod m4_completion_gate_tests {
                     timestamp: chrono::Utc::now(),
                     tool_name: "file_read".into(),
                     arguments: r#"{"path":"app.py"}"#.into(),
-                    result: Some("def answer():\n    return 2\n".into()),
+                    result: Some(
+                        r#"{"content":"def answer():\n    return 2\n","total_lines":2,"truncated":false}"#
+                            .into(),
+                    ),
                     success: true,
                     duration_ms: Some(1),
                 });
@@ -12030,5 +12026,111 @@ mod m4_completion_gate_tests {
             .unwrap_or("")
             .contains("FINAL RETRY:"));
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn w46_byteless_and_unreadable_readbacks_never_pass_artifact_or_shell_credit_and_summary_matches(
+    ) {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("restricted");
+        std::fs::create_dir_all(&sub).unwrap();
+        let notes = sub.join("notes.md");
+        std::fs::write(&notes, "status: ok\n").unwrap();
+
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        let mut agent = crate::tools::workspace_root::scope(
+            root.clone(),
+            crate::agent::Agent::new(crate::test_support::mock_agent_config(
+                "http://127.0.0.1:9/v1",
+            )),
+        )
+        .await
+        .unwrap();
+        agent.current_task_context = "Update restricted/notes.md.".to_string();
+        agent.has_written_any_file = true;
+        agent.mutation_sequence = 1;
+
+        // 1. Non-JSON byteless `file_read` ("ok") MUST NOT pass artifact readback even when file is on disk.
+        let mut cp_byteless = crate::agent::TaskCheckpoint::new(
+            "byteless-ok".to_string(),
+            "Update restricted/notes.md.".to_string(),
+        );
+        cp_byteless.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: r#"{"path":"restricted/notes.md","content":"status: ok\n"}"#.to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+        cp_byteless.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_read".to_string(),
+            arguments: r#"{"path":"restricted/notes.md"}"#.to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+        agent.current_checkpoint = Some(cp_byteless);
+        let rb_byteless = agent.non_code_artifact_readback().unwrap();
+        assert_eq!(rb_byteless.missing_paths, vec!["restricted/notes.md"]);
+        assert!(!agent.post_mutation_readback_verified());
+
+        // 2. Real JSON `shell_exec` `cat` readback passes BOTH `non_code_artifact_readback` AND
+        //    `post_mutation_readback_verified` (so summary reports `read-back verified`).
+        let mut cp_shell = crate::agent::TaskCheckpoint::new(
+            "shell-cat".to_string(),
+            "Update restricted/notes.md.".to_string(),
+        );
+        cp_shell.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "file_write".to_string(),
+            arguments: r#"{"path":"restricted/notes.md","content":"status: ok\n"}"#.to_string(),
+            result: Some("ok".to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+        cp_shell.log_tool_call(ToolCallLog {
+            timestamp: chrono::Utc::now(),
+            tool_name: "shell_exec".to_string(),
+            arguments: r#"{"command":"cat restricted/notes.md"}"#.to_string(),
+            result: Some(r#"{"exit_code":0,"stdout":"status: ok\n","stderr":""}"#.to_string()),
+            success: true,
+            duration_ms: Some(1),
+        });
+        agent.current_checkpoint = Some(cp_shell);
+        assert!(agent
+            .non_code_artifact_readback()
+            .unwrap()
+            .missing_paths
+            .is_empty());
+        assert!(agent.post_mutation_readback_verified());
+        assert!(agent.task_satisfied_by_readback_verification());
+
+        // 3. Unreadable parent directory (`chmod 000`, so `symlink_metadata` returns `Err(EACCES)`)
+        //    or missing file MUST NEVER receive clean readback credit on `file_read` OR `shell_exec`.
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::symlink_metadata(&notes).is_err() {
+                assert_eq!(
+                    agent.non_code_artifact_readback().unwrap().missing_paths,
+                    vec!["restricted/notes.md"],
+                    "unreadable EACCES path must NEVER earn clean readback credit"
+                );
+                assert!(!agent.post_mutation_readback_verified());
+            }
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_file(&notes).unwrap();
+        assert_eq!(
+            agent.non_code_artifact_readback().unwrap().missing_paths,
+            vec!["restricted/notes.md"],
+            "deleted/missing file must NEVER earn clean readback credit"
+        );
+        assert!(!agent.post_mutation_readback_verified());
     }
 }

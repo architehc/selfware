@@ -483,14 +483,14 @@ pub fn compute_gguf_geometry_fit_by_kv_mode(
     pf: &super::gguf_preflight::GgufPreflight,
     hw: &super::hardware_probe::HardwareProfile,
 ) -> KvModeGeometryFit {
-    if pf.tensor_count == 0 || pf.total_tensor_bytes == 0 || !hw.ram_available_measured {
+    if pf.tensor_count == 0
+        || pf.total_tensor_bytes == 0
+        || pf.context_length == 0
+        || !hw.ram_available_measured
+    {
         return KvModeGeometryFit::default();
     }
-    let native_ctx = if pf.context_length > 0 {
-        pf.context_length as usize
-    } else {
-        32_768
-    };
+    let native_ctx = pf.context_length as usize;
     let swa_full = !pf.is_inkling2_loop();
     let (usable_ram_bytes, usable_vram_bytes) = usable_planning_ceilings_bytes(hw);
     let solve_for = |precision: KvPrecision| -> usize {
@@ -6576,28 +6576,34 @@ fn run_inference_worker(
                 headers_ready_tx,
             } => {
                 let mut headers_ready_tx = Some(headers_ready_tx);
-                let mut streamed_pieces = 0usize;
-                let has_native_tokenizer = model.tokenizer().is_some();
-                let flush_flush_threshold = if has_native_tokenizer {
-                    2usize
-                } else {
-                    (NATIVE_SSE_CHANNEL_CAPACITY / 2).max(1)
-                };
+                let mut pre_header_events: Vec<StreamTokenEvent> = Vec::new();
                 let mut aborted = false;
                 let rt_ref = rt_handle.as_ref();
-                if preopened_think
-                    && !buffer_for_tool_extraction
-                    && !send_stream_event_bounded(
+                // On CpuSimd no runtime GPU->CPU fallback can occur during decode, so HTTP
+                // headers can flush immediately while live token streaming uses bounded-channel
+                // backpressure. On GPU backends, buffer pieces until post-generation backend
+                // observation so HTTP headers (`x-selfware-compute-backend` / CUDA ordinal)
+                // never latch a GPU backend after 2 tokenizer pieces before a later CPU fallback.
+                if model.compute_backend() == ComputeBackendKind::CpuSimd {
+                    if let Some(tx) = headers_ready_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                if preopened_think && !buffer_for_tool_extraction {
+                    let meta_ev = StreamTokenEvent::PromptMeta {
+                        preopened_think: true,
+                    };
+                    if headers_ready_tx.is_some() {
+                        pre_header_events.push(meta_ev);
+                    } else if !send_stream_event_bounded(
                         rt_ref,
                         &event_tx,
-                        StreamTokenEvent::PromptMeta {
-                            preopened_think: true,
-                        },
+                        meta_ev,
                         &job_cancel,
                         &shutdown_tok,
-                    )
-                {
-                    aborted = true;
+                    ) {
+                        aborted = true;
+                    }
                 }
                 let mut marked_decode = false;
                 let exec_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6619,16 +6625,13 @@ fn run_inference_worker(
                             return false;
                         }
                         if !buffer_for_tool_extraction {
-                            streamed_pieces = streamed_pieces.saturating_add(1);
-                            if streamed_pieces >= flush_flush_threshold {
-                                if let Some(tx) = headers_ready_tx.take() {
-                                    let _ = tx.send(());
-                                }
-                            }
-                            if !send_stream_event_bounded(
+                            let piece_ev = StreamTokenEvent::Piece(piece.to_owned());
+                            if headers_ready_tx.is_some() {
+                                pre_header_events.push(piece_ev);
+                            } else if !send_stream_event_bounded(
                                 rt_ref,
                                 &event_tx,
-                                StreamTokenEvent::Piece(piece.to_owned()),
+                                piece_ev,
                                 &job_cancel,
                                 &shutdown_tok,
                             ) {
@@ -6777,6 +6780,17 @@ fn run_inference_worker(
                     let _ = tx.send(());
                 }
                 if !was_cancelled {
+                    for buffered_ev in pre_header_events {
+                        if !send_stream_event_bounded(
+                            rt_ref,
+                            &event_tx,
+                            buffered_ev,
+                            &job_cancel,
+                            &shutdown_tok,
+                        ) {
+                            break;
+                        }
+                    }
                     let terminal_event = match outcome {
                         Ok((res, obs)) => {
                             StreamTokenEvent::Finished(Box::new(res), obs, post_backend, post_cuda)
@@ -11968,13 +11982,7 @@ async fn spawn_native_openai_server_with_config_checked(
             let id_lc = model.model_id().to_ascii_lowercase();
             id_lc.contains("looped") || id_lc.contains("omni") || id_lc.contains("latent")
         });
-    let geometry_fit_by_kv_mode = model.geometry_fit_by_kv_mode().unwrap_or_else(|| {
-        KvModeGeometryFit::uniform(
-            model
-                .measured_max_context()
-                .unwrap_or_else(|| model.max_context()),
-        )
-    });
+    let geometry_fit_by_kv_mode = model.geometry_fit_by_kv_mode().unwrap_or_default();
     let live_compute_backend = Arc::new(AtomicU8::new(encode_compute_backend(
         model.compute_backend(),
     )));
@@ -27402,6 +27410,169 @@ mod tests {
         assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
         let bad_body: Value = bad.json().await.unwrap();
         assert_eq!(bad_body["error"]["code"], "unknown_lora_adapter");
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn w46_streaming_headers_never_latch_gpu_after_two_tokenizer_pieces_and_missing_geometry_fit_stays_zero(
+    ) {
+        use crate::engine::gguf_loader::{GgufTokenizer, TOKEN_TYPE_NORMAL};
+
+        struct LatePieceFallbackModel {
+            tok: GgufTokenizer,
+            fell_back: AtomicBool,
+        }
+        impl NativeCausalModel for LatePieceFallbackModel {
+            fn model_id(&self) -> &str {
+                "late-fallback-lfm3"
+            }
+            fn architecture(&self) -> &str {
+                "lfm3"
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn compute_backend(&self) -> ComputeBackendKind {
+                if self.fell_back.load(Ordering::Acquire) {
+                    ComputeBackendKind::CpuSimd
+                } else {
+                    ComputeBackendKind::NvidiaCuda
+                }
+            }
+            fn cuda_device_ordinal(&self) -> Option<u32> {
+                (!self.fell_back.load(Ordering::Acquire)).then_some(0)
+            }
+            fn cuda_device_name(&self) -> Option<String> {
+                (!self.fell_back.load(Ordering::Acquire)).then(|| "RTX 5090".to_string())
+            }
+            fn max_context(&self) -> usize {
+                32_768
+            }
+            fn measured_max_context(&self) -> Option<usize> {
+                Some(32_768)
+            }
+            fn geometry_fit_by_kv_mode(&self) -> Option<KvModeGeometryFit> {
+                None
+            }
+            fn tokenizer(&self) -> Option<&GgufTokenizer> {
+                Some(&self.tok)
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                sample_kv_stats(8, 256)
+            }
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                // Emit 4 pieces BEFORE falling back to CPU on piece 5 (defeating any 2-piece latch!).
+                for p in ["one ", "two ", "three ", "four "] {
+                    if !on_piece(p) {
+                        break;
+                    }
+                }
+                self.fell_back.store(true, Ordering::Release);
+                crate::engine::compute_backend::notify_runtime_cpu_fallback_observer();
+                let _ = on_piece("five");
+                Ok(NativeStreamResult {
+                    text: "one two three four five".to_string(),
+                    token_ids: vec![2, 3, 4, 5, 6],
+                    prompt_tokens: 6,
+                    prefill_ms: 5.0,
+                    decode_ms: 5.0,
+                    prompt_tps: 1200.0,
+                    decode_tps: 1000.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+            fn reset_kv(&mut self) {}
+        }
+
+        let vocab = vec![
+            "<bos>".to_string(),
+            "<eos>".to_string(),
+            "one".to_string(),
+            "two".to_string(),
+            "three".to_string(),
+            "four".to_string(),
+            "five".to_string(),
+        ];
+        let tok = GgufTokenizer::from_gpt2_parts(
+            vocab.clone(),
+            vec![TOKEN_TYPE_NORMAL; vocab.len()],
+            &[],
+            "lfm2",
+            0,
+            1,
+            Some(1),
+            false,
+        )
+        .expect("synthetic tokenizer");
+
+        let handle = spawn_native_openai_server(
+            Box::new(LatePieceFallbackModel {
+                tok,
+                fell_back: AtomicBool::new(false),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .unwrap();
+        let client = test_http_client();
+
+        // 1. Missing `geometry_fit_by_kv_mode()` MUST report 0 (unmeasured), NEVER `max_context` (32768).
+        let health: Value = client
+            .get(handle.health_url())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["capacity_evidence"]["geometry_fit_tokens"], 0);
+        assert_eq!(
+            health["capacity_evidence"]["geometry_fit_by_kv_mode"]["q8_0"],
+            0
+        );
+        assert_eq!(
+            health["capacity_evidence"]["server_allocated_tokens"],
+            32_768
+        );
+
+        // 2. Streaming chat with real tokenizer (`tokenizer().is_some()`) falling back to CPU on
+        //    piece 5 MUST report `cpu-simd` in HTTP headers (never latching `nvidia-cuda` at piece 2!).
+        let resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "count"}],
+                "max_tokens": 16,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-selfware-compute-backend")
+                .and_then(|v| v.to_str().ok()),
+            Some("cpu-simd"),
+            "HTTP header must reflect post-piece-5 CPU fallback even when model has native tokenizer"
+        );
+        assert!(resp
+            .headers()
+            .get("x-selfware-cuda-device-ordinal")
+            .is_none());
+        let sse_body = resp.text().await.unwrap();
+        assert!(sse_body.contains("five"));
 
         handle.shutdown().await;
     }

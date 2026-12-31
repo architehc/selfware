@@ -3806,6 +3806,8 @@ pub fn evaluate_kv_mode_promotion(
 
     let retrieval_non_regressing = candidate.retrieval_pass_rate.is_finite()
         && baseline_q8_0.retrieval_pass_rate.is_finite()
+        && candidate.retrieval_pass_rate >= 0.0
+        && baseline_q8_0.retrieval_pass_rate >= 0.0
         && candidate.retrieval_pass_rate >= baseline_q8_0.retrieval_pass_rate;
     if !retrieval_non_regressing {
         rejection_reasons.push(format!(
@@ -3816,6 +3818,8 @@ pub fn evaluate_kv_mode_promotion(
 
     let quality_non_regressing = candidate.overall_quality_pass_rate.is_finite()
         && baseline_q8_0.overall_quality_pass_rate.is_finite()
+        && candidate.overall_quality_pass_rate >= 0.0
+        && baseline_q8_0.overall_quality_pass_rate >= 0.0
         && candidate.overall_quality_pass_rate >= baseline_q8_0.overall_quality_pass_rate;
     if !quality_non_regressing {
         rejection_reasons.push(format!(
@@ -3824,9 +3828,19 @@ pub fn evaluate_kv_mode_promotion(
         ));
     }
 
-    let speed_advantage = candidate.decode_tok_s.is_finite()
-        && baseline_q8_0.decode_tok_s.is_finite()
-        && candidate.decode_tok_s > 0.0
+    let baseline_speed_measured =
+        baseline_q8_0.decode_tok_s.is_finite() && baseline_q8_0.decode_tok_s > 0.0;
+    if !baseline_speed_measured {
+        rejection_reasons.push("unmeasured_baseline_decode_tok_s".to_string());
+    }
+    let candidate_speed_measured =
+        candidate.decode_tok_s.is_finite() && candidate.decode_tok_s > 0.0;
+    if !candidate_speed_measured {
+        rejection_reasons.push("unmeasured_candidate_decode_tok_s".to_string());
+    }
+
+    let speed_advantage = baseline_speed_measured
+        && candidate_speed_measured
         && candidate.decode_tok_s > baseline_q8_0.decode_tok_s;
     let memory_advantage = candidate.kv_allocated_bytes > 0
         && baseline_q8_0.kv_allocated_bytes > 0
@@ -3835,8 +3849,11 @@ pub fn evaluate_kv_mode_promotion(
         rejection_reasons.push("no_measured_speed_or_memory_advantage_over_q8_0".to_string());
     }
 
-    let promoted =
-        retrieval_non_regressing && quality_non_regressing && (speed_advantage || memory_advantage);
+    let promoted = retrieval_non_regressing
+        && quality_non_regressing
+        && baseline_speed_measured
+        && candidate_speed_measured
+        && (speed_advantage || memory_advantage);
 
     KvModePromotionDecision {
         candidate_kv_mode: candidate.kv_mode.clone(),
@@ -5888,6 +5905,27 @@ mod tests {
         assert!(
             !d_zero_kv.promoted && !d_zero_kv.memory_advantage,
             "unallocated 0-byte KV must never claim a memory advantage: {d_zero_kv:?}"
+        );
+
+        // 6. Unmeasured 0 tok/s baseline MUST NEVER allow promotion (neither speed nor memory).
+        let unmeasured_zero_baseline = KvModeBenchmarkEvidence {
+            decode_tok_s: 0.0,
+            ..baseline_q8.clone()
+        };
+        let d_unmeasured_speed =
+            evaluate_kv_mode_promotion(&faster_cand, &unmeasured_zero_baseline);
+        assert!(
+            !d_unmeasured_speed.promoted && !d_unmeasured_speed.speed_advantage,
+            "0 tok/s baseline must never promote via speed_advantage: {d_unmeasured_speed:?}"
+        );
+        assert!(d_unmeasured_speed
+            .rejection_reasons
+            .iter()
+            .any(|r| r == "unmeasured_baseline_decode_tok_s"));
+        let d_unmeasured_mem = evaluate_kv_mode_promotion(&gsq_cand, &unmeasured_zero_baseline);
+        assert!(
+            !d_unmeasured_mem.promoted,
+            "0 tok/s baseline must never promote even with smaller KV bytes: {d_unmeasured_mem:?}"
         );
     }
 }

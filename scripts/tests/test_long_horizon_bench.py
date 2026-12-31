@@ -956,6 +956,22 @@ class LongHorizonBenchHarnessTests(unittest.TestCase):
         self.assertTrue(speed_winner["speed_advantage"])
         self.assertIsNone(speed_winner["rejection_reason"])
 
+        # Unmeasured 0 tok/s baseline -> rejected for both speed and memory challengers
+        zero_base = {**baseline_q8, "decode_tok_s": 0.0}
+        unmeasured_base_res = lhb.evaluate_kv_mode_promotion(
+            {
+                "kv_mode": "q4_rot",
+                "retrieval_pass_rate": 100.0,
+                "quality_pass_rate": 100.0,
+                "decode_tok_s": 83.4,
+                "kv_allocated_bytes": 10_013_900,
+            },
+            zero_base,
+        )
+        self.assertFalse(unmeasured_base_res["promoted"])
+        self.assertFalse(unmeasured_base_res["speed_advantage"])
+        self.assertIn("unmeasured_baseline_decode_tok_s", unmeasured_base_res["rejection_reason"])
+
     def test_p1_streaming_sse_http_helper_and_100_percent_final_chunk_attribution(self) -> None:
         import http.server
         import threading

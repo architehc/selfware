@@ -878,6 +878,9 @@ mod completion_gate_tests {
         }
     }
 
+    static ARTIFACT_TEST_DIRS: std::sync::Mutex<Vec<tempfile::TempDir>> =
+        std::sync::Mutex::new(Vec::new());
+
     async fn artifact_agent(task: &str, tool_calls: Vec<ToolCallLog>) -> Agent {
         artifact_agent_with_config(test_config(), task, tool_calls).await
     }
@@ -887,9 +890,131 @@ mod completion_gate_tests {
         task: &str,
         tool_calls: Vec<ToolCallLog>,
     ) -> Agent {
-        let mut agent = Agent::new(config).await.expect("agent should build");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+        ARTIFACT_TEST_DIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir);
+        let mentions_any_written_artifact = tool_calls.iter().any(|tc| {
+            tc.success
+                && serde_json::from_str::<Value>(&tc.arguments)
+                    .ok()
+                    .is_some_and(|a| {
+                        written_paths(&tc.tool_name, &a)
+                            .iter()
+                            .any(|p| task_mentions_artifact_path(task, p))
+                    })
+        });
+        let mut agent = if mentions_any_written_artifact {
+            let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir_path.clone());
+            let mut ag = crate::tools::workspace_root::scope(root, Agent::new(config))
+                .await
+                .expect("agent should build");
+            ag.task_verification_root = Some(dir_path.clone());
+            ag
+        } else {
+            Agent::new(config).await.expect("agent should build")
+        };
         let mut checkpoint = TaskCheckpoint::new("artifact_task".to_string(), task.to_string());
-        for tc in tool_calls {
+        for mut tc in tool_calls {
+            if mentions_any_written_artifact && tc.success {
+                if let Ok(args) = serde_json::from_str::<Value>(&tc.arguments) {
+                    match tc.tool_name.as_str() {
+                        "file_write" => {
+                            if let (Some(p), Some(c)) = (
+                                args.get("path").and_then(Value::as_str),
+                                args.get("content").and_then(Value::as_str),
+                            ) {
+                                let target = dir_path.join(p.trim_start_matches("./"));
+                                if let Some(parent) = target.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                let _ = std::fs::write(&target, c);
+                            }
+                        }
+                        "file_edit" => {
+                            let old_s = args
+                                .get("old_str")
+                                .or_else(|| args.get("old_string"))
+                                .and_then(Value::as_str);
+                            let new_s = args
+                                .get("new_str")
+                                .or_else(|| args.get("new_string"))
+                                .and_then(Value::as_str);
+                            if let (Some(p), Some(o), Some(n)) =
+                                (args.get("path").and_then(Value::as_str), old_s, new_s)
+                            {
+                                let target = dir_path.join(p.trim_start_matches("./"));
+                                if let Ok(cur) = std::fs::read_to_string(&target) {
+                                    let _ = std::fs::write(&target, cur.replace(o, n));
+                                }
+                            }
+                        }
+                        "patch_apply" => {
+                            if let Some(diff) = args.get("diff").and_then(Value::as_str) {
+                                let mut target_rel: Option<String> = None;
+                                let mut added = String::new();
+                                for line in diff.lines() {
+                                    if let Some(rest) = line.strip_prefix("+++ b/") {
+                                        target_rel = Some(rest.trim().to_string());
+                                    } else if let Some(plus) = line.strip_prefix('+') {
+                                        if !line.starts_with("+++") {
+                                            added.push_str(plus);
+                                            added.push('\n');
+                                        }
+                                    }
+                                }
+                                if let Some(rel) = target_rel {
+                                    let target = dir_path.join(rel.trim_start_matches("./"));
+                                    if let Some(parent) = target.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let _ = std::fs::write(&target, added);
+                                }
+                            }
+                        }
+                        "file_read"
+                            if tc.result.as_deref() == Some("ok")
+                                && args.get("line_range").is_none_or(Value::is_null) =>
+                        {
+                            if let Some(p) = args.get("path").and_then(Value::as_str) {
+                                let target = dir_path.join(p.trim_start_matches("./"));
+                                if let Ok(text) = std::fs::read_to_string(&target) {
+                                    tc.result = Some(
+                                        json!({
+                                            "path": p,
+                                            "content": text,
+                                            "total_lines": text.lines().count(),
+                                            "truncated": false
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        "shell_exec" if tc.result.as_deref() == Some("ok") => {
+                            if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                                if parts.len() == 2 && matches!(parts[0], "cat" | "head") {
+                                    let target = dir_path.join(parts[1].trim_start_matches("./"));
+                                    if let Ok(text) = std::fs::read_to_string(&target) {
+                                        tc.result = Some(
+                                            json!({
+                                                "exit_code": 0,
+                                                "stdout": text,
+                                                "stderr": ""
+                                            })
+                                            .to_string(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             checkpoint.log_tool_call(tc);
         }
         agent.current_task_context = task.to_string();

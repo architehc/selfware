@@ -5147,10 +5147,10 @@ impl NativeCausalModel for NativeGemma4Engine {
     }
 
     fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
-        let native_ctx = self
-            .config
-            .context_length_train
-            .max(self.config.max_context);
+        let native_ctx = self.config.context_length_train;
+        if native_ctx == 0 {
+            return None;
+        }
         Some(
             super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
                 self.kv_cache.layer_specs(),

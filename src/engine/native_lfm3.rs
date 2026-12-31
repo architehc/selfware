@@ -7561,10 +7561,7 @@ impl NativeCausalModel for NativeLfm3Engine {
     }
 
     fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
-        let native_ctx = self
-            .config
-            .context_length_train
-            .unwrap_or(self.config.max_context);
+        let native_ctx = self.config.context_length_train.filter(|&c| c > 0)?;
         Some(
             super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
                 self.kv_cache.layer_specs(),

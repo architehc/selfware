@@ -634,19 +634,9 @@ pub(crate) fn parse_verified_file_read_payload(
         .and_then(|a| a.get("line_range"))
         .is_some_and(|r| !r.is_null());
 
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        let trimmed = json_str.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('{')
-            || trimmed.starts_with("Error:")
-            || trimmed.starts_with("error:")
-            || trimmed.contains("[compacted")
-        {
-            return None;
-        }
-        return Some((arg_path, !args_has_range, json_str.to_string()));
-    };
-    if v.get("error").is_some()
+    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    if !v.is_object()
+        || v.get("error").is_some()
         || v.get(super::context::UNCHANGED_REREAD_NOTE_KEY).is_some()
         || v.get(super::result_compaction::COMPACTED_RESULT_KEY)
             .is_some()
@@ -3257,151 +3247,107 @@ impl Agent {
     /// `current_checkpoint` (or `WorkspaceHashBaseline`) was subsequently read back via a
     /// successful `file_read` tool call after its last mutation that actually returned the
     /// verified whole-file post-mutation bytes (`P0.B #4`, `AGENTS.md` Rule 3).
+    pub(crate) fn effective_readback_root(&self) -> std::path::PathBuf {
+        if self.tools.workspace_root().is_explicit() {
+            self.tools.workspace_root().path()
+        } else if let Some(ref vr) = self.task_verification_root {
+            vr.clone()
+        } else {
+            crate::tools::workspace_root::current_path()
+        }
+    }
+
     pub fn post_mutation_readback_verified(&self) -> bool {
         let Some(cp) = self.current_checkpoint.as_ref() else {
             return false;
         };
-        let root = self.tools.workspace_root().path();
-        let mut last_write_idx: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        let mut last_read_idx: std::collections::BTreeMap<String, usize> =
+        let root = self.effective_readback_root();
+        let mut latest_writes: std::collections::BTreeMap<std::path::PathBuf, usize> =
             std::collections::BTreeMap::new();
         for (idx, tc) in cp.tool_calls.iter().enumerate() {
-            if !tc.success {
+            if !tc.success
+                || matches!(
+                    tc.tool_name.as_str(),
+                    "file_read" | "shell_exec" | "pty_shell"
+                )
+            {
                 continue;
             }
             let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
                 continue;
             };
-            if tc.tool_name == "file_read" {
-                let Some(raw_res) = tc.result.as_deref() else {
-                    continue;
-                };
-                let Some((parsed_path, is_whole, read_content)) =
-                    parse_verified_file_read_payload(raw_res, Some(&tc.arguments))
-                else {
-                    continue;
-                };
-                if !is_whole {
-                    continue;
-                }
-                if let Some(p) = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .or(parsed_path.as_deref())
-                {
-                    let norm = p.trim().trim_start_matches("./").replace('\\', "/");
-                    if norm.is_empty() {
-                        continue;
-                    }
-                    let disk_path = root.join(&norm);
-                    let Ok(disk_text) = std::fs::read_to_string(&disk_path) else {
-                        continue;
-                    };
-                    let strict_eq =
-                        evaluate_output_contract(&read_content, &disk_text).exact_bytes_match;
-                    let eof_eq = evaluate_output_contract(
-                        strip_single_trailing_newline(&read_content),
-                        strip_single_trailing_newline(&disk_text),
-                    )
-                    .exact_bytes_match;
-                    if !strict_eq && !eof_eq {
-                        continue;
-                    }
-                    last_read_idx.insert(norm, idx);
-                }
-            } else {
-                for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
-                    let norm = p
-                        .to_string_lossy()
-                        .trim()
-                        .trim_start_matches("./")
-                        .replace('\\', "/");
-                    if !norm.is_empty() {
-                        last_write_idx.insert(norm, idx);
-                    }
+            for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
+                if let Some(norm) = super::verification::normalize_checkpoint_path_with_root(
+                    &p.to_string_lossy(),
+                    &root,
+                ) {
+                    latest_writes.insert(norm, idx);
                 }
             }
         }
-        if last_write_idx.is_empty() {
+        if latest_writes.is_empty() {
             return false;
         }
-        last_write_idx
-            .iter()
-            .all(|(path, &w_idx)| last_read_idx.get(path).is_some_and(|&r_idx| r_idx > w_idx))
+        latest_writes.into_iter().all(|(norm_write, w_idx)| {
+            let allow_shell = super::verification::path_is_non_code_artifact(&norm_write);
+            cp.tool_calls.iter().skip(w_idx + 1).any(|call| {
+                super::verification::verified_post_write_readback_matches_disk(
+                    call,
+                    &norm_write,
+                    &root,
+                    allow_shell,
+                )
+            })
+        })
     }
 
     pub fn file_was_read_back_after_last_write(&self, rel_path: &str) -> bool {
         let Some(cp) = self.current_checkpoint.as_ref() else {
             return false;
         };
-        let target = rel_path.trim().trim_start_matches("./").replace('\\', "/");
-        if target.is_empty() {
+        let root = self.effective_readback_root();
+        let Some(target_norm) =
+            super::verification::normalize_checkpoint_path_with_root(rel_path, &root)
+        else {
             return false;
-        }
-        let root = self.tools.workspace_root().path();
+        };
         let mut last_write: Option<usize> = None;
-        let mut last_read: Option<usize> = None;
         for (idx, tc) in cp.tool_calls.iter().enumerate() {
-            if !tc.success {
+            if !tc.success
+                || matches!(
+                    tc.tool_name.as_str(),
+                    "file_read" | "shell_exec" | "pty_shell"
+                )
+            {
                 continue;
             }
             let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
                 continue;
             };
-            if tc.tool_name == "file_read" {
-                let Some(raw_res) = tc.result.as_deref() else {
-                    continue;
-                };
-                let Some((parsed_path, is_whole, read_content)) =
-                    parse_verified_file_read_payload(raw_res, Some(&tc.arguments))
-                else {
-                    continue;
-                };
-                if !is_whole {
-                    continue;
-                }
-                if let Some(p) = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .or(parsed_path.as_deref())
+            for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
+                if super::verification::normalize_checkpoint_path_with_root(
+                    &p.to_string_lossy(),
+                    &root,
+                )
+                .as_ref()
+                    == Some(&target_norm)
                 {
-                    let norm = p.trim().trim_start_matches("./").replace('\\', "/");
-                    if norm == target {
-                        let disk_path = root.join(&norm);
-                        let Ok(disk_text) = std::fs::read_to_string(&disk_path) else {
-                            continue;
-                        };
-                        let strict_eq =
-                            evaluate_output_contract(&read_content, &disk_text).exact_bytes_match;
-                        let eof_eq = evaluate_output_contract(
-                            strip_single_trailing_newline(&read_content),
-                            strip_single_trailing_newline(&disk_text),
-                        )
-                        .exact_bytes_match;
-                        if !strict_eq && !eof_eq {
-                            continue;
-                        }
-                        last_read = Some(idx);
-                    }
-                }
-            } else {
-                for p in super::tool_dispatch::written_paths_for_tool_call(&tc.tool_name, &args) {
-                    let norm = p
-                        .to_string_lossy()
-                        .trim()
-                        .trim_start_matches("./")
-                        .replace('\\', "/");
-                    if norm == target {
-                        last_write = Some(idx);
-                    }
+                    last_write = Some(idx);
                 }
             }
         }
-        match (last_write, last_read) {
-            (Some(w), Some(r)) => r > w,
-            _ => false,
-        }
+        let Some(w_idx) = last_write else {
+            return false;
+        };
+        let allow_shell = super::verification::path_is_non_code_artifact(&target_norm);
+        cp.tool_calls.iter().skip(w_idx + 1).any(|call| {
+            super::verification::verified_post_write_readback_matches_disk(
+                call,
+                &target_norm,
+                &root,
+                allow_shell,
+            )
+        })
     }
 
     /// True when the task explicitly asked for `file_read` read-back verification

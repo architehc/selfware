@@ -10414,6 +10414,18 @@ impl NativeCausalModel for NativeGemma3Engine {
             .map(|_| self.config.max_context)
     }
 
+    fn geometry_fit_by_kv_mode(&self) -> Option<super::native_server::KvModeGeometryFit> {
+        let native_ctx = self.config.context_length_train.filter(|&c| c > 0)?;
+        Some(
+            super::native_server::compute_layer_specs_geometry_fit_by_kv_mode(
+                self.kv_cache.layer_specs(),
+                self.gguf.file_len() as u64,
+                native_ctx,
+                &super::hardware_probe::probe_hardware(),
+            ),
+        )
+    }
+
     fn kv_stats(&self) -> KvCacheStats {
         self.kv_stats()
     }

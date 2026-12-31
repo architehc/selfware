@@ -1889,9 +1889,16 @@ def evaluate_kv_mode_promotion(
     else:
         quality_ok = True
 
+    base_speed_ok = base_speed is not None and math.isfinite(float(base_speed)) and float(base_speed) > 0.0
+    if not base_speed_ok:
+        reasons.append("unmeasured_baseline_decode_tok_s")
+    cand_speed_ok = cand_speed is not None and math.isfinite(float(cand_speed)) and float(cand_speed) > 0.0
+    if not cand_speed_ok:
+        reasons.append("unmeasured_candidate_decode_tok_s")
+
     speed_advantage = bool(
-        cand_speed is not None
-        and base_speed is not None
+        base_speed_ok
+        and cand_speed_ok
         and float(cand_speed) > float(base_speed)
     )
     memory_advantage = bool(
@@ -1903,7 +1910,14 @@ def evaluate_kv_mode_promotion(
     if not (speed_advantage or memory_advantage):
         reasons.append("no_measured_speed_or_memory_advantage_over_q8_0")
 
-    promoted = bool(retrieval_ok and quality_ok and (speed_advantage or memory_advantage) and not reasons)
+    promoted = bool(
+        retrieval_ok
+        and quality_ok
+        and base_speed_ok
+        and cand_speed_ok
+        and (speed_advantage or memory_advantage)
+        and not reasons
+    )
     return {
         "candidate_kv_mode": cand.get("kv_mode") or cand.get("kv"),
         "baseline_kv_mode": base.get("kv_mode") or base.get("kv") or "q8_0",
