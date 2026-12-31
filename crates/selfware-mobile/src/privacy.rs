@@ -2913,7 +2913,153 @@ pub fn verify_bundled_functiongemma_file(path: &Path) -> Result<VerifiedModelBad
     open_and_verify_bundled_functiongemma_fd(path).map(|(_file, badge)| badge)
 }
 
-fn open_regular_model_file_nofollow(model_id: &str, path: &Path) -> Result<File, PrivacyError> {
+/// Single-pass variant of [`open_and_verify_bundled_functiongemma_fd`] that reads the open
+/// `O_NOFOLLOW` descriptor ONCE into a page-aligned read-only anonymous mapping
+/// ([`crate::engine::gguf_loader::PageAlignedImmutableBytes`]), verifying exact size,
+/// inode stability, and pinned SHA-256 against [`PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS`]
+/// (or reusing an existing live verified mapping from the process-wide weak registry after
+/// streaming FD SHA-256 verification). Eliminates both double-hashing and duplicate Metal
+/// buffer copies on iOS/macOS.
+pub(crate) fn open_and_verify_bundled_functiongemma_single_pass(
+    path: &Path,
+) -> Result<
+    (
+        File,
+        Arc<crate::engine::gguf_loader::PageAlignedImmutableBytes>,
+        VerifiedModelBadge,
+    ),
+    PrivacyError,
+> {
+    let mut file = open_regular_model_file_nofollow(FUNCTIONGEMMA_BUNDLED_MODEL_ID, path)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            reason: e.to_string(),
+        })?;
+    if !meta.file_type().is_file() {
+        return Err(PrivacyError::ArtifactReadError {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            reason: "refusing to load symlinked or non-regular bundled model artifact".to_string(),
+        });
+    }
+    #[cfg(unix)]
+    let initial_dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    let size = meta.len();
+    let candidates: Vec<&PinnedModelArtifact> = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+        .iter()
+        .filter(|v| v.size_bytes == size)
+        .collect();
+    if candidates.is_empty() {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            expected:
+                "pinned FunctionGemma bundled size (249612768, 215861728, 165726688, or 406899168 bytes)"
+                    .to_string(),
+            actual: format!("size mismatch ({size} bytes)"),
+        });
+    }
+    let cap_usize = usize::try_from(size).map_err(|_| PrivacyError::ArtifactReadError {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+        reason: format!("bundled model size {size} exceeds addressable memory"),
+    })?;
+
+    // Warm fast path: if any pinned candidate of this exact size is already live in the
+    // page-aligned weak registry, stream-verify the open FD in 64 KiB chunks without
+    // allocating a duplicate buffer.
+    let (slab, actual) = if has_live_verified_anon_weights_of_size(size) {
+        let (streamed_sha, total_bytes) =
+            stream_sha256_and_rewind(FUNCTIONGEMMA_BUNDLED_MODEL_ID, &mut file, size)?;
+        if total_bytes != size {
+            return Err(PrivacyError::ChecksumMismatch {
+                model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+                expected: format!("{size} bytes"),
+                actual: format!("read {total_bytes} bytes"),
+            });
+        }
+        if let Some(existing) = lookup_shared_verified_anon_weights(&streamed_sha, size) {
+            (existing, streamed_sha)
+        } else {
+            let (raw_slab, cold_sha) =
+                crate::engine::gguf_loader::PageAlignedImmutableBytes::read_from_file_with_sha256(
+                    &mut file, cap_usize,
+                )
+                .map_err(|e| PrivacyError::ArtifactReadError {
+                    model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+                    reason: e.to_string(),
+                })?;
+            let interned = intern_shared_verified_anon_weights(&cold_sha, size, Arc::new(raw_slab));
+            (interned, cold_sha)
+        }
+    } else {
+        let (raw_slab, cold_sha) =
+            crate::engine::gguf_loader::PageAlignedImmutableBytes::read_from_file_with_sha256(
+                &mut file, cap_usize,
+            )
+            .map_err(|e| PrivacyError::ArtifactReadError {
+                model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+                reason: e.to_string(),
+            })?;
+        let interned = intern_shared_verified_anon_weights(&cold_sha, size, Arc::new(raw_slab));
+        (interned, cold_sha)
+    };
+
+    let meta_after = file
+        .metadata()
+        .map_err(|e| PrivacyError::ArtifactReadError {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            reason: e.to_string(),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta_after.dev(), meta_after.ino()) != initial_dev_ino {
+            return Err(PrivacyError::ArtifactReadError {
+                model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+                reason: "bundled model inode changed during verification".to_string(),
+            });
+        }
+    }
+    if meta_after.len() != size {
+        return Err(PrivacyError::ChecksumMismatch {
+            model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+            expected: format!("{size} bytes"),
+            actual: format!("final stat {} bytes", meta_after.len()),
+        });
+    }
+
+    if let Some(matched) = candidates.iter().find(|c| c.sha256 == actual) {
+        return Ok((
+            file,
+            slab,
+            VerifiedModelBadge {
+                model_id: matched.model_id.to_string(),
+                quant_format: matched.quant_format.to_string(),
+                sha256_verified: true,
+                size_bytes: matched.size_bytes,
+                kv_precision: matched.kv_precision.to_string(),
+            },
+        ));
+    }
+
+    Err(PrivacyError::ChecksumMismatch {
+        model_id: FUNCTIONGEMMA_BUNDLED_MODEL_ID.to_string(),
+        expected: candidates
+            .iter()
+            .map(|c| c.sha256)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        actual,
+    })
+}
+
+pub(crate) fn open_regular_model_file_nofollow(
+    model_id: &str,
+    path: &Path,
+) -> Result<File, PrivacyError> {
     #[cfg(not(unix))]
     {
         let sym_meta = fs::symlink_metadata(path).map_err(|e| PrivacyError::ArtifactReadError {
@@ -3001,9 +3147,75 @@ static VERIFIED_IMMUTABLE_WEIGHT_REGISTRY: std::sync::OnceLock<
     Mutex<std::collections::HashMap<(String, u64), std::sync::Weak<[u8]>>>,
 > = std::sync::OnceLock::new();
 
+static VERIFIED_ANON_WEIGHT_REGISTRY: std::sync::OnceLock<
+    Mutex<
+        std::collections::HashMap<
+            (String, u64),
+            std::sync::Weak<crate::engine::gguf_loader::PageAlignedImmutableBytes>,
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
 fn verified_immutable_weight_registry(
 ) -> &'static Mutex<std::collections::HashMap<(String, u64), std::sync::Weak<[u8]>>> {
     VERIFIED_IMMUTABLE_WEIGHT_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn verified_anon_weight_registry() -> &'static Mutex<
+    std::collections::HashMap<
+        (String, u64),
+        std::sync::Weak<crate::engine::gguf_loader::PageAlignedImmutableBytes>,
+    >,
+> {
+    VERIFIED_ANON_WEIGHT_REGISTRY.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Look up a live verified page-aligned anonymous weight slab in the process-wide weak
+/// registry by `(verified_sha256_lower_hex, expected_size_bytes)`, pruning dead entries.
+pub(crate) fn lookup_shared_verified_anon_weights(
+    sha256_hex: &str,
+    expected_size_bytes: u64,
+) -> Option<Arc<crate::engine::gguf_loader::PageAlignedImmutableBytes>> {
+    let key = (normalize_weight_sha256_key(sha256_hex), expected_size_bytes);
+    let mut reg = verified_anon_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    reg.get(&key)
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|arc| arc.len() as u64 == expected_size_bytes)
+}
+
+/// Check whether at least one live page-aligned anonymous weight slab of
+/// `expected_size_bytes` is resident in the process-wide weak registry.
+pub(crate) fn has_live_verified_anon_weights_of_size(expected_size_bytes: u64) -> bool {
+    let mut reg = verified_anon_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    reg.keys().any(|(_, sz)| *sz == expected_size_bytes)
+}
+
+/// Intern a verified page-aligned anonymous weight slab in the process-wide weak registry.
+pub(crate) fn intern_shared_verified_anon_weights(
+    sha256_hex: &str,
+    expected_size_bytes: u64,
+    candidate: Arc<crate::engine::gguf_loader::PageAlignedImmutableBytes>,
+) -> Arc<crate::engine::gguf_loader::PageAlignedImmutableBytes> {
+    let key = (normalize_weight_sha256_key(sha256_hex), expected_size_bytes);
+    let mut reg = verified_anon_weight_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.retain(|_, w| w.strong_count() > 0);
+    if let Some(existing) = reg
+        .get(&key)
+        .and_then(std::sync::Weak::upgrade)
+        .filter(|arc| arc.len() as u64 == expected_size_bytes)
+    {
+        return existing;
+    }
+    reg.insert(key, Arc::downgrade(&candidate));
+    candidate
 }
 
 #[inline]
@@ -3176,24 +3388,54 @@ pub fn read_and_verify_model_fd_immutable(
                 model_id: model_id.to_string(),
                 reason: format!("failed to seek model fd to start: {e}"),
             })?;
-        let mut bytes = Vec::with_capacity(cap_usize);
-        std::io::Read::by_ref(file)
-            .take(expected_size_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
+        // Single-allocation immutable `Arc<[u8]>` + single-pass L2-hot streaming SHA-256
+        // (eliminates the previous `Vec<u8> -> Arc::from` 2x heap copy spike and second DRAM pass).
+        let uninit_arc: Arc<[std::mem::MaybeUninit<u8>]> = Arc::new_zeroed_slice(cap_usize);
+        // SAFETY: `Arc::new_zeroed_slice` initialized every byte to `0u8`, valid for `u8`.
+        let mut owned_arc: Arc<[u8]> = unsafe { uninit_arc.assume_init() };
+        let mut hasher = Sha256::new();
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        let mut total_read = 0usize;
+        {
+            let dst =
+                Arc::get_mut(&mut owned_arc).ok_or_else(|| PrivacyError::ArtifactReadError {
+                    model_id: model_id.to_string(),
+                    reason: "newly allocated immutable model buffer was unexpectedly shared"
+                        .to_string(),
+                })?;
+            while total_read < cap_usize {
+                let end = (total_read + CHUNK_BYTES).min(cap_usize);
+                let n = file.read(&mut dst[total_read..end]).map_err(|e| {
+                    PrivacyError::ArtifactReadError {
+                        model_id: model_id.to_string(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&dst[total_read..total_read + n]);
+                total_read += n;
+            }
+        }
+        let mut extra = [0u8; 1];
+        let extra_read = file
+            .read(&mut extra)
             .map_err(|e| PrivacyError::ArtifactReadError {
                 model_id: model_id.to_string(),
                 reason: e.to_string(),
             })?;
         let _ = file.seek(SeekFrom::Start(0));
 
-        if bytes.len() as u64 != expected_size_bytes {
+        let actual_total = (total_read as u64).saturating_add(extra_read as u64);
+        if actual_total != expected_size_bytes {
             return Err(PrivacyError::ChecksumMismatch {
                 model_id: model_id.to_string(),
                 expected: format!("{expected_size_bytes} bytes"),
-                actual: format!("{} bytes read into immutable buffer", bytes.len()),
+                actual: format!("{actual_total} bytes read into immutable buffer"),
             });
         }
-        let actual_sha = hex::encode(Sha256::digest(&bytes));
+        let actual_sha = hex::encode(hasher.finalize());
         if actual_sha != expected_sha256 {
             return Err(PrivacyError::ChecksumMismatch {
                 model_id: model_id.to_string(),
@@ -3201,7 +3443,7 @@ pub fn read_and_verify_model_fd_immutable(
                 actual: actual_sha,
             });
         }
-        intern_shared_verified_weights(&actual_sha, expected_size_bytes, Arc::from(bytes))
+        intern_shared_verified_weights(&actual_sha, expected_size_bytes, owned_arc)
     };
 
     Ok((

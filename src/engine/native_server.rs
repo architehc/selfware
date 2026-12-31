@@ -13279,6 +13279,103 @@ impl FgGrammarPolicy<'_> {
     }
 }
 
+const MAX_FG_TOP_KEYS: usize = 16;
+const MAX_FG_KEY_TRACK_LEN: usize = 40;
+
+#[inline]
+fn fnv1a_32_bytes(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Canonicalize a top-level FunctionGemma argument key under the same separator-folding and
+/// per-tool alias-group semantics enforced by the mobile voice router (`voice_router.rs`),
+/// returning an FNV-1a hash so `FunctionGemmaCallGrammarMask` blocks both exact/separator-folded
+/// duplicate keys (`app_id` emitted twice) and conflicting alias keys (`app_id` + `target_app_id`)
+/// at logit-masking time while keeping the downstream router parser 100% fail-closed.
+fn canonical_fg_top_key_hash(tool_name: &[u8], raw_key: &[u8]) -> Option<u32> {
+    let mut start = 0usize;
+    let mut end = raw_key.len();
+    while start < end && raw_key[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw_key[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+    let mut norm = [0u8; MAX_FG_KEY_TRACK_LEN];
+    let mut nlen = 0usize;
+    let mut prev_us = false;
+    for &b in &raw_key[start..end] {
+        let folded = if matches!(b, b'-' | b' ' | b'.') {
+            b'_'
+        } else {
+            b.to_ascii_lowercase()
+        };
+        if folded == b'_' {
+            if prev_us {
+                continue;
+            }
+            prev_us = true;
+        } else {
+            prev_us = false;
+        }
+        if nlen >= MAX_FG_KEY_TRACK_LEN {
+            return None;
+        }
+        norm[nlen] = folded;
+        nlen += 1;
+    }
+    if nlen == 0 {
+        return None;
+    }
+    let key = &norm[..nlen];
+    let canonical: &[u8] = match (tool_name, key) {
+        (
+            b"rollback_micro_app"
+            | b"create_micro_app"
+            | b"edit_micro_app"
+            | b"edit_micro_app_direct"
+            | b"run_micro_app_action"
+            | b"sculpt_ui_surface",
+            b"target_app_id",
+        ) => b"app_id",
+        (b"request_foreground_consent" | b"device_interface_bridge", b"interface") => {
+            b"interface_name"
+        }
+        (b"workspace_code_file", b"rel_path") => b"path",
+        (b"recall_app_archetype", b"archetype_id") => b"archetype",
+        (
+            b"setup_inference" | b"optimize_inference_and_memory",
+            b"kv_mode" | b"kv_cache" | b"kv_dtype",
+        ) => b"kv_precision",
+        (b"switch_model_tier" | b"switch_model", b"model_id" | b"model" | b"target_tier") => {
+            b"tier"
+        }
+        (
+            b"download_model" | b"manage_model_download" | b"clean_model_cache",
+            b"model" | b"target",
+        ) => b"model_id",
+        (b"pair_lan_node", b"endpoint_url" | b"url" | b"host" | b"address") => b"endpoint",
+        (
+            b"manage_vault_security"
+            | b"pq_identity_wallet"
+            | b"workspace_code_file"
+            | b"workspace_scm_control"
+            | b"manage_local_memory_and_prefs",
+            b"action" | b"operation",
+        ) => b"op",
+        _ => key,
+    };
+    Some(fnv1a_32_bytes(canonical))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FgCallGrammarState {
     phase: FgPhase,
@@ -13286,6 +13383,12 @@ struct FgCallGrammarState {
     depth: u8,
     scalar: FgScalarState,
     ident_buf: [u8; MAX_FG_IDENT_LEN],
+    cur_tool_len: u8,
+    seen_top_key_hashes: [u32; MAX_FG_TOP_KEYS],
+    seen_top_key_count: u8,
+    cur_key_buf: [u8; MAX_FG_KEY_TRACK_LEN],
+    cur_key_len: u8,
+    cur_key_overflow: bool,
     utf8_rem: u8,
     utf8_min_cont: u8,
     utf8_max_cont: u8,
@@ -13303,6 +13406,12 @@ impl FgCallGrammarState {
             depth: 0,
             scalar: FgScalarState::None,
             ident_buf: [0u8; MAX_FG_IDENT_LEN],
+            cur_tool_len: 0,
+            seen_top_key_hashes: [0u32; MAX_FG_TOP_KEYS],
+            seen_top_key_count: 0,
+            cur_key_buf: [0u8; MAX_FG_KEY_TRACK_LEN],
+            cur_key_len: 0,
+            cur_key_overflow: false,
             utf8_rem: 0,
             utf8_min_cont: 0x80,
             utf8_max_cont: 0xBF,
@@ -13377,9 +13486,9 @@ impl FgCallGrammarState {
             && matches!(
                 self.scalar,
                 FgScalarState::InEscapeString {
+                    is_key,
                     escape_match_len: 0,
-                    ..
-                }
+                } if !(self.depth == 1 && is_key)
             )
             && self.utf8_rem == 0
             && !self.recent_lower[..self.recent_len as usize].contains(&b'<')
@@ -13391,13 +13500,83 @@ impl FgCallGrammarState {
             && matches!(
                 self.scalar,
                 FgScalarState::InJsonString {
+                    is_key,
                     escaped: false,
                     unicode_rem: 0,
-                    ..
-                }
+                } if !(self.depth == 1 && is_key)
             )
             && self.utf8_rem == 0
             && !self.recent_lower[..self.recent_len as usize].contains(&b'<')
+    }
+
+    #[inline]
+    fn push_top_key_byte(&mut self, b: u8) {
+        if self.depth != 1 || self.cur_key_overflow {
+            return;
+        }
+        let idx = self.cur_key_len as usize;
+        if idx < MAX_FG_KEY_TRACK_LEN {
+            self.cur_key_buf[idx] = b;
+            self.cur_key_len += 1;
+        } else {
+            self.cur_key_overflow = true;
+        }
+    }
+
+    #[inline]
+    fn is_seen_top_key_hash(&self, h: u32) -> bool {
+        let count = self.seen_top_key_count as usize;
+        self.seen_top_key_hashes[..count].contains(&h)
+    }
+
+    #[inline]
+    fn commit_top_level_key(&mut self) -> bool {
+        if self.depth != 1 {
+            return true;
+        }
+        let overflow = self.cur_key_overflow;
+        let len = self.cur_key_len as usize;
+        self.cur_key_len = 0;
+        self.cur_key_overflow = false;
+        if overflow || len == 0 {
+            return true;
+        }
+        let tool_name = &self.ident_buf[..self.cur_tool_len as usize];
+        let Some(h) = canonical_fg_top_key_hash(tool_name, &self.cur_key_buf[..len]) else {
+            return true;
+        };
+        if self.is_seen_top_key_hash(h) {
+            return false;
+        }
+        let count = self.seen_top_key_count as usize;
+        if count < MAX_FG_TOP_KEYS {
+            self.seen_top_key_hashes[count] = h;
+            self.seen_top_key_count += 1;
+        }
+        true
+    }
+
+    /// Eagerly reject a completed non-prefix conflicting deprecated alias key (e.g.
+    /// `target_app_id` once `app_id` was already emitted) even before `:`, so multi-token
+    /// keys like `target` + `_app_id` are masked out before reaching a dead-end state.
+    #[inline]
+    fn is_blocked_completed_alias_key(&self) -> bool {
+        if self.depth != 1 || self.cur_key_overflow || self.cur_key_len == 0 {
+            return false;
+        }
+        let key = &self.cur_key_buf[..self.cur_key_len as usize];
+        let is_non_prefix_alias = key.eq_ignore_ascii_case(b"target_app_id")
+            || key.eq_ignore_ascii_case(b"rel_path")
+            || key.eq_ignore_ascii_case(b"archetype_id")
+            || key.eq_ignore_ascii_case(b"target_tier")
+            || key.eq_ignore_ascii_case(b"kv_mode")
+            || key.eq_ignore_ascii_case(b"kv_cache")
+            || key.eq_ignore_ascii_case(b"kv_dtype");
+        if !is_non_prefix_alias {
+            return false;
+        }
+        let tool_name = &self.ident_buf[..self.cur_tool_len as usize];
+        canonical_fg_top_key_hash(tool_name, key).is_some_and(|h| self.is_seen_top_key_hash(h))
     }
 
     #[inline]
@@ -13563,6 +13742,10 @@ impl FgCallGrammarState {
                     }
                     self.stack[0] = FgContainerFrame::Object(FgObjExpect::KeyOrClose);
                     self.depth = 1;
+                    self.cur_tool_len = len;
+                    self.seen_top_key_count = 0;
+                    self.cur_key_len = 0;
+                    self.cur_key_overflow = false;
                     self.scalar = FgScalarState::None;
                     self.last_was_space = false;
                     self.phase = FgPhase::InArgs;
@@ -13823,11 +14006,17 @@ impl FgCallGrammarState {
                     self.last_was_space = false;
                     self.recent_len = 0;
                     if is_key {
+                        if !self.commit_top_level_key() {
+                            return false;
+                        }
                         self.set_top_object_expect(FgObjExpect::Colon);
                     } else {
                         self.after_value();
                     }
                 } else {
+                    if is_key && next_match == 0 && escape_match_len == 0 {
+                        self.push_top_key_byte(b);
+                    }
                     self.scalar = FgScalarState::InEscapeString {
                         is_key,
                         escape_match_len: next_match,
@@ -13914,12 +14103,18 @@ impl FgCallGrammarState {
                     self.scalar = FgScalarState::None;
                     self.last_was_space = false;
                     if is_key {
+                        if !self.commit_top_level_key() {
+                            return false;
+                        }
                         self.set_top_object_expect(FgObjExpect::Colon);
                     } else {
                         self.after_value();
                     }
                     true
                 } else {
+                    if is_key {
+                        self.push_top_key_byte(b);
+                    }
                     true
                 }
             }
@@ -13931,14 +14126,24 @@ impl FgCallGrammarState {
                     if (len as usize) >= MAX_FG_IDENT_LEN {
                         return false;
                     }
+                    self.push_top_key_byte(b);
+                    if self.is_blocked_completed_alias_key() {
+                        return false;
+                    }
                     self.scalar = FgScalarState::InUnquotedKey { len: len + 1 };
                     true
                 } else if b == b':' {
+                    if !self.commit_top_level_key() {
+                        return false;
+                    }
                     self.scalar = FgScalarState::None;
                     self.last_was_space = false;
                     self.set_top_object_expect(FgObjExpect::Value);
                     true
                 } else if b == b' ' {
+                    if !self.commit_top_level_key() {
+                        return false;
+                    }
                     self.scalar = FgScalarState::None;
                     self.last_was_space = true;
                     self.set_top_object_expect(FgObjExpect::Colon);
@@ -14055,7 +14260,12 @@ impl FgCallGrammarState {
     }
 
     fn start_object_key(&mut self, b: u8) -> bool {
+        if self.depth == 1 {
+            self.cur_key_len = 0;
+            self.cur_key_overflow = false;
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
+            self.push_top_key_byte(b);
             self.scalar = FgScalarState::InUnquotedKey { len: 1 };
             true
         } else if b == b'<' {
@@ -18775,6 +18985,52 @@ mod tests {
                 "Auto mode must reject malformed/undeclared envelope: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn functiongemma_call_grammar_mask_blocks_duplicate_and_conflicting_alias_top_keys() {
+        let declared = [
+            "rollback_micro_app",
+            "create_micro_app",
+            "workspace_code_file",
+        ];
+        // Valid single-key and distinct-multi-key calls must be accepted.
+        assert!(FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>symptom_medication_tracker<escape>,target_version:1}<end_function_call>",
+        ));
+        // Duplicate exact top-level key must be rejected.
+        assert!(!FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>a<escape>,app_id:<escape>b<escape>}<end_function_call>",
+        ));
+        // Separator-folded duplicate top-level key must be rejected.
+        assert!(!FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "<start_function_call>call:create_micro_app{suggested_id:<escape>a<escape>,suggested-id:<escape>b<escape>}<end_function_call>",
+        ));
+        // Conflicting alias key (`app_id` + `target_app_id`, observed live on Wave 50 iOS) must be rejected.
+        assert!(!FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>symptom_medication_tracker<escape>,target_app_id:<escape>destructive<escape>}<end_function_call>",
+        ));
+        // Conflicting alias key (`path` + `rel_path` on `workspace_code_file`) must be rejected.
+        assert!(!FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "<start_function_call>call:workspace_code_file{path:<escape>src/lib.rs<escape>,rel_path:<escape>src/main.rs<escape>}<end_function_call>",
+        ));
+        // Nested objects at depth >= 2 may still reuse keys independently from top-level keys,
+        // and consecutive calls reset their top-level key set cleanly.
+        assert!(FunctionGemmaCallGrammarMask::accepts_envelope(
+            &declared,
+            NativeToolChoice::Auto,
+            "<start_function_call>call:rollback_micro_app{app_id:<escape>a<escape>}<end_function_call><start_function_call>call:rollback_micro_app{app_id:<escape>b<escape>}<end_function_call>",
+        ));
     }
 
     #[test]

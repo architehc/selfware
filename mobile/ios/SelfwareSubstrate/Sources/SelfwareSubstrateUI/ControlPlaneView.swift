@@ -1289,6 +1289,7 @@ public final class ControlPlaneStore: ObservableObject {
     private let backgroundExecutor: SubstrateBackgroundExecutor
     private var pairedSessionSecret: Data? = nil
     private var consumedNonces: Set<String> = []
+    private var consumedApprovalIds: Set<String> = []
     private var hardLockObserverId: UUID? = nil
 
     public var onRollbackCheckpoint: ((FrostCheckpointEntry) async -> Result<String, Error>)?
@@ -1431,6 +1432,7 @@ public final class ControlPlaneStore: ObservableObject {
         }
         self.approvalSubmissionStates.removeAll()
         self.consumedNonces.removeAll()
+        self.consumedApprovalIds.removeAll()
         self.lastMeshHealth = nil
         self.lastMeshHealthError = nil
         self.lastMeshOffloadOutcome = nil
@@ -1770,6 +1772,13 @@ public final class ControlPlaneStore: ObservableObject {
             SelfwareHaptics.milestoneGuardrail()
             return .blockedInvalidChallenge(reason: "Invalid or missing server_nonce")
         }
+        guard !consumedApprovalIds.contains(approval.approvalId) else {
+            approvalSubmissionStates[approval.approvalId] = .signingBlocked
+            lastApprovalErrorBanner = "SIGNING BLOCKED · Approval already consumed (single-use; replay refused)."
+            lastDecisionError = lastApprovalErrorBanner
+            SelfwareHaptics.milestoneGuardrail()
+            return .blockedInvalidChallenge(reason: "Replayed approval_id")
+        }
         guard !consumedNonces.contains(approval.serverNonce) else {
             approvalSubmissionStates[approval.approvalId] = .signingBlocked
             lastApprovalErrorBanner = "SIGNING BLOCKED · Replayed server challenge nonce rejected."
@@ -1949,6 +1958,7 @@ public final class ControlPlaneStore: ObservableObject {
             }
 
             consumedNonces.insert(approval.serverNonce)
+            consumedApprovalIds.insert(approval.approvalId)
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
             pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
             if activeApprovalSheet?.approvalId == approval.approvalId {
@@ -4847,7 +4857,7 @@ public struct ApprovalDiffBottomSheet: View {
 
             Divider().background(SelfwarePalette.hairline)
 
-            // Sticky thumb-zone permission gate bar (44pt+ targets)
+            // Sticky thumb-zone permission gate bar (44pt+ targets; safe-default Reject is prominent, Approve is secondary bordered)
             HStack(spacing: 10) {
                 Button {
                     onDecide("deny", nil)
@@ -4856,7 +4866,7 @@ public struct ApprovalDiffBottomSheet: View {
                         .font(SelfwareTypography.body.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .tint(SelfwarePalette.stateGuardrail)
                 .disabled(isSubmitting)
                 .accessibilityLabel("Reject \(approval.toolName) approval")
@@ -4893,7 +4903,7 @@ public struct ApprovalDiffBottomSheet: View {
                             .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .tint(SelfwarePalette.stateVerified)
                 .disabled(isSubmitting)
                 .accessibilityLabel("Approve \(approval.toolName) once with Secure Enclave biometric verification")

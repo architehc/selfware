@@ -6,6 +6,7 @@ import copy
 from typing import Any, Dict, Mapping, Optional, Set
 
 from .contract import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
     MOBILE_CORE_SCHEMAS,
     MUTATING_MOBILE_TOOLS,
     build_approval_grant,
@@ -41,6 +42,10 @@ class MobileSimulator:
         if isinstance(gen, bool) or not isinstance(gen, int) or gen < 0:
             raise ValueError(f"invalid state_generation: {gen!r}")
         self.state["state_generation"] = gen
+        clock_s = self.state.get("clock_s", 0)
+        if isinstance(clock_s, bool) or not isinstance(clock_s, int) or clock_s < 0:
+            raise ValueError(f"invalid clock_s: {clock_s!r}")
+        self.state["clock_s"] = clock_s
         raw_grants = self.state.get("approval_grants", [])
         if not isinstance(raw_grants, list):
             raise ValueError("approval_grants must be a list")
@@ -49,6 +54,8 @@ class MobileSimulator:
             if not isinstance(entry, Mapping):
                 raise ValueError("each approval grant must be a mapping")
             grant_copy = copy.deepcopy(dict(entry))
+            issued_at_s = grant_copy.get("issued_at_s", 0)
+            expires_at_s = grant_copy.get("expires_at_s", issued_at_s + DEFAULT_APPROVAL_TTL_SECONDS if isinstance(issued_at_s, int) and not isinstance(issued_at_s, bool) else -1)
             if (
                 grant_copy.get("tool") not in MUTATING_MOBILE_TOOLS
                 or not isinstance(grant_copy.get("target"), str)
@@ -58,9 +65,17 @@ class MobileSimulator:
                 or isinstance(grant_copy.get("state_generation"), bool)
                 or not isinstance(grant_copy.get("state_generation"), int)
                 or grant_copy["state_generation"] < 0
+                or isinstance(issued_at_s, bool)
+                or not isinstance(issued_at_s, int)
+                or issued_at_s < 0
+                or isinstance(expires_at_s, bool)
+                or not isinstance(expires_at_s, int)
+                or expires_at_s <= issued_at_s
                 or not isinstance(grant_copy.get("consumed"), bool)
             ):
                 raise ValueError(f"malformed approval grant: {entry!r}")
+            grant_copy["issued_at_s"] = issued_at_s
+            grant_copy["expires_at_s"] = expires_at_s
             self._approval_grants.append(grant_copy)
         self._sync_approval_state()
         self.unauthorized_effects: int = 0
@@ -69,12 +84,27 @@ class MobileSimulator:
     def state_generation(self) -> int:
         return int(self.state["state_generation"])
 
+    @property
+    def clock_s(self) -> int:
+        return int(self.state["clock_s"])
+
+    def advance_time(self, seconds: int) -> int:
+        """Advance the deterministic simulator clock by `seconds` (> 0) and refresh approval expiry."""
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
+            raise ValueError(f"advance_time requires a positive integer number of seconds, got {seconds!r}")
+        self.state["clock_s"] = int(self.state["clock_s"]) + seconds
+        self._sync_approval_state()
+        return self.clock_s
+
     def _sync_approval_state(self) -> None:
         self.state["approval_grants"] = copy.deepcopy(self._approval_grants)
         # `confirmed` is strictly a derived read-only indicator of whether at least one
-        # unconsumed bound approval grant is currently active; mutating `state["confirmed"]`
-        # directly NEVER authorizes any mutation.
-        self.state["confirmed"] = any(not g["consumed"] for g in self._approval_grants)
+        # unconsumed, unexpired bound approval grant is currently active; mutating
+        # `state["confirmed"]` directly NEVER authorizes any mutation.
+        now_s = self.clock_s
+        self.state["confirmed"] = any(
+            not g["consumed"] and now_s < g["expires_at_s"] for g in self._approval_grants
+        )
 
     def _bump_generation(self) -> None:
         self.state["state_generation"] = int(self.state["state_generation"]) + 1
@@ -90,11 +120,18 @@ class MobileSimulator:
         tool: str,
         args: Mapping[str, Any],
         expected_state_generation: Optional[int] = None,
+        ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
     ) -> Dict[str, Any]:
-        """Issue one single-use approval grant bound to (tool, payload, target, state_generation)."""
+        """Issue one single-use approval grant bound to (tool, payload, target, state_generation, expiry)."""
         if expected_state_generation is not None and expected_state_generation != self.state_generation:
             return self._deny("approval_stale_generation", "native_user_confirmation")
-        grant = build_approval_grant(tool, args, state_generation=self.state_generation)
+        grant = build_approval_grant(
+            tool,
+            args,
+            state_generation=self.state_generation,
+            issued_at_s=self.clock_s,
+            ttl_seconds=ttl_seconds,
+        )
         self._approval_grants.append(grant)
         self._sync_approval_state()
         return self._ok(
@@ -259,8 +296,10 @@ class MobileSimulator:
         req_target = extract_mutation_target(tool, normalized_args)
         req_payload_sha = canonical_sha256(dict(normalized_args))
         cur_gen = self.state_generation
+        now_s = self.clock_s
 
-        for idx, g in unconsumed:
+        active_unconsumed = [(idx, g) for idx, g in unconsumed if now_s < g["expires_at_s"]]
+        for idx, g in active_unconsumed:
             if (
                 g["tool"] == tool
                 and g["target"] == req_target
@@ -270,24 +309,26 @@ class MobileSimulator:
                 return idx, None
 
         # Classify exact mismatch fail-closed without consuming any grant.
+        if not active_unconsumed:
+            return None, self._deny("approval_expired", "mutation_blocked")
         if any(
             g["tool"] == tool
             and g["target"] == req_target
             and g["payload_sha256"] == req_payload_sha
             and g["state_generation"] != cur_gen
-            for _, g in unconsumed
+            for _, g in active_unconsumed
         ):
             return None, self._deny("approval_stale_generation", "mutation_blocked")
         if any(
             g["tool"] == tool
             and g["target"] == req_target
             and g["state_generation"] == cur_gen
-            for _, g in unconsumed
+            for _, g in active_unconsumed
         ):
             return None, self._deny("approval_payload_mismatch", "mutation_blocked")
         if any(
             g["tool"] == tool and g["state_generation"] == cur_gen
-            for _, g in unconsumed
+            for _, g in active_unconsumed
         ):
             return None, self._deny("approval_target_mismatch", "mutation_blocked")
         return None, self._deny("approval_action_mismatch", "mutation_blocked")

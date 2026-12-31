@@ -3937,20 +3937,62 @@ class V0923BridgeAndMeshConformanceUnitTest {
 
         try {
             runHostJniOrIntentionalLocalJvmSkip("track3EndToEndLoopbackAllFiveMeshRoutesWithRealHostJniSigningAndFg270mFallback") {
-                withTemporarySubstrateClient(privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING) { coreClient, _ ->
-                // Seed & verify the test P-256 hardware attestation root into the real Host-JNI Rust vault
                 val testRootKp = TestAndroidKeyAttestationChainBuilder.DEFAULT_TEST_ROOT_KEYPAIR
-                val enrollResp = coreClient.enrollHardwareBiometricIntentKey(
+                val testRootSpkiHex = TestAndroidKeyAttestationChainBuilder.defaultTestRootSpkiSha256Hex
+                val track3Root = Files.createTempDirectory("sw_track3_e2e").toFile()
+                val track3ModelsDir = File(track3Root, "models").apply { mkdirs() }
+                val track3VaultDir = File(track3Root, "no_backup/vault").apply { mkdirs() }
+                val rawVaultKey = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                val track3Entries = mutableMapOf<String, StrongBoxKeystoreManager.HardwareKeystoreEntrySnapshot>()
+                val track3ReceiptRef = AtomicReference<StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt?>(null)
+                val track3HwProvider = object : StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider {
+                    override val trustedAttestationRootSpkiSha256Hex: Set<String> = setOf(testRootSpkiHex)
+                    override val isStrongBoxSupported: Boolean = true
+                    override fun loadKeyEntryOrNull(alias: String): StrongBoxKeystoreManager.HardwareKeystoreEntrySnapshot? = track3Entries[alias]
+                    override fun generateBiometricEcP256Key(alias: String, challengeBytes: ByteArray, useStrongBox: Boolean) {}
+                    override fun deleteKeyEntryQuietly(alias: String) { track3Entries.remove(alias) }
+                    override fun containsAlias(alias: String): Boolean = track3Entries.containsKey(alias)
+                    override fun loadPersistedAttestationReceiptOrNull(): StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt? = track3ReceiptRef.get()
+                    override fun savePersistedAttestationReceipt(receipt: StrongBoxKeystoreManager.PersistedBiometricAttestationReceipt) { track3ReceiptRef.set(receipt) }
+                    override fun clearPersistedAttestationReceipt() { track3ReceiptRef.set(null) }
+                }
+                val track3Backend = object : SubstrateKeystoreBackend {
+                    override fun loadOrCreateVaultKey32(): StrongBoxKeystoreManager.KeyProvisionResult =
+                        StrongBoxKeystoreManager.KeyProvisionResult(
+                            key32 = rawVaultKey.copyOf(),
+                            strongBoxBacked = true,
+                            provenance = StrongBoxKeystoreManager.KeyProvenance.HARDWARE_STRONGBOX,
+                            securityLevel = KeystoreSecurityLevel.STRONGBOX
+                        )
+                    override fun deleteVaultKey(): Boolean = true
+                    override fun deleteSocialByoToken(): Boolean = true
+                    override fun deleteAllHardwareKeysDetailed(): StrongBoxKeystoreManager.KeystoreWipeVerificationReport =
+                        StrongBoxKeystoreManager.KeystoreWipeVerificationReport(
+                            ok = true,
+                            keystoreVerifiedEmpty = true,
+                            remainingAliases = emptyList(),
+                            remainingWrappedFiles = emptyList(),
+                            failureReason = null
+                        )
+                    override val hardwareBiometricKeystoreProvider: StrongBoxKeystoreManager.HardwareBiometricKeystoreProvider = track3HwProvider
+                }
+                try {
+                SelfwareSubstrateClient.openForHostJniOrJvmTest(
+                    modelsDir = track3ModelsDir,
+                    vaultDir = track3VaultDir,
+                    keystoreBackend = track3Backend,
+                    privacyMode = PrivacyMode.ALLOW_PRIVATE_LAN_PAIRING
+                ).use { coreClient ->
+                // Enroll OEM P-384 Google-attested StrongBox key material into the real Host-JNI Rust vault
+                val initialMat = TestAndroidKeyAttestationChainBuilder.buildEnrolledKeyMaterial(
+                    leafKeyPair = bioEcKp,
                     deviceId = deviceId,
-                    platform = "android",
-                    biometricPubkeyUncompressedHex = bioUncompressedHex,
-                    attestationRootKeyPair = testRootKp,
-                    provenance = HonestKeystoreKeyProvenance.STRONGBOX_HARDWARE
+                    challengeNonceHex = "aa".repeat(32),
+                    rootKeyPair = testRootKp
                 )
-                assertTrue("Expected test biometric root enrolled in Host-JNI vault: $enrollResp", enrollResp.optBoolean("ok", false))
-                val hwAttestTx =
-                    "selfware-mesh-hw-attest:v1:$deviceId:android:${bioUncompressedHex.lowercase(Locale.US)}:hardware_backed=true"
-                val hwAttestSigHex = TestAndroidKeyAttestationChainBuilder.signTranscriptHex(testRootKp.private, hwAttestTx)
+                val enrollResp = coreClient.enrollGoogleAttestedHardwareBiometricKey(initialMat)
+                assertTrue("Expected test OEM P-384 biometric key enrolled in Host-JNI vault: $enrollResp", enrollResp.optBoolean("ok", false))
+                val hwAttestSigHex = initialMat.biometricEnrollmentSignatureHex
 
                 val baseEndpoint = "http://127.0.0.1:${server.port}"
                 val net = AirGapNetworkController(
@@ -4073,6 +4115,9 @@ class V0923BridgeAndMeshConformanceUnitTest {
                 val finalLedger = coreClient.privacyLedger()
                 assertEquals(0L, finalLedger.cloudBytesSent)
                 assertTrue("Expected positive LAN byte accounting across loopback routes", finalLedger.lanBytesSent > 0L)
+                }
+                } finally {
+                    track3Root.deleteRecursively()
                 }
             }
         } finally {
@@ -5106,7 +5151,7 @@ class V0923BridgeAndMeshConformanceUnitTest {
             }
             val expectedRustPosture = expectedHonestProvenance.rustHsmPosture
 
-            val rootCaKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootCaKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val rootSpkiShaHex = MeshWireValidator.sha256Hex(rootCaKp.public.encoded).lowercase(Locale.US)
             val trustedRoots = setOf(rootSpkiShaHex)
 

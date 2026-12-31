@@ -4890,6 +4890,12 @@ fn verify_x509_chain_against_policy(
     if ct_eq(&chain[0].spki_raw, &anchor.spki_raw) {
         return Err("self-signed leaf SPKI matching root SPKI rejected".to_string());
     }
+    if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+        return Err(
+            "software NIST P-256 X.509 attestation root rejected: platform hardware attestation requires an OEM NIST P-384 or RSA root CA"
+                .to_string(),
+        );
+    }
     Ok((chain, anchor))
 }
 
@@ -5640,10 +5646,12 @@ impl HardwareBiometricAttestationEnvelope {
                     );
                 }
 
-                let root_p256 = match anchor.public_key {
-                    X509SubjectPublicKey::EcP256(pk) => Some(pk),
-                    _ => None,
-                };
+                if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+                    return Err(
+                        "software NIST P-256 X.509 attestation root cannot unlock Android hardware provenance"
+                            .to_string(),
+                    );
+                }
                 let mut serials: Vec<String> = chain
                     .iter()
                     .map(|c| c.serial_hex_normalized.clone())
@@ -5662,7 +5670,7 @@ impl HardwareBiometricAttestationEnvelope {
                     attestation_format: ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
                     canonical_provenance: verified_android_prov,
                     biometric_p256_uncompressed: bio_uncompressed,
-                    root_p256_uncompressed: root_p256,
+                    root_p256_uncompressed: None,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
                 })
@@ -5912,17 +5920,11 @@ impl HardwareBiometricAttestationEnvelope {
                     );
                 }
 
-                let root_p256 = match anchor.public_key {
-                    X509SubjectPublicKey::EcP256(pk) => Some(pk),
-                    _ => None,
-                };
-                if let Some(ref rpk) = root_p256 {
-                    if ct_eq(rpk, &bio_uncompressed) {
-                        return Err(
-                            "self-signed biometric key matching App Attest root key rejected"
-                                .to_string(),
-                        );
-                    }
+                if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+                    return Err(
+                        "software NIST P-256 X.509 attestation root cannot unlock Apple Secure Enclave provenance"
+                            .to_string(),
+                    );
                 }
                 let mut serials: Vec<String> = chain
                     .iter()
@@ -5935,7 +5937,7 @@ impl HardwareBiometricAttestationEnvelope {
                     attestation_format: ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1,
                     canonical_provenance: canonical_prov,
                     biometric_p256_uncompressed: bio_uncompressed,
-                    root_p256_uncompressed: root_p256,
+                    root_p256_uncompressed: None,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
                 })
@@ -14281,10 +14283,26 @@ fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &Paired
     let fmt = raw_fmt.trim();
     match fmt {
         ATTESTATION_FORMAT_ANDROID_KEY_X509_V1 | ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1 => {
-            if !spki_enrolled {
-                // X.509 / AppAttest chains must anchor to an enrolled X.509 SPKI pin or root CA cert,
-                // never a raw `trusted_attestation_roots_p256` software key.
+            if !spki_enrolled || p256_root_opt.is_some() {
+                // X.509 / AppAttest chains must anchor exclusively to an enrolled OEM RSA/P-384
+                // X.509 SPKI pin or root CA cert — never a raw or cert-wrapped software P-256 root.
                 return false;
+            }
+            if let Some(pin) = spki_pin_opt {
+                let pin_matches_p256_root =
+                    guard.trusted_attestation_roots_p256.values().any(|rpk| {
+                        ct_eq(&sha256_bytes(&p256_spki_der_from_uncompressed(rpk)), &pin)
+                    }) || guard
+                        .trusted_attestation_root_certs_der
+                        .values()
+                        .filter_map(|der| parse_x509_der_certificate(der).ok())
+                        .any(|parsed| {
+                            matches!(parsed.public_key, X509SubjectPublicKey::EcP256(_))
+                                && ct_eq(&sha256_bytes(&parsed.spki_raw), &pin)
+                        });
+                if pin_matches_p256_root {
+                    return false;
+                }
             }
             if dev.biometric_attestation_chain_serials_hex.is_empty() {
                 // X.509 / AppAttest paired device missing persisted chain serials -> fail closed (`P1 #7c`).
@@ -14837,10 +14855,11 @@ impl DeviceMeshHub {
         for (label, cert_hex) in initial_persisted.trusted_attestation_root_certs_der_hex {
             if let Ok(der) = hex::decode(cert_hex.trim()) {
                 if let Ok(parsed) = parse_x509_der_certificate(&der) {
-                    trusted_attestation_roots_spki_sha256
-                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                     if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
                         trusted_attestation_roots_p256.insert(label.clone(), pk);
+                    } else {
+                        trusted_attestation_roots_spki_sha256
+                            .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                     }
                     trusted_attestation_root_certs_der.insert(label, der);
                 }
@@ -14904,10 +14923,11 @@ impl DeviceMeshHub {
                     for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
                         if let Ok(der) = hex::decode(cert_hex.trim()) {
                             if let Ok(parsed) = parse_x509_der_certificate(&der) {
-                                trusted_attestation_roots_spki_sha256
-                                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                                 if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
                                     trusted_attestation_roots_p256.insert(label.clone(), pk);
+                                } else {
+                                    trusted_attestation_roots_spki_sha256
+                                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                                 }
                                 trusted_attestation_root_certs_der.insert(label.clone(), der);
                                 disk_backed_root_labels.insert(label.clone());
@@ -17150,13 +17170,14 @@ impl DeviceMeshHub {
             .state
             .lock()
             .map_err(|_| "mesh state lock poisoned".to_string())?;
-        guard
-            .trusted_attestation_roots_spki_sha256
-            .insert(label.to_string(), spki_sha);
         if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
             guard
                 .trusted_attestation_roots_p256
                 .insert(label.to_string(), pk);
+        } else {
+            guard
+                .trusted_attestation_roots_spki_sha256
+                .insert(label.to_string(), spki_sha);
         }
         guard
             .trusted_attestation_root_certs_der
@@ -17624,13 +17645,14 @@ impl DeviceMeshHub {
                     for (label, cert_hex) in &disk.trusted_attestation_root_certs_der_hex {
                         if let Ok(der) = hex::decode(cert_hex.trim()) {
                             if let Ok(parsed) = parse_x509_der_certificate(&der) {
-                                guard
-                                    .trusted_attestation_roots_spki_sha256
-                                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                                 if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
                                     guard
                                         .trusted_attestation_roots_p256
                                         .insert(label.clone(), pk);
+                                } else {
+                                    guard
+                                        .trusted_attestation_roots_spki_sha256
+                                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                                 }
                                 guard
                                     .trusted_attestation_root_certs_der
@@ -17762,13 +17784,14 @@ impl DeviceMeshHub {
                         "invalid X.509 cert for '{label}' in {MESH_TRUSTED_ROOTS_FILENAME}: {e}"
                     ))
                 })?;
-                guard
-                    .trusted_attestation_roots_spki_sha256
-                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                 if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
                     guard
                         .trusted_attestation_roots_p256
                         .insert(label.clone(), pk);
+                } else {
+                    guard
+                        .trusted_attestation_roots_spki_sha256
+                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                 }
                 guard
                     .trusted_attestation_root_certs_der
@@ -19201,13 +19224,14 @@ pub fn parse_trusted_roots_pem_or_json(
                     }
                     let spki_sha_hex = sha256_hex(&cert.spki_raw);
                     let label = sanitize_root_label_slug(prefix, &spki_sha_hex, idx, total)?;
-                    store
-                        .trusted_roots_spki_sha256
-                        .insert(label.clone(), spki_sha_hex);
                     if let X509SubjectPublicKey::EcP256(pk) = cert.public_key {
                         store
                             .trusted_roots_p256_hex
                             .insert(label.clone(), hex::encode(pk));
+                    } else {
+                        store
+                            .trusted_roots_spki_sha256
+                            .insert(label.clone(), spki_sha_hex);
                     }
                     store
                         .trusted_root_certs_der_hex
@@ -19223,11 +19247,12 @@ pub fn parse_trusted_roots_pem_or_json(
                     }
                     let spki_sha_hex = sha256_hex(spki_raw);
                     let label = sanitize_root_label_slug(prefix, &spki_sha_hex, idx, total)?;
-                    store
-                        .trusted_roots_spki_sha256
-                        .insert(label.clone(), spki_sha_hex);
                     if let X509SubjectPublicKey::EcP256(pk) = parsed_pk {
                         store.trusted_roots_p256_hex.insert(label, hex::encode(pk));
+                    } else {
+                        store
+                            .trusted_roots_spki_sha256
+                            .insert(label.clone(), spki_sha_hex);
                     }
                 }
                 other => {
@@ -19271,13 +19296,14 @@ pub fn parse_trusted_roots_pem_or_json(
                 .map_err(|e| format!("invalid cert_der_hex for '{lbl}': {e}"))?;
             let cert = parse_x509_der_certificate(&der)
                 .map_err(|e| format!("invalid X.509 cert_der_hex for '{lbl}': {e}"))?;
-            store
-                .trusted_roots_spki_sha256
-                .insert(lbl.to_string(), sha256_hex(&cert.spki_raw));
             if let X509SubjectPublicKey::EcP256(pk) = cert.public_key {
                 store
                     .trusted_roots_p256_hex
                     .insert(lbl.to_string(), hex::encode(pk));
+            } else {
+                store
+                    .trusted_roots_spki_sha256
+                    .insert(lbl.to_string(), sha256_hex(&cert.spki_raw));
             }
             store
                 .trusted_root_certs_der_hex
@@ -19406,13 +19432,14 @@ pub fn parse_trusted_roots_pem_or_json(
             let cert = parse_x509_der_certificate(&der).map_err(|e| {
                 format!("invalid X.509 cert in trusted_root_certs_der_hex['{lbl}']: {e}")
             })?;
-            store
-                .trusted_roots_spki_sha256
-                .insert(lbl.clone(), sha256_hex(&cert.spki_raw));
             if let X509SubjectPublicKey::EcP256(pk) = cert.public_key {
                 store
                     .trusted_roots_p256_hex
                     .insert(lbl.clone(), hex::encode(pk));
+            } else {
+                store
+                    .trusted_roots_spki_sha256
+                    .insert(lbl.clone(), sha256_hex(&cert.spki_raw));
             }
             store
                 .trusted_root_certs_der_hex
@@ -19872,13 +19899,14 @@ fn reconcile_monotonic_disk_state(
         for (label, cert_hex) in &disk.trusted_attestation_root_certs_der_hex {
             if let Ok(der) = hex::decode(cert_hex.trim()) {
                 if let Ok(parsed) = parse_x509_der_certificate(&der) {
-                    guard
-                        .trusted_attestation_roots_spki_sha256
-                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                     if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
                         guard
                             .trusted_attestation_roots_p256
                             .insert(label.clone(), pk);
+                    } else {
+                        guard
+                            .trusted_attestation_roots_spki_sha256
+                            .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                     }
                     guard
                         .trusted_attestation_root_certs_der
@@ -22170,13 +22198,14 @@ async fn pair_handler(
                     for (label, cert_hex) in &disk_roots.trusted_root_certs_der_hex {
                         if let Ok(der) = hex::decode(cert_hex.trim()) {
                             if let Ok(parsed) = parse_x509_der_certificate(&der) {
-                                guard
-                                    .trusted_attestation_roots_spki_sha256
-                                    .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                                 if let X509SubjectPublicKey::EcP256(pk) = parsed.public_key {
                                     guard
                                         .trusted_attestation_roots_p256
                                         .insert(label.clone(), pk);
+                                } else {
+                                    guard
+                                        .trusted_attestation_roots_spki_sha256
+                                        .insert(label.clone(), sha256_bytes(&parsed.spki_raw));
                                 }
                                 guard
                                     .trusted_attestation_root_certs_der
@@ -29118,17 +29147,17 @@ mod tests {
             "lfm3-1.7b-gsq-1gb",
         ));
         let pairing_secret = *hub.pairing_secret_bytes();
-        let root_sk = [0xa3u8; 32];
-        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        let root_sk = [0xa3u8; 48];
+        let root_pk = p384_public_key_uncompressed(&root_sk).expect("root pk");
         let root_cert = test_build_x509_cert_der(
             &[0xa3, 0x01],
             "Audit03RootCA",
             "Audit03RootCA",
             "20240101000000Z",
             "20360101000000Z",
-            &p256_spki_der_from_uncompressed(&root_pk),
+            &test_der_spki_p384(&root_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
         hub.register_trusted_attestation_root_cert_der("audit03_root", &root_cert)
             .expect("register root");
@@ -29151,7 +29180,7 @@ mod tests {
             "20350101000000Z",
             &p256_spki_der_from_uncompressed(&inter_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
         let build_audit03_x509_env = |nonce_hex: &str, serial: &[u8]| {
             let chal_tx = build_android_key_attestation_challenge_transcript(
@@ -30212,11 +30241,11 @@ mod tests {
     ) {
         let peer: SocketAddr = "192.168.1.81:53000".parse().expect("peer");
 
-        // Helper to build a P-256 Root CA -> P-256 Intermediate CA -> P-256 StrongBox Leaf X.509 chain.
+        // Helper to build a P-384 Root CA -> P-256 Intermediate CA -> P-256 StrongBox Leaf X.509 chain.
         let build_android_chain =
-            |device_id: &str, bio_sk: &[u8; 32], root_sk: &[u8; 32], leaf_serial: &[u8]| {
-                let root_pk = p256_public_key_uncompressed(root_sk).expect("root pk");
-                let root_spki = p256_spki_der_from_uncompressed(&root_pk);
+            |device_id: &str, bio_sk: &[u8; 32], root_sk: &[u8; 48], leaf_serial: &[u8]| {
+                let root_pk = p384_public_key_uncompressed(root_sk).expect("root pk");
+                let root_spki = test_der_spki_p384(&root_pk);
                 let root_cert = test_build_x509_cert_der(
                     &[0x10, 0x01],
                     "Selfware Hardware Root CA",
@@ -30225,7 +30254,7 @@ mod tests {
                     "20360101000000Z",
                     &root_spki,
                     &[test_der_basic_constraints_ext(true)],
-                    TestCertSigner::P256(root_sk),
+                    TestCertSigner::P384(root_sk),
                 );
                 let inter_sk = [0x82u8; 32];
                 let inter_pk = p256_public_key_uncompressed(&inter_sk).expect("inter pk");
@@ -30237,7 +30266,7 @@ mod tests {
                     "20350101000000Z",
                     &p256_spki_der_from_uncompressed(&inter_pk),
                     &[test_der_basic_constraints_ext(true)],
-                    TestCertSigner::P256(root_sk),
+                    TestCertSigner::P384(root_sk),
                 );
                 let bio_pk = p256_public_key_uncompressed(bio_sk).expect("bio pk");
                 let bio_hex = hex::encode(bio_pk);
@@ -30284,7 +30313,7 @@ mod tests {
             "lfm3-1.7b-gsq-1gb",
         ));
         let secret_a = *hub_a.pairing_secret_bytes();
-        let root_sk_a = [0x81u8; 32];
+        let root_sk_a = [0x81u8; 48];
         let dev_seed_a = [0x83u8; 32];
         let bio_sk_a = [0x84u8; 32];
         // Leaf serial = 0x3099 = 12441 decimal; Intermediate serial = 0x2042 = 8258 decimal; Root serial = 0x1001.
@@ -30555,17 +30584,17 @@ mod tests {
             "lfm3-1.7b-gsq-1gb",
         ));
         let pairing_secret = *hub_server.pairing_secret_bytes();
-        let root_sk = [0x81u8; 32];
-        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
+        let root_sk = [0x81u8; 48];
+        let root_pk = p384_public_key_uncompressed(&root_sk).expect("root pk");
         let root_cert = test_build_x509_cert_der(
             &[0x33, 0x44],
             "X3RootCA",
             "X3RootCA",
             "20240101000000Z",
             "20360101000000Z",
-            &p256_spki_der_from_uncompressed(&root_pk),
+            &test_der_spki_p384(&root_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
         hub_server
             .register_trusted_attestation_root_cert_der("x3_root", &root_cert)
@@ -30591,7 +30620,7 @@ mod tests {
             "20350101000000Z",
             &p256_spki_der_from_uncompressed(&inter_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
         let nonce_hex = "aabbccddeeff00112233445566778899";
         let chal_tx =
@@ -30816,17 +30845,17 @@ mod tests {
 
         // Also test two-instance direct device revocation (`hub_cli.try_revoke_device`) cancelling
         // committed leases on `hub_server` using real Android X.509 platform attestation:
-        let root2_sk = [0x85u8; 32];
-        let root2_pk = p256_public_key_uncompressed(&root2_sk).unwrap();
+        let root2_sk = [0x85u8; 48];
+        let root2_pk = p384_public_key_uncompressed(&root2_sk).unwrap();
         let root2_cert = test_build_x509_cert_der(
             &[0x85, 0x01],
             "X3Root2CA",
             "X3Root2CA",
             "20240101000000Z",
             "20360101000000Z",
-            &p256_spki_der_from_uncompressed(&root2_pk),
+            &test_der_spki_p384(&root2_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root2_sk),
+            TestCertSigner::P384(&root2_sk),
         );
         hub_cli
             .register_trusted_attestation_root_cert_der("x3_root2", &root2_cert)
@@ -30842,7 +30871,7 @@ mod tests {
             "20350101000000Z",
             &p256_spki_der_from_uncompressed(&inter2_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root2_sk),
+            TestCertSigner::P384(&root2_sk),
         );
         let nonce2_hex = "00112233445566778899aabbccddeeff";
         let chal2_tx =
@@ -31033,17 +31062,17 @@ mod tests {
         // 2. Track 4 P1-3: Exhaustive `biometric_attestation_format` match in
         //    `paired_device_satisfies_live_attestation_trust`.
         let hub = Arc::new(DeviceMeshHub::new(&ws_canon, "", ""));
-        let root_sk = [0x91u8; 32];
-        let root_pk = p256_public_key_uncompressed(&root_sk).expect("fmt root pk");
+        let root_sk = [0x91u8; 48];
+        let root_pk = p384_public_key_uncompressed(&root_sk).expect("fmt root pk");
         let root_cert = test_build_x509_cert_der(
             &[0x12, 0x34],
             "FmtRoot",
             "FmtRoot",
             "20240101000000Z",
             "20360101000000Z",
-            &p256_spki_der_from_uncompressed(&root_pk),
+            &test_der_spki_p384(&root_pk),
             &[test_der_basic_constraints_ext(true)],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
         let spki_pin = hub
             .register_trusted_attestation_root_cert_der("fmt_root", &root_cert)
@@ -34103,5 +34132,57 @@ mod tests {
             "raw software P-256 root must never unlock /decide via X.509 claim: status={d_st} body={d_body}"
         );
         assert!(rx.try_recv().is_err());
+
+        // Even if the software P-256 root CA cert IS registered via `register_trusted_attestation_root_cert_der`
+        // AND its SPKI SHA-256 IS explicitly pinned, X.509 Android Key Attestation MUST STILL reject it!
+        hub.register_trusted_attestation_root_cert_der("forged_soft_p256_ca", &root_cert)
+            .expect("register p256 cert");
+        hub.register_trusted_attestation_root_spki_sha256("forged_soft_p256_spki", root_spki_sha)
+            .expect("register p256 spki pin");
+        let ts2 = now_unix_ms() + 30_000;
+        let totp2 = totp_6digit(&pairing_secret, ts2, DEFAULT_TOTP_STEP_SECS);
+        let pair_tx2 = build_pair_transcript("forged-x509-phone-2", &pk_hex, &totp2, ts2);
+        let mac2 = hex::encode(hmac_sha256(&pairing_secret, pair_tx2.as_bytes()));
+        let sig2 = hex::encode(ed25519_sign(&dev_seed, pair_tx2.as_bytes()));
+        let bind_tx2 =
+            build_biometric_key_bind_transcript("forged-x509-phone-2", &pk_hex, &bio_hex, ts2);
+        let bind_sig2 = hex::encode(ed25519_sign(&dev_seed, bind_tx2.as_bytes()));
+        let app2 = standalone_router(hub.clone());
+        let (p2_st, p2_resp) = send_json(
+            app2,
+            "POST",
+            "/api/mesh/pair",
+            Some(peer),
+            Some(json!({
+                "device_id": "forged-x509-phone-2",
+                "device_name": "Forged X509 Phone 2",
+                "platform": "android",
+                "device_public_key_hex": pk_hex,
+                "totp_code": totp2,
+                "timestamp_ms": ts2,
+                "hmac_hex": mac2,
+                "device_signature_hex": sig2,
+                "biometric_pubkey_hex": bio_hex,
+                "biometric_key_algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+                "biometric_key_bind_sig_hex": bind_sig2,
+                "biometric_hardware_attestation": {
+                    "algorithm": BIOMETRIC_ALG_P256_ECDSA_SHA256,
+                    "biometric_pubkey_hex": bio_hex,
+                    "attestation_root_pubkey_hex": hex::encode(root_pk),
+                    "attestation_cert_signature_hex": "",
+                    "key_provenance": "strongbox",
+                    "hardware_backed": true,
+                    "attestation_format": ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
+                    "x509_chain_der_hex": [hex::encode(&leaf_cert), hex::encode(&root_cert)],
+                    "challenge_nonce_hex": challenge_nonce,
+                }
+            })),
+        )
+        .await;
+        assert_eq!(p2_st, StatusCode::FORBIDDEN, "{p2_resp}");
+        assert_eq!(
+            p2_resp["error"], "biometric_hardware_attestation_required",
+            "cert-wrapped/pinned software P-256 X.509 root must NEVER unlock hardware attestation: {p2_resp}"
+        );
     }
 }

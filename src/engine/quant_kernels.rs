@@ -3957,8 +3957,39 @@ pub fn detect_mobile_pcore_cpu_ids(
 /// Best-effort pin the calling worker thread to Android Performance/Big cores
 /// via `sched_setaffinity(0, ...)` so parallel `Q8_0`/`Q4_0` matvec tiles never
 /// stall behind `Cortex-A510`/`Cortex-A520` Little cores after waking from
-/// `Condvar`. Safe no-op on non-Android platforms or if affinity is restricted.
+/// `Condvar`. On Apple Silicon (`iOS` / `macOS`), elevates the calling thread's
+/// XNU QoS class via `pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE)`
+/// (or `QOS_CLASS_USER_INITIATED` under `Serious` thermal pressure) so the kernel
+/// schedules CPU SIMD matvecs onto Performance cores instead of Efficiency cores.
+/// Safe no-op on other platforms or if affinity/QoS is restricted.
 pub fn pin_current_thread_to_mobile_pcores() {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        // Apple Darwin `<sys/qos.h>` constants:
+        // QOS_CLASS_USER_INTERACTIVE = 0x21 (P-cores, highest interactive priority)
+        // QOS_CLASS_USER_INITIATED   = 0x19 (P-cores, thermal-respecting)
+        // QOS_CLASS_UTILITY          = 0x11 (E-cores under Critical thermal pressure)
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: u32,
+                relative_priority: libc::c_int,
+            ) -> libc::c_int;
+        }
+        let qos = match current_mobile_thermal_level() {
+            crate::engine::hardware_probe::MobileThermalLevel::Nominal
+            | crate::engine::hardware_probe::MobileThermalLevel::Fair => QOS_CLASS_USER_INTERACTIVE,
+            crate::engine::hardware_probe::MobileThermalLevel::Serious => QOS_CLASS_USER_INITIATED,
+            crate::engine::hardware_probe::MobileThermalLevel::Critical => QOS_CLASS_UTILITY,
+        };
+        // SAFETY: `pthread_set_qos_class_self_np` targets only the calling thread and
+        // returns an error code cleanly without side effects if denied.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(qos, 0);
+        }
+    }
     #[cfg(target_os = "android")]
     {
         static PCORE_IDS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
@@ -4048,11 +4079,13 @@ pub fn current_android_tid() -> i32 {
 pub struct MobilePcorePinGuard {
     #[cfg(target_os = "android")]
     prev_mask: Option<libc::cpu_set_t>,
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    prev_qos: Option<(u32, libc::c_int)>,
 }
 
 impl MobilePcorePinGuard {
-    /// Save the calling thread's current affinity mask (on Android) and pin it
-    /// to detected P-cores until this guard is dropped.
+    /// Save the calling thread's current affinity mask (Android) or XNU QoS class
+    /// (iOS/macOS) and steer it onto detected P-cores until this guard is dropped.
     pub fn enter() -> Self {
         #[cfg(target_os = "android")]
         {
@@ -4068,7 +4101,30 @@ impl MobilePcorePinGuard {
             pin_current_thread_to_mobile_pcores();
             Self { prev_mask }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            extern "C" {
+                fn pthread_get_qos_class_np(
+                    pthread: libc::pthread_t,
+                    qos_class: *mut u32,
+                    relative_priority: *mut libc::c_int,
+                ) -> libc::c_int;
+            }
+            let prev_qos = unsafe {
+                let mut qos: u32 = 0;
+                let mut rel: libc::c_int = 0;
+                if pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel) == 0
+                    && qos != 0
+                {
+                    Some((qos, rel))
+                } else {
+                    None
+                }
+            };
+            pin_current_thread_to_mobile_pcores();
+            Self { prev_qos }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
         {
             Self {}
         }
@@ -4084,6 +4140,21 @@ impl Drop for MobilePcorePinGuard {
                 unsafe {
                     let _ =
                         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), prev);
+                }
+            }
+        }
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {
+            if let Some((qos, rel)) = self.prev_qos {
+                extern "C" {
+                    fn pthread_set_qos_class_self_np(
+                        qos_class: u32,
+                        relative_priority: libc::c_int,
+                    ) -> libc::c_int;
+                }
+                // SAFETY: Restores the calling thread's prior Darwin QoS class captured in `enter()`.
+                unsafe {
+                    let _ = pthread_set_qos_class_self_np(qos, rel);
                 }
             }
         }
@@ -4327,6 +4398,20 @@ pub fn detect_mobile_ecore_cpu_ids(
 /// without ever preempting Tier-0 P-core workers. On All-Big-Core SoCs (empty
 /// E-core list) or non-Android platforms, falls back cleanly to P-core pinning / no-op.
 pub fn pin_current_thread_to_mobile_ecores() {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: u32,
+                relative_priority: libc::c_int,
+            ) -> libc::c_int;
+        }
+        // SAFETY: `pthread_set_qos_class_self_np` targets only the calling thread.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
+    }
     #[cfg(target_os = "android")]
     {
         static ECORE_IDS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
@@ -6464,5 +6549,73 @@ processor\t: 7\nCPU implementer\t: 0x53\nCPU part\t: 0x004\n";
             .max(1);
         let pcores = detect_physical_pcore_threads();
         assert!((1..=avail).contains(&pcores));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn apple_mobile_pcore_pin_guard_elevates_and_restores_qos() {
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: u32,
+                relative_priority: libc::c_int,
+            ) -> libc::c_int;
+            fn pthread_get_qos_class_np(
+                pthread: libc::pthread_t,
+                qos_class: *mut u32,
+                relative_priority: *mut libc::c_int,
+            ) -> libc::c_int;
+        }
+        // Run on a dedicated worker thread so we never perturb the test runner thread.
+        std::thread::spawn(|| {
+            let mut qos: u32 = 0;
+            let mut rel: libc::c_int = 0;
+            // SAFETY: queries/sets only this dedicated worker thread's XNU QoS class.
+            unsafe {
+                assert_eq!(pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0), 0);
+                assert_eq!(
+                    pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel),
+                    0
+                );
+            }
+            assert_eq!(qos, QOS_CLASS_UTILITY);
+
+            {
+                let _guard = MobilePcorePinGuard::enter();
+                unsafe {
+                    assert_eq!(
+                        pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel),
+                        0
+                    );
+                }
+                assert!(
+                    matches!(
+                        qos,
+                        QOS_CLASS_USER_INTERACTIVE | QOS_CLASS_USER_INITIATED | QOS_CLASS_UTILITY
+                    ),
+                    "unexpected QoS class {qos:#x} inside MobilePcorePinGuard"
+                );
+                if matches!(
+                    current_mobile_thermal_level(),
+                    crate::engine::hardware_probe::MobileThermalLevel::Nominal
+                        | crate::engine::hardware_probe::MobileThermalLevel::Fair
+                ) {
+                    assert_eq!(qos, QOS_CLASS_USER_INTERACTIVE);
+                }
+            }
+
+            // Dropping the guard must restore the exact prior UTILITY QoS class.
+            unsafe {
+                assert_eq!(
+                    pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel),
+                    0
+                );
+            }
+            assert_eq!(qos, QOS_CLASS_UTILITY);
+        })
+        .join()
+        .expect("Apple QoS guard worker thread panicked");
     }
 }

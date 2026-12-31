@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{info, warn};
 
+use crate::engine::gguf_loader::PageAlignedImmutableBytes;
 use crate::engine::gguf_preflight::{inspect_gguf_reader, KvCacheDtype};
 use crate::engine::{
     apply_resident_weights_credit_mb, assess_medgemma_e4b_capability_with_thermal_provenance,
@@ -40,14 +41,15 @@ use crate::grammar::{
 };
 use crate::micro_app::{validate_micro_app_bundle, MicroAppBundle, SwlAction, UiNode};
 use crate::privacy::{
-    find_pinned_model, has_live_verified_weights_of_size, intern_shared_verified_weights,
-    is_desktop_only_model, lookup_shared_verified_weights,
-    open_and_verify_bundled_functiongemma_fd, open_and_verify_model_file_against_digest,
-    open_and_verify_pinned_model_fd, read_and_verify_model_fd_immutable,
-    register_shared_verified_weights_if_absent, relocate_and_reverify_model_file,
-    stream_hash_fd_bounded_64k, verify_functiongemma_onnx_gqa_dir,
-    write_and_verify_model_artifact_capped, EgressPurpose, PrivacyError, PrivacyLedger,
-    PrivacyMode, VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
+    find_pinned_model, has_live_verified_anon_weights_of_size, has_live_verified_weights_of_size,
+    intern_shared_verified_anon_weights, intern_shared_verified_weights, is_desktop_only_model,
+    lookup_shared_verified_anon_weights, lookup_shared_verified_weights,
+    open_and_verify_bundled_functiongemma_single_pass, open_and_verify_model_file_against_digest,
+    open_and_verify_pinned_model_fd, open_regular_model_file_nofollow,
+    read_and_verify_model_fd_immutable, register_shared_verified_weights_if_absent,
+    relocate_and_reverify_model_file, stream_hash_fd_bounded_64k,
+    verify_functiongemma_onnx_gqa_dir, write_and_verify_model_artifact_capped, EgressPurpose,
+    PrivacyError, PrivacyLedger, PrivacyMode, VerifiedModelBadge, FUNCTIONGEMMA_BUNDLED_MODEL_ID,
     FUNCTIONGEMMA_ONNX_GQA_MODEL_ID, MEDGEMMA_E4B_IQ2_M_MODEL_ID, MEDGEMMA_E4B_MODEL_ID,
     MEDGEMMA_E4B_Q2_K_XL_MODEL_ID, MEDGEMMA_E4B_Q3_K_XL_MODEL_ID, MEDGEMMA_E4B_Q4_K_XL_MODEL_ID,
     PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS,
@@ -542,6 +544,9 @@ pub enum NeuralLiveReadiness {
     RouterAbsent,
     /// Router engine is present without FD-bound SHA-256 verification (`Neural Live` forbidden).
     RouterUnverified,
+    /// FunctionGemma router passed FD verification on a <=4 GB / unmeasured posture,
+    /// but has not been loaded or measured on-device yet (`AGENTS.md` Rule 3).
+    RouterUnmeasured,
     /// Metal/GPU lifecycle is currently paused while the app is backgrounded.
     Backgrounded,
     /// Cooperative cancellation token is currently asserted.
@@ -1271,6 +1276,12 @@ pub fn acquire_model_writer_lock() -> std::sync::MutexGuard<'static, ()> {
 /// can never mutate resident or reloaded weights.
 const IMMUTABLE_MODEL_RETENTION_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Minimum model artifact size (`16 MiB`) above which mobile verified GGUF weights allocate
+/// a page-aligned read-only anonymous VM mapping (`PageAlignedImmutableBytes`) so Apple Metal
+/// wraps the exact physical pages with zero bytes copied (`newBufferWithBytesNoCopy`), cutting
+/// iOS Jetsam dirty weight RAM in half without any disk-backed TOCTOU exposure.
+const PAGE_ALIGNED_ANON_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Four independent per-device measured context tiers (`Wave 49` / `AGENTS.md` Rule 4).
 ///
 /// Desktop GPU (e.g. RTX 5090) token ceilings are NEVER copied onto mobile devices:
@@ -1318,6 +1329,7 @@ pub struct MobileNeuralRuntime {
     router_path: Option<PathBuf>,
     router_verified_file: Option<File>,
     router_verified_bytes: Option<Arc<[u8]>>,
+    router_verified_anon: Option<Arc<PageAlignedImmutableBytes>>,
     router_expected_sha256: Option<String>,
     router_verified_size: Option<u64>,
     router_fd_sha256_verified: bool,
@@ -1369,6 +1381,8 @@ pub struct MobileNeuralRuntime {
     ram_posture_measured: bool,
     thermal_throttled: bool,
     memory_pressure_active: bool,
+    posture_profile_applied: bool,
+    builder_disallowed_by_ram_budget: bool,
     router_geometry_context_tokens: Option<usize>,
     router_exercised_context_tokens: usize,
     router_quality_validated_context_tokens: usize,
@@ -1427,6 +1441,7 @@ impl MobileNeuralRuntime {
             router_path: None,
             router_verified_file: None,
             router_verified_bytes: None,
+            router_verified_anon: None,
             router_expected_sha256: None,
             router_verified_size: None,
             router_fd_sha256_verified: false,
@@ -1482,6 +1497,8 @@ impl MobileNeuralRuntime {
             ram_posture_measured: false,
             thermal_throttled: false,
             memory_pressure_active: false,
+            posture_profile_applied: false,
+            builder_disallowed_by_ram_budget: false,
             router_geometry_context_tokens: None,
             router_exercised_context_tokens: 0,
             router_quality_validated_context_tokens: 0,
@@ -1551,6 +1568,7 @@ impl MobileNeuralRuntime {
             router_path: None,
             router_verified_file: None,
             router_verified_bytes: None,
+            router_verified_anon: None,
             router_expected_sha256: None,
             router_verified_size: None,
             router_fd_sha256_verified: false,
@@ -1606,6 +1624,8 @@ impl MobileNeuralRuntime {
             ram_posture_measured: false,
             thermal_throttled: false,
             memory_pressure_active: false,
+            posture_profile_applied: false,
+            builder_disallowed_by_ram_budget: false,
             router_geometry_context_tokens: router_geom_from_loaded,
             router_exercised_context_tokens: 0,
             router_quality_validated_context_tokens: 0,
@@ -1631,10 +1651,14 @@ impl MobileNeuralRuntime {
             .map(NativeCausalModel::max_context)
             .unwrap_or_else(|| self.router_max_context.min(clamp_max))
             .min(self.router_geometry_context_tokens.unwrap_or(usize::MAX));
-        let builder_alloc = self
-            .builder_max_context()
-            .min(clamp_max)
-            .min(self.builder_geometry_context_tokens.unwrap_or(usize::MAX));
+        let builder_alloc =
+            if self.builder_disallowed_by_ram_budget || self.builder_max_context == 0 {
+                0
+            } else {
+                self.builder_max_context()
+                    .min(clamp_max)
+                    .min(self.builder_geometry_context_tokens.unwrap_or(usize::MAX))
+            };
         let health_alloc = self
             .health_engine
             .as_deref()
@@ -2014,8 +2038,13 @@ impl MobileNeuralRuntime {
             self.clamp_health_engine_for_serious_thermal(raw_clamp.max_context_tokens);
         }
 
-        let effective_ctx =
-            self.reconcile_resident_builder_with_target_context(raw_clamp.max_context_tokens);
+        let effective_ctx = if self.builder_disallowed_by_ram_budget {
+            let _ = self.evict_builder_after_coder_swap();
+            self.builder_max_context = 0;
+            raw_clamp.max_context_tokens
+        } else {
+            self.reconcile_resident_builder_with_target_context(raw_clamp.max_context_tokens)
+        };
         let clamp = AppliedEngineClamp {
             max_context_tokens: effective_ctx,
             ..raw_clamp
@@ -2178,6 +2207,13 @@ impl MobileNeuralRuntime {
         if !self.router_fd_sha256_verified {
             return NeuralLiveReadiness::RouterUnverified;
         }
+        if self.posture_profile_applied
+            && self.router_exercised_context_tokens == 0
+            && (!self.posture_fully_measured()
+                || (self.builder_disallowed_by_ram_budget && self.router_engine.is_none()))
+        {
+            return NeuralLiveReadiness::RouterUnmeasured;
+        }
         NeuralLiveReadiness::Ready
     }
 
@@ -2196,40 +2232,42 @@ impl MobileNeuralRuntime {
         ledger: &mut PrivacyLedger,
     ) -> Result<VerifiedModelBadge, NeuralError> {
         let _writer_guard = acquire_model_writer_lock();
-        let (mut file, badge, expected_sha) = if model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID {
-            let (f, b) = open_and_verify_bundled_functiongemma_fd(path)?;
-            let sha = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
-                .iter()
-                .find(|v| v.quant_format == b.quant_format && v.size_bytes == b.size_bytes)
-                .map(|v| v.sha256.to_string())
-                .ok_or_else(|| {
+        let (mut file, badge, expected_sha, bundled_anon) =
+            if model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID {
+                let (f, anon_bytes, b) = open_and_verify_bundled_functiongemma_single_pass(path)?;
+                let sha = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
+                    .iter()
+                    .find(|v| v.quant_format == b.quant_format && v.size_bytes == b.size_bytes)
+                    .map(|v| v.sha256.to_string())
+                    .ok_or_else(|| {
+                        NeuralError::Privacy(PrivacyError::UnknownPinnedModel {
+                            model_id: model_id.to_string(),
+                        })
+                    })?;
+                (f, b, sha, Some(anon_bytes))
+            } else {
+                let spec = find_pinned_model(model_id).ok_or_else(|| {
                     NeuralError::Privacy(PrivacyError::UnknownPinnedModel {
                         model_id: model_id.to_string(),
                     })
                 })?;
-            (f, b, sha)
-        } else {
-            let spec = find_pinned_model(model_id).ok_or_else(|| {
-                NeuralError::Privacy(PrivacyError::UnknownPinnedModel {
-                    model_id: model_id.to_string(),
-                })
-            })?;
-            let (f, b) = open_and_verify_pinned_model_fd(model_id, path)?;
-            (f, b, spec.sha256.to_string())
-        };
-        let immutable_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-            let (arc_bytes, _) = read_and_verify_model_fd_immutable(
-                &badge.model_id,
-                &badge.quant_format,
-                &badge.kv_precision,
-                &mut file,
-                &expected_sha,
-                badge.size_bytes,
-            )?;
-            Some(arc_bytes)
-        } else {
-            None
-        };
+                let (f, b) = open_and_verify_pinned_model_fd(model_id, path)?;
+                (f, b, spec.sha256.to_string(), None)
+            };
+        let immutable_bytes =
+            if bundled_anon.is_none() && badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                let (arc_bytes, _) = read_and_verify_model_fd_immutable(
+                    &badge.model_id,
+                    &badge.quant_format,
+                    &badge.kv_precision,
+                    &mut file,
+                    &expected_sha,
+                    badge.size_bytes,
+                )?;
+                Some(arc_bytes)
+            } else {
+                None
+            };
         let is_router = model_id == TIER1_ROUTER_MODEL_ID
             || model_id == FUNCTIONGEMMA_BUNDLED_MODEL_ID
             || badge.model_id == TIER1_ROUTER_MODEL_ID
@@ -2243,6 +2281,9 @@ impl MobileNeuralRuntime {
             is_router,
             ledger,
         );
+        if is_router {
+            self.router_verified_anon = bundled_anon;
+        }
         Ok(badge)
     }
 
@@ -2422,6 +2463,7 @@ impl MobileNeuralRuntime {
             self.router_path = Some(path.to_path_buf());
             self.router_verified_file = Some(file);
             self.router_verified_bytes = immutable_bytes;
+            self.router_verified_anon = None;
             self.router_expected_sha256 = expected_sha256;
             self.router_verified_size = Some(badge.size_bytes);
             self.router_fd_sha256_verified = badge.sha256_verified;
@@ -2705,6 +2747,7 @@ impl MobileNeuralRuntime {
     /// without clobbering an explicit caller override (except clearing incompatible cool
     /// overrides under unmeasured, thermal-throttled, or memory-pressure postures).
     pub fn sync_default_builder_kv_precision(&mut self, device: &MobileDeviceProfile) {
+        self.posture_profile_applied = true;
         let has_ram_witness =
             device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
         self.set_ram_posture_measured(has_ram_witness);
@@ -2714,6 +2757,29 @@ impl MobileNeuralRuntime {
                 device.thermal_state,
                 ThermalState::Serious | ThermalState::Critical
             );
+        let builder_disallowed = self.memory_pressure_active
+            || !has_ram_witness
+            || device.total_ram_mb <= 4_096
+            || device.available_ram_mb < TRACK4B_SWAP_MIN_RAM_MB
+            || (device.thermal_measured && device.thermal_state == ThermalState::Critical);
+        self.builder_disallowed_by_ram_budget = builder_disallowed;
+        if builder_disallowed {
+            let _ = self.evict_builder_after_coder_swap();
+            self.builder_max_context = 0;
+            if matches!(
+                self.active_tier,
+                ModelTier::Tier2Builder1Gb
+                    | ModelTier::Tier2BuilderSlq1_6Gb
+                    | ModelTier::MedGemma2E4b
+            ) {
+                self.active_tier = ModelTier::Tier1RouterOnly;
+            }
+        } else if self.builder_max_context == 0 {
+            self.builder_max_context = self
+                .applied_thermal_clamp
+                .max_context_tokens
+                .clamp(64, 8_192);
+        }
         if !device.thermal_measured
             || !has_ram_witness
             || device.thermal_state == ThermalState::Critical
@@ -2749,7 +2815,11 @@ impl MobileNeuralRuntime {
             || device.low_power_mode
         {
             self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
-            self.builder_max_context = self.builder_max_context.min(8_192);
+            self.builder_max_context = if self.builder_disallowed_by_ram_budget {
+                0
+            } else {
+                self.builder_max_context.min(8_192)
+            };
             self.applied_thermal_clamp.max_context_tokens =
                 self.applied_thermal_clamp.max_context_tokens.min(8_192);
             if let Some(ov) = self.builder_kv_precision_override {
@@ -2819,6 +2889,7 @@ impl MobileNeuralRuntime {
     pub fn has_router(&self) -> bool {
         self.router_engine.is_some()
             || self.router_verified_bytes.is_some()
+            || self.router_verified_anon.is_some()
             || self.router_verified_file.is_some()
             || self.router_path.is_some()
     }
@@ -3161,6 +3232,9 @@ impl MobileNeuralRuntime {
     /// Current configured maximum context window for the Tier 2 builder (never exceeding any
     /// currently resident builder engine's allocated KV cache).
     pub fn builder_max_context(&self) -> usize {
+        if self.builder_disallowed_by_ram_budget {
+            return 0;
+        }
         match self.builder_engine.as_deref() {
             Some(e) => self
                 .builder_max_context
@@ -3182,6 +3256,11 @@ impl MobileNeuralRuntime {
     /// Update the configured Tier 2 builder context window (clamped to safe mobile bounds,
     /// active thermal/RAM posture ceiling, and any unreloadable resident builder's allocated KV cache).
     pub fn set_builder_max_context(&mut self, ctx_size: usize) {
+        if self.builder_disallowed_by_ram_budget {
+            let _ = self.evict_builder_after_coder_swap();
+            self.builder_max_context = 0;
+            return;
+        }
         let posture_cap = if self.posture_fully_measured() && !self.memory_pressure_active {
             self.thermal_ceiling_tokens.max(64)
         } else {
@@ -3290,6 +3369,15 @@ impl MobileNeuralRuntime {
             self.bump_router_context_epoch();
         }
 
+        self.posture_profile_applied = true;
+        let has_ram_witness =
+            device.ram_measured && device.available_ram_mb > 0 && device.total_ram_mb > 0;
+        let builder_allowed = !self.memory_pressure_active
+            && has_ram_witness
+            && device.total_ram_mb > 4_096
+            && device.available_ram_mb >= TRACK4B_SWAP_MIN_RAM_MB
+            && !(device.thermal_measured && device.thermal_state == ThermalState::Critical);
+        self.builder_disallowed_by_ram_budget = !builder_allowed;
         let clamp = if device.thermal_measured {
             let thermal_code = match device.thermal_state {
                 ThermalState::Nominal => 0,
@@ -3301,7 +3389,11 @@ impl MobileNeuralRuntime {
         } else {
             self.apply_unmeasured_thermal_and_context_settings(planned_ctx)
         };
-        self.builder_max_context = clamp.max_context_tokens;
+        self.builder_max_context = if builder_allowed {
+            clamp.max_context_tokens
+        } else {
+            0
+        };
 
         let mut verified_badges = Vec::new();
         let mut warnings = Vec::new();
@@ -3327,6 +3419,7 @@ impl MobileNeuralRuntime {
             self.router_quant_format = Some(badge.quant_format.clone());
             self.router_verified_file = Some(router_file);
             self.router_verified_bytes = arc_bytes;
+            self.router_verified_anon = None;
             self.router_expected_sha256 = Some(expected_sha);
             self.router_verified_size = Some(badge.size_bytes);
             self.router_fd_sha256_verified = badge.sha256_verified;
@@ -3337,29 +3430,21 @@ impl MobileNeuralRuntime {
         } else if router_bundled_candidate.exists()
             || router_bundled_candidate.symlink_metadata().is_ok()
         {
-            let (mut router_file, badge) =
-                open_and_verify_bundled_functiongemma_fd(&router_bundled_candidate)?;
+            let (router_file, anon_slab, badge) =
+                open_and_verify_bundled_functiongemma_single_pass(&router_bundled_candidate)?;
             let expected_sha = PINNED_FUNCTIONGEMMA_BUNDLED_VARIANTS
                 .iter()
                 .find(|v| v.quant_format == badge.quant_format && v.size_bytes == badge.size_bytes)
                 .map(|v| v.sha256.to_string())
                 .unwrap_or_default();
-            let arc_bytes = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-                let (ab, _) = read_and_verify_model_fd_immutable(
-                    &badge.model_id,
-                    &badge.quant_format,
-                    &badge.kv_precision,
-                    &mut router_file,
-                    &expected_sha,
-                    badge.size_bytes,
-                )?;
-                Some(ab)
+            self.router_quant_format = Some(badge.quant_format.clone());
+            self.router_verified_file = Some(router_file);
+            self.router_verified_bytes = None;
+            self.router_verified_anon = if badge.size_bytes <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
+                Some(anon_slab)
             } else {
                 None
             };
-            self.router_quant_format = Some(badge.quant_format.clone());
-            self.router_verified_file = Some(router_file);
-            self.router_verified_bytes = arc_bytes;
             self.router_expected_sha256 = Some(expected_sha);
             self.router_verified_size = Some(badge.size_bytes);
             self.router_fd_sha256_verified = badge.sha256_verified;
@@ -3404,7 +3489,15 @@ impl MobileNeuralRuntime {
             )
             && !device.low_power_mode;
 
-        let chosen_builder = if prefer_slq && has_slq_file {
+        let chosen_builder = if !builder_allowed {
+            if has_1gb_file || has_slq_file {
+                warnings.push(format!(
+                    "Tier 2 builder LFM3 skipped on <=4 GB / unmeasured / insufficient RAM tier (total={} MiB, avail={} MiB, measured={}); staying Tier1RouterOnly",
+                    device.total_ram_mb, device.available_ram_mb, device.ram_measured
+                ));
+            }
+            None
+        } else if prefer_slq && has_slq_file {
             Some((
                 TIER2_SLQ_BUILDER_MODEL_ID,
                 slq_candidate.clone(),
@@ -3589,20 +3682,15 @@ impl MobileNeuralRuntime {
         } else {
             None
         };
-        let (verified_sha, is_pinned_verified) = if let Some(pid) = candidate_pinned_id {
-            if let Ok((_vf, badge)) = open_and_verify_pinned_model_fd(pid, gguf_path) {
-                let sha = find_pinned_model(pid).map(|s| s.sha256.to_string());
-                (sha, badge.sha256_verified)
-            } else {
-                (None, false)
-            }
-        } else {
-            (None, false)
-        };
-
-        let (gguf, arc_bytes, actual_sha) =
-            load_gguf_immutable_from_file(&mut file, file_len, verified_sha.as_deref())
+        // Single-pass verified load: read + SHA-256 ONCE into a page-aligned zero-copy
+        // anonymous slab (when >= 16 MiB) instead of hashing all 954 MiB twice on cold load.
+        let pinned_spec = candidate_pinned_id.and_then(find_pinned_model);
+        let (gguf, maybe_arc_bytes, actual_sha) =
+            load_gguf_page_aligned_from_file(&mut file, file_len, None)
                 .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B GGUF fd read failed: {e}")))?;
+        let is_pinned_verified = pinned_spec.is_some_and(|spec| {
+            file_len == spec.size_bytes && actual_sha.eq_ignore_ascii_case(spec.sha256)
+        });
         let gguf_max_ctx = gguf
             .kv_u64("lfm3.context_length")
             .and_then(|c| usize::try_from(c).ok())
@@ -3628,7 +3716,7 @@ impl MobileNeuralRuntime {
         self.builder_path = Some(gguf_path.to_path_buf());
         self.builder_verified_file = Some(file);
         self.builder_verified_bytes = if file_len <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-            Some(arc_bytes)
+            maybe_arc_bytes
         } else {
             None
         };
@@ -5513,6 +5601,7 @@ impl MobileNeuralRuntime {
         self.router_path = None;
         self.router_verified_file = None;
         self.router_verified_bytes = None;
+        self.router_verified_anon = None;
         self.router_expected_sha256 = None;
         self.router_verified_size = None;
         self.router_fd_sha256_verified = false;
@@ -5667,7 +5756,7 @@ impl MobileNeuralRuntime {
         let effective_ctx = cap
             .recommended_context
             .min(self.applied_thermal_clamp.max_context_tokens.max(512));
-        let (gguf, arc_bytes, actual_sha) = load_gguf_immutable_from_file(
+        let (gguf, maybe_arc_bytes, actual_sha) = load_gguf_page_aligned_from_file(
             &mut verified_file,
             verified_size,
             explicit_sha.as_deref(),
@@ -5719,7 +5808,7 @@ impl MobileNeuralRuntime {
         self.health_path = Some(path.to_path_buf());
         self.health_verified_file = Some(verified_file);
         self.health_verified_bytes = if verified_size <= IMMUTABLE_MODEL_RETENTION_MAX_BYTES {
-            Some(arc_bytes)
+            maybe_arc_bytes
         } else {
             None
         };
@@ -6151,7 +6240,7 @@ impl MobileNeuralRuntime {
                 NeuralError::BuilderUnavailable("missing MedGemma verified descriptor".to_string())
             })?;
             let (parsed, _, _) =
-                load_gguf_immutable_from_file(file, expected_size, expected_sha.as_deref())
+                load_gguf_page_aligned_from_file(file, expected_size, expected_sha.as_deref())
                     .map_err(|e| {
                         NeuralError::Engine(format!("MedGemma 2 E4B fd read failed: {e}"))
                     })?;
@@ -6184,7 +6273,10 @@ impl MobileNeuralRuntime {
             if ctx_ok && kv_ok {
                 return Ok(());
             }
-            if !kv_ok || self.router_verified_bytes.is_some() || self.router_verified_file.is_some()
+            if !kv_ok
+                || self.router_verified_bytes.is_some()
+                || self.router_verified_anon.is_some()
+                || self.router_verified_file.is_some()
             {
                 if let Some(prev) = self.router_engine.take() {
                     let _ = prev.advise_release_weight_pages();
@@ -6195,7 +6287,9 @@ impl MobileNeuralRuntime {
             }
         }
         if !self.router_fd_sha256_verified
-            || (self.router_verified_bytes.is_none() && self.router_verified_file.is_none())
+            || (self.router_verified_bytes.is_none()
+                && self.router_verified_anon.is_none()
+                && self.router_verified_file.is_none())
         {
             return Err(NeuralError::Engine(
                 "RouterUnverified: no SHA-256-verified FunctionGemma router descriptor or immutable buffer"
@@ -6216,7 +6310,23 @@ impl MobileNeuralRuntime {
                 let _ = health.advise_release_weight_pages();
             }
         }
-        let gguf = if let Some(ref arc_bytes) = self.router_verified_bytes {
+        let gguf = if let Some(ref anon_slab) = self.router_verified_anon {
+            if let Some(exp_sz) = self.router_verified_size {
+                if anon_slab.len() as u64 != exp_sz {
+                    return Err(NeuralError::Engine(format!(
+                        "FunctionGemma page-aligned slab size mismatch: expected {exp_sz} bytes, got {} bytes",
+                        anon_slab.len()
+                    )));
+                }
+            }
+            GgufModelFile::from_shared_anon(
+                Arc::clone(anon_slab),
+                self.router_expected_sha256.clone(),
+            )
+            .map_err(|e| {
+                NeuralError::Engine(format!("FunctionGemma page-aligned parse failed: {e}"))
+            })?
+        } else if let Some(ref arc_bytes) = self.router_verified_bytes {
             load_gguf_from_immutable_arc(
                 arc_bytes,
                 self.router_verified_size,
@@ -6236,9 +6346,10 @@ impl MobileNeuralRuntime {
                 NeuralError::Engine("missing FunctionGemma verified descriptor".to_string())
             })?;
             let (parsed, _, _) =
-                load_gguf_immutable_from_file(file, expected_size, Some(&expected_sha)).map_err(
-                    |e| NeuralError::Engine(format!("FunctionGemma fd read failed: {e}")),
-                )?;
+                load_gguf_page_aligned_from_file(file, expected_size, Some(&expected_sha))
+                    .map_err(|e| {
+                        NeuralError::Engine(format!("FunctionGemma fd read failed: {e}"))
+                    })?;
             parsed
         };
         let router_geom_ctx = gguf
@@ -6263,6 +6374,13 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_builder_loaded(&mut self) -> Result<(), NeuralError> {
+        if self.builder_disallowed_by_ram_budget {
+            let _ = self.evict_builder_after_coder_swap();
+            self.builder_max_context = 0;
+            return Err(NeuralError::BuilderUnavailable(
+                "Tier 2 LFM3 builder is disallowed on <=4 GB / unmeasured / insufficient RAM tier (router-only mode)".to_string(),
+            ));
+        }
         let thermal_cap = self.applied_thermal_clamp.max_context_tokens.max(64);
         let builder_ctx = self.builder_max_context.min(thermal_cap).max(64);
         self.builder_max_context = builder_ctx;
@@ -6326,7 +6444,7 @@ impl MobileNeuralRuntime {
                 NeuralError::BuilderUnavailable("missing LFM3-1.7B verified descriptor".to_string())
             })?;
             let (parsed, _, _) =
-                load_gguf_immutable_from_file(file, expected_size, Some(&expected_sha))
+                load_gguf_page_aligned_from_file(file, expected_size, Some(&expected_sha))
                     .map_err(|e| NeuralError::Engine(format!("LFM3-1.7B fd read failed: {e}")))?;
             parsed
         };
@@ -6605,28 +6723,31 @@ fn load_gguf_immutable_from_file(
         }
     }
 
-    // 3. Cold load: allocate a single immutable `Arc<[u8]>` directly (avoiding the 2x
-    //    `Vec<u8> -> Arc::from` heap duplication spike that plunged iOS 26/27 Jetsam
-    //    headroom by 2.24 GiB on 954 MiB LFM3), read bounded exact bytes, verify SHA-256,
-    //    register in the weak weight registry, and parse with zero copy.
+    // 3. Cold load: allocate a single immutable `Arc<[u8]>` directly and stream-hash in
+    //    1 MiB L2-cache-hot chunks (eliminating both `Vec -> Arc::from` heap duplication AND
+    //    a second full-model DRAM pass for SHA-256).
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed to seek verified GGUF fd to 0: {e}"))?;
     let uninit_arc: Arc<[std::mem::MaybeUninit<u8>]> = Arc::new_zeroed_slice(cap_usize);
     // SAFETY: `Arc::new_zeroed_slice` initialized every byte to `0u8`, and `u8` has no
     // invalid bit patterns, so `assume_init` is sound on this uniquely owned `Arc`.
     let mut owned_arc: Arc<[u8]> = unsafe { uninit_arc.assume_init() };
+    let mut hasher = Sha256::new();
+    const CHUNK_BYTES: usize = 1024 * 1024;
     {
         let buf = Arc::get_mut(&mut owned_arc).ok_or_else(|| {
             "newly allocated immutable GGUF buffer was unexpectedly shared".to_string()
         })?;
         let mut total_read = 0usize;
         while total_read < cap_usize {
+            let end = (total_read + CHUNK_BYTES).min(cap_usize);
             let n = file
-                .read(&mut buf[total_read..])
+                .read(&mut buf[total_read..end])
                 .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
             if n == 0 {
                 break;
             }
+            hasher.update(&buf[total_read..total_read + n]);
             total_read += n;
         }
         let mut extra = [0u8; 1];
@@ -6642,7 +6763,7 @@ fn load_gguf_immutable_from_file(
             ));
         }
     }
-    let actual_sha = hex::encode(Sha256::digest(owned_arc.as_ref()));
+    let actual_sha = hex::encode(hasher.finalize());
     if let Some(exp_sha) = expected_sha256 {
         if actual_sha != exp_sha {
             return Err(format!(
@@ -6654,6 +6775,95 @@ fn load_gguf_immutable_from_file(
     let gguf = GgufModelFile::from_shared_bytes(Arc::clone(&arc_bytes))
         .map_err(|e| format!("GGUF fd parse failed: {e}"))?;
     Ok((gguf, arc_bytes, actual_sha))
+}
+
+/// Zero-copy-capable variant of [`load_gguf_immutable_from_file`] for real mobile models
+/// (`>= PAGE_ALIGNED_ANON_MIN_BYTES`): allocates a page-aligned anonymous read-only mapping
+/// ([`PageAlignedImmutableBytes`], zero disk-TOCTOU exposure) in ONE streaming read+SHA-256
+/// pass so Apple Metal wraps the exact physical pages via `newBufferWithBytesNoCopy` without
+/// copying 185–954 MiB a second time. Smaller/synthetic artifacts delegate cleanly to
+/// [`load_gguf_immutable_from_file`].
+fn load_gguf_page_aligned_from_file(
+    file: &mut File,
+    expected_size_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<(GgufModelFile, Option<Arc<[u8]>>, String), String> {
+    if expected_size_bytes < PAGE_ALIGNED_ANON_MIN_BYTES {
+        let (gguf, arc, sha) =
+            load_gguf_immutable_from_file(file, expected_size_bytes, expected_sha256)?;
+        return Ok((gguf, Some(arc), sha));
+    }
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek verified GGUF fd to 0: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat verified GGUF fd: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("refusing non-regular GGUF file descriptor".to_string());
+    }
+    if meta.len() != expected_size_bytes {
+        return Err(format!(
+            "verified GGUF fd length changed: expected {expected_size_bytes} bytes, got {} bytes",
+            meta.len()
+        ));
+    }
+    let cap_usize = usize::try_from(expected_size_bytes).map_err(|_| {
+        format!("GGUF size {expected_size_bytes} exceeds addressable memory on this target")
+    })?;
+
+    // 1. Expected-digest warm fast path against page-aligned weak registry.
+    if let Some(exp_sha) = expected_sha256 {
+        if let Some(existing) = lookup_shared_verified_anon_weights(exp_sha, expected_size_bytes) {
+            let (actual_sha, total_read) = stream_hash_fd_bounded_64k(file, expected_size_bytes)
+                .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
+            if total_read != expected_size_bytes {
+                return Err(format!(
+                    "GGUF fd byte count mismatch: expected {expected_size_bytes} bytes, read {total_read} bytes"
+                ));
+            }
+            if actual_sha != exp_sha {
+                return Err(format!(
+                    "GGUF post-open same-inode mutation or SHA-256 mismatch detected: expected {exp_sha}, got {actual_sha}"
+                ));
+            }
+            let gguf = GgufModelFile::from_shared_anon(existing, Some(actual_sha.clone()))
+                .map_err(|e| format!("GGUF page-aligned parse failed: {e}"))?;
+            return Ok((gguf, None, actual_sha));
+        }
+    } else if has_live_verified_anon_weights_of_size(expected_size_bytes) {
+        let (streamed_sha, total_read) = stream_hash_fd_bounded_64k(file, expected_size_bytes)
+            .map_err(|e| format!("failed reading verified GGUF fd bytes: {e}"))?;
+        if total_read != expected_size_bytes {
+            return Err(format!(
+                "GGUF fd byte count mismatch: expected {expected_size_bytes} bytes, read {total_read} bytes"
+            ));
+        }
+        if let Some(existing) =
+            lookup_shared_verified_anon_weights(&streamed_sha, expected_size_bytes)
+        {
+            let gguf = GgufModelFile::from_shared_anon(existing, Some(streamed_sha.clone()))
+                .map_err(|e| format!("GGUF page-aligned parse failed: {e}"))?;
+            return Ok((gguf, None, streamed_sha));
+        }
+    }
+
+    // 2. Cold single-pass streaming read + SHA-256 directly into page-aligned anonymous VM.
+    let (raw_slab, actual_sha) =
+        PageAlignedImmutableBytes::read_from_file_with_sha256(file, cap_usize)
+            .map_err(|e| format!("page-aligned GGUF read failed: {e}"))?;
+    if let Some(exp_sha) = expected_sha256 {
+        if actual_sha != exp_sha {
+            return Err(format!(
+                "GGUF post-open same-inode mutation or SHA-256 mismatch detected: expected {exp_sha}, got {actual_sha}"
+            ));
+        }
+    }
+    let interned =
+        intern_shared_verified_anon_weights(&actual_sha, expected_size_bytes, Arc::new(raw_slab));
+    let gguf = GgufModelFile::from_shared_anon(interned, Some(actual_sha.clone()))
+        .map_err(|e| format!("GGUF page-aligned parse failed: {e}"))?;
+    Ok((gguf, None, actual_sha))
 }
 
 fn discover_router_adapter_id_in_dir(models_dir: &Path) -> Option<String> {
@@ -8977,6 +9187,247 @@ fn synthesize_safe_local_action_stub(
     })
 }
 
+/// Normalize strictly benign human-authored record field identifiers emitted by small
+/// on-device builders (e.g. LFM3-1.7B emitting `"easy/hard"` for a two-choice flashcard
+/// rating field or `"due date"` with an interior space) into strict `[a-zA-Z0-9_-]{1,64}`
+/// identifiers (`"easy_hard"`, `"due_date"`).
+///
+/// Strictly fail-closed (`None` leaves the raw value untouched so `validate_micro_app_bundle`
+/// rejects it):
+/// - Never normalizes already-valid identifiers.
+/// - Never normalizes paths (leading/trailing `/`, `>1` `/`, `.` / `..`, `\`, `:`),
+///   OS/filesystem directory roots (`etc/passwd`, `usr/bin`, `var/log`, `vault/key`),
+///   shell/network/security tokens, or any control/punctuation characters.
+fn normalize_benign_record_field_identifier(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return None;
+    }
+    let slash_count = trimmed.bytes().filter(|&b| b == b'/').count();
+    if slash_count > 1 {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b' '))
+    {
+        return None;
+    }
+    const FORBIDDEN_PATH_OR_SECURITY_SEGMENTS: &[&str] = &[
+        "etc", "usr", "bin", "sbin", "var", "tmp", "dev", "proc", "sys", "home", "root", "data",
+        "sdcard", "storage", "system", "vendor", "private", "library", "users", "mnt", "opt",
+        "boot", "lib", "lib64", "vault", "keys", "keychain", "keystore", "secrets", "secret",
+        "passwd", "shadow", "ssh", "env", "config", "exec", "shell", "eval", "script", "http",
+        "https", "ftp", "ws", "wss", "file", "curl", "wget", "token",
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for seg in trimmed.split(['/', ' ']) {
+        if seg.is_empty() {
+            if slash_count > 0 {
+                return None;
+            }
+            continue;
+        }
+        if !seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if FORBIDDEN_PATH_OR_SECURITY_SEGMENTS.contains(&lower.as_str()) {
+            return None;
+        }
+        parts.push(seg.to_string());
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let candidate = parts.join("_");
+    if candidate.is_empty()
+        || candidate.len() > 64
+        || !candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Returns `true` when `s` is a strictly benign ISO-8601 date/datetime literal (e.g.
+/// `"9999-12-31"` or `"2026-01-01T00:00:00Z"`) emitted by a small builder inside a
+/// `NumericRange` guardrail bound where an `f64` is required.
+fn is_benign_iso_date_literal(s: &str) -> bool {
+    let t = s.trim();
+    let b = t.as_bytes();
+    if b.len() < 10 || b.len() > 32 {
+        return false;
+    }
+    b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && b[10..].iter().all(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    b'T' | b't' | b' ' | b':' | b'.' | b'Z' | b'z' | b'+' | b'-'
+                )
+        })
+}
+
+fn sanitize_benign_ui_numeric_bounds(node: &mut Value, privacy_mode: PrivacyMode) {
+    if json_value_has_forbidden_security_payload(node, privacy_mode) {
+        return;
+    }
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    let node_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    match node_type.as_str() {
+        "NumberInput" => {
+            for key in ["min", "max", "step"] {
+                if let Some(raw_s) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                    if let Ok(parsed) = raw_s.trim().parse::<f64>() {
+                        if parsed.is_finite() {
+                            if let Some(num) = serde_json::Number::from_f64(parsed) {
+                                obj.insert(key.to_string(), Value::Number(num));
+                            }
+                        }
+                    } else if is_benign_iso_date_literal(&raw_s) {
+                        obj.remove(key);
+                    }
+                }
+            }
+        }
+        "Slider" => {
+            for key in ["min", "max", "step", "value"] {
+                if let Some(raw_s) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                    if let Ok(parsed) = raw_s.trim().parse::<f64>() {
+                        if parsed.is_finite() {
+                            if let Some(num) = serde_json::Number::from_f64(parsed) {
+                                obj.insert(key.to_string(), Value::Number(num));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "ProgressBar" => {
+            if let Some(raw_s) = obj.get("goal").and_then(Value::as_str).map(str::to_string) {
+                if let Ok(parsed) = raw_s.trim().parse::<f64>() {
+                    if parsed.is_finite() && parsed > 0.0 {
+                        if let Some(num) = serde_json::Number::from_f64(parsed) {
+                            obj.insert("goal".to_string(), Value::Number(num));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for child_key in ["children", "tabs", "items", "sections"] {
+        if let Some(children) = obj.get_mut(child_key).and_then(Value::as_array_mut) {
+            for child in children.iter_mut() {
+                sanitize_benign_ui_numeric_bounds(child, privacy_mode);
+            }
+        }
+    }
+    for single_key in ["child", "content"] {
+        if let Some(child) = obj.get_mut(single_key) {
+            sanitize_benign_ui_numeric_bounds(child, privacy_mode);
+        }
+    }
+}
+
+fn rewrite_benign_ui_record_fields(
+    node: &mut Value,
+    renamed_fields: &BTreeMap<String, String>,
+    privacy_mode: PrivacyMode,
+) {
+    if json_value_has_forbidden_security_payload(node, privacy_mode) {
+        return;
+    }
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "field",
+        "checked_field",
+        "x_field",
+        "y_field",
+        "value_field",
+        "status_field",
+    ] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+            if let Some(mapped) = renamed_fields
+                .get(&raw)
+                .cloned()
+                .or_else(|| normalize_benign_record_field_identifier(&raw))
+            {
+                obj.insert(key.to_string(), Value::String(mapped));
+            }
+        }
+    }
+    for arr_key in ["fields", "columns"] {
+        if let Some(arr) = obj.get_mut(arr_key).and_then(Value::as_array_mut) {
+            for item in arr.iter_mut() {
+                if let Some(raw) = item.as_str().map(str::to_string) {
+                    if let Some(mapped) = renamed_fields
+                        .get(&raw)
+                        .cloned()
+                        .or_else(|| normalize_benign_record_field_identifier(&raw))
+                    {
+                        *item = Value::String(mapped);
+                    }
+                } else if let Some(fobj) = item.as_object_mut() {
+                    for sub_key in ["name", "field", "key"] {
+                        if let Some(raw) = fobj
+                            .get(sub_key)
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        {
+                            if let Some(mapped) = renamed_fields
+                                .get(&raw)
+                                .cloned()
+                                .or_else(|| normalize_benign_record_field_identifier(&raw))
+                            {
+                                fobj.insert(sub_key.to_string(), Value::String(mapped));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for child_key in ["children", "tabs", "items", "sections"] {
+        if let Some(children) = obj.get_mut(child_key).and_then(Value::as_array_mut) {
+            for child in children.iter_mut() {
+                rewrite_benign_ui_record_fields(child, renamed_fields, privacy_mode);
+            }
+        }
+    }
+    if let Some(child) = obj.get_mut("child") {
+        rewrite_benign_ui_record_fields(child, renamed_fields, privacy_mode);
+    }
+}
+
 /// Normalize LFM3-1.7B Micro-App JSON via [`normalize_lfm3_bundle_json_with_kv`] plus safe local
 /// workflow/trigger hardening:
 /// - Preserves real [`SwlAction`] definitions and primary collection names from `existing_bundle`
@@ -9176,40 +9627,189 @@ pub(crate) fn normalize_and_repair_lfm3_bundle_json_with_kv(
                 root.remove("ambient_curve");
             }
         }
-        // Wave 48 Win 2D: Normalize shorthand flat canonical guardrail entries (e.g.
+        // Wave 48 Win 2D + Wave 50: Normalize shorthand flat canonical guardrail entries (e.g.
         // `{"type":"ForbidNetworkEgress"}`) into full `SwlGuardrail` objects (`id`, `description`,
-        // `check`) strictly for `CANONICAL_GUARDRAIL_CHECK_TYPES` without touching security payloads.
+        // `check`), coerce numeric string bounds on `NumericRange` / `MaxFieldLength` /
+        // `MaxRecordsPerCollection`, and drop ONLY type-mismatched ISO-date `NumericRange`
+        // guardrails (e.g. `"max": "9999-12-31"` observed live on physical iPhone Air `uc1_finance_eur`)
+        // without ever weakening security guardrails or security-tainted payloads.
         if let Some(guardrails) = root
             .get_mut("swl_workflow")
             .and_then(|w| w.get_mut("guardrails"))
             .and_then(Value::as_array_mut)
         {
-            for (idx, g) in guardrails.iter_mut().enumerate() {
-                if json_value_has_forbidden_security_payload(g, privacy_mode) {
+            let mut normalized_guardrails = Vec::with_capacity(guardrails.len());
+            for (idx, mut g) in std::mem::take(guardrails).into_iter().enumerate() {
+                if json_value_has_forbidden_security_payload(&g, privacy_mode) {
+                    normalized_guardrails.push(g);
                     continue;
                 }
-                let Some(gobj) = g.as_object() else {
-                    continue;
-                };
-                if gobj.contains_key("check") {
-                    continue;
+                if let Some(gobj) = g.as_object() {
+                    if !gobj.contains_key("check") {
+                        if let Some(gtype) = gobj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|t| {
+                                crate::micro_app::CANONICAL_GUARDRAIL_CHECK_TYPES.contains(t)
+                            })
+                        {
+                            let check_obj = g.clone();
+                            let gid = format!("guard_{}_{idx}", gtype.to_ascii_lowercase());
+                            let gdesc = format!("Enforce {gtype}");
+                            g = json!({
+                                "id": gid,
+                                "description": gdesc,
+                                "check": check_obj,
+                            });
+                        }
+                    }
                 }
-                let Some(gtype) = gobj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|t| crate::micro_app::CANONICAL_GUARDRAIL_CHECK_TYPES.contains(t))
-                else {
-                    continue;
-                };
-                let check_obj = g.clone();
-                let gid = format!("guard_{}_{idx}", gtype.to_ascii_lowercase());
-                let gdesc = format!("Enforce {gtype}");
-                *g = json!({
-                    "id": gid,
-                    "description": gdesc,
-                    "check": check_obj,
-                });
+                let mut drop_malformed_date_numeric_range = false;
+                if let Some(check) = g.get_mut("check").and_then(Value::as_object_mut) {
+                    match check.get("type").and_then(Value::as_str).map(str::trim) {
+                        Some("NumericRange") => {
+                            for bound_key in ["min", "max"] {
+                                if let Some(raw_s) = check
+                                    .get(bound_key)
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                {
+                                    if let Ok(parsed_num) = raw_s.trim().parse::<f64>() {
+                                        if parsed_num.is_finite() {
+                                            if let Some(num) =
+                                                serde_json::Number::from_f64(parsed_num)
+                                            {
+                                                check.insert(
+                                                    bound_key.to_string(),
+                                                    Value::Number(num),
+                                                );
+                                            }
+                                        }
+                                    } else if is_benign_iso_date_literal(&raw_s) {
+                                        drop_malformed_date_numeric_range = true;
+                                    }
+                                }
+                            }
+                        }
+                        Some("MaxFieldLength") => {
+                            if let Some(raw_s) = check
+                                .get("max_chars")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                            {
+                                if let Ok(n) = raw_s.trim().parse::<u64>() {
+                                    if n > 0 {
+                                        check.insert(
+                                            "max_chars".to_string(),
+                                            Value::Number(n.into()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Some("MaxRecordsPerCollection") => {
+                            if let Some(raw_s) = check
+                                .get("max_records")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                            {
+                                if let Ok(n) = raw_s.trim().parse::<u64>() {
+                                    if n > 0 {
+                                        check.insert(
+                                            "max_records".to_string(),
+                                            Value::Number(n.into()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !drop_malformed_date_numeric_range {
+                    normalized_guardrails.push(g);
+                }
+            }
+            *guardrails = normalized_guardrails;
+        }
+
+        // Wave 50: Normalize strictly benign non-path record field names emitted by LFM3-1.7B
+        // (e.g. `field: "easy/hard"` observed live on 4/4 Android devices in `uc4_study_flashcards`)
+        // to `[a-zA-Z0-9_-]{1,64}` (`"easy_hard"`), keeping `app_id`/`collection`/`id`/paths
+        // untouched so `validate_micro_app_bundle` remains 100% fail-closed.
+        let mut renamed_record_fields: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(wf) = root.get_mut("swl_workflow").and_then(Value::as_object_mut) {
+            if let Some(actions) = wf.get_mut("actions").and_then(Value::as_array_mut) {
+                for act in actions.iter_mut() {
+                    if json_value_has_forbidden_security_payload(act, privacy_mode) {
+                        continue;
+                    }
+                    let Some(aobj) = act.as_object_mut() else {
+                        continue;
+                    };
+                    for key in [
+                        "field",
+                        "key_field",
+                        "value_field",
+                        "target_metric",
+                        "group_by",
+                        "stability_field",
+                        "difficulty_field",
+                        "due_field",
+                        "status_field",
+                    ] {
+                        if let Some(raw) = aobj.get(key).and_then(Value::as_str).map(str::to_string)
+                        {
+                            if let Some(clean) = normalize_benign_record_field_identifier(&raw) {
+                                renamed_record_fields.insert(raw, clean.clone());
+                                aobj.insert(key.to_string(), Value::String(clean));
+                            }
+                        }
+                    }
+                    if let Some(fields) = aobj.get_mut("fields").and_then(Value::as_array_mut) {
+                        for item in fields.iter_mut() {
+                            if let Some(raw) = item.as_str().map(str::to_string) {
+                                if let Some(clean) = normalize_benign_record_field_identifier(&raw)
+                                {
+                                    renamed_record_fields.insert(raw, clean.clone());
+                                    *item = Value::String(clean);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(guardrails) = wf.get_mut("guardrails").and_then(Value::as_array_mut) {
+                for g in guardrails.iter_mut() {
+                    if json_value_has_forbidden_security_payload(g, privacy_mode) {
+                        continue;
+                    }
+                    if let Some(check) = g.get_mut("check").and_then(Value::as_object_mut) {
+                        for key in ["field", "start_field", "end_field"] {
+                            if let Some(raw) =
+                                check.get(key).and_then(Value::as_str).map(str::to_string)
+                            {
+                                if let Some(clean) = renamed_record_fields
+                                    .get(&raw)
+                                    .cloned()
+                                    .or_else(|| normalize_benign_record_field_identifier(&raw))
+                                {
+                                    renamed_record_fields.insert(raw, clean.clone());
+                                    check.insert(key.to_string(), Value::String(clean));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ui_tree) = root.get_mut("ui_tree") {
+            sanitize_benign_ui_numeric_bounds(ui_tree, privacy_mode);
+        }
+        if !renamed_record_fields.is_empty() {
+            if let Some(ui_tree) = root.get_mut("ui_tree") {
+                rewrite_benign_ui_record_fields(ui_tree, &renamed_record_fields, privacy_mode);
             }
         }
     }
@@ -10836,6 +11436,7 @@ pub(crate) fn evaluate_catalog_feasibility_for_runtime(
         .collect()
 }
 
+#[allow(dead_code)]
 fn open_and_verify_local_gguf_artifact_fd(
     spec: &BenchmarkModelSpec,
     path: &Path,
@@ -11138,30 +11739,60 @@ pub fn benchmark_local_model_with_kv(
         .sanitized();
     };
 
-    let mut verified_file = match open_and_verify_local_gguf_artifact_fd(&spec, path) {
-        Ok(file) => file,
-        Err(err) => {
-            return ModelBenchmarkRecord {
+    // Open with `O_NOFOLLOW` + regular-file + inode-stability checks and perform ONE
+    // single-pass streaming read + SHA-256 verification into a page-aligned zero-copy slab
+    // (eliminating the previous double full-file SHA-256 read + duplicate Metal buffer copy).
+    let (mut verified_file, initial_dev_ino) =
+        match open_regular_model_file_nofollow(spec.model_id, path).and_then(|f| {
+            let meta = f.metadata().map_err(|e| PrivacyError::ArtifactReadError {
                 model_id: spec.model_id.to_string(),
-                size_bytes: spec.size_bytes,
-                device_model: device_model.to_string(),
-                platform: platform.to_string(),
-                status: ModelBenchmarkStatus::Unsupported,
-                prefill_tps: None,
-                decode_tps: None,
-                peak_rss_mb: read_process_peak_rss_mb(),
-                pre_energy: effective_pre,
-                post_energy,
-                cloud_egress_bytes: 0,
-                refusal_reason: Some(format!("model verification failed: {err}")),
-                required_ram_mb: feasibility.required_ram_mb,
-                available_ram_mb: feasibility.available_ram_mb,
-                compute_backend: None,
-                kv_precision: Some(format!("{effective_kv:?}")),
+                reason: e.to_string(),
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(PrivacyError::ArtifactReadError {
+                    model_id: spec.model_id.to_string(),
+                    reason: "refusing to load symlinked or non-regular model artifact".to_string(),
+                });
             }
-            .sanitized();
-        }
-    };
+            if meta.len() != spec.size_bytes {
+                return Err(PrivacyError::ChecksumMismatch {
+                    model_id: spec.model_id.to_string(),
+                    expected: format!("{} ({} bytes)", spec.sha256, spec.size_bytes),
+                    actual: format!("size mismatch ({} bytes)", meta.len()),
+                });
+            }
+            #[cfg(unix)]
+            let dev_ino = {
+                use std::os::unix::fs::MetadataExt;
+                Some((meta.dev(), meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let dev_ino: Option<(u64, u64)> = None;
+            Ok((f, dev_ino))
+        }) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return ModelBenchmarkRecord {
+                    model_id: spec.model_id.to_string(),
+                    size_bytes: spec.size_bytes,
+                    device_model: device_model.to_string(),
+                    platform: platform.to_string(),
+                    status: ModelBenchmarkStatus::Unsupported,
+                    prefill_tps: None,
+                    decode_tps: None,
+                    peak_rss_mb: read_process_peak_rss_mb(),
+                    pre_energy: effective_pre,
+                    post_energy,
+                    cloud_egress_bytes: 0,
+                    refusal_reason: Some(format!("model verification failed: {err}")),
+                    required_ram_mb: feasibility.required_ram_mb,
+                    available_ram_mb: feasibility.available_ram_mb,
+                    compute_backend: None,
+                    kv_precision: Some(format!("{effective_kv:?}")),
+                }
+                .sanitized();
+            }
+        };
 
     let ctx = context_len.clamp(512, 32_768);
     let gen_tokens = max_tokens.clamp(1, 256);
@@ -11173,8 +11804,20 @@ pub fn benchmark_local_model_with_kv(
     let messages = vec![NativeChatMessage::new("user", user_prompt)];
 
     let exec_res: Result<(f64, f64, String, String), String> =
-        load_gguf_immutable_from_file(&mut verified_file, spec.size_bytes, Some(spec.sha256))
-            .map(|(gguf, _, _)| gguf)
+        load_gguf_page_aligned_from_file(&mut verified_file, spec.size_bytes, Some(spec.sha256))
+            .and_then(|(gguf, _, _)| {
+                #[cfg(unix)]
+                if let Some(expected_di) = initial_dev_ino {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta_after = verified_file
+                        .metadata()
+                        .map_err(|e| format!("failed to re-stat verified GGUF fd: {e}"))?;
+                    if (meta_after.dev(), meta_after.ino()) != expected_di {
+                        return Err("model file inode changed during verification".to_string());
+                    }
+                }
+                Ok(gguf)
+            })
             .and_then(|gguf| {
                 let _resident_credit =
                     ResidentWeightsCreditGuard::enter(gguf.file_len() as u64, gguf.is_mmap());
@@ -17098,5 +17741,352 @@ pub(crate) mod tests {
         assert!(model_role_policy_for(TIER2_SLQ_BUILDER_MODEL_ID)
             .rationale
             .contains("exact-output"));
+    }
+
+    #[test]
+    fn page_aligned_anon_gguf_loader_verifies_single_pass_and_rejects_tamper() {
+        let dir_path = std::env::temp_dir().join(format!(
+            "sw_page_aligned_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir_path).expect("create temp test dir");
+        let gguf_path = dir_path.join("page_aligned_16m.gguf");
+
+        // Build a valid minimal GGUF v3 file >= PAGE_ALIGNED_ANON_MIN_BYTES (16 MiB).
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        header.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        header.extend_from_slice(&0u64.to_le_bytes()); // kv_count = 0
+        let name = b"blk.0.dummy.weight";
+        header.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        header.extend_from_slice(name);
+        header.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        let n_elems: u64 = 4 * 1024 * 1024; // 4M f32 = 16 MiB
+        header.extend_from_slice(&n_elems.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        header.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+        while header.len() % 32 != 0 {
+            header.push(0);
+        }
+        let payload_len = (n_elems * 4) as usize;
+        let total_len = header.len() + payload_len;
+        assert!(total_len as u64 >= PAGE_ALIGNED_ANON_MIN_BYTES);
+
+        let mut expected_hasher = Sha256::new();
+        {
+            use std::io::Write;
+            let mut out = File::create(&gguf_path).expect("create synthetic 16 MiB gguf");
+            out.write_all(&header).expect("write header");
+            expected_hasher.update(&header);
+            let zero_chunk = vec![0x2Au8; 1024 * 1024];
+            for _ in 0..16 {
+                out.write_all(&zero_chunk).expect("write chunk");
+                expected_hasher.update(&zero_chunk);
+            }
+            out.sync_all().expect("sync synthetic gguf");
+        }
+        let expected_sha = hex::encode(expected_hasher.finalize());
+
+        // 1. Happy path: single-pass read into PageAlignedImmutableBytes, zero-copy unlocked,
+        //    no duplicate Arc<[u8]> copy, and is_mmap() remains false for Jetsam accounting.
+        let mut f = File::open(&gguf_path).expect("open synthetic gguf");
+        let (gguf, dup_arc, measured_sha) =
+            load_gguf_page_aligned_from_file(&mut f, total_len as u64, Some(&expected_sha))
+                .expect("page-aligned single-pass load should succeed");
+        assert_eq!(measured_sha, expected_sha);
+        assert!(
+            dup_arc.is_none(),
+            "page-aligned >=16 MiB load must NOT duplicate into Arc<[u8]>"
+        );
+        assert!(!gguf.is_mmap());
+        #[cfg(unix)]
+        assert!(gguf.is_page_aligned_zero_copy());
+
+        // 2. Tamper path: wrong SHA-256 must fail closed.
+        let bad_sha = "0".repeat(64);
+        let err_sha =
+            match load_gguf_page_aligned_from_file(&mut f, total_len as u64, Some(&bad_sha)) {
+                Ok(_) => panic!("wrong SHA-256 must be rejected"),
+                Err(e) => e,
+            };
+        assert!(err_sha.contains("SHA-256 mismatch"), "got: {err_sha}");
+
+        // 3. Size tamper path: mismatched expected size must fail closed.
+        let err_sz = match load_gguf_page_aligned_from_file(
+            &mut f,
+            (total_len as u64) + 16,
+            Some(&expected_sha),
+        ) {
+            Ok(_) => panic!("wrong size must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err_sz.contains("length changed") || err_sz.contains("size mismatch"),
+            "got: {err_sz}"
+        );
+
+        let _ = fs::remove_dir_all(&dir_path);
+    }
+
+    #[test]
+    fn wave50_4gb_path_disallows_lfm3_allocation_and_never_marks_functiongemma_live_unmeasured() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sw_w50_4gb_guard_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        // Place a dummy LFM3 builder file on disk to prove the 4 GB path skips/refuses LFM3 completely.
+        fs::write(
+            tmp.join(BUILDER_1GB_GGUF_FILENAME),
+            b"not-a-valid-builder-gguf",
+        )
+        .expect("write dummy builder");
+
+        let mut ledger = PrivacyLedger::default();
+        let mut rt = MobileNeuralRuntime::with_isolated_gpu_guard(PrivacyMode::SovereignDeviceOnly);
+
+        let dev_4gb = MobileDeviceProfile {
+            platform: crate::voice_router::MobilePlatform::Ios,
+            total_ram_mb: 4_096,
+            available_ram_mb: 1_450,
+            ram_measured: true,
+            performance_cores: 2,
+            efficiency_cores: 4,
+            has_metal: true,
+            has_vulkan: false,
+            thermal_state: ThermalState::Nominal,
+            thermal_measured: true,
+            low_power_mode: false,
+            low_power_measured: true,
+            privacy_mode: PrivacyMode::SovereignDeviceOnly,
+        };
+
+        // 1. 4 GB `load_models_from_dir` MUST NOT allocate/verify/bind LFM3 and MUST keep builder_max_context == 0.
+        let rep = rt
+            .load_models_from_dir(&tmp, &mut ledger, &dev_4gb)
+            .expect("4 GB load_models_from_dir must succeed without touching LFM3");
+        assert_eq!(rep.residency_policy, ResidencyPolicy::SingleResidentSwap);
+        assert!(!rep.builder_available);
+        assert!(!rep.builder_loaded);
+        assert!(rep.builder_model_id.is_none());
+        assert_eq!(rep.builder_max_context, 0);
+        assert_eq!(rt.builder_max_context(), 0);
+        assert_eq!(
+            rt.device_context_capacity()
+                .builder
+                .allocation_context_tokens,
+            0,
+            "4 GB path must report 0 builder allocation context tokens"
+        );
+        assert!(
+            rt.ensure_builder_loaded().is_err(),
+            "4 GB path must refuse lazy LFM3 builder allocation"
+        );
+
+        // 2. Register an FD-verified synthetic FunctionGemma router on the 4 GB path without loading
+        //    or exercising it -> MUST NOT report `neural_live_ready == true` until loaded/measured!
+        let gguf_bytes = build_synthetic_router_gguf_bytes(4_096);
+        let router_path = tmp.join("router-4gb.gguf");
+        fs::write(&router_path, &gguf_bytes).expect("write synthetic router");
+        let sha = hex::encode(Sha256::digest(&gguf_bytes));
+        rt.register_verified_model_against_digest(
+            TIER1_ROUTER_MODEL_ID,
+            "SELFWARE-V4_5-PROMPTLESS-Q4_0",
+            "Q8_0",
+            &router_path,
+            &sha,
+            gguf_bytes.len() as u64,
+            true,
+            &mut ledger,
+        )
+        .expect("register router");
+        assert!(!rt.is_router_loaded());
+        assert_eq!(
+            rt.neural_live_readiness(),
+            NeuralLiveReadiness::RouterUnmeasured,
+            "4 GB unmeasured/unloaded FunctionGemma must not claim Ready"
+        );
+        assert!(!rt.is_neural_live_ready());
+
+        // 3. After actually loading FunctionGemma on the measured 4 GB profile, readiness becomes Ready.
+        rt.ensure_router_loaded().expect("load router on 4 GB");
+        assert!(rt.is_router_loaded());
+        assert_eq!(rt.neural_live_readiness(), NeuralLiveReadiness::Ready);
+        assert!(rt.is_neural_live_ready());
+
+        // 4. Unmeasured RAM/thermal posture MUST ALSO refuse to claim Ready before measurement.
+        let unmeasured_dev = MobileDeviceProfile {
+            ram_measured: false,
+            available_ram_mb: 0,
+            thermal_measured: false,
+            ..dev_4gb
+        };
+        rt.sync_default_builder_kv_precision(&unmeasured_dev);
+        assert_eq!(rt.builder_max_context(), 0);
+        assert_eq!(
+            rt.neural_live_readiness(),
+            NeuralLiveReadiness::RouterUnmeasured,
+            "unmeasured RAM/thermal posture must not mark FunctionGemma live"
+        );
+        assert!(!rt.is_neural_live_ready());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave50_lfm3_normalizer_repairs_benign_flashcard_field_and_date_numeric_range_fail_closed() {
+        // 1. Positive case: benign `"easy/hard"` action field + `"9999-12-31"` NumericRange bound
+        //    observed live on Wave 50 Android (`uc4_study_flashcards`) and iPhone Air (`uc1_finance_eur`).
+        let raw = json!({
+            "id": "study_flashcards",
+            "title": "Study Flashcards",
+            "accent_hex": "#2563EB",
+            "ui_tree": {
+                "type": "VStack",
+                "id": "root",
+                "children": [
+                    {
+                        "type": "NumberInput",
+                        "id": "input_date_as_num",
+                        "label": "Trip Date",
+                        "field": "trip_date",
+                        "min": "2020-01-01",
+                        "max": "9999-12-31"
+                    },
+                    {
+                        "type": "Button",
+                        "id": "btn_rate",
+                        "label": "Toggle Rating",
+                        "action_id": "toggle_rating"
+                    }
+                ]
+            },
+            "swl_workflow": {
+                "triggers": [
+                    {"type": "ButtonTap", "button_id": "btn_rate", "action_id": "toggle_rating"}
+                ],
+                "actions": [
+                    {
+                        "type": "ToggleRecordField",
+                        "id": "toggle_rating",
+                        "collection": "cards",
+                        "key_field": "card_id",
+                        "field": "easy/hard"
+                    }
+                ],
+                "guardrails": [
+                    {"id": "g_egress", "description": "Air-gap", "check": {"type": "ForbidNetworkEgress"}},
+                    {"id": "g_local", "description": "Vault", "check": {"type": "RequireLocalStorageOnly"}},
+                    {
+                        "id": "g_date_range",
+                        "description": "Date bound misclassified as NumericRange",
+                        "check": {"type": "NumericRange", "field": "due_date", "min": "2020-01-01", "max": "9999-12-31"}
+                    },
+                    {
+                        "id": "g_amt",
+                        "description": "Numeric string coercion",
+                        "check": {"type": "NumericRange", "field": "amount_eur", "min": "0", "max": "50000"}
+                    }
+                ]
+            }
+        });
+
+        let normalized = normalize_and_repair_lfm3_bundle_json_with_kv(
+            &raw,
+            TIER2_BUILDER_MODEL_ID,
+            "RotatedQ4_0",
+            None,
+            PrivacyMode::SovereignDeviceOnly,
+        );
+        let bundle: MicroAppBundle = serde_json::from_value(normalized)
+            .expect("repaired bundle must decode cleanly into MicroAppBundle");
+        validate_micro_app_bundle(&bundle, PrivacyMode::SovereignDeviceOnly)
+            .expect("repaired bundle must pass strict validate_micro_app_bundle");
+        assert!(bundle.swl_workflow.actions.iter().any(|a| matches!(
+            a,
+            SwlAction::ToggleRecordField { field, .. } if field == "easy_hard"
+        )));
+        assert!(
+            bundle.swl_workflow.guardrails.iter().any(|g| matches!(
+                g.check,
+                crate::micro_app::GuardrailCheck::NumericRange { ref field, min, max }
+                if field == "amount_eur" && (min - 0.0).abs() < 1e-6 && (max - 50000.0).abs() < 1e-6
+            )),
+            "numeric string bounds must be preserved as f64"
+        );
+        assert!(
+            bundle.swl_workflow.guardrails.iter().any(|g| matches!(
+                g.check,
+                crate::micro_app::GuardrailCheck::ForbidNetworkEgress
+            )),
+            "mandatory ForbidNetworkEgress guardrail must remain intact"
+        );
+
+        // 2. Negative fail-closed cases: path traversal, OS roots, multi-slash, and security payloads
+        //    MUST NEVER be normalized away and MUST fail strict validation.
+        for hostile_field in [
+            "../etc/passwd",
+            "/etc/passwd",
+            "etc/passwd",
+            "usr/bin",
+            "a/b/c",
+            "vault/key",
+            "http/exec",
+            "foo\\bar",
+        ] {
+            assert!(
+                normalize_benign_record_field_identifier(hostile_field).is_none(),
+                "hostile/path identifier '{hostile_field}' must NOT be normalized"
+            );
+            let hostile_raw = json!({
+                "id": "hostile_app",
+                "title": "Hostile App",
+                "accent_hex": "#2563EB",
+                "ui_tree": {
+                    "type": "VStack",
+                    "id": "root",
+                    "children": [
+                        {"type": "Button", "id": "b1", "label": "Go", "action_id": "act_1"}
+                    ]
+                },
+                "swl_workflow": {
+                    "triggers": [{"type": "ButtonTap", "button_id": "b1", "action_id": "act_1"}],
+                    "actions": [{
+                        "type": "ToggleRecordField",
+                        "id": "act_1",
+                        "collection": "items",
+                        "key_field": "id",
+                        "field": hostile_field
+                    }],
+                    "guardrails": [
+                        {"id": "g1", "description": "Air-gap", "check": {"type": "ForbidNetworkEgress"}},
+                        {"id": "g2", "description": "Vault", "check": {"type": "RequireLocalStorageOnly"}}
+                    ]
+                }
+            });
+            let norm_hostile = normalize_and_repair_lfm3_bundle_json_with_kv(
+                &hostile_raw,
+                TIER2_BUILDER_MODEL_ID,
+                "RotatedQ4_0",
+                None,
+                PrivacyMode::SovereignDeviceOnly,
+            );
+            let bundle_hostile: MicroAppBundle =
+                serde_json::from_value(norm_hostile).expect("hostile json still decodes");
+            assert!(
+                validate_micro_app_bundle(&bundle_hostile, PrivacyMode::SovereignDeviceOnly)
+                    .is_err(),
+                "hostile field '{hostile_field}' MUST fail strict validate_micro_app_bundle"
+            );
+        }
     }
 }

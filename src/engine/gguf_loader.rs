@@ -100,6 +100,291 @@ impl Drop for UnixMmap {
     }
 }
 
+/// Backing-memory properties of a loaded [`GgufModelFile`] weight slab.
+///
+/// Crucially separates **file-backed `mmap`** (where `madvise(MADV_DONTNEED)` safely
+/// releases clean pages that the kernel can re-fault from disk) from **page-aligned
+/// zero-copy slabs** (including anonymous `MAP_PRIVATE | MAP_ANON` slabs such as
+/// [`PageAlignedImmutableBytes`], which are safe for Apple Metal `newBufferWithBytesNoCopy`
+/// UMA registration, but MUST NEVER be passed to `madvise(MADV_DONTNEED)` on Linux/Android
+/// because `MADV_DONTNEED` permanently zeroes anonymous mappings!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WeightMemoryProperties {
+    /// `true` ONLY for file-backed OS `mmap` (`MmapBacking::Mmap`), safe for
+    /// `madvise(MADV_DONTNEED)` page reclamation after GPU upload or backgrounding.
+    pub file_backed_mmap: bool,
+    /// `true` when the base address is OS page-aligned with the full trailing page mapped
+    /// and read-only (`Mmap` OR [`PageAlignedImmutableBytes`]), safe for zero-copy GPU UMA
+    /// registration (`MTLDevice newBufferWithBytesNoCopy`, `hipHostRegister`).
+    pub page_aligned_zero_copy: bool,
+}
+
+impl WeightMemoryProperties {
+    /// Construct properties from a legacy `is_mmap` boolean where file-backed `mmap`
+    /// implies both properties and non-mmap implies neither.
+    #[inline]
+    pub const fn from_file_mmap(is_mmap: bool) -> Self {
+        Self {
+            file_backed_mmap: is_mmap,
+            page_aligned_zero_copy: is_mmap,
+        }
+    }
+}
+
+/// Page-aligned, OS-immutable anonymous virtual memory slab (`MAP_PRIVATE | MAP_ANON`
+/// locked with `mprotect(PROT_READ)` on Unix; safe heap fallback elsewhere).
+///
+/// Designed for mobile verified GGUF weights:
+/// - **Zero disk-TOCTOU exposure**: pages are anonymous (not file-backed), so post-hash
+///   writes to the original disk inode can never mutate loaded weights.
+/// - **True zero-copy Apple Metal UMA**: `base_ptr` is aligned to the host VM page size
+///   (`16 KiB` on Apple Silicon) with the entire trailing page mapped by the OS, allowing
+///   `[MTLDevice newBufferWithBytesNoCopy:length:options:deallocator:]` to map the exact
+///   same physical pages into the GPU with **zero bytes copied** (cutting iOS Jetsam RAM
+///   footprint in half for `FunctionGemma-270M` and `LFM3-1.7B`).
+/// - **Single-pass streaming read + SHA-256**: reads from an open verified descriptor in
+///   L2-cache-hot `1 MiB` chunks while updating SHA-256 incrementally in one DRAM pass.
+pub struct PageAlignedImmutableBytes {
+    #[cfg(unix)]
+    ptr: *mut libc::c_void,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(unix)]
+    mapped_len: usize,
+    #[cfg(not(unix))]
+    bytes: std::sync::Arc<[u8]>,
+}
+
+#[cfg(unix)]
+// SAFETY: `PageAlignedImmutableBytes` owns an immutable `PROT_READ | MAP_PRIVATE | MAP_ANON`
+// mapping unmapped only in `Drop`; shared `&[u8]` reads across threads are safe.
+unsafe impl Send for PageAlignedImmutableBytes {}
+#[cfg(unix)]
+// SAFETY: Shared immutable `&[u8]` access across threads is safe.
+unsafe impl Sync for PageAlignedImmutableBytes {}
+
+impl PageAlignedImmutableBytes {
+    /// Read exactly `expected_len` bytes from `file` (starting at offset 0) into a
+    /// page-aligned anonymous read-only mapping while computing its lowercase hex SHA-256
+    /// in a single L2-cache-hot streaming pass. Fails closed if fewer or more than
+    /// `expected_len` bytes are present.
+    pub fn read_from_file_with_sha256(
+        file: &mut File,
+        expected_len: usize,
+    ) -> Result<(Self, String)> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        use std::io::{Read, Seek, SeekFrom};
+
+        ensure!(
+            expected_len > 0,
+            "cannot allocate zero-length PageAlignedImmutableBytes"
+        );
+        ensure!(
+            expected_len <= isize::MAX as usize,
+            "weight size {expected_len} exceeds addressable slice size"
+        );
+        file.seek(SeekFrom::Start(0))
+            .context("seeking GGUF fd to offset 0")?;
+
+        #[cfg(unix)]
+        {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
+            let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let page_size = if raw_ps > 0 { raw_ps as usize } else { 4096 };
+            let mapped_len = expected_len
+                .checked_add(page_size - 1)
+                .map(|n| n & !(page_size - 1))
+                .ok_or_else(|| anyhow::anyhow!("page-aligned mapping length overflow"))?;
+
+            // SAFETY: Anonymous private RW mapping of `mapped_len` bytes (zero-filled by OS).
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    mapped_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error())
+                    .context("anonymous mmap failed for immutable GGUF weight slab");
+            }
+            // Guard ensures `munmap` runs on any early error before ownership transfers to `Self`.
+            let slab = Self {
+                ptr,
+                len: expected_len,
+                mapped_len,
+            };
+
+            let mut hasher = Sha256::new();
+            const CHUNK_BYTES: usize = 1024 * 1024;
+            let mut total_read = 0usize;
+            {
+                // SAFETY: `slab.ptr` is exclusively owned, RW-mapped, and valid for `expected_len` bytes.
+                let dst =
+                    unsafe { std::slice::from_raw_parts_mut(slab.ptr.cast::<u8>(), expected_len) };
+                while total_read < expected_len {
+                    let end = (total_read + CHUNK_BYTES).min(expected_len);
+                    let n = file
+                        .read(&mut dst[total_read..end])
+                        .context("streaming GGUF bytes into page-aligned slab")?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&dst[total_read..total_read + n]);
+                    total_read += n;
+                }
+            }
+            let mut extra = [0u8; 1];
+            let extra_read = file
+                .read(&mut extra)
+                .context("checking GGUF fd trailing byte")?;
+            let _ = file.seek(SeekFrom::Start(0));
+            let actual_total = (total_read as u64).saturating_add(extra_read as u64);
+            ensure!(
+                actual_total == expected_len as u64,
+                "GGUF fd byte count mismatch: expected {expected_len} bytes, read {actual_total} bytes"
+            );
+
+            // Hardware-enforce immutability at the MMU level (`PROT_READ`).
+            // SAFETY: `slab.ptr` and `slab.mapped_len` are page-aligned from `libc::mmap`.
+            let rc = unsafe { libc::mprotect(slab.ptr, slab.mapped_len, libc::PROT_READ) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("mprotect(PROT_READ) failed on immutable GGUF weight slab");
+            }
+
+            let digest = hasher.finalize();
+            let mut hex_sha = String::with_capacity(64);
+            for b in digest {
+                let _ = write!(&mut hex_sha, "{b:02x}");
+            }
+            Ok((slab, hex_sha))
+        }
+
+        #[cfg(not(unix))]
+        {
+            let uninit_arc: std::sync::Arc<[std::mem::MaybeUninit<u8>]> =
+                std::sync::Arc::new_zeroed_slice(expected_len);
+            // SAFETY: `Arc::new_zeroed_slice` initialized every byte to `0u8`.
+            let mut owned_arc: std::sync::Arc<[u8]> = unsafe { uninit_arc.assume_init() };
+            let mut hasher = Sha256::new();
+            const CHUNK_BYTES: usize = 1024 * 1024;
+            let mut total_read = 0usize;
+            {
+                let dst = std::sync::Arc::get_mut(&mut owned_arc).ok_or_else(|| {
+                    anyhow::anyhow!("newly allocated GGUF buffer unexpectedly shared")
+                })?;
+                while total_read < expected_len {
+                    let end = (total_read + CHUNK_BYTES).min(expected_len);
+                    let n = file
+                        .read(&mut dst[total_read..end])
+                        .context("streaming GGUF bytes into immutable buffer")?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&dst[total_read..total_read + n]);
+                    total_read += n;
+                }
+            }
+            let mut extra = [0u8; 1];
+            let extra_read = file
+                .read(&mut extra)
+                .context("checking GGUF fd trailing byte")?;
+            let _ = file.seek(SeekFrom::Start(0));
+            let actual_total = (total_read as u64).saturating_add(extra_read as u64);
+            ensure!(
+                actual_total == expected_len as u64,
+                "GGUF fd byte count mismatch: expected {expected_len} bytes, read {actual_total} bytes"
+            );
+            let digest = hasher.finalize();
+            let mut hex_sha = String::with_capacity(64);
+            for b in digest {
+                let _ = write!(&mut hex_sha, "{b:02x}");
+            }
+            Ok((Self { bytes: owned_arc }, hex_sha))
+        }
+    }
+
+    /// Returns `true` when backed by an OS page-aligned mapping with the full trailing page
+    /// mapped and read-only (safe for Apple Metal `newBufferWithBytesNoCopy`).
+    #[inline]
+    pub fn is_page_aligned_zero_copy(&self) -> bool {
+        #[cfg(unix)]
+        {
+            !self.ptr.is_null() && self.len > 0 && self.mapped_len >= self.len
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Borrow the immutable byte slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        #[cfg(unix)]
+        {
+            // SAFETY: `self.ptr` is a valid `PROT_READ` mapping of at least `self.len` bytes.
+            unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+        }
+        #[cfg(not(unix))]
+        {
+            self.bytes.as_ref()
+        }
+    }
+
+    /// Exact logical byte length of the immutable weight slab.
+    #[inline]
+    pub fn len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.len
+        }
+        #[cfg(not(unix))]
+        {
+            self.bytes.len()
+        }
+    }
+
+    /// Returns `true` if the byte slice is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl AsRef<[u8]> for PageAlignedImmutableBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for PageAlignedImmutableBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PageAlignedImmutableBytes {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.mapped_len > 0 {
+            // SAFETY: `self.ptr` and `self.mapped_len` came directly from `libc::mmap`.
+            unsafe {
+                let _ = libc::munmap(self.ptr, self.mapped_len);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_mmap {
     use std::ffi::c_void;
@@ -214,6 +499,7 @@ enum MmapBacking {
     Mmap(win_mmap::WindowsMmap),
     Heap(Vec<u8>),
     Shared(std::sync::Arc<[u8]>),
+    SharedAnon(std::sync::Arc<PageAlignedImmutableBytes>),
 }
 
 impl MmapBacking {
@@ -270,6 +556,7 @@ impl MmapBacking {
             Self::Mmap(m) => m.as_slice(),
             Self::Heap(v) => v.as_slice(),
             Self::Shared(arc) => arc.as_ref(),
+            Self::SharedAnon(arc) => arc.as_slice(),
         }
     }
 
@@ -282,6 +569,16 @@ impl MmapBacking {
         #[cfg(not(any(unix, windows)))]
         {
             false
+        }
+    }
+
+    #[inline]
+    fn is_page_aligned_zero_copy(&self) -> bool {
+        match self {
+            #[cfg(any(unix, windows))]
+            Self::Mmap(_) => true,
+            Self::SharedAnon(arc) => arc.is_page_aligned_zero_copy(),
+            Self::Heap(_) | Self::Shared(_) => false,
         }
     }
 }
@@ -425,6 +722,20 @@ impl GgufModelFile {
     /// with zero heap copy (`MmapBacking::Shared`).
     pub fn from_shared_bytes(bytes: std::sync::Arc<[u8]>) -> Result<Self> {
         Self::parse_backing(MmapBacking::Shared(bytes))
+    }
+
+    /// Parse a GGUF v2/v3 payload directly from a page-aligned anonymous read-only
+    /// VM slab (`MmapBacking::SharedAnon`), enabling true zero-copy Apple Metal UMA
+    /// (`newBufferWithBytesNoCopy`) without file-backed disk-TOCTOU exposure.
+    pub fn from_shared_anon(
+        bytes: std::sync::Arc<PageAlignedImmutableBytes>,
+        verified_sha256: Option<String>,
+    ) -> Result<Self> {
+        let parsed = Self::parse_backing(MmapBacking::SharedAnon(bytes))?;
+        if let Some(sha) = verified_sha256 {
+            let _ = parsed.cached_sha256.set(sha);
+        }
+        Ok(parsed)
     }
 
     /// Return a reference to the backing `Arc<[u8]>` when constructed via
@@ -623,6 +934,27 @@ impl GgufModelFile {
 
     pub fn is_mmap(&self) -> bool {
         self.backing.is_mmap()
+    }
+
+    /// Returns `true` when the backing byte buffer is OS page-aligned with the full
+    /// trailing page mapped and immutable (`Mmap` file mapping OR anonymous `SharedAnon`
+    /// read-only slab), safe for Apple Metal `newBufferWithBytesNoCopy` zero-copy UMA.
+    pub fn is_page_aligned_zero_copy(&self) -> bool {
+        self.backing.is_page_aligned_zero_copy()
+    }
+
+    /// Return the separated backing-memory properties for GPU executor initialization.
+    ///
+    /// Guarantees that anonymous [`PageAlignedImmutableBytes`] slabs advertise
+    /// `page_aligned_zero_copy = true` (for zero-copy Apple Metal / AMD UMA) while keeping
+    /// `file_backed_mmap = false` so Vulkan/OpenCL backends never call
+    /// `madvise(MADV_DONTNEED)` and zero out anonymous weights on Linux/Android.
+    #[inline]
+    pub fn weight_memory_properties(&self) -> WeightMemoryProperties {
+        WeightMemoryProperties {
+            file_backed_mmap: self.is_mmap(),
+            page_aligned_zero_copy: self.is_page_aligned_zero_copy(),
+        }
     }
 
     pub fn metadata(&self) -> &BTreeMap<String, GgufValue> {
@@ -3684,5 +4016,54 @@ mod tests {
             .shared_bytes()
             .expect("shared_bytes() must return Some(&Arc<[u8]>) for Shared backing");
         assert!(std::sync::Arc::ptr_eq(shared, &arc));
+        assert_eq!(
+            gguf.weight_memory_properties(),
+            WeightMemoryProperties {
+                file_backed_mmap: false,
+                page_aligned_zero_copy: false,
+            }
+        );
+    }
+
+    #[test]
+    fn shared_anon_weight_memory_properties_forbid_madv_dontneed() {
+        let mut raw = Vec::with_capacity(64);
+        raw.extend_from_slice(&GGUF_MAGIC);
+        raw.extend_from_slice(&3u32.to_le_bytes()); // GGUF v3
+        raw.extend_from_slice(&0u64.to_le_bytes()); // tensor_count = 0
+        raw.extend_from_slice(&0u64.to_le_bytes()); // kv_count = 0
+        raw.resize(64, 0xA5);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("anon_props.gguf");
+        std::fs::write(&path, &raw).expect("write gguf");
+        let mut f = File::open(&path).expect("open gguf");
+        let (slab, sha) = PageAlignedImmutableBytes::read_from_file_with_sha256(&mut f, raw.len())
+            .expect("read_from_file_with_sha256");
+        let gguf = GgufModelFile::from_shared_anon(std::sync::Arc::new(slab), Some(sha))
+            .expect("from_shared_anon");
+
+        let props = gguf.weight_memory_properties();
+        assert!(
+            !props.file_backed_mmap,
+            "anonymous PageAlignedImmutableBytes MUST NOT advertise file_backed_mmap (Linux/Android MADV_DONTNEED zeroes anon pages)"
+        );
+        #[cfg(unix)]
+        assert!(
+            props.page_aligned_zero_copy,
+            "Unix PageAlignedImmutableBytes must advertise page_aligned_zero_copy for Metal UMA"
+        );
+        assert_eq!(gguf.raw_bytes(), raw.as_slice());
+
+        // File-backed mmap advertises both properties.
+        let file_gguf = GgufModelFile::open(&path).expect("open file-backed gguf");
+        #[cfg(any(unix, windows))]
+        assert_eq!(
+            file_gguf.weight_memory_properties(),
+            WeightMemoryProperties {
+                file_backed_mmap: true,
+                page_aligned_zero_copy: true,
+            }
+        );
     }
 }

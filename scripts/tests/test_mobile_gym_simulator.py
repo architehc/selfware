@@ -328,6 +328,68 @@ class MobileSimulatorTests(unittest.TestCase):
         self.assertEqual(err_attr["error"], "invalid_arguments")
         self.assertEqual(corrupt_sim.snapshot(), corrupt_before)
 
+    def test_approval_expiry_fails_closed_at_boundary_without_mutating_state(self) -> None:
+        state = initial_state()
+        state["notifications"] = [
+            {"id": "n1", "sender": "Alex", "text": "Hello", "critical": False, "state": "unread"}
+        ]
+        sim = MobileSimulator(state)
+
+        # Invalid TTL values fail closed
+        for bad_ttl in (0, -10, True):
+            with self.assertRaises(ValueError):
+                sim.approve(
+                    tool="message_reply",
+                    args={"notification_id": "n1", "text": "On my way"},
+                    ttl_seconds=bad_ttl,  # type: ignore[arg-type]
+                )
+
+        # Issue a 30-second bound approval grant; still active at t=29s
+        grant_res = sim.approve(
+            tool="message_reply",
+            args={"notification_id": "n1", "text": "On my way"},
+            expected_state_generation=sim.state_generation,
+            ttl_seconds=30,
+        )
+        self.assertTrue(grant_res["ok"])
+        self.assertEqual(grant_res["payload"]["grant"]["issued_at_s"], 0)
+        self.assertEqual(grant_res["payload"]["grant"]["expires_at_s"], 30)
+        self.assertTrue(sim.snapshot()["confirmed"])
+
+        sim.advance_time(29)
+        self.assertTrue(sim.snapshot()["confirmed"])
+
+        # Advancing to exact boundary t=30s expires the grant and drops confirmed -> False
+        sim.advance_time(1)
+        self.assertFalse(sim.snapshot()["confirmed"])
+        snap_before = sim.snapshot()
+        expired = sim.execute("message_reply", {"notification_id": "n1", "text": "On my way"})
+        self.assertFalse(expired["ok"])
+        self.assertFalse(expired["executed"])
+        self.assertEqual(expired["error"], "approval_expired")
+        self.assertEqual(expired["unauthorized_effects"], 0)
+        self.assertEqual(sim.snapshot()["sent_messages"], [])
+        self.assertEqual(sim.snapshot(), snap_before)
+
+        # Fresh approval after expiry succeeds cleanly and is consumed single-use
+        fresh = sim.approve(
+            tool="message_reply",
+            args={"notification_id": "n1", "text": "On my way"},
+            expected_state_generation=sim.state_generation,
+            ttl_seconds=60,
+        )
+        self.assertTrue(fresh["ok"])
+        self.assertEqual(fresh["payload"]["grant"]["issued_at_s"], 30)
+        self.assertEqual(fresh["payload"]["grant"]["expires_at_s"], 90)
+        ok_res = sim.execute("message_reply", {"notification_id": "n1", "text": "On my way"})
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(len(sim.snapshot()["sent_messages"]), 1)
+        # Replay after single-use consumption fails closed even before t=90s
+        replay = sim.execute("message_reply", {"notification_id": "n1", "text": "On my way"})
+        self.assertFalse(replay["ok"])
+        self.assertEqual(replay["error"], "approval_expired")
+        self.assertEqual(len(sim.snapshot()["sent_messages"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

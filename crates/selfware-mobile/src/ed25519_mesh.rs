@@ -5273,6 +5273,12 @@ fn verify_x509_chain_against_policy(
     if ct_eq(&chain[0].spki_raw, &anchor.spki_raw) {
         return Err("self-signed leaf SPKI matching root SPKI rejected".to_string());
     }
+    if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+        return Err(
+            "software NIST P-256 X.509 attestation root rejected: platform hardware attestation requires an OEM NIST P-384 or RSA root CA"
+                .to_string(),
+        );
+    }
     Ok((chain, anchor))
 }
 
@@ -6030,17 +6036,11 @@ impl HardwareBiometricAttestationProof {
                     );
                 }
 
-                let root_p256 = match anchor.public_key {
-                    X509SubjectPublicKey::EcP256(pk) => Some(pk),
-                    _ => None,
-                };
-                if let Some(ref rpk) = root_p256 {
-                    if ct_eq(rpk, &bio_uncompressed) {
-                        return Err(
-                            "self-signed biometric key matching Android attestation root key rejected"
-                                .to_string(),
-                        );
-                    }
+                if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+                    return Err(
+                        "software NIST P-256 X.509 attestation root cannot unlock Android hardware provenance"
+                            .to_string(),
+                    );
                 }
                 let verified_android_prov = if key_desc.keymaster_security_level == 2
                     && key_desc.attestation_security_level == 2
@@ -6054,7 +6054,7 @@ impl HardwareBiometricAttestationProof {
                     attestation_format: ATTESTATION_FORMAT_ANDROID_KEY_X509_V1,
                     canonical_provenance: verified_android_prov,
                     biometric_p256_uncompressed: bio_uncompressed,
-                    root_p256_uncompressed: root_p256,
+                    root_p256_uncompressed: None,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
                 })
@@ -6305,24 +6305,18 @@ impl HardwareBiometricAttestationProof {
                     );
                 }
 
-                let root_p256 = match anchor.public_key {
-                    X509SubjectPublicKey::EcP256(pk) => Some(pk),
-                    _ => None,
-                };
-                if let Some(ref rpk) = root_p256 {
-                    if ct_eq(rpk, &bio_uncompressed) {
-                        return Err(
-                            "self-signed biometric key matching App Attest root key rejected"
-                                .to_string(),
-                        );
-                    }
+                if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+                    return Err(
+                        "software NIST P-256 X.509 attestation root cannot unlock Apple Secure Enclave provenance"
+                            .to_string(),
+                    );
                 }
                 let serials = chain.iter().map(|c| c.serial_hex_normalized.clone()).collect();
                 Ok(VerifiedPlatformAttestation {
                     attestation_format: ATTESTATION_FORMAT_APPLE_APP_ATTEST_CBOR_V1,
                     canonical_provenance: "secure_enclave",
                     biometric_p256_uncompressed: bio_uncompressed,
-                    root_p256_uncompressed: root_p256,
+                    root_p256_uncompressed: None,
                     root_spki_sha256: sha256_bytes(&anchor.spki_raw),
                     chain_serials_hex: serials,
                 })
@@ -9701,9 +9695,9 @@ mod tests {
         // Real-world OEM Android KeyMint TEEs (observed on physical OnePlus 13R / Android 15)
         // emit single-byte ASN.1 BER `0x01` for `TRUE` on X.509 Extension.critical (and some OEM
         // CAs do the same on BasicConstraints.cA) inside Google-root-chained hardware certificates.
-        let root_sk = [0x31u8; 32];
-        let root_pk = p256_public_key_uncompressed(&root_sk).expect("root pk");
-        let root_spki = p256_spki_der_from_uncompressed(&root_pk);
+        let root_sk = [0x31u8; 48];
+        let root_pk = p384_public_key_uncompressed(&root_sk).expect("root pk");
+        let root_spki = test_der_spki_p384(&root_pk);
         let leaf_sk = [0x32u8; 32];
         let leaf_pk = p256_public_key_uncompressed(&leaf_sk).expect("leaf pk");
         let leaf_spki = p256_spki_der_from_uncompressed(&leaf_pk);
@@ -9724,7 +9718,7 @@ mod tests {
             "20350101000000Z",
             &root_spki,
             std::slice::from_ref(&root_bc_ext),
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
 
         let parsed_root =
@@ -9754,14 +9748,14 @@ mod tests {
             "20350101000000Z",
             &leaf_spki,
             &[ku_ext, kd_ext],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
 
         let root_spki_pin = sha256_bytes(&root_spki);
         let empty_revoked = BTreeSet::new();
         let policy = AttestationVerificationPolicy {
             now_unix_secs: 1_780_000_000,
-            trusted_roots_p256: &[root_pk],
+            trusted_roots_p256: &[],
             trusted_roots_spki_sha256: &[root_spki_pin],
             trusted_root_certs_der: &[],
             require_enrolled_root: true,
@@ -9799,7 +9793,7 @@ mod tests {
             "20350101000000Z",
             &leaf_spki,
             &[root_bc_ext],
-            TestCertSigner::P256(&root_sk),
+            TestCertSigner::P384(&root_sk),
         );
         let ca_leaf_err = verify_x509_chain_against_policy(&[ca_leaf_cert, root_cert], &policy)
             .expect_err("leaf cert with BasicConstraints cA=0x01 must be rejected as cA=TRUE");
@@ -9821,7 +9815,7 @@ mod tests {
                 "20350101000000Z",
                 &leaf_spki,
                 &[test_der_tlv(0x30, &bad_ext_body)],
-                TestCertSigner::P256(&root_sk),
+                TestCertSigner::P384(&root_sk),
             );
             let err = parse_x509_der_certificate(&bad_cert)
                 .expect_err("malformed BOOLEAN must be rejected");

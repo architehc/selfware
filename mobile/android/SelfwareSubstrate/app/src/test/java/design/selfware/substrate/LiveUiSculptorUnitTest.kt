@@ -249,6 +249,7 @@ class LiveUiSculptorUnitTest {
         val unmeasuredMap = AndroidDeviceCapabilityGate.evaluateAll(unmeasured).associateBy { it.capability }
         assertEquals(AndroidCapabilityAvailability.GRACEFUL_FALLBACK, unmeasuredMap[AndroidDeviceCapabilityChip.BUDGET_RAM_TIER]?.availability)
         assertEquals("RAM Unmeasured", unmeasuredMap[AndroidDeviceCapabilityChip.BUDGET_RAM_TIER]?.statusLabel)
+        assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.MATERIAL_YOU]!!.isHardwareVerified)
         assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.STRONGBOX_KEYSTORE]!!.isHardwareVerified)
         assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.BLE_GATT_HEALTH]!!.isHardwareVerified)
         assertFalse(unmeasuredMap[AndroidDeviceCapabilityChip.NFC_NDEF_TRIGGER]!!.isHardwareVerified)
@@ -330,6 +331,7 @@ class LiveUiSculptorUnitTest {
         assertEquals("STAGED .SWZIP EXPORT · UNVERIFIED", studio.current.exportReceiptLabel)
         assertFalse(studio.current.exportReceiptVerified)
         assertNull(studio.measuredCloudEgressBytes)
+        assertFalse(applied4!!.wireAction.contains("egress=0B"))
         assertNotEquals(initialChips[3].suggestionKey, studio.jepaChips[3].suggestionKey)
 
         // Undo v5 -> v4 -> v3 -> v2 -> v1 exact revert

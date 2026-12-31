@@ -910,7 +910,7 @@ public enum IosDeviceCapabilityGate {
             return IosDeviceCapabilityEvaluation(
                 feature: feature, tier: tier, availability: .hardwareReady,
                 statusLabel: "Vision Local",
-                fallbackDetail: "On-device VNRecognizeTextRequest fast OCR (0 B cloud)."
+                fallbackDetail: "On-device VNRecognizeTextRequest fast OCR (local-only; egress unmeasured until probed)."
             )
         case (.appleVisionOcr, .simulator):
             return IosDeviceCapabilityEvaluation(
@@ -1153,9 +1153,9 @@ public struct JepaNextStepChip: Identifiable, Equatable, Hashable, Sendable {
 
         // 4. Share / PQ Lock progression (honest staged draft labels until an actual export/lock/DLP FFI operation runs)
         let shareCandidates: [(key: String, title: String, subtitle: String, receipt: String)] = [
-            ("share_export_swzip", "Export Signed .swzip", "ML-DSA-65 bundle · 0 B cloud", "STAGED .SWZIP EXPORT · UNVERIFIED"),
-            ("share_pq_vault_lock", "Lock PQ Vault", "Secure Enclave + 0 B egress", "STAGED PQ VAULT LOCK · UNVERIFIED"),
-            ("share_verify_dlp_clean", "Run DLP Receipt Check", "Zero secrets / PII verified", "STAGED DLP CHECK · UNVERIFIED"),
+            ("share_export_swzip", "Export Signed .swzip", "Stages ML-DSA-65 .swzip (unverified until signed)", "STAGED .SWZIP EXPORT · UNVERIFIED"),
+            ("share_pq_vault_lock", "Lock PQ Vault", "Stages Secure Enclave lock (unverified)", "STAGED PQ VAULT LOCK · UNVERIFIED"),
+            ("share_verify_dlp_clean", "Run DLP Receipt Check", "Stages local DLP scan (unverified until run)", "STAGED DLP CHECK · UNVERIFIED"),
         ]
         let chosenShare = shareCandidates.first { !appliedSuggestionKeys.contains($0.key) } ?? shareCandidates.last!
 
@@ -1216,7 +1216,7 @@ public struct JepaNextStepChip: Identifiable, Equatable, Hashable, Sendable {
                     focusSlot: .bottomCta
                 ),
                 voiceHint: "do number 4",
-                wireAction: "jepa_share_lock key=\(chosenShare.key) app=\(archetype.id) egress=0B"
+                wireAction: "jepa_share_lock key=\(chosenShare.key) app=\(archetype.id) egress=unmeasured"
             ),
         ]
     }

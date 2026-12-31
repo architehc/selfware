@@ -1894,7 +1894,11 @@ impl NativeLlamaEngine {
         // backing `mmap`. Any early `?` error below drops `gpu` while `gguf` is
         // still live.
         let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
+            GpuComputeExecutor::try_open_for_weights_with_props(
+                device_pref,
+                gguf.raw_bytes(),
+                gguf.weight_memory_properties(),
+            )?
         };
 
         let gpu_dispatches_any = gpu.as_ref().is_some_and(|exec| {

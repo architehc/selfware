@@ -4074,10 +4074,10 @@ impl NativeLfm3Engine {
         let effective_device_pref = device_pref;
 
         let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(
+            GpuComputeExecutor::try_open_for_weights_with_props(
                 effective_device_pref,
                 gguf.raw_bytes(),
-                gguf.is_mmap(),
+                gguf.weight_memory_properties(),
             )
         }
         .with_context(|| {

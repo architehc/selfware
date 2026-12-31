@@ -220,8 +220,14 @@ final class SelfwareSubstrateE2ETests: XCTestCase {
         XCTAssertTrue(collectViews(ofType: UITabBar.self, in: session.window).isEmpty, "Unexpected window UITabBar on \(label)", file: file, line: line)
         XCTAssertTrue(collectViews(ofType: UINavigationBar.self, in: session.window).isEmpty, "Unexpected window UINavigationBar on \(label)", file: file, line: line)
         if !allowTextFields {
+            // Forgiving UX intentionally mounts a single inline hero typing composer (`sw.commandField` /
+            // `hero.commandField`) for silent/commuter users; all other UITextField chrome remains forbidden.
+            let unexpectedTextFields = collectViews(ofType: UITextField.self, in: session.window).filter { field in
+                let id = field.accessibilityIdentifier ?? ""
+                return id != "sw.commandField" && id != "hero.commandField"
+            }
             XCTAssertTrue(
-                collectViews(ofType: UITextField.self, in: session.window).isEmpty,
+                unexpectedTextFields.isEmpty,
                 "Unexpected docked UITextField composer chrome on \(label)",
                 file: file,
                 line: line

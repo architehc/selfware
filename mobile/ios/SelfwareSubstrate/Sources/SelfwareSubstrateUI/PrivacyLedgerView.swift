@@ -460,7 +460,12 @@ public struct PrivacyLedgerView: View {
                 Text("Privacy & Peripherals")
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(SelfwarePalette.textPrimary)
-                Text("Zero Cloud Egress · Hardware Audit")
+                let headerMeasuredZero = SovereignOsSocketEgressEvaluator.isStrictlyMeasuredZeroEgress(
+                    ledger: ledger,
+                    isNativeLedgerBacked: isNativeLedgerBacked,
+                    rawJsonOverride: rawLedgerJsonOverride
+                )
+                Text(headerMeasuredZero ? "Measured 0 B Cloud · Hardware Audit" : "Core Air-Gap Policy · OS Socket Audit")
                     .font(.caption.monospaced())
                     .foregroundStyle(SelfwarePalette.textMuted)
             }

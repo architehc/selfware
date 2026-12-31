@@ -1132,7 +1132,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::ptr::NonNull;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use anyhow::{anyhow, bail, ensure, Context, Result};
     use tracing::{debug, info, warn};
@@ -2242,13 +2242,90 @@ mod imp {
     // Pipeline dispatch geometry table
     // ------------------------------------------------------------------------
 
-    /// Per-kernel compute pipeline state and threadgroup dispatch geometry.
-    struct KernelPipeline {
-        pso: OwnedObjc,
+    /// Per-kernel compute pipeline state and threadgroup dispatch geometry, lazily compiled
+    /// on first dispatch and cached lock-free via `OnceLock` so mobile startup only compiles
+    /// the kernels actually executed by the loaded model (e.g. `IQ4_XS`/`MXFP4` instead of
+    /// all 65 desktop+mobile kernels).
+    struct LazyKernelPipeline {
+        fn_name: &'static str,
+        pso: std::sync::OnceLock<OwnedObjc>,
         /// Threads per threadgroup (multiple of 32 = simdgroup width).
         tg_threads: usize,
         /// Output rows computed per threadgroup (`NSG * NR`).
         rows_per_tg: usize,
+    }
+
+    impl LazyKernelPipeline {
+        fn new(fn_name: &'static str, tg_threads: usize, rows_per_tg: usize) -> Self {
+            Self {
+                fn_name,
+                pso: std::sync::OnceLock::new(),
+                tg_threads,
+                rows_per_tg,
+            }
+        }
+
+        #[inline]
+        fn get_or_compile(&self, device: ObjcId, library: ObjcId) -> Result<ObjcId> {
+            if let Some(pso) = self.pso.get() {
+                return Ok(pso.as_ptr());
+            }
+            let pso = build_pipeline(device, library, self.fn_name)?;
+            validate_pso_geometry(&pso, self.fn_name, self.tg_threads, true)?;
+            let ptr = pso.as_ptr();
+            match self.pso.set(pso) {
+                Ok(()) => Ok(ptr),
+                Err(_) => Ok(self
+                    .pso
+                    .get()
+                    .expect("lazy Metal matvec PSO initialized by racing thread")
+                    .as_ptr()),
+            }
+        }
+    }
+
+    /// Lazily compiled auxiliary `MTLComputePipelineState` + validated `maxTotalThreadsPerThreadgroup`.
+    struct LazyPso {
+        fn_name: &'static str,
+        min_tg_threads: usize,
+        require_simd32: bool,
+        cell: std::sync::OnceLock<(OwnedObjc, usize)>,
+    }
+
+    impl LazyPso {
+        fn new(fn_name: &'static str, min_tg_threads: usize, require_simd32: bool) -> Self {
+            Self {
+                fn_name,
+                min_tg_threads,
+                require_simd32,
+                cell: std::sync::OnceLock::new(),
+            }
+        }
+
+        #[inline]
+        fn get_or_compile(&self, device: ObjcId, library: ObjcId) -> Result<(ObjcId, usize)> {
+            if let Some((pso, max_tg)) = self.cell.get() {
+                return Ok((pso.as_ptr(), *max_tg));
+            }
+            let pso = build_pipeline(device, library, self.fn_name)?;
+            let max_tg = validate_pso_geometry(
+                &pso,
+                self.fn_name,
+                self.min_tg_threads,
+                self.require_simd32,
+            )?;
+            let ptr = pso.as_ptr();
+            match self.cell.set((pso, max_tg)) {
+                Ok(()) => Ok((ptr, max_tg)),
+                Err(_) => {
+                    let (existing, existing_max_tg) = self
+                        .cell
+                        .get()
+                        .expect("lazy Metal aux PSO initialized by racing thread");
+                    Ok((existing.as_ptr(), *existing_max_tg))
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2339,7 +2416,8 @@ mod imp {
             )?;
             let (w_buf, local_w_offset) =
                 region.resolve_slice(weight_byte_offset, total_w_bytes)?;
-            let pipe = self.backend.matvec_pipeline(qtype)?;
+            let (pipe_pso, pipe_tg_threads, pipe_rows_per_tg) =
+                self.backend.matvec_pipeline(qtype)?;
             let enc = self
                 .encoder
                 .as_ref()
@@ -2355,14 +2433,14 @@ mod imp {
                 x_aligned16: u32::from(x_byte_offset.is_multiple_of(16)),
             };
 
-            let grid_x = out_rows.div_ceil(pipe.rows_per_tg);
+            let grid_x = out_rows.div_ceil(pipe_rows_per_tg);
             let grid = MtlSize {
                 width: grid_x,
                 height: 1,
                 depth: 1,
             };
             let tg = MtlSize {
-                width: pipe.tg_threads,
+                width: pipe_tg_threads,
                 height: 1,
                 depth: 1,
             };
@@ -2370,7 +2448,7 @@ mod imp {
 
             // SAFETY: All Metal handles are retained and alive; offsets/sizes validated above.
             unsafe {
-                msg_void_1id(enc, sels.set_compute_pipeline_state, pipe.pso.as_ptr());
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pipe_pso);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -2556,13 +2634,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_rmsnorm_region = self.backend.get_pso(&self.backend.pso_rmsnorm_region)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_rmsnorm_region.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_rmsnorm_region);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -2645,13 +2720,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_rmsnorm_region = self.backend.get_pso(&self.backend.pso_rmsnorm_region)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_rmsnorm_region.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_rmsnorm_region);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -2745,13 +2817,12 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_rmsnorm_unit = self
+                .backend
+                .get_pso(&self.backend.pso_rmsnorm_unit_offset_region)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_rmsnorm_unit_offset_region.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_rmsnorm_unit);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -2824,13 +2895,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_vec_scale = self.backend.get_pso(&self.backend.pso_vec_scale_inplace)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_vec_scale_inplace.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_vec_scale);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -2902,13 +2970,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_scale_add = self.backend.get_pso(&self.backend.pso_scale_add_residual)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_scale_add_residual.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_scale_add);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -2976,13 +3041,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_softcap = self.backend.get_pso(&self.backend.pso_logit_softcap)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_logit_softcap.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_softcap);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -3043,13 +3105,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_vec_add = self.backend.get_pso(&self.backend.pso_vec_add)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_vec_add.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_vec_add);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -3117,13 +3176,10 @@ mod imp {
                 height: 1,
                 depth: 1,
             };
+            let pso_vec_copy = self.backend.get_pso(&self.backend.pso_vec_copy)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_vec_copy.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_vec_copy);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -3163,8 +3219,9 @@ mod imp {
             out_byte_offset: usize,
             dim: usize,
         ) -> Result<()> {
+            let pso_silu = self.backend.get_pso(&self.backend.pso_silu_mul)?;
             self.encode_gate_mul_inner(
-                self.backend.pso_silu_mul.as_ptr(),
+                pso_silu,
                 gate,
                 gate_byte_offset,
                 up,
@@ -3188,8 +3245,9 @@ mod imp {
             out_byte_offset: usize,
             dim: usize,
         ) -> Result<()> {
+            let pso_geglu = self.backend.get_pso(&self.backend.pso_geglu_mul)?;
             self.encode_gate_mul_inner(
-                self.backend.pso_geglu_mul.as_ptr(),
+                pso_geglu,
                 gate,
                 gate_byte_offset,
                 up,
@@ -3333,13 +3391,10 @@ mod imp {
                 "prism_hadamard",
             )?;
             let sels = &self.backend.sels;
+            let pso_hadamard = self.backend.get_pso(&self.backend.pso_prism_hadamard)?;
             // SAFETY: Retained Metal handles, validated bounds, dynamic threadgroup mem <= 32 KiB.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_prism_hadamard.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_hadamard);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -3455,13 +3510,10 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_gdn_conv = self.backend.get_pso(&self.backend.pso_gdn_conv1d_silu)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_gdn_conv1d_silu.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_gdn_conv);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -3637,23 +3689,37 @@ mod imp {
                 _pad: 0,
             };
 
-            let use_128x128_fast =
-                key_dim == 128 && val_dim == 128 && self.backend.gdn_128x128_max_tg >= 512;
-            let (pso_ptr, tg_threads, effective_tg_mem_bytes) = if use_128x128_fast {
-                // 4 K-stripes x 128 V-threads = 512 threads/TG (16 simdgroups/head).
-                // tg_mem: tg_q[128] + tg_k[128] + tg_red[4*128] + tg_sg[64] = 832 f32 = 3328 B.
-                (
-                    self.backend.pso_gdn_recurrent_128x128.as_ptr(),
-                    512usize,
-                    align_threadgroup_mem_16(
-                        832usize * std::mem::size_of::<f32>(),
-                        self.backend.max_tg_mem_bytes,
-                        "gdn_recurrent_step_128x128",
-                    )?,
-                )
+            let (pso_ptr, tg_threads, effective_tg_mem_bytes) = if key_dim == 128 && val_dim == 128
+            {
+                let (fast_pso, fast_max_tg) = self
+                    .backend
+                    .get_pso_with_max_tg(&self.backend.pso_gdn_recurrent_128x128)?;
+                if fast_max_tg >= 512 {
+                    // 4 K-stripes x 128 V-threads = 512 threads/TG (16 simdgroups/head).
+                    // tg_mem: tg_q[128] + tg_k[128] + tg_red[4*128] + tg_sg[64] = 832 f32 = 3328 B.
+                    (
+                        fast_pso,
+                        512usize,
+                        align_threadgroup_mem_16(
+                            832usize * std::mem::size_of::<f32>(),
+                            self.backend.max_tg_mem_bytes,
+                            "gdn_recurrent_step_128x128",
+                        )?,
+                    )
+                } else {
+                    (
+                        self.backend.get_pso(&self.backend.pso_gdn_recurrent_step)?,
+                        val_dim.next_multiple_of(32).clamp(32, 256),
+                        align_threadgroup_mem_16(
+                            tg_mem_bytes,
+                            self.backend.max_tg_mem_bytes,
+                            "gdn_recurrent_step",
+                        )?,
+                    )
+                }
             } else {
                 (
-                    self.backend.pso_gdn_recurrent_step.as_ptr(),
+                    self.backend.get_pso(&self.backend.pso_gdn_recurrent_step)?,
                     val_dim.next_multiple_of(32).clamp(32, 256),
                     align_threadgroup_mem_16(
                         tg_mem_bytes,
@@ -3893,13 +3959,10 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_bonsai_qkv = self.backend.get_pso(&self.backend.pso_bonsai_qkv_prep)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_bonsai_qkv_prep.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_bonsai_qkv);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -4053,13 +4116,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_bonsai_attn = self
+                .backend
+                .get_pso(&self.backend.pso_bonsai_full_attn_decode)?;
             // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= 16.1 KiB.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_bonsai_full_attn_decode.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_bonsai_attn);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -4299,13 +4361,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_fa_f16 = self
+                .backend
+                .get_pso(&self.backend.pso_flash_attn_decode_f16)?;
             // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= device limit.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_flash_attn_decode_f16.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_fa_f16);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -4484,13 +4545,10 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_kv_q4 = self.backend.get_pso(&self.backend.pso_kv_write_q4_rot)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_kv_write_q4_rot.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_kv_q4);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -4754,13 +4812,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_bonsai_q4 = self
+                .backend
+                .get_pso(&self.backend.pso_bonsai_qkv_prep_q4_rot)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_bonsai_qkv_prep_q4_rot.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_bonsai_q4);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -5006,13 +5063,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_fa_q4 = self
+                .backend
+                .get_pso(&self.backend.pso_flash_attn_decode_q4_rot)?;
             // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= device limit.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_flash_attn_decode_q4_rot.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_fa_q4);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -5188,13 +5244,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_fa_tq = self
+                .backend
+                .get_pso(&self.backend.pso_flash_attn_decode_turboquant_k3v2)?;
             // SAFETY: Retained Metal handles, validated bounds, dynamic TG memory <= device limit.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_flash_attn_decode_turboquant_k3v2.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_fa_tq);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -5640,9 +5695,11 @@ mod imp {
                 depth: 1,
             };
             let pso = if use_compressed {
-                self.backend.pso_gemma3_qkv_prep_q4_rot.as_ptr()
+                self.backend
+                    .get_pso(&self.backend.pso_gemma3_qkv_prep_q4_rot)?
             } else {
-                self.backend.pso_gemma3_qkv_prep_f16.as_ptr()
+                self.backend
+                    .get_pso(&self.backend.pso_gemma3_qkv_prep_f16)?
             };
             let sels = &self.backend.sels;
             // SAFETY: Retained Metal handles and validated bounds.
@@ -5806,13 +5863,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_sc = self
+                .backend
+                .get_pso(&self.backend.pso_lfm3_shortconv_step)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_lfm3_shortconv_step.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_sc);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -6089,9 +6145,10 @@ mod imp {
                 depth: 1,
             };
             let pso = if use_compressed {
-                self.backend.pso_lfm3_qkv_prep_q4_rot.as_ptr()
+                self.backend
+                    .get_pso(&self.backend.pso_lfm3_qkv_prep_q4_rot)?
             } else {
-                self.backend.pso_lfm3_qkv_prep_f16.as_ptr()
+                self.backend.get_pso(&self.backend.pso_lfm3_qkv_prep_f16)?
             };
             let sels = &self.backend.sels;
             // SAFETY: Retained Metal handles and validated bounds.
@@ -6303,13 +6360,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_lfm3_tq = self
+                .backend
+                .get_pso(&self.backend.pso_lfm3_qkv_prep_turboquant_k3v2)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_lfm3_qkv_prep_turboquant_k3v2.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_lfm3_tq);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -6434,13 +6490,12 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_gate = self
+                .backend
+                .get_pso(&self.backend.pso_lfm3_head_sigmoid_gate)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_lfm3_head_sigmoid_gate.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_gate);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -6537,13 +6592,10 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_situ = self.backend.get_pso(&self.backend.pso_situ_glu_batch)?;
             // SAFETY: Retained Metal handles and validated bounds.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_situ_glu_batch.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_situ);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -6631,13 +6683,10 @@ mod imp {
                 depth: 1,
             };
             let sels = &self.backend.sels;
+            let pso_moe = self.backend.get_pso(&self.backend.pso_moe_weighted_sum)?;
             // SAFETY: Retained Metal handles, validated bounds, routing_weights <= 4096 B.
             unsafe {
-                msg_void_1id(
-                    enc,
-                    sels.set_compute_pipeline_state,
-                    self.backend.pso_moe_weighted_sum.as_ptr(),
-                );
+                msg_void_1id(enc, sels.set_compute_pipeline_state, pso_moe);
                 msg_void_buf_off_idx(
                     enc,
                     sels.set_buffer_offset_at_index,
@@ -6748,7 +6797,9 @@ mod imp {
                 total_out_elems,
             )?;
 
-            let Some(pipe) = self.backend.multi_token_pipelines.get(&qtype) else {
+            let Some((pipe_pso, pipe_tg_threads, pipe_rows_per_tg)) =
+                self.backend.multi_token_pipeline(qtype)?
+            else {
                 // Clean batched fallback for the remaining 10 GGML formats inside
                 // the SAME Metal command buffer.
                 let x_stride_bytes = in_cols * 4;
@@ -6779,7 +6830,7 @@ mod imp {
             let out_rows_u32 = u32::try_from(out_rows).context("out_rows exceeds u32::MAX")?;
             let in_cols_u32 = u32::try_from(in_cols).context("in_cols exceeds u32::MAX")?;
             let tg = MtlSize {
-                width: pipe.tg_threads,
+                width: pipe_tg_threads,
                 height: 1,
                 depth: 1,
             };
@@ -6796,7 +6847,9 @@ mod imp {
                 | GgmlType::Iq3S => 256,
                 _ => 0,
             };
-            // Keep tg_x <= 8 KiB (4+ resident TGs/core): max chunk=8 for 256-elem blocks, 16 otherwise.
+            // 256-element superblocks (Q4K/Q5K/Q6K/IQ4_XS/IQ3_S) stay at `max_chunk_b = 8`
+            // (8 KiB SRAM + NR=2 rows/simdgroup) to avoid the 16 KiB / 32-register occupancy
+            // cliff measured on Apple Silicon GPUs; smaller block formats tile 16 tokens.
             let max_chunk_b: usize = if tg_x_block_elems == 256 { 8 } else { 16 };
 
             let mut t0 = 0usize;
@@ -6813,7 +6866,7 @@ mod imp {
                 let rows_per_tg = if tg_x_block_elems > 0 && chunk_b <= 8 {
                     8usize
                 } else {
-                    pipe.rows_per_tg
+                    pipe_rows_per_tg
                 };
                 let grid = MtlSize {
                     width: out_rows.div_ceil(rows_per_tg),
@@ -6830,7 +6883,7 @@ mod imp {
                 };
                 // SAFETY: Retained Metal handles and validated bounds.
                 unsafe {
-                    msg_void_1id(enc, sels.set_compute_pipeline_state, pipe.pso.as_ptr());
+                    msg_void_1id(enc, sels.set_compute_pipeline_state, pipe_pso);
                     msg_void_buf_off_idx(
                         enc,
                         sels.set_buffer_offset_at_index,
@@ -6934,68 +6987,97 @@ mod imp {
     struct MetalBackendInner {
         device: OwnedObjc,
         queue: OwnedObjc,
-        _library: OwnedObjc,
+        library: OwnedObjc,
         info: MetalDeviceInfo,
         simd_width: u32,
         max_tg_mem_bytes: usize,
         sels: MetalSelectors,
-        matvec_pipelines: HashMap<GgmlType, KernelPipeline>,
-        multi_token_pipelines: HashMap<GgmlType, KernelPipeline>,
+        matvec_pipelines: HashMap<GgmlType, LazyKernelPipeline>,
+        multi_token_pipelines: HashMap<GgmlType, LazyKernelPipeline>,
         pso_rmsnorm: OwnedObjc,
-        pso_rmsnorm_region: OwnedObjc,
-        pso_rmsnorm_unit_offset_region: OwnedObjc,
-        pso_vec_add: OwnedObjc,
-        pso_vec_copy: OwnedObjc,
-        pso_vec_scale_inplace: OwnedObjc,
-        pso_scale_add_residual: OwnedObjc,
-        pso_logit_softcap: OwnedObjc,
-        pso_silu_mul: OwnedObjc,
-        pso_geglu_mul: OwnedObjc,
-        pso_prism_hadamard: OwnedObjc,
-        pso_gdn_conv1d_silu: OwnedObjc,
-        pso_gdn_recurrent_step: OwnedObjc,
-        pso_gdn_recurrent_128x128: OwnedObjc,
-        gdn_128x128_max_tg: usize,
-        pso_bonsai_qkv_prep: OwnedObjc,
-        pso_bonsai_qkv_prep_q4_rot: OwnedObjc,
-        pso_bonsai_full_attn_decode: OwnedObjc,
-        pso_flash_attn_decode_f16: OwnedObjc,
-        pso_kv_write_q4_rot: OwnedObjc,
-        pso_flash_attn_decode_q4_rot: OwnedObjc,
-        pso_flash_attn_decode_turboquant_k3v2: OwnedObjc,
-        pso_gemma3_qkv_prep_f16: OwnedObjc,
-        pso_gemma3_qkv_prep_q4_rot: OwnedObjc,
-        pso_lfm3_shortconv_step: OwnedObjc,
-        pso_lfm3_qkv_prep_f16: OwnedObjc,
-        pso_lfm3_qkv_prep_q4_rot: OwnedObjc,
-        pso_lfm3_qkv_prep_turboquant_k3v2: OwnedObjc,
-        pso_lfm3_head_sigmoid_gate: OwnedObjc,
-        pso_situ_glu_batch: OwnedObjc,
-        pso_moe_weighted_sum: OwnedObjc,
+        pso_rmsnorm_region: LazyPso,
+        pso_rmsnorm_unit_offset_region: LazyPso,
+        pso_vec_add: LazyPso,
+        pso_vec_copy: LazyPso,
+        pso_vec_scale_inplace: LazyPso,
+        pso_scale_add_residual: LazyPso,
+        pso_logit_softcap: LazyPso,
+        pso_silu_mul: LazyPso,
+        pso_geglu_mul: LazyPso,
+        pso_prism_hadamard: LazyPso,
+        pso_gdn_conv1d_silu: LazyPso,
+        pso_gdn_recurrent_step: LazyPso,
+        pso_gdn_recurrent_128x128: LazyPso,
+        pso_bonsai_qkv_prep: LazyPso,
+        pso_bonsai_qkv_prep_q4_rot: LazyPso,
+        pso_bonsai_full_attn_decode: LazyPso,
+        pso_flash_attn_decode_f16: LazyPso,
+        pso_kv_write_q4_rot: LazyPso,
+        pso_flash_attn_decode_q4_rot: LazyPso,
+        pso_flash_attn_decode_turboquant_k3v2: LazyPso,
+        pso_gemma3_qkv_prep_f16: LazyPso,
+        pso_gemma3_qkv_prep_q4_rot: LazyPso,
+        pso_lfm3_shortconv_step: LazyPso,
+        pso_lfm3_qkv_prep_f16: LazyPso,
+        pso_lfm3_qkv_prep_q4_rot: LazyPso,
+        pso_lfm3_qkv_prep_turboquant_k3v2: LazyPso,
+        pso_lfm3_head_sigmoid_gate: LazyPso,
+        pso_situ_glu_batch: LazyPso,
+        pso_moe_weighted_sum: LazyPso,
         iq_codebooks: MetalBuffer,
         scratch: Mutex<ScratchPool>,
     }
 
     impl MetalBackendInner {
-        fn matvec_pipeline(&self, qtype: GgmlType) -> Result<&KernelPipeline> {
-            self.matvec_pipelines.get(&qtype).ok_or_else(|| {
+        #[inline]
+        fn matvec_pipeline(&self, qtype: GgmlType) -> Result<(ObjcId, usize, usize)> {
+            let pipe = self.matvec_pipelines.get(&qtype).ok_or_else(|| {
                 anyhow!(
                     "no compiled Metal pipeline for quantization type {}",
                     qtype.name()
                 )
-            })
+            })?;
+            let pso = pipe.get_or_compile(self.device.as_ptr(), self.library.as_ptr())?;
+            Ok((pso, pipe.tg_threads, pipe.rows_per_tg))
+        }
+
+        #[inline]
+        fn multi_token_pipeline(&self, qtype: GgmlType) -> Result<Option<(ObjcId, usize, usize)>> {
+            let Some(pipe) = self.multi_token_pipelines.get(&qtype) else {
+                return Ok(None);
+            };
+            let pso = pipe.get_or_compile(self.device.as_ptr(), self.library.as_ptr())?;
+            Ok(Some((pso, pipe.tg_threads, pipe.rows_per_tg)))
+        }
+
+        #[inline]
+        fn get_pso(&self, lazy: &LazyPso) -> Result<ObjcId> {
+            lazy.get_or_compile(self.device.as_ptr(), self.library.as_ptr())
+                .map(|(ptr, _)| ptr)
+        }
+
+        #[inline]
+        fn get_pso_with_max_tg(&self, lazy: &LazyPso) -> Result<(ObjcId, usize)> {
+            lazy.get_or_compile(self.device.as_ptr(), self.library.as_ptr())
         }
     }
 
+    /// Process-wide shared Apple Metal runtime singleton (`MTLDevice` + `MTLCommandQueue` +
+    /// compiled `MTLLibrary` + lock-free lazily compiled `MTLComputePipelineState`s + IQ
+    /// codebooks). Eliminates repeated 65-shader MSL recompilation across `probe_hardware()`,
+    /// `FunctionGemma`, `LFM3`, and `device_probe` on iOS/macOS.
+    static SHARED_METAL_RUNTIME: std::sync::OnceLock<
+        std::result::Result<Arc<MetalBackendInner>, String>,
+    > = std::sync::OnceLock::new();
+
     /// Pure-Rust Apple Metal GPU compute backend.
     ///
-    /// Owns the system default `MTLDevice`, `MTLCommandQueue`, runtime-compiled
-    /// `MTLLibrary`, cached `MTLComputePipelineState`s for all 22 GGML
+    /// Shares a process-wide cached `MTLDevice`, `MTLCommandQueue`, runtime-compiled
+    /// `MTLLibrary`, lazily compiled `MTLComputePipelineState`s for all 24 GGML
     /// quantization formats + auxiliary kernels, a 33 KiB constant-cache IQ
-    /// codebook buffer, and a thread-safe staging pool (boxed to keep enum
-    /// wrappers such as `GpuComputeExecutor` compact on the stack).
+    /// codebook buffer, and a thread-safe staging pool via `Arc<MetalBackendInner>`.
     pub struct MetalComputeBackend {
-        inner: Box<MetalBackendInner>,
+        inner: Arc<MetalBackendInner>,
     }
 
     impl MetalComputeBackend {
@@ -7036,10 +7118,25 @@ mod imp {
             super::supports_fused_multi_token(qtype)
         }
 
-        /// Initialize the system default Metal GPU, query real device metadata,
-        /// runtime-compile all embedded MSL compute kernels, and upload the
-        /// compact 33 KiB IQ lattice codebooks.
+        /// Initialize (or reuse the process-wide cached) Apple Metal GPU runtime,
+        /// compile the embedded MSL library once, verify 32-wide simdgroup execution on
+        /// `rmsnorm_f32`, and register all 65 compute kernels for lock-free lazy PSO
+        /// compilation on first use.
         pub fn try_new() -> Result<Self> {
+            let shared = SHARED_METAL_RUNTIME.get_or_init(|| {
+                Self::init_shared_inner()
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string())
+            });
+            match shared {
+                Ok(inner) => Ok(Self {
+                    inner: Arc::clone(inner),
+                }),
+                Err(msg) => bail!("{msg}"),
+            }
+        }
+
+        fn init_shared_inner() -> Result<MetalBackendInner> {
             let _pool = AutoreleasePoolGuard::new();
             let sels = MetalSelectors::init();
 
@@ -7079,11 +7176,11 @@ mod imp {
             let queue = unsafe { OwnedObjc::from_owned(queue_ptr) }
                 .ok_or_else(|| anyhow!("MTLDevice::newCommandQueue returned nil"))?;
 
-            // Runtime-compile embedded MSL shaders (ZERO Xcode build dependency!).
+            // Runtime-compile embedded MSL library ONCE per process (ZERO Xcode build dependency!).
             let library = compile_msl_library(device.as_ptr(), MSL_SHADER_SOURCE)?;
 
-            // Build & cache compute pipeline states for all 22 weight formats.
-            let kernel_specs: &[(GgmlType, &str, usize, usize)] = &[
+            // Register lazy pipeline descriptors for all 24 weight formats.
+            let kernel_specs: &[(GgmlType, &'static str, usize, usize)] = &[
                 // (GgmlType, MSL function name, threads_per_tg, rows_per_tg = NSG * NR)
                 (GgmlType::F32, "matvec_f32", 64, 8),
                 (GgmlType::F16, "matvec_f16", 64, 8),
@@ -7110,24 +7207,16 @@ mod imp {
                 (GgmlType::Mxfp4, "matvec_mxfp4", 64, 8),
                 (GgmlType::Nvfp4, "matvec_nvfp4", 64, 8),
             ];
-
             let mut matvec_pipelines = HashMap::with_capacity(kernel_specs.len());
             for &(qtype, fn_name, tg_threads, rows_per_tg) in kernel_specs {
-                let pso = build_pipeline(device.as_ptr(), library.as_ptr(), fn_name)?;
-                validate_pso_geometry(&pso, fn_name, tg_threads, true)?;
                 matvec_pipelines.insert(
                     qtype,
-                    KernelPipeline {
-                        pso,
-                        tg_threads,
-                        rows_per_tg,
-                    },
+                    LazyKernelPipeline::new(fn_name, tg_threads, rows_per_tg),
                 );
             }
 
-            // Build & cache fused multi-token prefill GEMM pipelines for the 12
-            // high-impact formats (4 simdgroups/TG = 128 threads, 1 row/sg = 4 rows/TG).
-            let mt_specs: &[(GgmlType, &str, usize, usize)] = &[
+            // Register lazy fused multi-token prefill GEMM pipelines for the 13 high-impact formats.
+            let mt_specs: &[(GgmlType, &'static str, usize, usize)] = &[
                 (GgmlType::F32, "matmul_mt_f32", 128, 4),
                 (GgmlType::F16, "matmul_mt_f16", 128, 4),
                 (GgmlType::Bf16, "matmul_mt_bf16", 128, 4),
@@ -7144,221 +7233,15 @@ mod imp {
             ];
             let mut multi_token_pipelines = HashMap::with_capacity(mt_specs.len());
             for &(qtype, fn_name, tg_threads, rows_per_tg) in mt_specs {
-                let pso = build_pipeline(device.as_ptr(), library.as_ptr(), fn_name)?;
-                validate_pso_geometry(&pso, fn_name, tg_threads, true)?;
                 multi_token_pipelines.insert(
                     qtype,
-                    KernelPipeline {
-                        pso,
-                        tg_threads,
-                        rows_per_tg,
-                    },
+                    LazyKernelPipeline::new(fn_name, tg_threads, rows_per_tg),
                 );
             }
 
+            // Eagerly compile ONLY `rmsnorm_f32` to measure & enforce 32-wide simdgroup execution.
             let pso_rmsnorm = build_pipeline(device.as_ptr(), library.as_ptr(), "rmsnorm_f32")?;
             validate_pso_geometry(&pso_rmsnorm, "rmsnorm_f32", 256, true)?;
-            let pso_rmsnorm_region =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "rmsnorm_region_f32")?;
-            validate_pso_geometry(&pso_rmsnorm_region, "rmsnorm_region_f32", 256, true)?;
-            let pso_rmsnorm_unit_offset_region = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "rmsnorm_unit_offset_region_f32",
-            )?;
-            validate_pso_geometry(
-                &pso_rmsnorm_unit_offset_region,
-                "rmsnorm_unit_offset_region_f32",
-                256,
-                true,
-            )?;
-            let pso_vec_add = build_pipeline(device.as_ptr(), library.as_ptr(), "vec_add_f32")?;
-            validate_pso_geometry(&pso_vec_add, "vec_add_f32", 256, false)?;
-            let pso_vec_copy = build_pipeline(device.as_ptr(), library.as_ptr(), "vec_copy_f32")?;
-            validate_pso_geometry(&pso_vec_copy, "vec_copy_f32", 256, false)?;
-            let pso_vec_scale_inplace =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "vec_scale_inplace_f32")?;
-            validate_pso_geometry(&pso_vec_scale_inplace, "vec_scale_inplace_f32", 256, true)?;
-            let pso_scale_add_residual =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "scale_add_residual_f32")?;
-            validate_pso_geometry(&pso_scale_add_residual, "scale_add_residual_f32", 256, true)?;
-            let pso_logit_softcap = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "logit_softcap_inplace_f32",
-            )?;
-            validate_pso_geometry(&pso_logit_softcap, "logit_softcap_inplace_f32", 256, true)?;
-            let pso_silu_mul = build_pipeline(device.as_ptr(), library.as_ptr(), "silu_mul_f32")?;
-            validate_pso_geometry(&pso_silu_mul, "silu_mul_f32", 256, false)?;
-            let pso_geglu_mul = build_pipeline(device.as_ptr(), library.as_ptr(), "geglu_mul_f32")?;
-            validate_pso_geometry(&pso_geglu_mul, "geglu_mul_f32", 256, false)?;
-            let pso_prism_hadamard =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "prism_hadamard_f32")?;
-            validate_pso_geometry(&pso_prism_hadamard, "prism_hadamard_f32", 256, false)?;
-            let pso_gdn_conv1d_silu =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "gdn_conv1d_silu_f32")?;
-            validate_pso_geometry(&pso_gdn_conv1d_silu, "gdn_conv1d_silu_f32", 256, false)?;
-            let pso_gdn_recurrent_step =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "gdn_recurrent_step_f32")?;
-            validate_pso_geometry(&pso_gdn_recurrent_step, "gdn_recurrent_step_f32", 256, true)?;
-            let pso_gdn_recurrent_128x128 = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "gdn_recurrent_step_128x128_f32",
-            )?;
-            let gdn_128x128_max_tg = validate_pso_geometry(
-                &pso_gdn_recurrent_128x128,
-                "gdn_recurrent_step_128x128_f32",
-                32,
-                true,
-            )?;
-            let pso_bonsai_qkv_prep = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "bonsai_qkv_prep_kv_write_f32",
-            )?;
-            validate_pso_geometry(
-                &pso_bonsai_qkv_prep,
-                "bonsai_qkv_prep_kv_write_f32",
-                256,
-                true,
-            )?;
-            let pso_bonsai_qkv_prep_q4_rot = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "bonsai_qkv_prep_kv_write_q4_rot_f32",
-            )?;
-            validate_pso_geometry(
-                &pso_bonsai_qkv_prep_q4_rot,
-                "bonsai_qkv_prep_kv_write_q4_rot_f32",
-                256,
-                true,
-            )?;
-            let pso_bonsai_full_attn_decode = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "bonsai_full_attn_decode_f32",
-            )?;
-            validate_pso_geometry(
-                &pso_bonsai_full_attn_decode,
-                "bonsai_full_attn_decode_f32",
-                256,
-                true,
-            )?;
-            let pso_flash_attn_decode_f16 =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "flash_attn_decode_f16")?;
-            validate_pso_geometry(
-                &pso_flash_attn_decode_f16,
-                "flash_attn_decode_f16",
-                256,
-                true,
-            )?;
-            let pso_kv_write_q4_rot =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "kv_write_q4_rot")?;
-            validate_pso_geometry(&pso_kv_write_q4_rot, "kv_write_q4_rot", 256, true)?;
-            let pso_flash_attn_decode_q4_rot = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "flash_attn_decode_q4_rot",
-            )?;
-            validate_pso_geometry(
-                &pso_flash_attn_decode_q4_rot,
-                "flash_attn_decode_q4_rot",
-                256,
-                true,
-            )?;
-            let pso_flash_attn_decode_turboquant_k3v2 = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "flash_attn_decode_turboquant_k3v2",
-            )?;
-            validate_pso_geometry(
-                &pso_flash_attn_decode_turboquant_k3v2,
-                "flash_attn_decode_turboquant_k3v2",
-                256,
-                true,
-            )?;
-            let pso_gemma3_qkv_prep_f16 = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "gemma3_qkv_prep_kv_write_f16",
-            )?;
-            validate_pso_geometry(
-                &pso_gemma3_qkv_prep_f16,
-                "gemma3_qkv_prep_kv_write_f16",
-                256,
-                true,
-            )?;
-            let pso_gemma3_qkv_prep_q4_rot = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "gemma3_qkv_prep_kv_write_q4_rot",
-            )?;
-            validate_pso_geometry(
-                &pso_gemma3_qkv_prep_q4_rot,
-                "gemma3_qkv_prep_kv_write_q4_rot",
-                256,
-                true,
-            )?;
-            let pso_lfm3_shortconv_step =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "lfm3_shortconv_step_f32")?;
-            validate_pso_geometry(
-                &pso_lfm3_shortconv_step,
-                "lfm3_shortconv_step_f32",
-                256,
-                false,
-            )?;
-            let pso_lfm3_qkv_prep_f16 = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "lfm3_qkv_prep_kv_write_f16",
-            )?;
-            validate_pso_geometry(
-                &pso_lfm3_qkv_prep_f16,
-                "lfm3_qkv_prep_kv_write_f16",
-                256,
-                true,
-            )?;
-            let pso_lfm3_qkv_prep_q4_rot = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "lfm3_qkv_prep_kv_write_q4_rot",
-            )?;
-            validate_pso_geometry(
-                &pso_lfm3_qkv_prep_q4_rot,
-                "lfm3_qkv_prep_kv_write_q4_rot",
-                256,
-                true,
-            )?;
-            let pso_lfm3_qkv_prep_turboquant_k3v2 = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "lfm3_qkv_prep_kv_write_turboquant_k3v2",
-            )?;
-            validate_pso_geometry(
-                &pso_lfm3_qkv_prep_turboquant_k3v2,
-                "lfm3_qkv_prep_kv_write_turboquant_k3v2",
-                256,
-                true,
-            )?;
-            let pso_lfm3_head_sigmoid_gate = build_pipeline(
-                device.as_ptr(),
-                library.as_ptr(),
-                "lfm3_head_sigmoid_gate_inplace_f32",
-            )?;
-            validate_pso_geometry(
-                &pso_lfm3_head_sigmoid_gate,
-                "lfm3_head_sigmoid_gate_inplace_f32",
-                256,
-                false,
-            )?;
-            let pso_situ_glu_batch =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "situ_glu_batch_f32")?;
-            validate_pso_geometry(&pso_situ_glu_batch, "situ_glu_batch_f32", 256, false)?;
-            let pso_moe_weighted_sum =
-                build_pipeline(device.as_ptr(), library.as_ptr(), "moe_weighted_sum_f32")?;
-            validate_pso_geometry(&pso_moe_weighted_sum, "moe_weighted_sum_f32", 256, false)?;
-
             let simd_width = pso_thread_execution_width(&pso_rmsnorm) as u32;
             ensure!(
                 simd_width == 32,
@@ -7373,56 +7256,76 @@ mod imp {
                 family = info.family_label(),
                 simd_width,
                 max_tg_mem_bytes,
-                kernels = matvec_pipelines.len() + multi_token_pipelines.len() + 28,
-                gdn_128x128_max_tg,
-                "compiled Metal MSL compute backend ready"
+                registered_kernels = matvec_pipelines.len() + multi_token_pipelines.len() + 28,
+                "shared Metal MSL compute backend ready (lazy PSO compilation enabled)"
             );
 
-            Ok(Self {
-                inner: Box::new(MetalBackendInner {
-                    device,
-                    queue,
-                    _library: library,
-                    info,
-                    simd_width,
-                    max_tg_mem_bytes,
-                    sels,
-                    matvec_pipelines,
-                    multi_token_pipelines,
-                    pso_rmsnorm,
-                    pso_rmsnorm_region,
-                    pso_rmsnorm_unit_offset_region,
-                    pso_vec_add,
-                    pso_vec_copy,
-                    pso_vec_scale_inplace,
-                    pso_scale_add_residual,
-                    pso_logit_softcap,
-                    pso_silu_mul,
-                    pso_geglu_mul,
-                    pso_prism_hadamard,
-                    pso_gdn_conv1d_silu,
-                    pso_gdn_recurrent_step,
-                    pso_gdn_recurrent_128x128,
-                    gdn_128x128_max_tg,
-                    pso_bonsai_qkv_prep,
-                    pso_bonsai_qkv_prep_q4_rot,
-                    pso_bonsai_full_attn_decode,
-                    pso_flash_attn_decode_f16,
-                    pso_kv_write_q4_rot,
-                    pso_flash_attn_decode_q4_rot,
-                    pso_flash_attn_decode_turboquant_k3v2,
-                    pso_gemma3_qkv_prep_f16,
-                    pso_gemma3_qkv_prep_q4_rot,
-                    pso_lfm3_shortconv_step,
-                    pso_lfm3_qkv_prep_f16,
-                    pso_lfm3_qkv_prep_q4_rot,
-                    pso_lfm3_qkv_prep_turboquant_k3v2,
-                    pso_lfm3_head_sigmoid_gate,
-                    pso_situ_glu_batch,
-                    pso_moe_weighted_sum,
-                    iq_codebooks,
-                    scratch: Mutex::new(ScratchPool::new()),
-                }),
+            Ok(MetalBackendInner {
+                device,
+                queue,
+                library,
+                info,
+                simd_width,
+                max_tg_mem_bytes,
+                sels,
+                matvec_pipelines,
+                multi_token_pipelines,
+                pso_rmsnorm,
+                pso_rmsnorm_region: LazyPso::new("rmsnorm_region_f32", 256, true),
+                pso_rmsnorm_unit_offset_region: LazyPso::new(
+                    "rmsnorm_unit_offset_region_f32",
+                    256,
+                    true,
+                ),
+                pso_vec_add: LazyPso::new("vec_add_f32", 256, false),
+                pso_vec_copy: LazyPso::new("vec_copy_f32", 256, false),
+                pso_vec_scale_inplace: LazyPso::new("vec_scale_inplace_f32", 256, true),
+                pso_scale_add_residual: LazyPso::new("scale_add_residual_f32", 256, true),
+                pso_logit_softcap: LazyPso::new("logit_softcap_inplace_f32", 256, true),
+                pso_silu_mul: LazyPso::new("silu_mul_f32", 256, false),
+                pso_geglu_mul: LazyPso::new("geglu_mul_f32", 256, false),
+                pso_prism_hadamard: LazyPso::new("prism_hadamard_f32", 256, false),
+                pso_gdn_conv1d_silu: LazyPso::new("gdn_conv1d_silu_f32", 256, false),
+                pso_gdn_recurrent_step: LazyPso::new("gdn_recurrent_step_f32", 256, true),
+                pso_gdn_recurrent_128x128: LazyPso::new("gdn_recurrent_step_128x128_f32", 32, true),
+                pso_bonsai_qkv_prep: LazyPso::new("bonsai_qkv_prep_kv_write_f32", 256, true),
+                pso_bonsai_qkv_prep_q4_rot: LazyPso::new(
+                    "bonsai_qkv_prep_kv_write_q4_rot_f32",
+                    256,
+                    true,
+                ),
+                pso_bonsai_full_attn_decode: LazyPso::new("bonsai_full_attn_decode_f32", 256, true),
+                pso_flash_attn_decode_f16: LazyPso::new("flash_attn_decode_f16", 256, true),
+                pso_kv_write_q4_rot: LazyPso::new("kv_write_q4_rot", 256, true),
+                pso_flash_attn_decode_q4_rot: LazyPso::new("flash_attn_decode_q4_rot", 256, true),
+                pso_flash_attn_decode_turboquant_k3v2: LazyPso::new(
+                    "flash_attn_decode_turboquant_k3v2",
+                    256,
+                    true,
+                ),
+                pso_gemma3_qkv_prep_f16: LazyPso::new("gemma3_qkv_prep_kv_write_f16", 256, true),
+                pso_gemma3_qkv_prep_q4_rot: LazyPso::new(
+                    "gemma3_qkv_prep_kv_write_q4_rot",
+                    256,
+                    true,
+                ),
+                pso_lfm3_shortconv_step: LazyPso::new("lfm3_shortconv_step_f32", 256, false),
+                pso_lfm3_qkv_prep_f16: LazyPso::new("lfm3_qkv_prep_kv_write_f16", 256, true),
+                pso_lfm3_qkv_prep_q4_rot: LazyPso::new("lfm3_qkv_prep_kv_write_q4_rot", 256, true),
+                pso_lfm3_qkv_prep_turboquant_k3v2: LazyPso::new(
+                    "lfm3_qkv_prep_kv_write_turboquant_k3v2",
+                    256,
+                    true,
+                ),
+                pso_lfm3_head_sigmoid_gate: LazyPso::new(
+                    "lfm3_head_sigmoid_gate_inplace_f32",
+                    256,
+                    false,
+                ),
+                pso_situ_glu_batch: LazyPso::new("situ_glu_batch_f32", 256, false),
+                pso_moe_weighted_sum: LazyPso::new("moe_weighted_sum_f32", 256, false),
+                iq_codebooks,
+                scratch: Mutex::new(ScratchPool::new()),
             })
         }
 
@@ -9028,19 +8931,19 @@ kernel void matvec_mxfp4(
         const float x1 = x[b * 32u + 16u + j];
 
         device const uchar* b0 = r0 + boff;
-        uchar q0 = b0[1u + j];
+        const uchar q0 = b0[1u + j];
         a0 = fma(msl_e8m0_to_f32_half(b0[0]), fma(float(KVALUES_MXFP4_X2[q0 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q0 >> 4]) * x1), a0);
 
         device const uchar* b1 = r1 + boff;
-        uchar q1 = b1[1u + j];
+        const uchar q1 = b1[1u + j];
         a1 = fma(msl_e8m0_to_f32_half(b1[0]), fma(float(KVALUES_MXFP4_X2[q1 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q1 >> 4]) * x1), a1);
 
         device const uchar* b2 = r2 + boff;
-        uchar q2 = b2[1u + j];
+        const uchar q2 = b2[1u + j];
         a2 = fma(msl_e8m0_to_f32_half(b2[0]), fma(float(KVALUES_MXFP4_X2[q2 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q2 >> 4]) * x1), a2);
 
         device const uchar* b3 = r3 + boff;
-        uchar q3 = b3[1u + j];
+        const uchar q3 = b3[1u + j];
         a3 = fma(msl_e8m0_to_f32_half(b3[0]), fma(float(KVALUES_MXFP4_X2[q3 & 0x0fu]), x0, float(KVALUES_MXFP4_X2[q3 >> 4]) * x1), a3);
     }
 
@@ -9693,15 +9596,31 @@ inline float iq4_xs_dot_4b(
     device const uchar* blk,
     uint lane,
     uint ib,
+    bool aligned4,
     float4 x_lo,
     float4 x_hi
 ) {
-    const float d = read_f16(blk);
-    const uint sh = uint(read_u16(blk + 2u));
-    const uint ls = uint((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0fu)
-                  | (((sh >> (2u * ib)) & 3u) << 4);
-    device const uchar* qp = blk + 8u + lane * 4u;
-    const uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
+    float d;
+    uint sh, ls, q0, q1, q2, q3;
+    if (aligned4) {
+        const uint h0 = *(device const uint*)(blk);
+        const uint h1 = *(device const uint*)(blk + 4u);
+        d = float(as_type<half>(ushort(h0 & 0xffffu)));
+        sh = h0 >> 16;
+        ls = ((h1 >> (4u * ib)) & 0x0fu) | (((sh >> (2u * ib)) & 3u) << 4);
+        const uint qw = *(device const uint*)(blk + 8u + lane * 4u);
+        q0 = qw & 0xffu;
+        q1 = (qw >> 8) & 0xffu;
+        q2 = (qw >> 16) & 0xffu;
+        q3 = qw >> 24;
+    } else {
+        d = read_f16(blk);
+        sh = uint(read_u16(blk + 2u));
+        ls = uint((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0fu)
+           | (((sh >> (2u * ib)) & 3u) << 4);
+        device const uchar* qp = blk + 8u + lane * 4u;
+        q0 = qp[0]; q1 = qp[1]; q2 = qp[2]; q3 = qp[3];
+    }
     const float4 vlo = float4(
         KVALUES_IQ4NL[q0 & 0x0fu],
         KVALUES_IQ4NL[q1 & 0x0fu],
@@ -9735,6 +9654,9 @@ kernel void matvec_iq4_xs(
     device const uchar* r2 = (row0 + 2u < p.out_rows) ? (r1 + p.row_bytes) : r0;
     device const uchar* r3 = (row0 + 3u < p.out_rows) ? (r2 + p.row_bytes) : r0;
 
+    // IQ4_XS block stride is 136B (multiple of 4), so 4B alignment is loop-invariant.
+    const bool aligned4 = ((ulong(base) & 3ul) == 0ul) && ((p.row_bytes & 3u) == 0u);
+
     const uint ib = lane >> 2;
     const uint q4 = (lane & 3u) * 4u;
     const uint x_lo_off = ib * 32u + q4;
@@ -9751,10 +9673,10 @@ kernel void matvec_iq4_xs(
             : load_f32x4(xb + x_hi_off);
 
         const ulong boff = ulong(b) * 136ul;
-        a0 += iq4_xs_dot_4b(r0 + boff, lane, ib, x_lo, x_hi);
-        a1 += iq4_xs_dot_4b(r1 + boff, lane, ib, x_lo, x_hi);
-        a2 += iq4_xs_dot_4b(r2 + boff, lane, ib, x_lo, x_hi);
-        a3 += iq4_xs_dot_4b(r3 + boff, lane, ib, x_lo, x_hi);
+        a0 += iq4_xs_dot_4b(r0 + boff, lane, ib, aligned4, x_lo, x_hi);
+        a1 += iq4_xs_dot_4b(r1 + boff, lane, ib, aligned4, x_lo, x_hi);
+        a2 += iq4_xs_dot_4b(r2 + boff, lane, ib, aligned4, x_lo, x_hi);
+        a3 += iq4_xs_dot_4b(r3 + boff, lane, ib, aligned4, x_lo, x_hi);
     }
 
     a0 = simd_sum(a0);
@@ -13219,12 +13141,14 @@ inline void mt_load_tg_x_256(
     uint batch_size,
     uint tid
 ) {
-    #pragma unroll
-    for (uint t = 0u; t < TB; ++t) {
-        const uint tb = min(t, batch_size - 1u);
-        device const float* xt = x + ulong(tb) * cols + b_xoff;
-        tg_x[t * 256u + tid]        = xt[tid];
-        tg_x[t * 256u + tid + 128u] = xt[tid + 128u];
+    if (tid < 64u) {
+        const ulong vec_off = ulong(tid) * 4ul;
+        #pragma unroll
+        for (uint t = 0u; t < TB; ++t) {
+            const uint tb = min(t, batch_size - 1u);
+            device const float* xt = x + ulong(tb) * cols + b_xoff + vec_off;
+            *(threadgroup float4*)(tg_x + t * 256u + tid * 4u) = load_f32x4(xt);
+        }
     }
 }
 
@@ -14162,6 +14086,7 @@ inline void matmul_mt_iq4_xs_impl(
     const uint x_lo_off = ib * 32u + q4;
     const uint x_hi_off = x_lo_off + 16u;
     const ulong cols = ulong(p.in_cols);
+    const bool aligned4 = ((ulong(base) & 3ul) == 0ul) && ((p.row_bytes & 3u) == 0u);
 
     float a0[TB];
     float a1[TB];
@@ -14175,13 +14100,25 @@ inline void matmul_mt_iq4_xs_impl(
         const ulong boff = ulong(b) * 136ul;
         {
             device const uchar* blk = r0 + boff;
-            const float d = read_f16(blk);
-            const uint sh = uint(read_u16(blk + 2u));
-            const uint ls = uint((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0fu)
-                          | (((sh >> (2u * ib)) & 3u) << 4);
+            float d;
+            uint sh, ls, q0, q1, q2, q3;
+            if (aligned4) {
+                const uint h0 = *(device const uint*)(blk);
+                const uint h1 = *(device const uint*)(blk + 4u);
+                d = float(as_type<half>(ushort(h0 & 0xffffu)));
+                sh = h0 >> 16;
+                ls = ((h1 >> (4u * ib)) & 0x0fu) | (((sh >> (2u * ib)) & 3u) << 4);
+                const uint qw = *(device const uint*)(blk + 8u + lane * 4u);
+                q0 = qw & 0xffu; q1 = (qw >> 8) & 0xffu; q2 = (qw >> 16) & 0xffu; q3 = qw >> 24;
+            } else {
+                d = read_f16(blk);
+                sh = uint(read_u16(blk + 2u));
+                ls = uint((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0fu)
+                   | (((sh >> (2u * ib)) & 3u) << 4);
+                device const uchar* qp = blk + 8u + lane * 4u;
+                q0 = qp[0]; q1 = qp[1]; q2 = qp[2]; q3 = qp[3];
+            }
             const float dl = d * float(int(ls) - 32);
-            device const uchar* qp = blk + 8u + lane * 4u;
-            const uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
             const float4 wlo = dl * float4(
                 KVALUES_IQ4NL[q0 & 0x0fu], KVALUES_IQ4NL[q1 & 0x0fu],
                 KVALUES_IQ4NL[q2 & 0x0fu], KVALUES_IQ4NL[q3 & 0x0fu]
@@ -14199,13 +14136,25 @@ inline void matmul_mt_iq4_xs_impl(
         }
         if (NR == 2u) {
             device const uchar* blk = r1 + boff;
-            const float d = read_f16(blk);
-            const uint sh = uint(read_u16(blk + 2u));
-            const uint ls = uint((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0fu)
-                          | (((sh >> (2u * ib)) & 3u) << 4);
+            float d;
+            uint sh, ls, q0, q1, q2, q3;
+            if (aligned4) {
+                const uint h0 = *(device const uint*)(blk);
+                const uint h1 = *(device const uint*)(blk + 4u);
+                d = float(as_type<half>(ushort(h0 & 0xffffu)));
+                sh = h0 >> 16;
+                ls = ((h1 >> (4u * ib)) & 0x0fu) | (((sh >> (2u * ib)) & 3u) << 4);
+                const uint qw = *(device const uint*)(blk + 8u + lane * 4u);
+                q0 = qw & 0xffu; q1 = (qw >> 8) & 0xffu; q2 = (qw >> 16) & 0xffu; q3 = qw >> 24;
+            } else {
+                d = read_f16(blk);
+                sh = uint(read_u16(blk + 2u));
+                ls = uint((blk[4u + (ib >> 1)] >> (4u * (ib & 1u))) & 0x0fu)
+                   | (((sh >> (2u * ib)) & 3u) << 4);
+                device const uchar* qp = blk + 8u + lane * 4u;
+                q0 = qp[0]; q1 = qp[1]; q2 = qp[2]; q3 = qp[3];
+            }
             const float dl = d * float(int(ls) - 32);
-            device const uchar* qp = blk + 8u + lane * 4u;
-            const uchar q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
             const float4 wlo = dl * float4(
                 KVALUES_IQ4NL[q0 & 0x0fu], KVALUES_IQ4NL[q1 & 0x0fu],
                 KVALUES_IQ4NL[q2 & 0x0fu], KVALUES_IQ4NL[q3 & 0x0fu]
@@ -16059,6 +16008,15 @@ mod tests {
                             *b = rng.next_u8();
                         }
                         write_f16(&mut blk[0..2], rng.next_f32(0.05));
+                    }
+                }
+                GgmlType::Mxfp4 => {
+                    for blk in buf.as_chunks_mut::<17>().0 {
+                        // Valid finite E8M0 exponent around 2^-6 .. 2^-1 (biased 121..126).
+                        blk[0] = 121 + (rng.next_u8() % 6);
+                        for b in &mut blk[1..17] {
+                            *b = rng.next_u8();
+                        }
                     }
                 }
                 GgmlType::Iq1M => {
@@ -19852,6 +19810,184 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn metal_page_aligned_immutable_anon_slab_is_zero_copy_and_matches_cpu() {
+            use crate::engine::gguf_loader::{GgufModelFile, PageAlignedImmutableBytes};
+            use std::sync::Arc;
+
+            let backend = MetalComputeBackend::try_new().expect("Metal init");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut rng = TestRng::new(0x51a9_a190_cafe_babe);
+
+            // Verify both IQ4_XS (32-bit aligned + byte fallback, B=8 SRAM tile) and MXFP4
+            // directly over a PageAlignedImmutableBytes zero-copy slab.
+            for (qtype, unaligned_pad) in [
+                (GgmlType::Iq4Xs, 0usize),
+                (GgmlType::Iq4Xs, 2usize),
+                (GgmlType::Mxfp4, 0usize),
+            ] {
+                let rows = 64usize;
+                let cols = 512usize;
+                let w_bytes = make_synthetic_weights(qtype, rows, cols, &mut rng);
+
+                // Minimal valid GGUF v3 file > 16 KiB with non-page-multiple length.
+                let mut file_bytes = Vec::new();
+                file_bytes.extend_from_slice(b"GGUF");
+                file_bytes.extend_from_slice(&3u32.to_le_bytes());
+                file_bytes.extend_from_slice(&1u64.to_le_bytes());
+                file_bytes.extend_from_slice(&0u64.to_le_bytes());
+                let name = b"blk.0.ffn_down.weight";
+                file_bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+                file_bytes.extend_from_slice(name);
+                file_bytes.extend_from_slice(&2u32.to_le_bytes());
+                file_bytes.extend_from_slice(&(cols as u64).to_le_bytes());
+                file_bytes.extend_from_slice(&(rows as u64).to_le_bytes());
+                file_bytes.extend_from_slice(&qtype.id().to_le_bytes());
+                file_bytes.extend_from_slice(&(unaligned_pad as u64).to_le_bytes());
+                while file_bytes.len() % 32 != 0 {
+                    file_bytes.push(0);
+                }
+                file_bytes.resize(file_bytes.len() + unaligned_pad, 0);
+                file_bytes.extend_from_slice(&w_bytes);
+                // Ensure non-page-multiple length > 16 KiB so tail-page zero-copy is exercised.
+                if file_bytes.len() < 20_000 {
+                    file_bytes.resize(20_013, 0);
+                }
+
+                let gguf_path =
+                    dir.path()
+                        .join(format!("anon_{}_{}.gguf", qtype.name(), unaligned_pad));
+                std::fs::write(&gguf_path, &file_bytes).expect("write synthetic gguf");
+                let mut f = std::fs::File::open(&gguf_path).expect("open synthetic gguf");
+                let (slab, sha256) =
+                    PageAlignedImmutableBytes::read_from_file_with_sha256(&mut f, file_bytes.len())
+                        .expect("single-pass PageAlignedImmutableBytes read");
+                assert_eq!(slab.len(), file_bytes.len());
+                assert_eq!(sha256.len(), 64);
+
+                let gguf = GgufModelFile::from_shared_anon(Arc::new(slab), Some(sha256))
+                    .expect("parse GgufModelFile::from_shared_anon");
+                assert!(
+                    !gguf.is_mmap(),
+                    "SharedAnon slab must report is_mmap() == false so Jetsam credit accounting stays exact"
+                );
+                assert!(
+                    gguf.is_page_aligned_zero_copy(),
+                    "SharedAnon slab must unlock page-aligned Metal zero-copy"
+                );
+
+                let raw = gguf.raw_bytes();
+                // SAFETY: `gguf` outlives `region` within this loop iteration.
+                let region = unsafe {
+                    backend
+                        .register_weight_slice_checked(
+                            raw.as_ptr(),
+                            raw.len(),
+                            gguf.is_page_aligned_zero_copy(),
+                        )
+                        .expect("register SharedAnon zero-copy weight region")
+                };
+                assert!(
+                    region.is_zero_copy(),
+                    "Apple Metal newBufferWithBytesNoCopy MUST succeed zero-copy on PageAlignedImmutableBytes (qtype={}, len={}, page_size={})",
+                    qtype.name(),
+                    raw.len(),
+                    region.page_size()
+                );
+
+                let (info, range) = gguf.tensor_range("blk.0.ffn_down.weight").unwrap();
+                let rb = metal_row_byte_size(info.qtype, cols).unwrap();
+
+                // 1. Decode B=1 matvec parity
+                let x: Vec<f32> = (0..cols).map(|_| rng.next_f32(0.8)).collect();
+                let mut gpu_out = vec![0.0f32; rows];
+                backend
+                    .matvec_quant(
+                        info.qtype,
+                        &region,
+                        range.start,
+                        rows,
+                        cols,
+                        &x,
+                        &mut gpu_out,
+                    )
+                    .unwrap();
+                for r in 0..rows {
+                    let cpu = vec_dot_row_f32(
+                        info.qtype,
+                        &w_bytes[r * rb..(r + 1) * rb],
+                        &x,
+                        CpuIsa::Scalar,
+                    )
+                    .unwrap();
+                    let diff = (gpu_out[r] - cpu).abs();
+                    assert!(
+                        diff < 2e-3,
+                        "SharedAnon {} (pad={unaligned_pad}) B=1 row {r} mismatch: gpu={} cpu={cpu} diff={diff}",
+                        qtype.name(),
+                        gpu_out[r]
+                    );
+                }
+
+                // 2. Prefill B=16 multi-token GEMM parity (exercises 2x B=8 IQ4_XS SRAM tile + MXFP4)
+                let batch = 16usize;
+                let x16: Vec<f32> = (0..batch * cols).map(|_| rng.next_f32(0.6)).collect();
+                let x_buf = backend.upload_f32(&x16).unwrap();
+                let out_buf = backend.alloc_shared_f32(batch * rows).unwrap();
+                let mut enc = backend.begin_batch().unwrap();
+                enc.encode_matvec_multi_token(
+                    info.qtype,
+                    &region,
+                    range.start,
+                    rows,
+                    cols,
+                    batch,
+                    &x_buf,
+                    0,
+                    &out_buf,
+                    0,
+                )
+                .unwrap();
+                enc.commit_and_wait().unwrap();
+                let gpu_mt = out_buf.as_slice::<f32>().unwrap();
+                for b in 0..batch {
+                    let xb = &x16[b * cols..(b + 1) * cols];
+                    for r in 0..rows {
+                        let cpu = vec_dot_row_f32(
+                            info.qtype,
+                            &w_bytes[r * rb..(r + 1) * rb],
+                            xb,
+                            CpuIsa::Scalar,
+                        )
+                        .unwrap();
+                        let gpu_v = gpu_mt[b * rows + r];
+                        let diff = (gpu_v - cpu).abs();
+                        assert!(
+                            diff < 3e-3,
+                            "SharedAnon {} (pad={unaligned_pad}) B=16 token={b} row={r} mismatch: gpu={gpu_v} cpu={cpu} diff={diff}",
+                            qtype.name()
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn metal_singleton_try_new_reuses_compiled_library_sub_millisecond() {
+            let _warm = MetalComputeBackend::try_new().expect("initial Metal init");
+            let t0 = Instant::now();
+            for _ in 0..10 {
+                let handle = MetalComputeBackend::try_new().expect("cached Metal init");
+                assert_eq!(handle.device_info().simd_width(), 32);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("[Metal Singleton] 10x try_new() took {elapsed_ms:.4} ms total");
+            assert!(
+                elapsed_ms < 25.0,
+                "10 cached MetalComputeBackend::try_new() calls took {elapsed_ms:.2} ms (expected < 25 ms, no shader recompilation)"
+            );
         }
     }
 }

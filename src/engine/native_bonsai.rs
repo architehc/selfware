@@ -2386,7 +2386,11 @@ impl NativeBonsaiEngine {
         // before `GgufModelFile` unmaps its backing `mmap`. `UnixMmap`'s base
         // address is stable across moves of `GgufModelFile`.
         let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())
+            GpuComputeExecutor::try_open_for_weights_with_props(
+                device_pref,
+                gguf.raw_bytes(),
+                gguf.weight_memory_properties(),
+            )
         }
         .with_context(|| {
             format!("failed to initialize compute device `{device_pref}` for NativeBonsaiEngine")

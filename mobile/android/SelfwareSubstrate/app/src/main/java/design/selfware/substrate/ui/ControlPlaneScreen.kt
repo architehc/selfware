@@ -727,6 +727,24 @@ class RemoteApprovalTransactionCoordinator(
         livePendingApprovals.forEach { put(it.approvalId, LiveApprovalLifecycleState.PENDING) }
     }
 
+    private val consumedApprovalIds = mutableSetOf<String>()
+    private val consumedNonces = mutableSetOf<String>()
+
+    fun isApprovalConsumed(approvalId: String, nonce: String = ""): Boolean =
+        approvalId in consumedApprovalIds || (nonce.isNotBlank() && nonce in consumedNonces)
+
+    fun syncPendingApprovalsForTransaction(approvals: List<MobilePendingApproval>) {
+        livePendingApprovals.clear()
+        for (item in approvals) {
+            if (item.isFixtureOrPreview) continue
+            if (isApprovalConsumed(item.approvalId, item.effectiveNonce)) continue
+            livePendingApprovals.add(item)
+            if (lifecycleStates[item.approvalId] == null) {
+                lifecycleStates[item.approvalId] = LiveApprovalLifecycleState.PENDING
+            }
+        }
+    }
+
     var lastReceipt: String? = null
         private set
 
@@ -748,6 +766,11 @@ class RemoteApprovalTransactionCoordinator(
     fun enqueueVerifiedLiveApprovals(approvals: List<MobilePendingApproval>) {
         for (item in approvals) {
             require(!item.isFixtureOrPreview) { "Preview fixture cards must never enter livePendingApprovals." }
+            if (isApprovalConsumed(item.approvalId, item.effectiveNonce)) {
+                guardrailTrippedCount += 1
+                blockedBanner = "$BLOCKED_RECEIPT_PREFIX (approval '${item.approvalId}' already consumed; replay refused)"
+                continue
+            }
             if (!item.hasValidNonce() || !item.matchesCanonicalPayloadSha256()) {
                 guardrailTrippedCount += 1
                 blockedBanner = "$BLOCKED_RECEIPT_PREFIX (invalid server nonce or payload SHA-256)"
@@ -806,6 +829,17 @@ class RemoteApprovalTransactionCoordinator(
             return ApprovalTransactionOutcome.PreviewSandboxSimulated(
                 approvalId = approval.approvalId,
                 sandboxMessage = msg
+            )
+        }
+
+        if (isApprovalConsumed(approval.approvalId, approval.effectiveNonce)) {
+            guardrailTrippedCount += 1
+            val message = "$BLOCKED_RECEIPT_PREFIX (approval '${approval.approvalId}' already consumed; single-use replay refused)"
+            blockedBanner = message
+            onGuardrailHaptic()
+            return ApprovalTransactionOutcome.BlockedFailClosed(
+                approvalId = approval.approvalId,
+                reason = message
             )
         }
 
@@ -904,6 +938,10 @@ class RemoteApprovalTransactionCoordinator(
             LiveApprovalLifecycleState.APPROVED
         }
         lifecycleStates[approval.approvalId] = terminalState
+        consumedApprovalIds.add(approval.approvalId)
+        if (approval.effectiveNonce.isNotBlank()) {
+            consumedNonces.add(approval.effectiveNonce)
+        }
         livePendingApprovals.removeAll { it.approvalId == approval.approvalId }
         blockedBanner = null
         verifiedCommitCount += 1
@@ -1110,6 +1148,20 @@ class ControlPlaneCoordinator(
         }
     }
 
+    private val consumedApprovalIds = mutableSetOf<String>()
+    private val consumedNonces = mutableSetOf<String>()
+
+    fun isApprovalConsumed(approvalId: String, nonce: String = ""): Boolean =
+        approvalId in consumedApprovalIds || (nonce.isNotBlank() && nonce in consumedNonces)
+
+    fun markApprovalConsumed(approval: MobilePendingApproval) {
+        consumedApprovalIds.add(approval.approvalId)
+        if (approval.effectiveNonce.isNotBlank()) {
+            consumedNonces.add(approval.effectiveNonce)
+        }
+        _liveApprovals.removeAll { it.approvalId == approval.approvalId }
+    }
+
     fun updateLiveSnapshot(
         approvals: List<MobilePendingApproval>? = null,
         pdvrCards: List<PdvrTraceCardModel>? = null,
@@ -1118,7 +1170,9 @@ class ControlPlaneCoordinator(
     ) {
         if (approvals != null) {
             _liveApprovals.clear()
-            _liveApprovals.addAll(approvals.filter { !it.isFixtureOrPreview })
+            _liveApprovals.addAll(
+                approvals.filter { !it.isFixtureOrPreview && !isApprovalConsumed(it.approvalId, it.effectiveNonce) }
+            )
         }
         if (pdvrCards != null) {
             _livePdvrCards.clear()
@@ -1162,7 +1216,9 @@ class ControlPlaneCoordinator(
         val polled = onPollLiveApprovals()
         polled.onSuccess { cards ->
             _liveApprovals.clear()
-            _liveApprovals.addAll(cards.filter { !it.isFixtureOrPreview })
+            _liveApprovals.addAll(
+                cards.filter { !it.isFixtureOrPreview && !isApprovalConsumed(it.approvalId, it.effectiveNonce) }
+            )
             liveStatusNote = "Synced ${_liveApprovals.size} pending approval(s) from $pairedEndpoint."
         }.onFailure { err ->
             liveErrorNote = err.message ?: "Failed polling /api/mesh/approvals."
@@ -1191,6 +1247,13 @@ class ControlPlaneCoordinator(
             liveLastReceipt = null
             liveErrorNote =
                 "BLOCKED: Preview/demo fixture card '${approval.approvalId}' rejected at live decision callback boundary."
+            return false
+        }
+
+        if (isApprovalConsumed(approval.approvalId, approval.effectiveNonce)) {
+            liveLastReceipt = null
+            liveErrorNote =
+                "BLOCKED: Approval '${approval.approvalId}' was already consumed (single-use; replay refused)."
             return false
         }
 
@@ -1260,7 +1323,7 @@ class ControlPlaneCoordinator(
                 }
                 return false
             }
-            _liveApprovals.removeAll { it.approvalId == approval.approvalId }
+            markApprovalConsumed(approval)
             liveLastReceipt =
                 "Desktop committed ${canonical.uppercase(Locale.US)}: ${approval.toolName} (sha256 ${approval.payloadSha256.take(12)}…)"
             return true
@@ -1547,6 +1610,14 @@ fun ControlPlaneScreen(
         var localRecoveryGuidance by remember(recoveryGuidance) { mutableStateOf(recoveryGuidance) }
         var localRecoveryStatus by remember { mutableStateOf<String?>(null) }
 
+        val txCoordinator = remember(policyController) {
+            RemoteApprovalTransactionCoordinator(
+                initialPreviewApprovals = emptyList(),
+                initialLiveApprovals = emptyList(),
+                policyController = policyController
+            )
+        }
+
         val liveLifecycleStates = remember {
             mutableStateMapOf<String, LiveApprovalLifecycleState>().apply {
                 effectiveInitialLive.filter { !it.isFixtureOrPreview }.forEach {
@@ -1619,6 +1690,13 @@ fun ControlPlaneScreen(
                     "BLOCKED: Preview/demo fixture card '${approval.approvalId}' rejected at live decision boundary."
                 return false
             }
+            if (coordinator.isApprovalConsumed(approval.approvalId, approval.effectiveNonce) ||
+                txCoordinator.isApprovalConsumed(approval.approvalId, approval.effectiveNonce)
+            ) {
+                blockedBanner =
+                    "BLOCKED: Approval '${approval.approvalId}' was already consumed (single-use; replay refused)."
+                return false
+            }
             if (tailnetEndpointBlocked) {
                 liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.PENDING
                 blockedBanner =
@@ -1645,11 +1723,7 @@ fun ControlPlaneScreen(
                 return committed
             }
 
-            val txCoordinator = RemoteApprovalTransactionCoordinator(
-                initialPreviewApprovals = emptyList(),
-                initialLiveApprovals = displayedLiveApprovals,
-                policyController = policyController
-            )
+            txCoordinator.syncPendingApprovalsForTransaction(displayedLiveApprovals)
             liveLifecycleStates[approval.approvalId] = LiveApprovalLifecycleState.SUBMITTING
             val outcome = withContext(ioDispatcher) {
                 txCoordinator.executeDecision(
@@ -1682,9 +1756,7 @@ fun ControlPlaneScreen(
             return when (outcome) {
                 is ApprovalTransactionOutcome.CommittedRemoteReceipt -> {
                     liveLifecycleStates[approval.approvalId] = outcome.finalState
-                    coordinator.updateLiveSnapshot(
-                        approvals = displayedLiveApprovals.filterNot { it.approvalId == approval.approvalId }
-                    )
+                    coordinator.markApprovalConsumed(approval)
                     blockedBanner = null
                     true
                 }
@@ -3006,7 +3078,9 @@ fun ControlPlaneScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
+                        // Safe-default hierarchy: Reject is the primary prominent button; Approve is a
+                        // secondary outlined action so the UI never biases users toward approving mutations.
+                        Button(
                             enabled = !isSubmittingDecision,
                             onClick = {
                                 isSubmittingDecision = true
@@ -3024,7 +3098,10 @@ fun ControlPlaneScreen(
                                     }
                                 }
                             },
-                            border = BorderStroke(1.dp, SelfwareColors.StateGuardrail),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SelfwareColors.StateGuardrail,
+                                contentColor = SelfwareColors.OledCanvas
+                            ),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -3033,7 +3110,6 @@ fun ControlPlaneScreen(
                         ) {
                             Text(
                                 "Reject",
-                                color = SelfwareColors.StateGuardrail,
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 softWrap = false
@@ -3079,7 +3155,7 @@ fun ControlPlaneScreen(
                             )
                         }
 
-                        Button(
+                        OutlinedButton(
                             enabled = !isSubmittingDecision,
                             onClick = {
                                 isSubmittingDecision = true
@@ -3097,10 +3173,7 @@ fun ControlPlaneScreen(
                                     }
                                 }
                             },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = SelfwareColors.StateVerified,
-                                contentColor = SelfwareColors.OledCanvas
-                            ),
+                            border = BorderStroke(1.dp, SelfwareColors.StateVerified),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -3109,6 +3182,7 @@ fun ControlPlaneScreen(
                         ) {
                             Text(
                                 if (isPreviewCard && !previewMode) "Simulate" else "Approve",
+                                color = SelfwareColors.StateVerified,
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 softWrap = false

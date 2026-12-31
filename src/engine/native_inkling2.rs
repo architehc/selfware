@@ -2915,7 +2915,11 @@ impl NativeInkling2Engine {
         // release strictly before `GgufModelFile` unmaps the backing `mmap`.
         // `UnixMmap`'s virtual address is stable across moves of `GgufModelFile`.
         let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
+            GpuComputeExecutor::try_open_for_weights_with_props(
+                device_pref,
+                gguf.raw_bytes(),
+                gguf.weight_memory_properties(),
+            )?
         };
         let has_gpu_eligible_projection = gpu
             .as_ref()

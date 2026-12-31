@@ -164,7 +164,7 @@ public struct DeviceHardwareIdentity: Equatable, Hashable, Sendable {
         "iPhone18,1": KnownModelSpec(marketingName: "iPhone Pro", tier: .iphonePro, hasDynamicIsland: true, supportsApplePencil: false, supportsCoreHaptics: true, supportsBarometer: true),
         "iPhone18,2": KnownModelSpec(marketingName: "iPhone Pro Max", tier: .iphonePro, hasDynamicIsland: true, supportsApplePencil: false, supportsCoreHaptics: true, supportsBarometer: true),
         "iPhone18,3": KnownModelSpec(marketingName: "iPhone 17", tier: .iphonePro, hasDynamicIsland: true, supportsApplePencil: false, supportsCoreHaptics: true, supportsBarometer: true),
-        "iPhone18,4": KnownModelSpec(marketingName: "iPhone 17 Air", tier: .iphonePro, hasDynamicIsland: true, supportsApplePencil: false, supportsCoreHaptics: true, supportsBarometer: true),
+        "iPhone18,4": KnownModelSpec(marketingName: "iPhone Air", tier: .iphonePro, hasDynamicIsland: true, supportsApplePencil: false, supportsCoreHaptics: true, supportsBarometer: true),
 
         // Budget / Standard iPads (Apple Pencil ready, conservative barometer/haptics)
         "iPad7,11": KnownModelSpec(marketingName: "iPad (7th gen)", tier: .ipad9thGen, hasDynamicIsland: false, supportsApplePencil: true, supportsCoreHaptics: false, supportsBarometer: false),

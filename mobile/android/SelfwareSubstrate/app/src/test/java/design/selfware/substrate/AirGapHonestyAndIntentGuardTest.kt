@@ -950,8 +950,8 @@ class AirGapHonestyAndIntentGuardTest {
         val notAfter = Date(now.time + 86_400_000L)
 
         val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
-        val intermediateKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
-        val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val intermediateKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
+        val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
         val leafPub = leafKp.public as ECPublicKey
         val leafUncompressedHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(leafPub)
 
@@ -1241,6 +1241,61 @@ class AirGapHonestyAndIntentGuardTest {
         assertFalse(networkCalledForExpired)
         assertEquals(1, expiredCoordinator.displayedApprovals.size)
         assertTrue(expiredCoordinator.displayedErrorNote.orEmpty().contains("expired"))
+
+        // 2b. Single-use approval replay MUST be refused fail-closed before invoking network callback!
+        val replayCard = liveCard.copy(
+            approvalId = "appr_single_use_replay_01",
+            serverNonce = "nonce_single_use_0123456789ab",
+            biometricChallengeNonce = "nonce_single_use_0123456789ab"
+        )
+        val validSingleUseAck = unverifiedAck.copy(
+            approvalId = replayCard.approvalId,
+            toctouVerified = true,
+            toctouMode = "workspace_files",
+            workspaceToctouVerified = true,
+            closureToctouVerified = false
+        )
+        val replayCoordinator = ControlPlaneCoordinator(
+            initialPreviewSandboxMode = false,
+            initialLiveApprovals = listOf(replayCard)
+        )
+        var remoteDispatchCalls = 0
+        val firstCommit = replayCoordinator.decideApproval(
+            approval = replayCard,
+            decision = "once",
+            nowUnixMs = nowMs,
+            onDecideLiveApproval = { _, _ ->
+                remoteDispatchCalls += 1
+                TransactionalDecisionOutcome(
+                    committed = true,
+                    keepPending = false,
+                    approvalId = replayCard.approvalId,
+                    decision = "once",
+                    serverAck = validSingleUseAck
+                )
+            }
+        )
+        assertTrue("First valid live approval must commit once", firstCommit)
+        assertEquals(1, remoteDispatchCalls)
+        assertTrue(replayCoordinator.isApprovalConsumed(replayCard.approvalId, replayCard.effectiveNonce))
+        // Re-injecting the consumed approval via snapshot MUST NOT resurrect it in the live queue!
+        replayCoordinator.updateLiveSnapshot(approvals = listOf(replayCard))
+        assertTrue("Consumed approval must not re-enter displayedApprovals", replayCoordinator.displayedApprovals.isEmpty())
+        // Direct replay call MUST refuse fail-closed with ZERO second network dispatch!
+        val replayedCommit = replayCoordinator.decideApproval(
+            approval = replayCard,
+            decision = "once",
+            nowUnixMs = nowMs,
+            onDecideLiveApproval = { _, _ ->
+                remoteDispatchCalls += 1
+                error("Reused approval must be blocked before remote dispatch")
+            }
+        )
+        assertFalse("Reused approval MUST be refused fail-closed", replayedCommit)
+        assertEquals("Reused approval must not invoke remote dispatch", 1, remoteDispatchCalls)
+        assertTrue(
+            replayCoordinator.displayedErrorNote.orEmpty().contains("already consumed", ignoreCase = true)
+        )
 
         // 3. Dishonest workspaceToctouVerified=false, expired desktop ack & out-of-window decidedAtUnixMs skew MUST fail closed!
         assertThrows(SecurityException::class.java) {
@@ -1867,7 +1922,7 @@ class AirGapHonestyAndIntentGuardTest {
     @Test
     fun bug12_enrollGoogleAttestedHardwareBiometricKeyRejectsNullOrBlankSignatureAndUnsignedDecideNeverVerifies() {
         val leafKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
-        val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+        val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
         val pinnedRoot = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
         val deviceId = "android-bug12-device"
         val challengeNonceHex = "0123456789abcdef0123456789abcdef"
@@ -2206,6 +2261,11 @@ internal object TestAndroidKeyAttestationChainBuilder {
         0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x02
     )
 
+    // OID 1.2.840.10045.4.3.3 (ecdsa-with-SHA384)
+    private val OID_ECDSA_WITH_SHA384 = byteArrayOf(
+        0x2A, 0x86.toByte(), 0x48, 0xCE.toByte(), 0x3D, 0x04, 0x03, 0x03
+    )
+
     // OID 2.5.4.3 (commonName)
     private val OID_COMMON_NAME = byteArrayOf(0x55, 0x04, 0x03)
 
@@ -2222,6 +2282,15 @@ internal object TestAndroidKeyAttestationChainBuilder {
             initialize(ECGenParameterSpec("secp256r1"))
         }.generateKeyPair()
 
+    /**
+     * Generates an ECDSA P-384 (`secp384r1`) OEM Root CA keypair matching Google's real
+     * Hardware Attestation Root CA algorithm family (never software P-256).
+     */
+    fun newP384KeyPair(): KeyPair =
+        KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp384r1"))
+        }.generateKeyPair()
+
     fun signTranscriptHex(privateKey: PrivateKey, transcript: String): String {
         val sig = Signature.getInstance("SHA256withECDSA").apply {
             initSign(privateKey)
@@ -2229,7 +2298,7 @@ internal object TestAndroidKeyAttestationChainBuilder {
         return StrongBoxKeystoreManager.signWithUnlockedEcdsaSignature(sig, transcript)
     }
 
-    val DEFAULT_TEST_ROOT_KEYPAIR: KeyPair by lazy { newP256KeyPair() }
+    val DEFAULT_TEST_ROOT_KEYPAIR: KeyPair by lazy { newP384KeyPair() }
 
     val defaultTestRootSpkiSha256Hex: String by lazy {
         MeshWireValidator.sha256Hex(DEFAULT_TEST_ROOT_KEYPAIR.public.encoded)
@@ -2287,7 +2356,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
             publicKeySpkiDerBase64 = Base64.getEncoder().encodeToString(leafEc.encoded),
             attestationChallengeSha256Hex = MeshWireValidator.encodeHex(challengeSha),
             attestationChainDerBase64 = chainB64,
-            attestationRootPubkeyHex = StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(rootEc),
+            attestationRootPubkeyHex = runCatching {
+                StrongBoxKeystoreManager.encodeEcPublicKeyUncompressedHex(rootEc)
+            }.getOrNull(),
             securityLevel = secLevel,
             provenance = provenance,
             userAuthEnforcedByHardware = true,
@@ -2423,7 +2494,9 @@ internal object TestAndroidKeyAttestationChainBuilder {
         isCa: Boolean,
         keyDescriptionDer: ByteArray?
     ): ByteArray {
-        val sigAlgId = derSequence(derTlv(0x06, OID_ECDSA_WITH_SHA256))
+        val useSha384 = (issuerPrivateKey as? java.security.interfaces.ECPrivateKey)
+            ?.params?.order?.bitLength() == 384
+        val sigAlgId = derSequence(derTlv(0x06, if (useSha384) OID_ECDSA_WITH_SHA384 else OID_ECDSA_WITH_SHA256))
         val extensionsList = mutableListOf<ByteArray>()
         val basicConstraintsVal = if (isCa) {
             derSequence(derTlv(0x01, byteArrayOf(0xFF.toByte())))
@@ -2454,7 +2527,7 @@ internal object TestAndroidKeyAttestationChainBuilder {
             extensionsExplicit
         )
 
-        val sigBytes = Signature.getInstance("SHA256withECDSA").run {
+        val sigBytes = Signature.getInstance(if (useSha384) "SHA384withECDSA" else "SHA256withECDSA").run {
             initSign(issuerPrivateKey)
             update(tbs)
             sign()

@@ -53,6 +53,12 @@ final class UnifiedFullPixelNavigationTests: XCTestCase {
             XCTAssertTrue(pro.hasDynamicIsland)
         }
 
+        // Physical iPhone Air (`iPhone18,4`) -> "iPhone Air" (Dynamic Island verified)
+        let iphoneAir = DeviceHardwareIdentity.resolve(hwMachine: "iPhone18,4")
+        XCTAssertEqual(iphoneAir.marketingName, "iPhone Air")
+        XCTAssertEqual(iphoneAir.hardwareTier, .iphonePro)
+        XCTAssertTrue(iphoneAir.hasDynamicIsland)
+
         // Physical iPad (9th gen) (`iPad12,1`, `iPad12,2`) -> "iPad (9th gen)" (NEVER "iPad Pro", NO barometer)
         for ipad9Machine in ["iPad12,1", "iPad12,2"] {
             let ipad9 = DeviceHardwareIdentity.resolve(hwMachine: ipad9Machine)

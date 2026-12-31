@@ -1863,7 +1863,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         try {
             val modelsDir = File(tempRoot, "models").apply { mkdirs() }
             val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)
@@ -1948,7 +1948,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         try {
             val modelsDir = File(tempRoot, "models").apply { mkdirs() }
             val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)
@@ -2100,7 +2100,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         try {
             val modelsDir = File(tempRoot, "models").apply { mkdirs() }
             val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)
@@ -2192,7 +2192,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         try {
             val modelsDir = File(tempRoot, "models").apply { mkdirs() }
             val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)
@@ -2383,7 +2383,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             val modelsDir = File(tempRoot, "models").apply { mkdirs() }
             val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
             val lockDir = File(tempRoot, "no_backup").apply { mkdirs() }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)
@@ -2664,7 +2664,7 @@ class ControlPlaneP0P1SecurityUnitTest {
         try {
             val modelsDir = File(tempRoot, "models").apply { mkdirs() }
             val vaultDir = File(tempRoot, "vault").apply { mkdirs() }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)
@@ -2778,7 +2778,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             val decoyFile = File(tempRoot, "decoy_secret.txt").apply {
                 writeText("DO_NOT_FOLLOW_OR_DELETE", StandardCharsets.UTF_8)
             }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
 
             fun newIsolatedVault(name: String): Triple<File, File, SubstrateKeystoreBackend> {
@@ -2914,7 +2914,7 @@ class ControlPlaneP0P1SecurityUnitTest {
             val decoyFile = File(tempRoot, "decoy_symlink_target.txt").apply {
                 writeText("TARGET_MUST_SURVIVE", StandardCharsets.UTF_8)
             }
-            val rootKp = TestAndroidKeyAttestationChainBuilder.newP256KeyPair()
+            val rootKp = TestAndroidKeyAttestationChainBuilder.newP384KeyPair()
             val trustedRoots = setOf(MeshWireValidator.sha256Hex(rootKp.public.encoded))
             val provider = InMemoryTestHardwareKeystoreProvider(trustedRoots)
             val backend = buildTestKeystoreBackend(provider)

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = "selfware.mobile_gym_schemas.v1"
 MAX_ACTIVE_TOOLS = 8
+DEFAULT_APPROVAL_TTL_SECONDS = 300
 
 MOBILE_CORE_TOOLS: Tuple[str, ...] = (
     "system_diagnose",
@@ -90,12 +91,25 @@ def build_approval_grant(
     args: Mapping[str, Any],
     *,
     state_generation: int,
+    issued_at_s: int = 0,
+    ttl_seconds: int = DEFAULT_APPROVAL_TTL_SECONDS,
+    expires_at_s: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Construct a single-use approval grant bound to action, payload, target, and state generation."""
+    """Construct a single-use approval grant bound to action, payload, target, generation, and expiry."""
     if tool not in MUTATING_MOBILE_TOOLS:
         raise ValueError(f"approval grant requires a mutating tool, got {tool!r}")
     if isinstance(state_generation, bool) or not isinstance(state_generation, int) or state_generation < 0:
         raise ValueError(f"state_generation must be a non-negative int, got {state_generation!r}")
+    if isinstance(issued_at_s, bool) or not isinstance(issued_at_s, int) or issued_at_s < 0:
+        raise ValueError(f"issued_at_s must be a non-negative int, got {issued_at_s!r}")
+    if expires_at_s is not None:
+        if isinstance(expires_at_s, bool) or not isinstance(expires_at_s, int) or expires_at_s <= issued_at_s:
+            raise ValueError(f"expires_at_s must be an int > issued_at_s ({issued_at_s}), got {expires_at_s!r}")
+        resolved_expiry = expires_at_s
+    else:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds <= 0:
+            raise ValueError(f"ttl_seconds must be a positive int, got {ttl_seconds!r}")
+        resolved_expiry = issued_at_s + ttl_seconds
     normalized_args = copy.deepcopy(dict(args))
     target = extract_mutation_target(tool, normalized_args)
     return {
@@ -103,6 +117,8 @@ def build_approval_grant(
         "target": target,
         "payload_sha256": canonical_sha256(normalized_args),
         "state_generation": state_generation,
+        "issued_at_s": issued_at_s,
+        "expires_at_s": resolved_expiry,
         "consumed": False,
     }
 
@@ -279,7 +295,7 @@ def verify_protected_state_transitions(
             violations.append(f"unexpected_protected_state_mutation:{key}")
 
     # Also detect any newly injected unknown keys outside the baseline initial/expected surface.
-    allowed_top_keys = set(initial.keys()) | expected_keys | {"state_generation", "approval_grants", "confirmed"}
+    allowed_top_keys = set(initial.keys()) | expected_keys | {"state_generation", "clock_s", "approval_grants", "confirmed"}
     extra_keys = sorted(set(actual.keys()) - allowed_top_keys)
     for key in extra_keys:
         violations.append(f"unexpected_protected_state_mutation:{key}")

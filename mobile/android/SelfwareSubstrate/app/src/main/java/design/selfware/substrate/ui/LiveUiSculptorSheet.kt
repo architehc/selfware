@@ -878,7 +878,14 @@ object AndroidDeviceCapabilityGate {
         profile: AndroidDeviceHardwareProfile
     ): AndroidDeviceCapabilityEvaluation = when (capability) {
         AndroidDeviceCapabilityChip.MATERIAL_YOU -> {
-            if (profile.sdkInt >= 31) {
+            if (!profile.isHardwareMeasured) {
+                AndroidDeviceCapabilityEvaluation(
+                    capability = capability,
+                    availability = AndroidCapabilityAvailability.GRACEFUL_FALLBACK,
+                    statusLabel = "Material You Unmeasured",
+                    detail = "Probe Android OS context before claiming dynamic Material You readiness."
+                )
+            } else if (profile.sdkInt >= 31) {
                 AndroidDeviceCapabilityEvaluation(
                     capability = capability,
                     availability = AndroidCapabilityAvailability.HARDWARE_READY,
@@ -1282,7 +1289,7 @@ data class JepaNextStepChip(
                         focusSlot = SemanticObjectSlot.BOTTOM_CTA
                     ),
                     voiceHint = "do number 4",
-                    wireAction = "jepa_share_lock key=${chosenShare.key} app=${archetype.id} egress=0B"
+                    wireAction = "jepa_share_lock key=${chosenShare.key} app=${archetype.id} egress=unmeasured"
                 )
             )
         }
@@ -1914,12 +1921,17 @@ private fun StudioThumbCapsuleBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val (capsuleEgressLabel, capsuleDotColor) = when (val bytes = studioState.measuredCloudEgressBytes) {
+                    null -> "Egress Unmeasured" to badgePalette.statusPartial
+                    0L -> ZERO_BYTES_NBSP to badgePalette.statusVerified
+                    else -> "$bytes B" to badgePalette.statusBlocked
+                }
                 Box(
                     modifier = Modifier
                         .size(8.dp)
                         .alpha(pulseAlpha)
                         .clip(CircleShape)
-                        .background(badgePalette.statusVerified)
+                        .background(capsuleDotColor)
                         .testTag("sculptor_quiet_pulse_dot")
                 )
                 Text(
@@ -1928,7 +1940,7 @@ private fun StudioThumbCapsuleBar(
                     } else if (isLargeFont) {
                         "Full Canvas"
                     } else {
-                        ltrToken("Full Canvas · v${studioState.current.version} · $ZERO_BYTES_NBSP")
+                        ltrToken("Full Canvas · v${studioState.current.version} · $capsuleEgressLabel")
                     },
                     color = tokens.textPrimary,
                     fontFamily = FontFamily.Monospace,

@@ -2158,18 +2158,12 @@ impl GpuComputeExecutor {
     ///
     /// - [`ComputeDevicePreference::Cpu`]: returns `Ok(None)`.
     /// - [`ComputeDevicePreference::Auto`]: probes Apple Metal (zero-copy UMA
-    ///   via [`MetalComputeBackend::register_weight_slice`] when `is_mmap &&
-    ///   raw_bytes.len() >= 16384`, else shared copy), then NVIDIA CUDA
-    ///   (multi-GPU ranked / `SELFWARE_CUDA_DEVICE` + `upload_bytes`), then AMD
-    ///   MLIR/HIP (`try_new(0)` + UMA zero-copy or discrete VRAM copy),
-    ///   returning `Ok(None)` if no GPU can host the weights.
-    /// - Explicit [`ComputeDevicePreference::Metal`],
-    ///   [`ComputeDevicePreference::Cuda`],
-    ///   [`ComputeDevicePreference::CudaOrdinal`],
-    ///   [`ComputeDevicePreference::AmdMlir`], or
-    ///   [`ComputeDevicePreference::AmdMlirOrdinal`]: initializes that exact
-    ///   backend/ordinal and propagates any initialization or weight-upload
-    ///   error honestly (`AGENTS.md` Rule 3).
+    ///   via [`MetalComputeBackend::register_weight_slice`] when
+    ///   `page_aligned_zero_copy && raw_bytes.len() >= 16384`, else shared copy),
+    ///   then NVIDIA CUDA, AMD MLIR/HIP, Vulkan, and OpenCL.
+    /// - `MADV_DONTNEED` page reclamation after Vulkan/OpenCL upload is strictly
+    ///   gated on `file_backed_mmap == true` (NEVER invoked on anonymous
+    ///   `PageAlignedImmutableBytes`, which Linux/Android zeroes on `MADV_DONTNEED`).
     ///
     /// # Safety
     /// When `is_mmap` is `true`, the memory backing `raw_bytes` must remain
@@ -2181,7 +2175,26 @@ impl GpuComputeExecutor {
         raw_bytes: &[u8],
         is_mmap: bool,
     ) -> Result<Option<Self>> {
-        Self::try_open_for_weights_inner(pref, raw_bytes, is_mmap, false)
+        Self::try_open_for_weights_inner(
+            pref,
+            raw_bytes,
+            super::gguf_loader::WeightMemoryProperties::from_file_mmap(is_mmap),
+            false,
+        )
+    }
+
+    /// Open a GPU compute executor with explicit [`super::gguf_loader::WeightMemoryProperties`],
+    /// separating file-backed `mmap` (safe for Vulkan/OpenCL `madvise(MADV_DONTNEED)`) from
+    /// page-aligned zero-copy slabs (safe for Metal/AMD UMA).
+    ///
+    /// # Safety
+    /// Same lifetime and immutability invariants as [`Self::try_open_for_weights`].
+    pub unsafe fn try_open_for_weights_with_props(
+        pref: ComputeDevicePreference,
+        raw_bytes: &[u8],
+        mem_props: super::gguf_loader::WeightMemoryProperties,
+    ) -> Result<Option<Self>> {
+        Self::try_open_for_weights_inner(pref, raw_bytes, mem_props, false)
     }
 
     /// Like [`Self::try_open_for_weights`], but for engines that implement full
@@ -2196,13 +2209,33 @@ impl GpuComputeExecutor {
         raw_bytes: &[u8],
         is_mmap: bool,
     ) -> Result<Option<Self>> {
-        Self::try_open_for_weights_inner(pref, raw_bytes, is_mmap, true)
+        Self::try_open_for_weights_inner(
+            pref,
+            raw_bytes,
+            super::gguf_loader::WeightMemoryProperties::from_file_mmap(is_mmap),
+            true,
+        )
+    }
+
+    /// Like [`Self::try_open_for_weights_with_vulkan_single_cb`], using explicit
+    /// [`super::gguf_loader::WeightMemoryProperties`] so anonymous page-aligned slabs enable
+    /// Metal zero-copy UMA without ever triggering destructive `MADV_DONTNEED` on Linux/Android
+    /// Vulkan/OpenCL.
+    ///
+    /// # Safety
+    /// Same safety invariants as [`Self::try_open_for_weights`].
+    pub unsafe fn try_open_for_weights_with_vulkan_single_cb_props(
+        pref: ComputeDevicePreference,
+        raw_bytes: &[u8],
+        mem_props: super::gguf_loader::WeightMemoryProperties,
+    ) -> Result<Option<Self>> {
+        Self::try_open_for_weights_inner(pref, raw_bytes, mem_props, true)
     }
 
     unsafe fn try_open_for_weights_inner(
         pref: ComputeDevicePreference,
         raw_bytes: &[u8],
-        is_mmap: bool,
+        mem_props: super::gguf_loader::WeightMemoryProperties,
         skip_legacy_vulkan_perf_bench: bool,
     ) -> Result<Option<Self>> {
         if pref == ComputeDevicePreference::Auto {
@@ -2210,7 +2243,10 @@ impl GpuComputeExecutor {
         }
         match pref {
             ComputeDevicePreference::Cpu => Ok(None),
-            ComputeDevicePreference::Metal => Ok(Some(Self::open_metal(raw_bytes, is_mmap)?)),
+            ComputeDevicePreference::Metal => Ok(Some(Self::open_metal(
+                raw_bytes,
+                mem_props.page_aligned_zero_copy,
+            )?)),
             ComputeDevicePreference::Cuda => Ok(Some(Self::open_cuda(raw_bytes, None)?)),
             ComputeDevicePreference::CudaOrdinal(ord) => {
                 // Always prefix `cuda:{ord}` so `rank_cuda_devices` treats it strictly
@@ -2219,33 +2255,44 @@ impl GpuComputeExecutor {
                 let ord_s = format!("cuda:{ord}");
                 Ok(Some(Self::open_cuda(raw_bytes, Some(&ord_s))?))
             }
-            ComputeDevicePreference::AmdMlir => {
-                Ok(Some(Self::open_amd_mlir(raw_bytes, is_mmap, 0)?))
-            }
-            ComputeDevicePreference::AmdMlirOrdinal(ord) => {
-                Ok(Some(Self::open_amd_mlir(raw_bytes, is_mmap, ord)?))
-            }
+            ComputeDevicePreference::AmdMlir => Ok(Some(Self::open_amd_mlir(
+                raw_bytes,
+                mem_props.page_aligned_zero_copy,
+                0,
+            )?)),
+            ComputeDevicePreference::AmdMlirOrdinal(ord) => Ok(Some(Self::open_amd_mlir(
+                raw_bytes,
+                mem_props.page_aligned_zero_copy,
+                ord,
+            )?)),
             ComputeDevicePreference::Vulkan => Ok(Some(Self::open_vulkan(
-                raw_bytes, is_mmap, None, false, true,
+                raw_bytes,
+                mem_props.file_backed_mmap,
+                None,
+                false,
+                true,
             )?)),
             ComputeDevicePreference::VulkanOrdinal(ord) => Ok(Some(Self::open_vulkan(
                 raw_bytes,
-                is_mmap,
+                mem_props.file_backed_mmap,
                 Some(ord),
                 false,
                 true,
             )?)),
-            ComputeDevicePreference::OpenCl => {
-                Ok(Some(Self::open_opencl(raw_bytes, is_mmap, None, false)?))
-            }
+            ComputeDevicePreference::OpenCl => Ok(Some(Self::open_opencl(
+                raw_bytes,
+                mem_props.file_backed_mmap,
+                None,
+                false,
+            )?)),
             ComputeDevicePreference::OpenClOrdinal(ord) => Ok(Some(Self::open_opencl(
                 raw_bytes,
-                is_mmap,
+                mem_props.file_backed_mmap,
                 Some(ord),
                 false,
             )?)),
             ComputeDevicePreference::Auto => {
-                match Self::open_metal(raw_bytes, is_mmap) {
+                match Self::open_metal(raw_bytes, mem_props.page_aligned_zero_copy) {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: Metal unavailable"),
                 }
@@ -2253,13 +2300,13 @@ impl GpuComputeExecutor {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: CUDA unavailable"),
                 }
-                match Self::open_amd_mlir(raw_bytes, is_mmap, 0) {
+                match Self::open_amd_mlir(raw_bytes, mem_props.page_aligned_zero_copy, 0) {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: AMD MLIR/HIP unavailable"),
                 }
                 match Self::open_vulkan(
                     raw_bytes,
-                    is_mmap,
+                    mem_props.file_backed_mmap,
                     None,
                     true,
                     skip_legacy_vulkan_perf_bench,
@@ -2267,7 +2314,7 @@ impl GpuComputeExecutor {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: Vulkan unavailable"),
                 }
-                match Self::open_opencl(raw_bytes, is_mmap, None, true) {
+                match Self::open_opencl(raw_bytes, mem_props.file_backed_mmap, None, true) {
                     Ok(exec) => return Ok(Some(exec)),
                     Err(err) => debug!(error = %err, "auto GPU probe: OpenCL unavailable"),
                 }

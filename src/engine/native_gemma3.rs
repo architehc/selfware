@@ -5162,10 +5162,10 @@ impl NativeGemma3Engine {
         // unmaps the backing `mmap`. Any early `?` error below drops `gpu`
         // while `gguf` is still live.
         let mut gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights_with_vulkan_single_cb(
+            GpuComputeExecutor::try_open_for_weights_with_vulkan_single_cb_props(
                 device_pref,
                 gguf.raw_bytes(),
-                gguf.is_mmap(),
+                gguf.weight_memory_properties(),
             )?
         };
         let gpu_min_batch_ops = if gpu.as_ref().is_some_and(|exec| exec.as_metal().is_none())
@@ -8300,10 +8300,10 @@ impl NativeGemma3Engine {
             return;
         }
         let Ok(Some(ocl_exec)) = (unsafe {
-            GpuComputeExecutor::try_open_for_weights(
+            GpuComputeExecutor::try_open_for_weights_with_props(
                 ComputeDevicePreference::OpenCl,
                 self.gguf.raw_bytes(),
-                self.gguf.is_mmap(),
+                self.gguf.weight_memory_properties(),
             )
         }) else {
             return;

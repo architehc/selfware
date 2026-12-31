@@ -2058,7 +2058,11 @@ impl NativeGemma4Engine {
         // SAFETY: `gpu` is stored before `gguf` in `NativeGemma4Engine`, so all
         // GPU buffers / mappings drop before `gguf` unmaps.
         let gpu = unsafe {
-            GpuComputeExecutor::try_open_for_weights(device_pref, gguf.raw_bytes(), gguf.is_mmap())?
+            GpuComputeExecutor::try_open_for_weights_with_props(
+                device_pref,
+                gguf.raw_bytes(),
+                gguf.weight_memory_properties(),
+            )?
         };
         let gpu_dispatches_any = gpu.as_ref().is_some_and(|exec| {
             let any_layer = layers.iter().any(|layer| {

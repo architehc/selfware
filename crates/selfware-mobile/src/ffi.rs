@@ -365,44 +365,54 @@ fn is_enrolled_biometric_root_trusted_in_vault(
     );
     if let Ok(root_raw) = hex_decode(root_hex) {
         if let Some(root_norm) = p256_normalize_uncompressed_pubkey(&root_raw) {
-            let spki_der = p256_spki_der_from_uncompressed(&root_norm);
-            let spki_sha = {
-                use sha2::Digest as _;
-                let d = sha2::Sha256::digest(spki_der);
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&d);
-                arr
-            };
-            if !is_platform_hw_provenance {
-                for candidate_hex in &stored.trusted_roots_p256_uncompressed_hex {
-                    if let Ok(c_raw) = hex_decode(candidate_hex) {
-                        if let Some(c_norm) = p256_normalize_uncompressed_pubkey(&c_raw) {
-                            if ct_eq(&c_norm, &root_norm) {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                }
+            // Platform hardware provenance (`secure_enclave` / `strongbox` / `hardware_tee`) MUST
+            // NEVER be unlocked by a software NIST P-256 root key — only by a 32-byte OEM RSA/P-384
+            // root SPKI SHA-256 digest!
+            if is_platform_hw_provenance {
+                return Ok(false);
             }
-            for pin_hex in &stored.trusted_roots_spki_sha256_hex {
-                if let Ok(pin) = hex_decode_exact::<32>(pin_hex) {
-                    if ct_eq(&pin, &spki_sha) {
-                        return Ok(true);
-                    }
-                }
-            }
-            for cert_hex in &stored.trusted_root_certs_der_hex {
-                if let Ok(der) = hex_decode(cert_hex) {
-                    if let Ok(parsed) = crate::ed25519_mesh::parse_x509_der_certificate(&der) {
-                        use sha2::Digest as _;
-                        let cert_spki_sha = sha2::Sha256::digest(&parsed.spki_raw);
-                        if ct_eq(&cert_spki_sha, &spki_sha) {
+            for candidate_hex in &stored.trusted_roots_p256_uncompressed_hex {
+                if let Ok(c_raw) = hex_decode(candidate_hex) {
+                    if let Some(c_norm) = p256_normalize_uncompressed_pubkey(&c_raw) {
+                        if ct_eq(&c_norm, &root_norm) {
                             return Ok(true);
                         }
                     }
                 }
             }
         } else if root_raw.len() == 32 {
+            // Reject any 32-byte SPKI digest that corresponds to a software P-256 root key or
+            // P-256 X.509 certificate when platform hardware provenance is claimed.
+            if is_platform_hw_provenance {
+                for candidate_hex in &stored.trusted_roots_p256_uncompressed_hex {
+                    if let Ok(c_raw) = hex_decode(candidate_hex) {
+                        if let Some(c_norm) = p256_normalize_uncompressed_pubkey(&c_raw) {
+                            use sha2::Digest as _;
+                            let p256_spki_sha =
+                                sha2::Sha256::digest(p256_spki_der_from_uncompressed(&c_norm));
+                            if ct_eq(&p256_spki_sha, &root_raw) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                for cert_hex in &stored.trusted_root_certs_der_hex {
+                    if let Ok(der) = hex_decode(cert_hex) {
+                        if let Ok(parsed) = crate::ed25519_mesh::parse_x509_der_certificate(&der) {
+                            if matches!(
+                                parsed.public_key,
+                                crate::ed25519_mesh::X509SubjectPublicKey::EcP256(_)
+                            ) {
+                                use sha2::Digest as _;
+                                let cert_spki_sha = sha2::Sha256::digest(&parsed.spki_raw);
+                                if ct_eq(&cert_spki_sha, &root_raw) {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for pin_hex in &stored.trusted_roots_spki_sha256_hex {
                 if let Ok(pin) = hex_decode_exact::<32>(pin_hex) {
                     if ct_eq(&pin, &root_raw) {
@@ -413,6 +423,14 @@ fn is_enrolled_biometric_root_trusted_in_vault(
             for cert_hex in &stored.trusted_root_certs_der_hex {
                 if let Ok(der) = hex_decode(cert_hex) {
                     if let Ok(parsed) = crate::ed25519_mesh::parse_x509_der_certificate(&der) {
+                        if is_platform_hw_provenance
+                            && matches!(
+                                parsed.public_key,
+                                crate::ed25519_mesh::X509SubjectPublicKey::EcP256(_)
+                            )
+                        {
+                            continue;
+                        }
                         use sha2::Digest as _;
                         let cert_spki_sha = sha2::Sha256::digest(&parsed.spki_raw);
                         if ct_eq(&cert_spki_sha, &root_raw) {
@@ -1284,7 +1302,9 @@ struct MobileRuntimeState {
     last_mutation_reconciliation: Option<crate::vault::MutationCheckpointReconciliationReport>,
     runtime_continuity: Option<crate::vault::RuntimeContinuityRecord>,
     memory_pressure_downgraded: bool,
+    thermal_critical_latched: bool,
     cached_neural_memory_pressure_active: bool,
+    cached_neural_thermal_throttled: bool,
     allow_debug_test_seams: bool,
 }
 
@@ -1342,6 +1362,12 @@ impl MobileRuntimeState {
             self.cached_builder_model_id = neural.builder_model_id().map(str::to_string);
             self.cached_builder_max_context = neural.builder_max_context();
             self.cached_neural_memory_pressure_active = neural.is_memory_pressure_active();
+            self.cached_neural_thermal_throttled = neural.is_thermal_throttled();
+            if self.device_profile.thermal_measured
+                && self.device_profile.thermal_state == ThermalState::Critical
+            {
+                self.thermal_critical_latched = true;
+            }
         }
     }
 
@@ -1353,8 +1379,15 @@ impl MobileRuntimeState {
         }
     }
 
+    fn is_critical_thermal_latched(&self) -> bool {
+        self.thermal_critical_latched
+            || (self.device_profile.thermal_measured
+                && self.device_profile.thermal_state == ThermalState::Critical)
+    }
+
     fn is_memory_pressure_active(&self) -> bool {
         self.memory_pressure_downgraded
+            || self.is_critical_thermal_latched()
             || self.neural_slot.as_ref().map_or(
                 self.cached_neural_memory_pressure_active,
                 MobileNeuralRuntime::is_memory_pressure_active,
@@ -2454,6 +2487,7 @@ fn apply_lifecycle_event_with_neural_present(
                 }
                 if thermal == ThermalState::Critical {
                     state.memory_pressure_downgraded = true;
+                    state.thermal_critical_latched = true;
                     state.active_tier = ModelTier::Tier1RouterOnly;
                     state.kv_cache_warm = false;
                     state.active_model_loaded = false;
@@ -2575,6 +2609,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
         }
         if eff_measured && eff_thermal == ThermalState::Critical {
             state.memory_pressure_downgraded = true;
+            state.thermal_critical_latched = true;
         }
         push_deferred_lifecycle_event(
             inner,
@@ -2599,6 +2634,7 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
         }
         if new_thermal == ThermalState::Critical {
             state.memory_pressure_downgraded = true;
+            state.thermal_critical_latched = true;
             state.active_tier = ModelTier::Tier1RouterOnly;
             state.kv_cache_warm = false;
             state.active_model_loaded = false;
@@ -3126,7 +3162,9 @@ pub unsafe fn sw_mobile_try_init_typed(
             last_mutation_reconciliation: Some(startup_mutation_reconciliation),
             runtime_continuity,
             memory_pressure_downgraded: false,
+            thermal_critical_latched: false,
             cached_neural_memory_pressure_active: false,
+            cached_neural_thermal_throttled: false,
             allow_debug_test_seams: false,
         },
         durable_op_gen,
@@ -3325,28 +3363,33 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
             .clone()
             .unwrap_or_else(|| EnergyThermalSnapshot::host_baseline(platform_str))
             .sanitized();
-        let mp_active = state.is_memory_pressure_active();
-        let measured_thermal =
-            if mp_active && state.device_profile.thermal_state == ThermalState::Critical {
-                Some(ThermalState::Critical)
-            } else {
-                state
-                    .latest_energy_snapshot
-                    .as_ref()
-                    .and_then(EnergyThermalSnapshot::measured_thermal_level)
-                    .map(|lvl| match lvl {
-                        0 => ThermalState::Nominal,
-                        1 => ThermalState::Fair,
-                        2 => ThermalState::Serious,
-                        _ => ThermalState::Critical,
-                    })
-                    .or_else(|| {
-                        state
-                            .device_profile
-                            .thermal_measured
-                            .then_some(state.device_profile.thermal_state)
-                    })
-            };
+        let urgent_critical = urgent_thermal_code >= 3
+            && op_guard
+                .inner
+                .urgent_thermal_measured
+                .load(Ordering::Acquire);
+        let critical_latched = state.is_critical_thermal_latched() || urgent_critical;
+        let mp_active = state.is_memory_pressure_active() || urgent_critical;
+        let measured_thermal = if critical_latched {
+            Some(ThermalState::Critical)
+        } else {
+            state
+                .latest_energy_snapshot
+                .as_ref()
+                .and_then(EnergyThermalSnapshot::measured_thermal_level)
+                .map(|lvl| match lvl {
+                    0 => ThermalState::Nominal,
+                    1 => ThermalState::Fair,
+                    2 => ThermalState::Serious,
+                    _ => ThermalState::Critical,
+                })
+                .or_else(|| {
+                    state
+                        .device_profile
+                        .thermal_measured
+                        .then_some(state.device_profile.thermal_state)
+                })
+        };
         let mut probe_plan = state.runtime_plan.clone();
         if mp_active {
             clamp_plan_for_memory_pressure(&mut probe_plan);
@@ -3575,6 +3618,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                     .store(true, Ordering::Release);
                 if lvl >= 3 {
                     state.memory_pressure_downgraded = true;
+                    state.thermal_critical_latched = true;
                     state.active_tier = ModelTier::Tier1RouterOnly;
                     state.kv_cache_warm = false;
                     state.active_model_loaded = false;
@@ -3678,6 +3722,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
                         && !state.device_profile.low_power_mode
                     {
                         state.memory_pressure_downgraded = false;
+                        state.thermal_critical_latched = false;
                         state.device_profile.available_ram_mb = ram_mb;
                         state.device_profile.ram_measured = true;
                         state.device_profile.thermal_state = recovered_thermal;
@@ -3732,9 +3777,7 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
             state.refresh_neural_caches();
         }
         let mut stored_snapshot = sanitized.clone();
-        if state.is_memory_pressure_active()
-            && state.device_profile.thermal_state == ThermalState::Critical
-        {
+        if state.is_critical_thermal_latched() {
             stored_snapshot.thermal_status = "critical".to_string();
             stored_snapshot.thermal_measured = Some(true);
         }
@@ -10112,6 +10155,7 @@ pub unsafe extern "C" fn sw_mobile_on_lifecycle_event(
                 LifecycleEvent::ThermalChange => {
                     if queued_measured && queued_thermal == ThermalState::Critical {
                         state.memory_pressure_downgraded = true;
+                        state.thermal_critical_latched = true;
                         state.active_tier = ModelTier::Tier1RouterOnly;
                         state.kv_cache_warm = false;
                         state.active_model_loaded = false;
@@ -14329,6 +14373,7 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
         };
         let models_dir_raw = read_optional_c_str(models_dir_or_null)?;
         let models_dir = models_dir_raw.map(Path::new);
+        let critical_latched = state.is_critical_thermal_latched();
         let mp_active = state.is_memory_pressure_active();
         let is_self_contained_cross_profile = probe_override.bind_local_posture != Some(true)
             && probe_override.total_ram_mb.is_some()
@@ -14347,13 +14392,14 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
                 if let Some(mb) = snap.jetsam_available_ram_mb.as_mut() {
                     *mb = (*mb).min(2_048);
                 }
-                if eff_profile.thermal_state == ThermalState::Critical {
+                if critical_latched {
                     snap.thermal_status = "critical".to_string();
                     snap.thermal_measured = Some(true);
                 }
             }
             if !is_self_contained_cross_profile {
-                if eff_profile.thermal_state == ThermalState::Critical {
+                if critical_latched {
+                    eff_profile.thermal_state = ThermalState::Critical;
                     eff_profile.thermal_measured = true;
                 }
                 if let Some(mb) = probe_override.available_ram_mb.as_mut() {
@@ -14422,7 +14468,9 @@ fn build_clinical_probe_from_state(state: &MobileRuntimeState) -> ClinicalTierPr
         .latest_energy_snapshot
         .as_ref()
         .and_then(EnergyThermalSnapshot::measured_thermal_level);
-    let (thermal_state, thermal_measured) = if let Some(lvl) = snap_thermal {
+    let (thermal_state, thermal_measured) = if state.is_critical_thermal_latched() {
+        (ThermalState::Critical, true)
+    } else if let Some(lvl) = snap_thermal {
         let mapped = match lvl {
             0 => ThermalState::Nominal,
             1 => ThermalState::Fair,
@@ -14916,6 +14964,31 @@ pub unsafe extern "C" fn sw_mobile_select_clinical_model_tier_json(
                             default_probe.available_ram_mb,
                             default_probe.jetsam_available_ram_mb,
                             inherited_measured,
+                        )
+                    };
+                let is_self_contained_override = parsed.total_ram_mb.is_some()
+                    && (parsed.available_ram_mb.is_some()
+                        || parsed.jetsam_available_ram_mb.is_some());
+                let (thermal_state, thermal_measured, available_ram_mb, jetsam_available_ram_mb) =
+                    if !is_self_contained_override && state.is_memory_pressure_active() {
+                        let ts = if state.is_critical_thermal_latched() {
+                            ThermalState::Critical
+                        } else {
+                            thermal_state
+                        };
+                        let tm = thermal_measured || state.is_critical_thermal_latched();
+                        (
+                            ts,
+                            tm,
+                            available_ram_mb.map(|mb| mb.min(2_048)),
+                            jetsam_available_ram_mb.map(|mb| mb.min(2_048)),
+                        )
+                    } else {
+                        (
+                            thermal_state,
+                            thermal_measured,
+                            available_ram_mb,
+                            jetsam_available_ram_mb,
                         )
                     };
                 ClinicalTierProbeInput {
@@ -25822,6 +25895,11 @@ pub(crate) unsafe fn sw_mobile_seed_device_profile_for_test(
         state.device_profile.thermal_state = thermal_state;
         state.device_profile.thermal_measured = thermal_measured;
         state.memory_pressure_downgraded = ram_measured && available_ram_mb < 3_584;
+        state.thermal_critical_latched =
+            thermal_measured && thermal_state == ThermalState::Critical;
+        if state.thermal_critical_latched {
+            state.memory_pressure_downgraded = true;
+        }
         state.runtime_plan = plan_mobile_runtime(&state.device_profile);
         if state.memory_pressure_downgraded {
             clamp_plan_for_memory_pressure(&mut state.runtime_plan);
@@ -39305,5 +39383,108 @@ mod tests {
         assert_eq!(loaded["bundle"]["version"], 3, "{loaded}");
 
         unsafe { sw_mobile_destroy(h2) };
+    }
+
+    #[test]
+    fn wave50_critical_without_downgrade_flag_clamps_probe_clinical_tier_and_rejects_software_p256_x509_root(
+    ) {
+        let sb = FfiSandbox::new("wave50_critical_latch_and_p256_x509");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x50u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 1) };
+        assert!(!h.is_null());
+
+        // 1. Latch Critical thermal on device_profile WITHOUT setting `memory_pressure_downgraded = true`,
+        //    and feed a cooler snapshot (`Nominal`) -> probe, compatibility, AND clinical model tier MUST
+        //    keep MedGemma disabled, max_context <= 8192, non-router `fits: false`, and `TurboQuantK3V2`!
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.platform = MobilePlatform::Android;
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 12_288;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Critical;
+            st.device_profile.thermal_measured = true;
+            st.memory_pressure_downgraded = false;
+            st.runtime_plan = plan_mobile_runtime(&st.device_profile);
+            // Put a cooler Nominal snapshot in `latest_energy_snapshot` directly to exercise `ffi.rs:3342`!
+            st.latest_energy_snapshot = Some(EnergyThermalSnapshot {
+                thermal_status: "nominal".to_string(),
+                thermal_measured: Some(true),
+                available_ram_mb: Some(12_288),
+                ram_available_measured: Some(true),
+                ..EnergyThermalSnapshot::host_baseline("android")
+            });
+        }
+        let probe = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        assert_eq!(probe["plan"]["medgemma_e4b_supported"], false, "{probe}");
+        assert_eq!(probe["plan"]["medgemma_e4b_max_context"], 0, "{probe}");
+        assert!(
+            probe["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 8_192,
+            "{probe}"
+        );
+        assert_eq!(probe["plan"]["kv_precision"], "TurboQuantK3V2", "{probe}");
+        for item in probe["model_feasibility"].as_array().unwrap() {
+            assert_eq!(item["kv_precision"], "TurboQuantK3V2", "item={item}");
+            if item["model_id"] != "functiongemma-270m-it" {
+                assert_eq!(item["fits"], false, "non-router must stay clamped: {item}");
+            }
+        }
+        // Sibling sweep: `sw_mobile_select_clinical_model_tier_json` MUST ALSO keep MedGemma off!
+        let clinical =
+            take_c_json(unsafe { sw_mobile_select_clinical_model_tier_json(h, ptr::null()) });
+        assert_eq!(clinical["medgemma_e4b_supported"], false, "{clinical}");
+
+        // 2. Software P-256 root MUST NEVER pass `is_enrolled_biometric_root_trusted_in_vault` for
+        //    platform hardware provenance (`strongbox` / `hardware_tee` / `secure_enclave`), even
+        //    when pinned in `trusted_roots_spki_sha256_hex`!
+        let soft_root_sk = [0x51u8; 32];
+        let soft_root_pk = crate::p256_public_key_uncompressed(&soft_root_sk).unwrap();
+        let soft_root_spki = p256_spki_der_from_uncompressed(&soft_root_pk);
+        let soft_root_spki_sha_hex = {
+            use sha2::Digest as _;
+            hex_encode(&sha2::Sha256::digest(soft_root_spki))
+        };
+        let bio_pk = crate::p256_public_key_uncompressed(&[0x52u8; 32]).unwrap();
+        {
+            let st = lock_handle(h).unwrap();
+            save_trusted_attestation_roots(
+                &st.vault,
+                &VaultTrustedAttestationRoots {
+                    trusted_roots_p256_uncompressed_hex: vec![hex_encode(&soft_root_pk)],
+                    trusted_roots_spki_sha256_hex: vec![soft_root_spki_sha_hex.clone()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let forged_p256_raw_rec = EnrolledHardwareBiometricRecord {
+                device_id: "soft-p256-phone".to_string(),
+                platform: "android".to_string(),
+                algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+                key_provenance: "strongbox".to_string(),
+                biometric_pubkey_uncompressed_hex: hex_encode(&bio_pk),
+                attestation_root_pubkey_uncompressed_hex: hex_encode(&soft_root_pk),
+                enrolled_at_ms: now_ffi_unix_ms(),
+            };
+            assert!(
+                !is_enrolled_biometric_root_trusted_in_vault(&st.vault, &forged_p256_raw_rec)
+                    .unwrap(),
+                "65-byte software P-256 root must NEVER unlock strongbox provenance"
+            );
+            let forged_p256_spki_rec = EnrolledHardwareBiometricRecord {
+                attestation_root_pubkey_uncompressed_hex: soft_root_spki_sha_hex,
+                ..forged_p256_raw_rec
+            };
+            assert!(
+                !is_enrolled_biometric_root_trusted_in_vault(&st.vault, &forged_p256_spki_rec)
+                    .unwrap(),
+                "SPKI hash of software P-256 root must NEVER unlock strongbox provenance"
+            );
+        }
+
+        unsafe { sw_mobile_destroy(h) };
     }
 }

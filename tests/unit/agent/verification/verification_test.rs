@@ -4730,7 +4730,13 @@ mod w8b_gate_bound_tests {
                     "file_read",
                     json!({"path": "CHANGES.txt"}),
                     true,
-                    "fixed\n",
+                    &json!({
+                        "path": "CHANGES.txt",
+                        "content": "fixed\n",
+                        "total_lines": 1,
+                        "truncated": false
+                    })
+                    .to_string(),
                 ),
                 "complete_at_readback_bound" => {
                     for _ in 0..ARTIFACT_READBACK_REJECTION_BOUND {
