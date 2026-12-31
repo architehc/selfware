@@ -269,6 +269,24 @@ pub fn is_heavy_local_native_model(model: &str) -> bool {
     normalized.contains("bonsai") || normalized.contains("inkling")
 }
 
+/// Returns `true` for local pure-Rust coding or deep-reasoning GGUF families
+/// (`lfm3`, `lfm2`, `slq`, `omni-2b`, `bonsai`, `inkling`) where explicit
+/// task-named tool requirements (`required_task_tools`) can safely trim unused
+/// desktop/container tool schemas on verified local loopback endpoints.
+pub fn is_local_native_coding_or_heavy_model(model: &str) -> bool {
+    if is_heavy_local_native_model(model) {
+        return true;
+    }
+    let normalized = model.trim().to_ascii_lowercase().replace('_', "-");
+    normalized.contains("lfm3")
+        || normalized.contains("lfm2")
+        || normalized.contains("-slq")
+        || normalized.starts_with("slq")
+        || normalized.contains("omni-2b")
+}
+
+pub use task_runner::recommend_local_model_for_task;
+
 /// Decide whether the slim local-model system prompt and compact core tool
 /// definitions should be active for `config`.
 ///
@@ -1429,6 +1447,12 @@ pub struct Agent {
     /// tool calls: omits `tools` on the very next completion turn without
     /// auto-writing extracted code to disk.
     pub(super) force_tool_free_answer_next_turn: bool,
+    /// One-shot flag for mutating tasks that have already read every mentioned
+    /// target file in full (`shown_lines.is_none()`), have `0` mutations so far,
+    /// and just executed a redundant `file_read`: omits `file_read` from `api_tools()`
+    /// for one turn so compact local coding models (`LFM3-1.7B`) proceed to
+    /// `file_edit` / `file_write` instead of looping on `file_read`.
+    pub(super) suppress_file_read_next_turn: bool,
     /// Failed synthesis / reflection side calls since the last successful
     /// one in this task (reset per task). At
     /// `MAX_SIDE_CALL_FAILURES_PER_TASK` that side call is skipped for the
@@ -3523,6 +3547,7 @@ impl Agent {
             pending_failure_hint: None,
             pending_synthesis: None,
             force_tool_free_answer_next_turn: false,
+            suppress_file_read_next_turn: false,
             synthesis_failures: 0,
             reflection_failures: 0,
             consecutive_no_action_prompts: 0,
@@ -4581,18 +4606,38 @@ impl Agent {
             );
             let scope_to_required = !self.required_task_tools.is_empty()
                 && (is_functiongemma_reflex_model(&self.config.model)
-                    || (is_heavy_local_native_model(&self.config.model)
+                    || (is_local_native_coding_or_heavy_model(&self.config.model)
                         && session_usage::is_verified_local_loopback_endpoint(
                             &self.config.endpoint,
                         )));
             if scope_to_required {
                 let mut scoped_names: Vec<String> =
                     self.required_task_tools.iter().cloned().collect();
+                for discovered in &self.compact_discovered_tools {
+                    if !scoped_names.iter().any(|n| n == discovered) {
+                        scoped_names.push(discovered.clone());
+                    }
+                }
                 let needs_read_companion = scoped_names
                     .iter()
                     .any(|n| matches!(n.as_str(), "file_edit" | "file_write" | "file_multi_edit"));
                 if needs_read_companion && !scoped_names.iter().any(|n| n == "file_read") {
                     scoped_names.push("file_read".to_string());
+                }
+                let has_any_mutating_scoped = scoped_names.iter().any(|n| {
+                    crate::safety::tool_metadata::classify_tool_metadata(n)
+                        .is_none_or(|m| !m.read_only)
+                });
+                if !has_any_mutating_scoped
+                    && !self.read_only_mode
+                    && !self.is_explicit_mutation_prohibited()
+                    && self.current_task_requires_mutation()
+                {
+                    for companion in ["file_edit", "file_write"] {
+                        if !scoped_names.iter().any(|n| n == companion) {
+                            scoped_names.push(companion.to_string());
+                        }
+                    }
                 }
                 defs.retain(|def| scoped_names.iter().any(|req| req == &def.function.name));
                 for req_name in &scoped_names {
@@ -4612,6 +4657,17 @@ impl Agent {
                         }
                     }
                 }
+            }
+            if self.suppress_file_read_next_turn
+                && !self.read_only_mode
+                && defs.iter().any(|d| {
+                    matches!(
+                        d.function.name.as_str(),
+                        "file_edit" | "file_write" | "file_multi_edit"
+                    )
+                })
+            {
+                defs.retain(|d| d.function.name != "file_read");
             }
             if !self.current_task_context.trim().is_empty() {
                 let task_type =
@@ -8643,11 +8699,47 @@ impl Agent {
         let resumed_cp = self
             .try_resumable_checkpoint_snapshot()?
             .map(|cp| cp.task_id);
+        let explicit_user_model = matches!(
+            self.config.source_of("model"),
+            crate::config::ConfigSource::CliArg(_)
+                | crate::config::ConfigSource::EnvVar(_)
+                | crate::config::ConfigSource::ConfigFile(_)
+                | crate::config::ConfigSource::Profile(_)
+        );
+        let task_for_routing = queued_task_description
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                let ctx = self.current_task_context.trim();
+                (!ctx.is_empty()).then_some(ctx)
+            });
+        let auto_routed_lfm3 = if preferred_model_or_path.is_none() && !explicit_user_model {
+            task_for_routing.and_then(|task| {
+                let root = self.tools.workspace_root().path();
+                if recommend_local_model_for_task(task, &root) == "lfm3" {
+                    let cwd = std::env::current_dir().ok();
+                    let exe_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+                    crate::boot::offline_fallback::resolve_cached_offline_gguf(
+                        &crate::boot::model::boot_dir(),
+                        exe_dir.as_deref(),
+                        cwd.as_deref(),
+                        Some("lfm3"),
+                    )
+                    .ok()
+                    .map(|_| "lfm3")
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let prepared = self
             .offline_fallback
             .prepare_activation_with_reason(
                 &self.config,
-                preferred_model_or_path,
+                preferred_model_or_path.or(auto_routed_lfm3),
                 air_gap,
                 reason,
                 resumed_cp,
@@ -9389,6 +9481,7 @@ impl Agent {
         self.consecutive_empty_responses = 0;
         self.pending_failure_hint = None;
         self.force_tool_free_answer_next_turn = false;
+        self.suppress_file_read_next_turn = false;
         self.task_verification_scope = TaskVerificationScope::CodeOnly;
         self.device_verification_witness = None;
         self.pinned_device_run_artifacts.clear();

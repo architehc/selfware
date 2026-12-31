@@ -511,8 +511,22 @@ class TestFrontierTop5MicroappsEngine(unittest.TestCase):
 
         pass_png = fte.render_frontier_top5_telemetry_png(full_summary)
         fail_png = fte.render_frontier_top5_telemetry_png(failing_summary)
+        empty_png = fte.render_frontier_top5_telemetry_png({})
         self.assertEqual(sdfs.verify_png_bytes(fail_png), (1640, 1040))
+        self.assertEqual(sdfs.verify_png_bytes(empty_png), (1640, 1040))
         self.assertNotEqual(pass_png, fail_png)
+        self.assertNotEqual(pass_png, empty_png)
+
+        with tempfile.TemporaryDirectory() as td:
+            empty_md = fte.build_frontier_top5_markdown_report({}, Path(td))
+            self.assertIn("UNVERIFIED", empty_md)
+            self.assertNotIn("48/48", empty_md)
+            self.assertNotIn("12/12", empty_md)
+            self.assertNotIn("FG-V6 PASS", empty_md)
+            self.assertNotIn("0 LEAKS", empty_md)
+            fail_md = fte.build_frontier_top5_markdown_report(failing_summary, Path(td))
+            self.assertIn("41/48 FG-V6 FAIL", fail_md)
+            self.assertNotIn("48/48", fail_md)
 
 
 if __name__ == "__main__":

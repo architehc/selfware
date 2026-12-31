@@ -444,12 +444,30 @@ class TestBuildFrontierKineticAndModelMixDataset(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pass_p = Path(tmp) / "pass.png"
             fail_p = Path(tmp) / "fail.png"
+            empty_p = Path(tmp) / "empty.png"
             fkm.render_frontier_kinetic_scorecard_png(self.val_summary, pass_p)
             fkm.render_frontier_kinetic_scorecard_png(broken, fail_p)
+            empty_meta = fkm.render_frontier_kinetic_scorecard_png({}, empty_p)
             pass_png = pass_p.read_bytes()
             fail_png = fail_p.read_bytes()
+            empty_png = empty_p.read_bytes()
             self.assertEqual(fkm.validate_png_bytes(fail_png), (1680, 1040))
+            self.assertEqual(fkm.validate_png_bytes(empty_png), (1680, 1040))
+            self.assertFalse(empty_meta["all_gates_pass"])
             self.assertNotEqual(pass_png, fail_png)
+            self.assertNotEqual(pass_png, empty_png)
+
+            empty_md = fkm.render_frontier_kinetic_report_md({}, {}, empty_meta)
+            self.assertIn("Verification Status:** `UNVERIFIED`", empty_md)
+            self.assertNotIn("48/48", empty_md)
+            self.assertNotIn("15/15` passing", empty_md)
+            self.assertNotIn("100%` passing", empty_md)
+            self.assertNotIn("Verification Status:** `PASS`", empty_md)
+
+            broken["status"] = "PASS"  # even a stale PASS label must be downgraded to FAIL when gates fail
+            fail_md = fkm.render_frontier_kinetic_report_md({}, broken, empty_meta)
+            self.assertIn("Verification Status:** `FAIL`", fail_md)
+            self.assertIn("fgv7.validate_fg_v7_call`=`FAIL`", fail_md)
 
 
 if __name__ == "__main__":

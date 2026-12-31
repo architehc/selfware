@@ -503,14 +503,24 @@ class TestFrontierWave5MicroappsEngine(unittest.TestCase):
 
         pass_png = fw5.render_frontier_wave5_telemetry_png(full_summary)
         fail_png = fw5.render_frontier_wave5_telemetry_png(failing_summary)
+        empty_png = fw5.render_frontier_wave5_telemetry_png({})
         self.assertEqual(sdfs.verify_png_bytes(fail_png), (1640, 1020))
+        self.assertEqual(sdfs.verify_png_bytes(empty_png), (1640, 1020))
         self.assertNotEqual(pass_png, fail_png)
+        self.assertNotEqual(pass_png, empty_png)
 
         with tempfile.TemporaryDirectory() as td:
+            empty_md = fw5.build_frontier_wave5_markdown_report({}, Path(td))
+            self.assertIn("UNVERIFIED", empty_md)
+            self.assertNotIn("48/48", empty_md)
+            self.assertNotIn("12/12", empty_md)
+            self.assertNotIn("FG-V6 PASS", empty_md)
+            self.assertNotIn("0 LEAKS", empty_md)
             md = fw5.build_frontier_wave5_markdown_report(failing_summary, Path(td))
             self.assertIn("40/48 FG-V6 FAIL", md)
             self.assertIn("3 LEAKS", md)
             self.assertNotIn("0 LEAKS", md)
+            self.assertNotIn("48/48", md)
 
 
 if __name__ == "__main__":

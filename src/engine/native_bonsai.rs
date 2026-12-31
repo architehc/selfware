@@ -5036,48 +5036,131 @@ impl NativeBonsaiEngine {
             }
         };
 
-        let suffix = &prompt_ids[reuse_len..];
-        self.last_prefill_batches_executed = 0;
-        if suffix.is_empty() {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                self.reset_kv();
-                return Err(super::native_server::NativeInferenceError::Cancelled(
-                    "request cancelled during prompt prefill".to_string(),
-                )
-                .into());
-            }
+        let assistant_boundary_len = if enable_prefix_reuse {
+            [
+                BONSAI_CLOSED_EMPTY_THINK_SUFFIX,
+                "<think></think>",
+                "<think>\n",
+                "<think>",
+            ]
+            .iter()
+            .find_map(|sfx| {
+                let base = prompt.strip_suffix(sfx)?;
+                if !base.ends_with("<|im_start|>assistant\n") {
+                    return None;
+                }
+                let base_ids = self.tokenizer.encode(base);
+                if !base_ids.is_empty()
+                    && base_ids.len() < prompt_ids.len()
+                    && prompt_ids.starts_with(&base_ids)
+                {
+                    Some(base_ids.len())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(prompt_tokens)
         } else {
-            if let Err(err) =
-                self.forward_prefill_tokens_cancellable(suffix, reuse_len, true, cancel)
-            {
-                self.reset_kv();
-                return Err(err);
-            }
-            if enable_prefix_reuse {
-                self.prefix_cache.cached_tokens.extend_from_slice(suffix);
+            prompt_tokens
+        };
+
+        self.last_prefill_batches_executed = 0;
+        if enable_prefix_reuse
+            && assistant_boundary_len < prompt_tokens
+            && reuse_len <= assistant_boundary_len
+        {
+            // Capture the single GDN+KV prefix checkpoint right at `<|im_start|>assistant\n`
+            // BEFORE prefilling `<think>...` so subsequent multi-turn chats and tool turns
+            // (whose rendered history appends the assistant reply immediately after
+            // `<|im_start|>assistant\n`) achieve warm prefix reuse instead of `kv_rollback_reset`.
+            let head_suffix = &prompt_ids[reuse_len..assistant_boundary_len];
+            if !head_suffix.is_empty() {
+                if let Err(err) =
+                    self.forward_prefill_tokens_cancellable(head_suffix, reuse_len, true, cancel)
+                {
+                    self.reset_kv();
+                    return Err(err);
+                }
+                self.prefix_cache
+                    .cached_tokens
+                    .extend_from_slice(head_suffix);
                 self.prefix_cache.last_logits_valid = true;
             }
-        }
-        if let Some(state) = new_token_cache {
-            self.prefix_cache.token_cache = state;
-        }
-
-        if enable_prefix_reuse {
-            // Capture at most 1 bounded prompt-end checkpoint (~151 MiB on 27B),
-            // skipping redundant recapture if the existing checkpoint already
-            // matches `prompt_ids`.
+            let base_slice = &prompt_ids[..assistant_boundary_len];
             let already_checkpointed = self
                 .prefix_cache
                 .checkpoint
                 .as_ref()
-                .is_some_and(|c| c.tokens == prompt_ids);
+                .is_some_and(|c| c.tokens.as_slice() == base_slice);
             if !already_checkpointed {
-                if let Ok(state) = self.capture_prefix_checkpoint_state(&prompt_ids) {
+                if let Ok(state) = self.capture_prefix_checkpoint_state(base_slice) {
                     self.prefix_cache.checkpoint = Some(SavedPrefixCheckpoint {
-                        tokens: prompt_ids.clone(),
+                        tokens: base_slice.to_vec(),
                         logits: self.scratch.logits.clone(),
                         state,
                     });
+                }
+            }
+            let think_tail = &prompt_ids[assistant_boundary_len..];
+            if let Err(err) = self.forward_prefill_tokens_cancellable(
+                think_tail,
+                assistant_boundary_len,
+                true,
+                cancel,
+            ) {
+                self.reset_kv();
+                return Err(err);
+            }
+            self.prefix_cache
+                .cached_tokens
+                .extend_from_slice(think_tail);
+            self.prefix_cache.last_logits_valid = true;
+            if let Some(state) = new_token_cache {
+                self.prefix_cache.token_cache = state;
+            }
+        } else {
+            let suffix = &prompt_ids[reuse_len..];
+            if suffix.is_empty() {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    self.reset_kv();
+                    return Err(super::native_server::NativeInferenceError::Cancelled(
+                        "request cancelled during prompt prefill".to_string(),
+                    )
+                    .into());
+                }
+            } else {
+                if let Err(err) =
+                    self.forward_prefill_tokens_cancellable(suffix, reuse_len, true, cancel)
+                {
+                    self.reset_kv();
+                    return Err(err);
+                }
+                if enable_prefix_reuse {
+                    self.prefix_cache.cached_tokens.extend_from_slice(suffix);
+                    self.prefix_cache.last_logits_valid = true;
+                }
+            }
+            if let Some(state) = new_token_cache {
+                self.prefix_cache.token_cache = state;
+            }
+
+            if enable_prefix_reuse && assistant_boundary_len == prompt_tokens {
+                // Capture at most 1 bounded prompt-end checkpoint (~151 MiB on 27B),
+                // skipping redundant recapture if the existing checkpoint already
+                // matches `prompt_ids`.
+                let already_checkpointed = self
+                    .prefix_cache
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|c| c.tokens == prompt_ids);
+                if !already_checkpointed {
+                    if let Ok(state) = self.capture_prefix_checkpoint_state(&prompt_ids) {
+                        self.prefix_cache.checkpoint = Some(SavedPrefixCheckpoint {
+                            tokens: prompt_ids.clone(),
+                            logits: self.scratch.logits.clone(),
+                            state,
+                        });
+                    }
                 }
             }
         }

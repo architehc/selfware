@@ -305,9 +305,10 @@ impl KvModeGeometryFit {
     }
 }
 
-/// Four-level context & KV capacity evidence block (`P1.5`, `AGENTS.md` Rules 3 & 4)
-/// distinguishing static GGUF geometry fit, lazy server allocation, exercised prompt tokens,
-/// and turn-completed quality evidence.
+/// Context & KV capacity evidence block (`P1.5`, `AGENTS.md` Rules 3 & 4)
+/// strictly distinguishing static GGUF geometry fit, lazy server allocation,
+/// exercised prompt tokens, clean runtime turn completion (`runtime_verified`),
+/// and external-oracle-verified quality (`quality_validated`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapacityEvidenceReport {
     /// Planning token ceiling for the active/default KV precision given GGUF geometry and RAM/VRAM reserves.
@@ -320,20 +321,23 @@ pub struct CapacityEvidenceReport {
     pub lazy_kv_paging: bool,
     /// Highest measured native-tokenizer prompt token count exercised on this server (`0` in preflight).
     pub prompt_exercised_tokens: usize,
-    /// Highest prompt token count on a turn that completed cleanly (`0` in offline preflight).
+    /// Highest prompt token count on a turn that completed cleanly (`finish_reason == "stop"` or `"tool_calls"`),
+    /// without implying external-oracle answer correctness (`0` in offline preflight).
+    pub runtime_verified_tokens: usize,
+    /// Highest prompt token count verified by an external correctness/retrieval oracle (`0` unless an external oracle passed).
     pub quality_validated_tokens: usize,
     /// Honest provenance scope for `quality_validated_tokens`
-    /// (`"none"` or `"server_turn_completed_not_external_oracle"`).
+    /// (`"none"` unless an external oracle explicitly passed, in which case `"external_oracle_passed"`).
     pub quality_validation_scope: &'static str,
     /// Highest achieved evidence level (`"geometry_fit"`, `"server_allocated"`,
-    /// `"prompt_exercised"`, or `"quality_validated"`).
+    /// `"prompt_exercised"`, `"runtime_verified"`, or `"quality_validated"`).
     pub highest_evidence_level: &'static str,
 }
 
 impl CapacityEvidenceReport {
     /// Construct an offline GGUF preflight capacity report where `server_allocated_tokens`,
-    /// `prompt_exercised_tokens`, and `quality_validated_tokens` are strictly `0` and
-    /// `highest_evidence_level` is `"geometry_fit"` (never `"quality_validated"`).
+    /// `prompt_exercised_tokens`, `runtime_verified_tokens`, and `quality_validated_tokens`
+    /// are strictly `0` and `highest_evidence_level` is `"geometry_fit"`.
     pub const fn for_offline_preflight(
         by_mode: KvModeGeometryFit,
         active_precision: KvPrecision,
@@ -344,6 +348,7 @@ impl CapacityEvidenceReport {
             server_allocated_tokens: 0,
             lazy_kv_paging: true,
             prompt_exercised_tokens: 0,
+            runtime_verified_tokens: 0,
             quality_validated_tokens: 0,
             quality_validation_scope: "none",
             highest_evidence_level: "geometry_fit",
@@ -351,24 +356,25 @@ impl CapacityEvidenceReport {
     }
 
     /// Construct a live server capacity report from observed turn watermarks.
+    ///
+    /// A live inference server has no external answer oracle, so `quality_validated_tokens`
+    /// remains strictly `0` (`quality_validation_scope = "none"`) and completed turns
+    /// reach at most `"runtime_verified"` unless upgraded via [`Self::with_external_oracle`].
     pub const fn for_live_server(
         by_mode: KvModeGeometryFit,
         active_precision: KvPrecision,
         server_allocated_tokens: usize,
         prompt_exercised_tokens: usize,
-        quality_validated_tokens: usize,
+        runtime_verified_tokens: usize,
     ) -> Self {
-        let (highest_evidence_level, quality_validation_scope) = if quality_validated_tokens > 0 {
-            (
-                "quality_validated",
-                "server_turn_completed_not_external_oracle",
-            )
+        let highest_evidence_level = if runtime_verified_tokens > 0 {
+            "runtime_verified"
         } else if prompt_exercised_tokens > 0 {
-            ("prompt_exercised", "none")
+            "prompt_exercised"
         } else if server_allocated_tokens > 0 {
-            ("server_allocated", "none")
+            "server_allocated"
         } else {
-            ("geometry_fit", "none")
+            "geometry_fit"
         };
         Self {
             geometry_fit_tokens: by_mode.for_precision(active_precision),
@@ -376,10 +382,26 @@ impl CapacityEvidenceReport {
             server_allocated_tokens,
             lazy_kv_paging: true,
             prompt_exercised_tokens,
-            quality_validated_tokens,
-            quality_validation_scope,
+            runtime_verified_tokens,
+            quality_validated_tokens: 0,
+            quality_validation_scope: "none",
             highest_evidence_level,
         }
+    }
+
+    /// Upgrade capacity evidence to `"quality_validated"` ONLY when an external
+    /// correctness/retrieval oracle explicitly passed at `validated_tokens > 0`.
+    pub const fn with_external_oracle(
+        mut self,
+        external_oracle_passed: bool,
+        validated_tokens: usize,
+    ) -> Self {
+        if external_oracle_passed && validated_tokens > 0 {
+            self.quality_validated_tokens = validated_tokens;
+            self.quality_validation_scope = "external_oracle_passed";
+            self.highest_evidence_level = "quality_validated";
+        }
+        self
     }
 }
 
@@ -4568,9 +4590,20 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
                 } else if is_lfm_omni {
                     (explicit_enable_thinking.or(Some(false)), Some(0))
                 } else if is_inkling {
-                    (explicit_enable_thinking, Some(64))
+                    if tools_supplied && (max_tokens <= 256 || declared_tool_count <= 4) {
+                        (explicit_enable_thinking, Some(48))
+                    } else {
+                        (explicit_enable_thinking, Some(64))
+                    }
                 } else if is_lfm_slq || is_gemma4 {
-                    (explicit_enable_thinking, Some(96))
+                    if is_lfm_slq
+                        && tools_supplied
+                        && (max_tokens <= 256 || declared_tool_count <= 4)
+                    {
+                        (explicit_enable_thinking, Some(64))
+                    } else {
+                        (explicit_enable_thinking, Some(96))
+                    }
                 } else {
                     (explicit_enable_thinking, None)
                 }
@@ -4620,10 +4653,20 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
     });
     let last_user_lc = last_user_raw.to_ascii_lowercase();
 
+    let system_raw = messages
+        .iter()
+        .find(|m| m.role.eq_ignore_ascii_case("system"))
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let is_requirements_audit = (system_raw.contains("AUDIT: ALL ADDRESSED")
+        && system_raw.contains("UNADDRESSED [DELIVERABLE]"))
+        || last_user_raw.contains("AUDIT: ALL ADDRESSED");
+
     let is_exact_trivial = [
         "reply with exactly ok",
         "reply with exactly saved",
         "reply with exactly edit_ok",
+        "reply with exactly multifile_edit_ok",
         "return only this json",
         "using only the tool result, reply with exactly",
     ]
@@ -4631,11 +4674,15 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
     .any(|needle| last_user_lc.contains(needle));
 
     // (a) `exact_or_schema_fast`
-    if response_format_present || is_exact_trivial {
+    if response_format_present || is_exact_trivial || is_requirements_audit {
         let (enable_thinking, max_reasoning_tokens) = if is_qwen_bonsai || is_lfm_omni {
             (Some(false), Some(0))
         } else if is_lfm_slq || is_inkling || is_gemma4 {
-            (None, Some(64))
+            if is_requirements_audit && !response_format_present && !is_exact_trivial {
+                (None, Some(48))
+            } else {
+                (None, Some(64))
+            }
         } else {
             (None, None)
         };
@@ -6341,11 +6388,18 @@ fn run_inference_worker(
             .as_ref()
             .map(Vec::len)
             .unwrap_or_else(|| crate::token_count::estimate_content_tokens(&prompt));
+        let est_reused_toks = cached_prefix_hint.unwrap_or(0).min(est_prompt_toks);
         {
             let mut prog = active_progress.write().unwrap_or_else(|p| p.into_inner());
             prog.phase = Some("prefill");
             prog.started_at = Some(Instant::now());
+            prog.decode_started_at = None;
             prog.estimated_prompt_tokens = Some(est_prompt_toks);
+            prog.reused_prefix_tokens = est_reused_toks;
+            prog.cold_prefill_tokens = est_prompt_toks.saturating_sub(est_reused_toks);
+            prog.generated_tokens = 0;
+            prog.max_visible_tokens = effective_max_tokens;
+            prog.max_reasoning_tokens = job.max_reasoning_tokens;
         }
         let active_prog_for_piece = Arc::clone(&active_progress);
         let shutdown_tok = global_shutdown.clone();
@@ -6358,11 +6412,13 @@ fn run_inference_worker(
                 let mut marked_decode = false;
                 let exec_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut on_piece = |_piece: &str| {
-                        if !marked_decode {
-                            marked_decode = true;
-                            if let Ok(mut p) = active_prog_for_piece.write() {
+                        if let Ok(mut p) = active_prog_for_piece.write() {
+                            if !marked_decode {
+                                marked_decode = true;
                                 p.phase = Some("decode");
+                                p.decode_started_at = Some(Instant::now());
                             }
+                            p.generated_tokens = p.generated_tokens.saturating_add(1);
                         }
                         if job_cancel.is_cancelled()
                             || shutdown_tok.is_cancelled()
@@ -6531,8 +6587,17 @@ fn run_inference_worker(
                 {
                     aborted = true;
                 }
+                let mut marked_decode = false;
                 let exec_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut on_piece = |piece: &str| {
+                        if let Ok(mut p) = active_prog_for_piece.write() {
+                            if !marked_decode {
+                                marked_decode = true;
+                                p.phase = Some("decode");
+                                p.decode_started_at = Some(Instant::now());
+                            }
+                            p.generated_tokens = p.generated_tokens.saturating_add(1);
+                        }
                         if aborted
                             || job_cancel.is_cancelled()
                             || shutdown_tok.is_cancelled()
@@ -6755,7 +6820,13 @@ const NATIVE_TOOL_SCHEMA_VERSION: &str = "selfware-openai-tools-v2";
 struct ActiveInferenceProgress {
     phase: Option<&'static str>,
     started_at: Option<Instant>,
+    decode_started_at: Option<Instant>,
     estimated_prompt_tokens: Option<usize>,
+    reused_prefix_tokens: usize,
+    cold_prefill_tokens: usize,
+    generated_tokens: usize,
+    max_visible_tokens: usize,
+    max_reasoning_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6763,7 +6834,16 @@ struct ActiveRequestTelemetry {
     phase: &'static str,
     elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    first_token_latency_ms: Option<u64>,
+    decode_elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     estimated_prompt_tokens: Option<usize>,
+    reused_prefix_tokens: usize,
+    cold_prefill_tokens: usize,
+    generated_tokens: usize,
+    max_visible_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_reasoning_tokens: Option<usize>,
     cancellable: bool,
 }
 
@@ -6927,7 +7007,7 @@ struct ServerState {
     is_lfm3_looped_latent: bool,
     geometry_fit_by_kv_mode: KvModeGeometryFit,
     max_prompt_tokens_exercised: Arc<AtomicUsize>,
-    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
+    max_prompt_tokens_runtime_verified: Arc<AtomicUsize>,
     live_compute_backend: Arc<AtomicU8>,
     live_cuda_device: Arc<RwLock<(Option<u32>, Option<String>)>>,
     latest_kv_stats: Arc<RwLock<KvCacheStats>>,
@@ -6947,7 +7027,7 @@ impl ServerState {
             kv_cache.precision,
             self.meta.max_context,
             self.max_prompt_tokens_exercised.load(Ordering::Acquire),
-            self.max_prompt_tokens_quality_validated
+            self.max_prompt_tokens_runtime_verified
                 .load(Ordering::Acquire),
         )
     }
@@ -8746,14 +8826,31 @@ async fn health_handler(State(state): State<ServerState>) -> impl IntoResponse {
             .active_progress
             .read()
             .unwrap_or_else(|p| p.into_inner());
-        prog.phase.map(|phase| ActiveRequestTelemetry {
-            phase,
-            elapsed_ms: prog
+        prog.phase.map(|phase| {
+            let elapsed_ms = prog
                 .started_at
                 .map(|t| t.elapsed().as_millis() as u64)
-                .unwrap_or(0),
-            estimated_prompt_tokens: prog.estimated_prompt_tokens,
-            cancellable: true,
+                .unwrap_or(0);
+            let decode_elapsed_ms = prog
+                .decode_started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            let first_token_latency_ms = prog
+                .decode_started_at
+                .map(|_| elapsed_ms.saturating_sub(decode_elapsed_ms));
+            ActiveRequestTelemetry {
+                phase,
+                elapsed_ms,
+                first_token_latency_ms,
+                decode_elapsed_ms,
+                estimated_prompt_tokens: prog.estimated_prompt_tokens,
+                reused_prefix_tokens: prog.reused_prefix_tokens,
+                cold_prefill_tokens: prog.cold_prefill_tokens,
+                generated_tokens: prog.generated_tokens,
+                max_visible_tokens: prog.max_visible_tokens,
+                max_reasoning_tokens: prog.max_reasoning_tokens,
+                cancellable: true,
+            }
         })
     };
 
@@ -9169,7 +9266,7 @@ async fn chat_completions_handler(
             req_tools_sha,
             req_lora,
             Arc::clone(&state.max_prompt_tokens_exercised),
-            Arc::clone(&state.max_prompt_tokens_quality_validated),
+            Arc::clone(&state.max_prompt_tokens_runtime_verified),
             Arc::clone(&state.worker_health),
             state.worker_shutdown.clone(),
         );
@@ -9351,7 +9448,7 @@ async fn chat_completions_handler(
         && (!content.trim().is_empty() || tool_calls.is_some())
     {
         state
-            .max_prompt_tokens_quality_validated
+            .max_prompt_tokens_runtime_verified
             .fetch_max(result.prompt_tokens, Ordering::AcqRel);
     }
 
@@ -9568,7 +9665,7 @@ async fn completions_handler(
             req_tools_sha,
             req_lora,
             Arc::clone(&state.max_prompt_tokens_exercised),
-            Arc::clone(&state.max_prompt_tokens_quality_validated),
+            Arc::clone(&state.max_prompt_tokens_runtime_verified),
             Arc::clone(&state.worker_health),
             state.worker_shutdown.clone(),
         );
@@ -9691,7 +9788,7 @@ async fn completions_handler(
     };
     if finish_reason == "stop" && !result.text.trim().is_empty() {
         state
-            .max_prompt_tokens_quality_validated
+            .max_prompt_tokens_runtime_verified
             .fetch_max(result.prompt_tokens, Ordering::AcqRel);
     }
 
@@ -9736,7 +9833,7 @@ fn build_text_completion_sse_stream(
     tool_schema_sha256: Option<String>,
     req_lora: Option<(String, String)>,
     max_prompt_tokens_exercised: Arc<AtomicUsize>,
-    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
+    max_prompt_tokens_runtime_verified: Arc<AtomicUsize>,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
@@ -9752,7 +9849,7 @@ fn build_text_completion_sse_stream(
         tool_schema_sha256: Option<String>,
         req_lora: Option<(String, String)>,
         max_prompt_tokens_exercised: Arc<AtomicUsize>,
-        max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
+        max_prompt_tokens_runtime_verified: Arc<AtomicUsize>,
         worker_health: Arc<WorkerHealthTracker>,
         worker_shutdown: NativeCancellationToken,
         pending_events: VecDeque<Event>,
@@ -9771,7 +9868,7 @@ fn build_text_completion_sse_stream(
         tool_schema_sha256,
         req_lora,
         max_prompt_tokens_exercised,
-        max_prompt_tokens_quality_validated,
+        max_prompt_tokens_runtime_verified,
         worker_health,
         worker_shutdown,
         pending_events: VecDeque::new(),
@@ -9815,7 +9912,7 @@ fn build_text_completion_sse_stream(
                         res.finish_reason.clone()
                     };
                     if finish_reason == "stop" && !res.text.trim().is_empty() {
-                        st.max_prompt_tokens_quality_validated
+                        st.max_prompt_tokens_runtime_verified
                             .fetch_max(res.prompt_tokens, Ordering::AcqRel);
                     }
                     let final_attr = execution_attribution_from_observed_backend(
@@ -10430,7 +10527,7 @@ struct SseStreamState {
     tool_schema_sha256: Option<String>,
     req_lora: Option<(String, String)>,
     max_prompt_tokens_exercised: Arc<AtomicUsize>,
-    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
+    max_prompt_tokens_runtime_verified: Arc<AtomicUsize>,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
     pending_buf: String,
@@ -10872,7 +10969,7 @@ fn build_sse_stream(
     tool_schema_sha256: Option<String>,
     req_lora: Option<(String, String)>,
     max_prompt_tokens_exercised: Arc<AtomicUsize>,
-    max_prompt_tokens_quality_validated: Arc<AtomicUsize>,
+    max_prompt_tokens_runtime_verified: Arc<AtomicUsize>,
     worker_health: Arc<WorkerHealthTracker>,
     worker_shutdown: NativeCancellationToken,
 ) -> impl Stream<Item = std::result::Result<Event, Infallible>> + Send + 'static {
@@ -10893,7 +10990,7 @@ fn build_sse_stream(
         tool_schema_sha256,
         req_lora,
         max_prompt_tokens_exercised,
-        max_prompt_tokens_quality_validated,
+        max_prompt_tokens_runtime_verified,
         worker_health,
         worker_shutdown,
         pending_buf: String::new(),
@@ -11161,7 +11258,7 @@ fn build_sse_stream(
                     if (finish_reason == "stop" || finish_reason == "tool_calls")
                         && (st.emitted_content || finish_reason == "tool_calls")
                     {
-                        st.max_prompt_tokens_quality_validated
+                        st.max_prompt_tokens_runtime_verified
                             .fetch_max(res.prompt_tokens, Ordering::AcqRel);
                     }
 
@@ -11953,7 +12050,7 @@ async fn spawn_native_openai_server_with_config_checked(
         is_lfm3_looped_latent,
         geometry_fit_by_kv_mode,
         max_prompt_tokens_exercised: Arc::new(AtomicUsize::new(0)),
-        max_prompt_tokens_quality_validated: Arc::new(AtomicUsize::new(0)),
+        max_prompt_tokens_runtime_verified: Arc::new(AtomicUsize::new(0)),
         live_compute_backend: Arc::clone(&live_compute_backend),
         live_cuda_device: Arc::clone(&live_cuda_device),
         latest_kv_stats,
@@ -26877,6 +26974,7 @@ mod tests {
         assert_eq!(h0["capacity_evidence"]["server_allocated_tokens"], 16_384);
         assert_eq!(h0["capacity_evidence"]["lazy_kv_paging"], true);
         assert_eq!(h0["capacity_evidence"]["prompt_exercised_tokens"], 0);
+        assert_eq!(h0["capacity_evidence"]["runtime_verified_tokens"], 0);
         assert_eq!(h0["capacity_evidence"]["quality_validated_tokens"], 0);
         assert_eq!(
             h0["capacity_evidence"]["highest_evidence_level"],
@@ -26981,7 +27079,8 @@ mod tests {
         );
 
         // Wait past 80ms idle TTL -> Turn 5 reports `idle_ttl_expired` and `finish_reason == "length"`
-        // exercises a larger prompt WITHOUT advancing `quality_validated_tokens`.
+        // exercises a larger prompt WITHOUT advancing `runtime_verified_tokens`, while live server
+        // `quality_validated_tokens` remains strictly `0` unless an external oracle passed.
         tokio::time::sleep(Duration::from_millis(120)).await;
         let q_before_len: Value = client
             .get(&quant_url)
@@ -26991,13 +27090,21 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let validated_before = q_before_len["capacity_evidence"]["quality_validated_tokens"]
+        let runtime_verified_before = q_before_len["capacity_evidence"]["runtime_verified_tokens"]
             .as_u64()
             .unwrap();
-        assert!(validated_before > 0);
+        assert!(runtime_verified_before > 0);
+        assert_eq!(
+            q_before_len["capacity_evidence"]["quality_validated_tokens"],
+            0
+        );
         assert_eq!(
             q_before_len["capacity_evidence"]["quality_validation_scope"],
-            "server_turn_completed_not_external_oracle"
+            "none"
+        );
+        assert_eq!(
+            q_before_len["capacity_evidence"]["highest_evidence_level"],
+            "runtime_verified"
         );
 
         *finish_ctrl.lock().unwrap() = "length";
@@ -27036,13 +27143,46 @@ mod tests {
         let exercised_after = h_after["capacity_evidence"]["prompt_exercised_tokens"]
             .as_u64()
             .unwrap();
+        let runtime_verified_after = h_after["capacity_evidence"]["runtime_verified_tokens"]
+            .as_u64()
+            .unwrap();
         let validated_after = h_after["capacity_evidence"]["quality_validated_tokens"]
             .as_u64()
             .unwrap();
-        assert!(
-            exercised_after > validated_after && validated_after == validated_before,
-            "length-stopped turn must advance prompt_exercised_tokens ({exercised_after}) without advancing quality_validated_tokens ({validated_after})"
+        assert_eq!(validated_after, 0);
+        assert_eq!(
+            h_after["capacity_evidence"]["highest_evidence_level"],
+            "runtime_verified"
         );
+        assert!(
+            exercised_after > runtime_verified_after
+                && runtime_verified_after == runtime_verified_before,
+            "length-stopped turn must advance prompt_exercised_tokens ({exercised_after}) without advancing runtime_verified_tokens ({runtime_verified_after})"
+        );
+
+        let parsed_cap = CapacityEvidenceReport::for_live_server(
+            serde_json::from_value(h_after["capacity_evidence"]["geometry_fit_by_kv_mode"].clone())
+                .unwrap(),
+            KvPrecision::F16,
+            16_384,
+            exercised_after as usize,
+            runtime_verified_after as usize,
+        );
+        let failed_oracle = parsed_cap
+            .clone()
+            .with_external_oracle(false, runtime_verified_after as usize);
+        assert_eq!(failed_oracle.quality_validated_tokens, 0);
+        assert_eq!(failed_oracle.highest_evidence_level, "runtime_verified");
+        let passed_oracle = parsed_cap.with_external_oracle(true, runtime_verified_after as usize);
+        assert_eq!(
+            passed_oracle.quality_validated_tokens,
+            runtime_verified_after as usize
+        );
+        assert_eq!(
+            passed_oracle.quality_validation_scope,
+            "external_oracle_passed"
+        );
+        assert_eq!(passed_oracle.highest_evidence_level, "quality_validated");
 
         handle.shutdown().await;
     }

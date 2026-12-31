@@ -423,6 +423,10 @@ where
                     escaped
                 ),
                 format!(r"(?i)\busing\s+`?{}`?(?:\s+tool)?\b", escaped),
+                format!(
+                    r"(?i)\b(?:use|call|invoke|run|using)\s+(?:the\s+)?(?:`?[a-z0-9_]+`?(?:\s+tool)?\s*(?:,\s*(?:and\s+)?|\s+and\s+|\s+then\s+))+`?{}`?(?:\s+tool)?\b",
+                    escaped
+                ),
             ];
             patterns
                 .iter()

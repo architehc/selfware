@@ -1168,6 +1168,17 @@ Try ONE of these strategies:\
                     ""
                 };
 
+                if name == "file_read" {
+                    return Some(format!(
+                        "STUCK LOOP DETECTED: You have called `file_read` {} times with the exact same arguments. \
+                         The file content is ALREADY in your context above and has not changed. \
+                         Do NOT call `file_read` on that file again:\n\
+                         - If the task asks you to modify code/files, call `file_edit` or `file_write` NOW using the content already above\n\
+                         - If you already verified your edit or the task is read-only, stop calling tools and give your final grounded answer now{}",
+                        repeat_count, visual_escalation
+                    ));
+                }
+
                 return Some(format!(
                     "STUCK LOOP DETECTED: You have called `{}` {} times with the exact same arguments. \
                      This is not making progress. STOP and try a DIFFERENT approach:\n\

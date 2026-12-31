@@ -3407,7 +3407,11 @@ impl Agent {
             }
             return;
         }
-        if self.has_successful_verification_tool_call() {
+        if self.has_successful_verification_tool_call()
+            || self.should_arm_post_verification_tool_free_finalization()
+            || (super::task_runner::task_requests_readback_verification(&self.current_task_context)
+                && self.all_mutated_files_read_back_after_last_write())
+        {
             return;
         }
         self.verification_deadline_directive_done
@@ -6902,28 +6906,75 @@ pub(crate) fn parse_requirements_audit(response: &str) -> RequirementsAudit {
             .trim();
         let clean = bullet_stripped.trim_matches(DECOR);
         let upper = clean.to_uppercase();
+
+        let had_verdict_prefix = upper.starts_with("FINAL VERDICT:")
+            || upper.starts_with("AUDIT VERDICT:")
+            || upper.starts_with("VERDICT:")
+            || upper.starts_with("RESULT:");
         let normalized_upper = upper
             .strip_prefix("FINAL VERDICT:")
+            .or_else(|| upper.strip_prefix("AUDIT VERDICT:"))
             .or_else(|| upper.strip_prefix("VERDICT:"))
+            .or_else(|| upper.strip_prefix("RESULT:"))
             .map(str::trim)
             .unwrap_or(upper.as_str())
             .trim_matches(DECOR);
 
+        let inline_audit = || -> Option<&str> {
+            for marker in ["AUDIT:", "AUDIT :", "AUDIT -", "AUDIT ="] {
+                if let Some(pos) = normalized_upper.rfind(marker) {
+                    if pos == 0 || !normalized_upper.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                        return Some(&normalized_upper[pos + marker.len()..]);
+                    }
+                }
+            }
+            None
+        };
+
         let audit_body = normalized_upper
             .strip_prefix("AUDIT:")
             .or_else(|| normalized_upper.strip_prefix("AUDIT :"))
-            .map(|s| s.trim().trim_matches(DECOR));
+            .or_else(|| normalized_upper.strip_prefix("AUDIT -"))
+            .or_else(|| normalized_upper.strip_prefix("AUDIT ="))
+            .or_else(|| had_verdict_prefix.then_some(normalized_upper))
+            .or_else(inline_audit)
+            .map(|s| s.trim().trim_matches(DECOR).trim_end_matches('.').trim());
 
         if let Some(body) = audit_body {
-            let norm_body = body.replace('_', " ");
-            if norm_body.contains("ALL ADDRESSED") || norm_body == "NONE UNADDRESSED" {
+            let norm_body = body.replace(['_', '-'], " ");
+            let collapsed = norm_body.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.contains("ALL ADDRESSED")
+                || collapsed.contains("ALL REQUIREMENTS ADDRESSED")
+                || collapsed == "NONE UNADDRESSED"
+                || collapsed == "NO UNADDRESSED"
+                || collapsed == "NO UNADDRESSED REQUIREMENTS"
+                || (items.is_empty()
+                    && matches!(
+                        collapsed.as_str(),
+                        "PASS"
+                            | "PASSED"
+                            | "OK"
+                            | "CLEAN"
+                            | "NONE"
+                            | "NO FINDINGS"
+                            | "ZERO FINDINGS"
+                            | "0"
+                            | "0 FINDINGS"
+                    ))
+            {
                 verdict = Some(true);
-            } else if let Some(unaddr_idx) = norm_body.find("UNADDRESSED") {
-                let before = norm_body[..unaddr_idx].trim_matches(&[':', '(', ')', '-', ' '][..]);
-                let after = norm_body[unaddr_idx + "UNADDRESSED".len()..]
+            } else if let Some(unaddr_idx) = collapsed.find("UNADDRESSED") {
+                let before = collapsed[..unaddr_idx].trim_matches(&[':', '(', ')', '-', ' '][..]);
+                let after = collapsed[unaddr_idx + "UNADDRESSED".len()..]
                     .trim_matches(&[':', '(', ')', '-', '.', ' '][..]);
-                let explicit_zero =
-                    before == "0" || after == "0" || after.starts_with("0 ") || after == "NONE";
+                let explicit_zero = before == "0"
+                    || before == "NO"
+                    || before == "NONE"
+                    || before == "ZERO"
+                    || after == "0"
+                    || after.starts_with("0 ")
+                    || after == "NONE"
+                    || after == "ZERO";
                 if explicit_zero && items.is_empty() {
                     verdict = Some(true);
                 } else {
@@ -6936,6 +6987,22 @@ pub(crate) fn parse_requirements_audit(response: &str) -> RequirementsAudit {
         {
             let cleaned_item = clean.replace("**", "").replace('`', "");
             items.push(cleaned_item.trim().to_string());
+        } else if items.is_empty() {
+            let standalone = normalized_upper
+                .trim_end_matches('.')
+                .replace(['_', '-'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if matches!(
+                standalone.as_str(),
+                "ALL ADDRESSED"
+                    | "ALL REQUIREMENTS ADDRESSED"
+                    | "NONE UNADDRESSED"
+                    | "NO UNADDRESSED REQUIREMENTS"
+            ) {
+                verdict = Some(true);
+            }
         }
     }
     match verdict {
@@ -7440,7 +7507,8 @@ const REQUIREMENTS_AUDIT_SYSTEM_PROMPT: &str =
      [UNVERIFIED] instead of guessing. Only [DELIVERABLE] findings block completion; \
      [UNVERIFIED] and [SUMMARY] findings are reported and never block. End with a final \
      verdict line exactly `AUDIT: ALL ADDRESSED` (nothing a hidden test would plausibly \
-     check is unhandled) or `AUDIT: UNADDRESSED <n>`.";
+     check is unhandled) or `AUDIT: UNADDRESSED <n>`. If there are zero findings, output \
+     ONLY `AUDIT: ALL ADDRESSED` with no preamble.";
 
 /// Build the audit request without arbitrary fixed-char cuts; keeps full
 /// `instruction` and `summary` whenever they fit `prompt_token_budget`.
@@ -11766,6 +11834,37 @@ mod m4_completion_gate_tests {
                 assert_eq!(items.len(), 1);
                 assert!(items[0].contains("UNADDRESSED [DELIVERABLE]"));
             }
+            other => panic!("expected Unaddressed(1), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn w46_slq_requirements_audit_verdict_variants_and_inline_clauses_parse_cleanly() {
+        for clean_reply in [
+            "VERDICT: ALL ADDRESSED",
+            "FINAL VERDICT: ALL ADDRESSED",
+            "AUDIT VERDICT: ALL ADDRESSED",
+            "RESULT: ALL ADDRESSED",
+            "AUDIT - ALL ADDRESSED",
+            "AUDIT = ALL ADDRESSED",
+            "AUDIT: PASS",
+            "AUDIT: NO FINDINGS",
+            "AUDIT: NONE",
+            "AUDIT: ALL REQUIREMENTS ADDRESSED.",
+            "Both discount.py and checkout.py match the specification; therefore, AUDIT: ALL ADDRESSED.",
+            "<think>\nVerified discount.py returns 500 and checkout.py subtracts discount.\n</think>\nALL ADDRESSED",
+        ] {
+            assert_eq!(
+                parse_requirements_audit(clean_reply),
+                RequirementsAudit::AllAddressed,
+                "SLQ clean audit reply must parse as AllAddressed: {clean_reply}"
+            );
+        }
+
+        // Non-zero findings must NEVER be coerced to AllAddressed by `AUDIT: PASS` guard.
+        let unaddressed = "- UNADDRESSED [DELIVERABLE]: discount.py still returns 0 — line 2\nVERDICT: UNADDRESSED 1";
+        match parse_requirements_audit(unaddressed) {
+            RequirementsAudit::Unaddressed(items) => assert_eq!(items.len(), 1),
             other => panic!("expected Unaddressed(1), got {other:?}"),
         }
     }

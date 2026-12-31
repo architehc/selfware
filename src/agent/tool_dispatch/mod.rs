@@ -2102,7 +2102,7 @@ impl Agent {
 
     /// Whether `path` may have changed since `mutation_sequence`: a later
     /// mutation named it, or a later mutation's paths are unknown.
-    fn path_mutated_since(&self, path: &str, mutation_sequence: usize) -> bool {
+    pub(super) fn path_mutated_since(&self, path: &str, mutation_sequence: usize) -> bool {
         if self.last_opaque_mutation_sequence > mutation_sequence {
             return true;
         }
@@ -2304,15 +2304,37 @@ impl Agent {
     /// does not withhold it. Anything else returns the full content.
     pub(super) fn unchanged_reread_note(&self, args_str: &str, raw_result: &str) -> Option<String> {
         let key = self.file_read_range_key(args_str)?;
-        let record = self.delivered_read_results.get(&key)?;
-        let path_part = key.split('\u{1f}').next().unwrap_or(key.as_str());
-        if self.path_mutated_since(path_part, record.mutation_sequence) {
-            return None;
-        }
+        let mut key_parts_lookup = key.split('\u{1f}');
+        let path_part = key_parts_lookup.next().unwrap_or(key.as_str());
+        let lookup_range = key_parts_lookup.next().unwrap_or("whole");
         let content = Self::file_read_result_content(raw_result)?;
-        if super::recovery::hash_text_signature(&content) != record.content_hash {
+        let record = if let Some(exact_rec) = self.delivered_read_results.get(&key) {
+            if self.path_mutated_since(path_part, exact_rec.mutation_sequence) {
+                return None;
+            }
+            if super::recovery::hash_text_signature(&content) != exact_rec.content_hash {
+                return None;
+            }
+            exact_rec
+        } else if lookup_range != "whole"
+            && self
+                .whole_read_deliveries
+                .get(path_part)
+                .is_some_and(|w| w.shown_lines.is_none())
+        {
+            let whole_key = format!("{path_part}\u{1f}whole");
+            let whole_rec = self.delivered_read_results.get(&whole_key)?;
+            if self.path_mutated_since(path_part, whole_rec.mutation_sequence) {
+                return None;
+            }
+            let full_disk = std::fs::read_to_string(path_part).ok()?;
+            if super::recovery::hash_text_signature(&full_disk) != whole_rec.content_hash {
+                return None;
+            }
+            whole_rec
+        } else {
             return None;
-        }
+        };
         if !self
             .messages
             .iter()

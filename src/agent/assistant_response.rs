@@ -809,6 +809,7 @@ impl Agent {
             .request_step_completion_for_workload(request_messages, workload, turn_start)
             .await?;
         self.force_tool_free_answer_next_turn = false;
+        self.suppress_file_read_next_turn = false;
         let mut native_tool_calls = if suppress_tools_this_turn {
             None
         } else {

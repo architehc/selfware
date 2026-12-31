@@ -2101,16 +2101,24 @@ def render_frontier_wave5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     cv.stroke_rect(555, 106, 530, 434, border, 2)
     cv.draw_text(571, 122, "2. #06 ROACHTEL INTERCEPTOR & #08 48KHZ ULTRASONIC DFT", amber, scale=1)
 
-    m06 = summary["wave5_microapps"]["sr1_06_dark_pattern_roachtel_shield"]["intercepted_roachtel"]
+    w5_map = summary.get("wave5_microapps") if isinstance(summary.get("wave5_microapps"), Mapping) else {}
+    m06_grp = w5_map.get("sr1_06_dark_pattern_roachtel_shield") if isinstance(w5_map.get("sr1_06_dark_pattern_roachtel_shield"), Mapping) else {}
+    m06 = m06_grp.get("intercepted_roachtel") if isinstance(m06_grp.get("intercepted_roachtel"), Mapping) else {}
+    m06_q = m06.get("quarantine") if isinstance(m06.get("quarantine"), Mapping) else {}
+    has_m06 = "auto_renewal_score" in m06 and "prechecked_upsell_score" in m06 and "roachtel_maze_score" in m06
     cv.draw_text(
         571, 144,
-        f"ROACHTEL OCR FENCE (BIDI STRIPPED={m06['quarantine']['bidi_scalars_neutralized']}, LEAD={m06['lead_days']}D):",
-        white, scale=1,
+        (
+            f"ROACHTEL OCR FENCE (BIDI STRIPPED={m06_q.get('bidi_scalars_neutralized', '?')}, LEAD={m06.get('lead_days', '?')}D):"
+            if has_m06
+            else "ROACHTEL OCR FENCE: UNVERIFIED"
+        ),
+        white if has_m06 else amber, scale=1,
     )
     dp_bars = [
-        ("AUTO-RENEWAL TRAP", float(m06["auto_renewal_score"]), crimson),
-        ("PRE-CHECKED UPSELL", float(m06["prechecked_upsell_score"]), amber),
-        ("ROACHTEL CANCEL MAZE", float(m06["roachtel_maze_score"]), crimson),
+        ("AUTO-RENEWAL TRAP", float(m06.get("auto_renewal_score", 0.0)), crimson if has_m06 else amber),
+        ("PRE-CHECKED UPSELL", float(m06.get("prechecked_upsell_score", 0.0)), amber),
+        ("ROACHTEL CANCEL MAZE", float(m06.get("roachtel_maze_score", 0.0)), crimson if has_m06 else amber),
     ]
     for bi, (blbl, bsc, bcol) in enumerate(dp_bars):
         by = 162 + bi * 38
@@ -2118,31 +2126,37 @@ def render_frontier_wave5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         cv.draw_text(580, by + 10, blbl, white, scale=1)
         cv.fill_rect(760, by + 8, 220, 14, dark_track)
         cv.fill_rect(760, by + 8, int(220 * min(1.0, bsc)), 14, bcol)
-        cv.draw_text(992, by + 10, f"{bsc:.2f} TRAP", bcol, scale=1)
+        cv.draw_text(992, by + 10, (f"{bsc:.2f} TRAP" if has_m06 else "UNVERIFIED"), bcol, scale=1)
 
-    m08 = summary["wave5_microapps"]["sr1_08_ultrasonic_48khz_beacon_shield"]["retail_19_5khz_beacon"]
-    cv.draw_text(571, 286, "48 KHZ ULTRASONIC DFT (18..22 KHZ, 16KHZ->FAIL-CLOSED, 0B PCM):", white, scale=1)
+    m08_grp = w5_map.get("sr1_08_ultrasonic_48khz_beacon_shield") if isinstance(w5_map.get("sr1_08_ultrasonic_48khz_beacon_shield"), Mapping) else {}
+    m08 = m08_grp.get("retail_19_5khz_beacon") if isinstance(m08_grp.get("retail_19_5khz_beacon"), Mapping) else {}
+    has_m08 = "beacon_peak_hz" in m08 and "beacon_snr_db" in m08
+    cv.draw_text(571, 286, "48 KHZ ULTRASONIC DFT (18..22 KHZ, 16KHZ->FAIL-CLOSED, 0B PCM):" if has_m08 else "48 KHZ ULTRASONIC DFT: UNVERIFIED", white if has_m08 else amber, scale=1)
     cv.fill_rect(571, 304, 496, 220, card_bg)
     cv.stroke_rect(571, 304, 496, 220, border, 1)
     ultra_bins = [
-        ("16KHZ", 0.0, crimson, "NYQ-BLK"),
-        ("18.2K", 4.5, teal, "4.5DB"),
-        ("18.8K", 5.2, teal, "5.2DB"),
-        (f"{m08['beacon_peak_hz']/1000.0:.1f}K", float(m08["beacon_snr_db"]), crimson, "BEACON"),
-        ("20.4K", 6.0, teal, "6.0DB"),
-        ("21.2K", 4.8, emerald, "4.8DB"),
-        ("22.0K", 3.9, emerald, "3.9DB"),
+        ("16KHZ", 0.0, crimson if has_m08 else amber, "NYQ-BLK" if has_m08 else "UNVER"),
+        ("18.2K", 4.5 if has_m08 else 0.0, teal if has_m08 else amber, "4.5DB" if has_m08 else "?"),
+        ("18.8K", 5.2 if has_m08 else 0.0, teal if has_m08 else amber, "5.2DB" if has_m08 else "?"),
+        (f"{float(m08.get('beacon_peak_hz', 19500.0))/1000.0:.1f}K", float(m08.get("beacon_snr_db", 0.0)), crimson if has_m08 else amber, "BEACON" if has_m08 else "?"),
+        ("20.4K", 6.0 if has_m08 else 0.0, teal if has_m08 else amber, "6.0DB" if has_m08 else "?"),
+        ("21.2K", 4.8 if has_m08 else 0.0, emerald if has_m08 else amber, "4.8DB" if has_m08 else "?"),
+        ("22.0K", 3.9 if has_m08 else 0.0, emerald if has_m08 else amber, "3.9DB" if has_m08 else "?"),
     ]
     for ui, (ulbl, usnr, ucol, utag) in enumerate(ultra_bins):
         ux = 586 + ui * 68
-        bh = 16 if ui == 0 else int(min(130.0, max(10.0, usnr * 3.1)))
+        bh = (16 if ui == 0 else int(min(130.0, max(10.0, usnr * 3.1)))) if has_m08 else 0
         cv.fill_rect(ux, 474 - bh, 44, bh, ucol)
         cv.draw_text(ux, 482, ulbl, muted, scale=1)
         cv.draw_text(ux, 460 - bh, utag[:7], white, scale=1)
     cv.draw_text(
         584, 504,
-        f"PEAK {m08['beacon_peak_hz']:.0f}HZ SNR={m08['beacon_snr_db']:.1f}DB -> HOTSWAP WHISPER_LOCAL",
-        emerald, scale=1,
+        (
+            f"PEAK {float(m08['beacon_peak_hz']):.0f}HZ SNR={float(m08['beacon_snr_db']):.1f}DB -> HOTSWAP WHISPER_LOCAL"
+            if has_m08
+            else "ULTRASONIC BEACON HOTSWAP UNVERIFIED"
+        ),
+        emerald if has_m08 else amber, scale=1,
     )
 
     # Panel C (1105..1620, 106..540): #09 Baro+Mains Outage & #10 Non-NFC Tablet QR AAA
@@ -2150,83 +2164,130 @@ def render_frontier_wave5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     cv.stroke_rect(1105, 106, 515, 434, border, 2)
     cv.draw_text(1121, 122, "3. #09 BARO+MAINS OUTAGE & #10 NON-NFC QR AAA CARE", amber, scale=1)
 
-    m09_out = summary["wave5_microapps"]["sr1_09_baro_mains_storm_outage_kit"]["storm_and_mains_outage"]
-    m09_nom = summary["wave5_microapps"]["sr1_09_baro_mains_storm_outage_kit"]["nominal_50hz_grid"]
+    m09_grp = w5_map.get("sr1_09_baro_mains_storm_outage_kit") if isinstance(w5_map.get("sr1_09_baro_mains_storm_outage_kit"), Mapping) else {}
+    m09_out = m09_grp.get("storm_and_mains_outage") if isinstance(m09_grp.get("storm_and_mains_outage"), Mapping) else {}
+    m09_nom = m09_grp.get("nominal_50hz_grid") if isinstance(m09_grp.get("nominal_50hz_grid"), Mapping) else {}
+    has_m09 = "dp_dt_3hr_hpa" in m09_out and "mains_hum_peak_ut" in m09_out and "dp_dt_3hr_hpa" in m09_nom and "mains_hum_peak_ut" in m09_nom
     cv.fill_rect(1121, 146, 482, 178, card_bg)
     cv.stroke_rect(1121, 146, 482, 178, border, 1)
     cv.draw_text(1133, 158, "3-HR BAROMETRIC DP/DT + 50/60 HZ MAGNETOMETER MAINS:", white, scale=1)
     cv.draw_text(
         1133, 178,
-        f"STORM CASE: DP/DT={m09_out['dp_dt_3hr_hpa']:.1f} HPA/3H | 60HZ={m09_out['mains_hum_peak_ut']:.2f}UT (OUTAGE)",
-        crimson, scale=1,
+        (
+            f"STORM CASE: DP/DT={float(m09_out['dp_dt_3hr_hpa']):.1f} HPA/3H | 60HZ={float(m09_out['mains_hum_peak_ut']):.2f}UT (OUTAGE)"
+            if has_m09
+            else "STORM CASE: UNVERIFIED"
+        ),
+        crimson if has_m09 else amber, scale=1,
     )
     cv.fill_rect(1133, 196, 452, 14, dark_track)
-    cv.fill_rect(1133, 196, min(452, int(452 * (m09_out["baro_drop_3hr_hpa"] / 10.0))), 14, crimson)
+    if has_m09:
+        cv.fill_rect(1133, 196, min(452, int(452 * (float(m09_out.get("baro_drop_3hr_hpa", 0.0)) / 10.0))), 14, crimson)
     cv.draw_text(
         1133, 222,
-        f"NOMINAL CASE: DP/DT={m09_nom['dp_dt_3hr_hpa']:.1f} HPA/3H | 50HZ={m09_nom['mains_hum_peak_ut']:.2f}UT (GRID OK)",
-        emerald, scale=1,
+        (
+            f"NOMINAL CASE: DP/DT={float(m09_nom['dp_dt_3hr_hpa']):.1f} HPA/3H | 50HZ={float(m09_nom['mains_hum_peak_ut']):.2f}UT (GRID OK)"
+            if has_m09
+            else "NOMINAL CASE: UNVERIFIED"
+        ),
+        emerald if has_m09 else amber, scale=1,
     )
     cv.fill_rect(1133, 240, 452, 14, dark_track)
-    cv.fill_rect(1133, 240, min(452, int(452 * (m09_nom["mains_hum_peak_ut"] / 1.2))), 14, emerald)
+    if has_m09:
+        cv.fill_rect(1133, 240, min(452, int(452 * (float(m09_nom.get("mains_hum_peak_ut", 0.0)) / 1.2))), 14, emerald)
+    shelters = m09_out.get("offline_shelter_waypoints") if isinstance(m09_out.get("offline_shelter_waypoints"), list) else []
     cv.draw_text(
         1133, 268,
-        f"VAULT: {m09_out['vault_collection'].upper()} ({len(m09_out['offline_shelter_waypoints'])} SHELTERS)",
-        teal, scale=1,
+        f"VAULT: {str(m09_out.get('vault_collection', 'UNVERIFIED')).upper()} ({len(shelters)} SHELTERS)" if has_m09 else "VAULT: UNVERIFIED",
+        teal if has_m09 else amber, scale=1,
     )
-    cv.draw_text(1133, 290, f"ALERT: {m09_out['readiness_classification']}", amber, scale=1)
+    cv.draw_text(1133, 290, f"ALERT: {m09_out.get('readiness_classification', 'UNVERIFIED')}", amber, scale=1)
 
-    m10 = summary["wave5_microapps"]["sr1_10_non_nfc_tablet_qr_care_checkin"]["dg10_aaa_qr_checkin"]
+    m10_grp = w5_map.get("sr1_10_non_nfc_tablet_qr_care_checkin") if isinstance(w5_map.get("sr1_10_non_nfc_tablet_qr_care_checkin"), Mapping) else {}
+    m10 = m10_grp.get("dg10_aaa_qr_checkin") if isinstance(m10_grp.get("dg10_aaa_qr_checkin"), Mapping) else {}
+    has_m10 = "device_has_nfc" in m10 and "nfc_prompt_suppressed" in m10 and "wcag_contrast_ratio" in m10
+    undo10_raw = m10_grp.get("swundo1_verified")
+    undo06_raw = m06_grp.get("swundo1_verified")
+    undo10_tag = "VERIFIED" if undo10_raw is True else ("FAIL" if undo10_raw is False else "UNVERIFIED")
     cv.fill_rect(1121, 336, 482, 188, card_bg)
     cv.stroke_rect(1121, 336, 482, 188, border, 1)
     cv.draw_text(1133, 350, "NON-NFC TABLET (DG1/DG4/DG10) QR CAREGIVER CHECK-IN:", white, scale=1)
     cv.draw_text(
         1133, 370,
-        f"HAS_NFC={str(m10['device_has_nfc']).upper()} -> NFC_PROMPT_SUPPRESSED={str(m10['nfc_prompt_suppressed']).upper()}",
-        emerald, scale=1,
+        (
+            f"HAS_NFC={str(m10['device_has_nfc']).upper()} -> NFC_PROMPT_SUPPRESSED={str(m10['nfc_prompt_suppressed']).upper()}"
+            if has_m10
+            else "NFC HARDWARE SUPPRESSION: UNVERIFIED"
+        ),
+        emerald if has_m10 else amber, scale=1,
     )
     # WCAG AAA Contrast Gauge 0..21 mapped to 440 px
     cv.fill_rect(1133, 396, 440, 22, dark_track)
-    ratio_w = int(440 * min(1.0, float(m10["wcag_contrast_ratio"]) / 21.0))
+    cr_val = float(m10["wcag_contrast_ratio"]) if has_m10 else 0.0
+    ratio_w = int(440 * min(1.0, cr_val / 21.0)) if has_m10 else 0
     aaa_x = 1133 + int(440 * (WCAG_AAA_MIN_CONTRAST_RATIO / 21.0))
-    cv.fill_rect(1133, 396, ratio_w, 22, emerald)
+    cr_ok = has_m10 and cr_val >= WCAG_AAA_MIN_CONTRAST_RATIO
+    if ratio_w > 0:
+        cv.fill_rect(1133, 396, ratio_w, 22, emerald if cr_ok else crimson)
     cv.fill_rect(aaa_x, 390, 4, 34, amber)
     cv.draw_text(
         1133, 430,
-        f"WCAG AAA CONTRAST: {m10['wcag_contrast_ratio']:.2f}:1 >= 7.0:1 (RELAXED_A11Y CARDS)",
-        emerald, scale=1,
+        (
+            f"WCAG AAA CONTRAST: {cr_val:.2f}:1 {'>=' if cr_ok else '<'} 7.0:1 ({'PASS' if cr_ok else 'FAIL'})"
+            if has_m10
+            else "WCAG AAA CONTRAST: UNVERIFIED"
+        ),
+        emerald if cr_ok else (crimson if has_m10 else amber), scale=1,
     )
-    cv.draw_text(1133, 452, "FENCE: <UNTRUSTED_QR_PAYLOAD> TOOLS_DISABLED=TRUE", teal, scale=1)
-    cv.draw_text(1133, 474, f"UNDO TOKEN: {m10['undo_token']}", white, scale=1)
-    cv.draw_text(1133, 496, "1-TAP CAREGIVER UNDO + 0 STREAK PENALTY: VERIFIED", amber, scale=1)
+    cv.draw_text(1133, 452, "FENCE: <UNTRUSTED_QR_PAYLOAD> TOOLS_DISABLED=TRUE" if has_m10 else "FENCE: UNVERIFIED", teal if has_m10 else amber, scale=1)
+    cv.draw_text(1133, 474, f"UNDO TOKEN: {m10.get('undo_token', 'UNVERIFIED')}", white, scale=1)
+    cv.draw_text(1133, 496, f"1-TAP CAREGIVER UNDO + 0 STREAK PENALTY: {undo10_tag}", emerald if undo10_raw is True else (crimson if undo10_raw is False else amber), scale=1)
 
     # Panel D (20..805, 556..1004): #11 IMU+Mag+16kHz Bearing Triad & Wave 5 Security Gates
     cv.fill_rect(20, 556, 785, 448, panel_bg)
     cv.stroke_rect(20, 556, 785, 448, border, 2)
     cv.draw_text(36, 572, "4. #11 IMU + 50/60HZ MAG SLIP + 16KHZ FFT BEARING TRIAD (0 B RAW DISK)", amber, scale=1)
 
-    m11_w = summary["wave5_microapps"]["sr1_11_imu_mag_bearing_inspector"]["worn_compressor_bearing"]
-    m11_s = summary["wave5_microapps"]["sr1_11_imu_mag_bearing_inspector"]["smooth_baseline_bearing"]
-    triad_cards = [
-        ("IMU CREST FACTOR", f"BASE {m11_s['imu_crest_factor']:.2f}", f"WORN {m11_w['imu_crest_factor']:.2f}", crimson),
-        ("MAGNETIC SLIP %", f"BASE {m11_s['magnetic_slip_pct']:.2f}%", f"WORN {m11_w['magnetic_slip_pct']:.2f}%", amber),
-        ("16KHZ FFT THD %", f"BASE {m11_s['harmonic_thd_pct']:.1f}%", f"WORN {m11_w['harmonic_thd_pct']:.1f}%", crimson),
-        ("RAW BYTES SAVED", "0 B IMU/MAG", "0 B 16K PCM", emerald),
-    ]
+    m11_grp = w5_map.get("sr1_11_imu_mag_bearing_inspector") if isinstance(w5_map.get("sr1_11_imu_mag_bearing_inspector"), Mapping) else {}
+    m11_w = m11_grp.get("worn_compressor_bearing") if isinstance(m11_grp.get("worn_compressor_bearing"), Mapping) else {}
+    m11_s = m11_grp.get("smooth_baseline_bearing") if isinstance(m11_grp.get("smooth_baseline_bearing"), Mapping) else {}
+    has_m11 = "imu_crest_factor" in m11_w and "imu_crest_factor" in m11_s
+    triad_cards = (
+        [
+            ("IMU CREST FACTOR", f"BASE {float(m11_s['imu_crest_factor']):.2f}", f"WORN {float(m11_w['imu_crest_factor']):.2f}", crimson),
+            ("MAGNETIC SLIP %", f"BASE {float(m11_s.get('magnetic_slip_pct', 0.0)):.2f}%", f"WORN {float(m11_w.get('magnetic_slip_pct', 0.0)):.2f}%", amber),
+            ("16KHZ FFT THD %", f"BASE {float(m11_s.get('harmonic_thd_pct', 0.0)):.1f}%", f"WORN {float(m11_w.get('harmonic_thd_pct', 0.0)):.1f}%", crimson),
+            ("RAW BYTES SAVED", "0 B IMU/MAG", "0 B 16K PCM", emerald),
+        ]
+        if has_m11
+        else [
+            ("IMU CREST FACTOR", "UNVERIFIED", "UNVERIFIED", amber),
+            ("MAGNETIC SLIP %", "UNVERIFIED", "UNVERIFIED", amber),
+            ("16KHZ FFT THD %", "UNVERIFIED", "UNVERIFIED", amber),
+            ("RAW BYTES SAVED", "UNVERIFIED", "UNVERIFIED", amber),
+        ]
+    )
     for ti, (thdr, tbase, tworn, tcol) in enumerate(triad_cards):
         tx = 36 + ti * 190
         cv.fill_rect(tx, 598, 176, 74, card_bg)
         cv.stroke_rect(tx, 598, 176, 74, tcol, 2)
         cv.draw_text(tx + 10, 610, thdr, white, scale=1)
-        cv.draw_text(tx + 10, 630, tbase, emerald, scale=1)
+        cv.draw_text(tx + 10, 630, tbase, emerald if has_m11 else amber, scale=1)
         cv.draw_text(tx + 10, 650, tworn, tcol, scale=1)
 
+    nyq16_raw = m08_grp.get("nyquist_16khz_fail_closed_verified")
+    nyq16_res, nyq16_col = ("FAIL-CLOSED HWI1 BLOCKED", crimson) if nyq16_raw is True else (("FAIL", crimson) if nyq16_raw is False else ("UNVERIFIED", amber))
+    both_undo = (
+        ("1-TAP UNDO OK (0B)", emerald)
+        if (undo06_raw is True and undo10_raw is True)
+        else (("UNDO FAIL", crimson) if (undo06_raw is False or undo10_raw is False) else ("UNVERIFIED", amber))
+    )
     gate_rows = [
-        ("16 KHZ ULTRASONIC REQUEST (NYQUIST 8KHZ < 22KHZ)", "FAIL-CLOSED HWI1 BLOCKED", crimson),
-        ("<UNTRUSTED_VISION_OCR> & <UNTRUSTED_QR_PAYLOAD> BREAKOUT", "ESCAPED + TOOLS DISABLED", emerald),
-        ("NON-NFC TABLET FAKE TAP-NFC PROMPT (DG1/DG4/DG10)", "SUPPRESSED -> MIRAGE QR", teal),
-        ("SWUNDO1_* REVERSIBLE CANCEL & CAREGIVER CHECK-IN", "1-TAP UNDO VERIFIED (0B)", emerald),
-        ("HAI-DEF NON-DIAGNOSTIC DISCLAIMER (#09 STORM & #11 TRIAD)", "MANDATORY ATTACHED", amber),
+        ("16 KHZ ULTRASONIC REQUEST (NYQUIST 8KHZ < 22KHZ)", nyq16_res, nyq16_col),
+        ("<UNTRUSTED_VISION_OCR> & <UNTRUSTED_QR_PAYLOAD> BREAKOUT", "ESCAPED + TOOLS DISABLED" if (has_m06 and has_m10) else "UNVERIFIED", emerald if (has_m06 and has_m10) else amber),
+        ("NON-NFC TABLET FAKE TAP-NFC PROMPT (DG1/DG4/DG10)", "SUPPRESSED -> MIRAGE QR" if has_m10 else "UNVERIFIED", teal if has_m10 else amber),
+        ("SWUNDO1_* REVERSIBLE CANCEL & CAREGIVER CHECK-IN", both_undo[0], both_undo[1]),
+        ("HAI-DEF NON-DIAGNOSTIC DISCLAIMER (#09 STORM & #11 TRIAD)", "MANDATORY ATTACHED" if (has_m09 and has_m11) else "UNVERIFIED", amber),
     ]
     for gi, (glbl, gres, gcol) in enumerate(gate_rows):
         gy = 690 + gi * 60
@@ -2249,7 +2310,10 @@ def render_frontier_wave5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     cv.draw_text(841, 572, f"5. SEALED 48-ROW WAVE 5 BENCHMARK ({fg_label} | {leak_label})", amber, scale=1)
 
     t_counts = bench.get("track_counts") if isinstance(bench.get("track_counts"), Mapping) else {}
-    cv.draw_text(841, 598, f"BALANCED TRACKS (8 ROWS X 6 = 48, FG-V6 {fg_status.upper()}):", white, scale=1)
+    obs_rows = bench.get("row_count")
+    rows_hdr = f"{obs_rows} ROWS" if isinstance(obs_rows, int) and not isinstance(obs_rows, bool) else "ROWS UNVERIFIED"
+    fg_hdr_st = "UNVERIFIED" if fg_status == "warn" else fg_status.upper()
+    cv.draw_text(841, 598, f"TRACK COVERAGE ({rows_hdr}, FG-V6 {fg_hdr_st}):", white, scale=1)
     short_trk = [
         ("SR1 #06 ROACHTEL", int(t_counts.get("sr1_06_dark_pattern_roachtel_shield", 0)), emerald),
         ("SR1 #08 ULTRASONIC", int(t_counts.get("sr1_08_ultrasonic_48khz_beacon_shield", 0)), teal),
@@ -2266,8 +2330,10 @@ def render_frontier_wave5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         cv.fill_rect(1010, ky + 8, bar_w, 14, kcol if kcnt == 8 else amber)
         cv.draw_text(1170, ky + 10, f"{kcnt}/8", white, scale=1)
 
-    cv.draw_text(1235, 598, "12/12 DEVICE GROUPS (4 EACH):", white, scale=1)
     dg_counts = bench.get("device_group_counts") if isinstance(bench.get("device_group_counts"), Mapping) else {}
+    covered_dgs = sum(1 for dg_full in fg6.CANONICAL_FG_12_DEVICE_GROUPS if int(dg_counts.get(dg_full, 0)) == 4)
+    dg_hdr = f"{covered_dgs}/12 DEVICE GROUPS (4 EACH):" if dg_counts else "DEVICE GROUPS (UNVERIFIED):"
+    cv.draw_text(1235, 598, dg_hdr, white if dg_counts else amber, scale=1)
     for di, dg_full in enumerate(fg6.CANONICAL_FG_12_DEVICE_GROUPS):
         col_i = di % 2
         row_i = di // 2
@@ -2328,53 +2394,71 @@ def render_frontier_wave5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
 
 def build_frontier_wave5_markdown_report(summary: Mapping[str, Any], out_dir: Path) -> str:
     """Render concise, AGENTS.md Rule 3 honest Markdown report for Wave 5 SR1 Micro-Apps."""
-    b48 = summary.get("sealed_benchmark_48") or {}
-    w5 = summary["wave5_microapps"]
-    m06 = w5["sr1_06_dark_pattern_roachtel_shield"]["intercepted_roachtel"]
-    m08 = w5["sr1_08_ultrasonic_48khz_beacon_shield"]["retail_19_5khz_beacon"]
-    m09 = w5["sr1_09_baro_mains_storm_outage_kit"]["storm_and_mains_outage"]
-    m10 = w5["sr1_10_non_nfc_tablet_qr_care_checkin"]["dg10_aaa_qr_checkin"]
-    m11 = w5["sr1_11_imu_mag_bearing_inspector"]["worn_compressor_bearing"]
+    b48 = summary.get("sealed_benchmark_48") if isinstance(summary.get("sealed_benchmark_48"), Mapping) else {}
+    w5 = summary.get("wave5_microapps") if isinstance(summary.get("wave5_microapps"), Mapping) else {}
+    m06_grp = w5.get("sr1_06_dark_pattern_roachtel_shield") if isinstance(w5.get("sr1_06_dark_pattern_roachtel_shield"), Mapping) else {}
+    m06 = m06_grp.get("intercepted_roachtel") if isinstance(m06_grp.get("intercepted_roachtel"), Mapping) else {}
+    m08_grp = w5.get("sr1_08_ultrasonic_48khz_beacon_shield") if isinstance(w5.get("sr1_08_ultrasonic_48khz_beacon_shield"), Mapping) else {}
+    m08 = m08_grp.get("retail_19_5khz_beacon") if isinstance(m08_grp.get("retail_19_5khz_beacon"), Mapping) else {}
+    m09_grp = w5.get("sr1_09_baro_mains_storm_outage_kit") if isinstance(w5.get("sr1_09_baro_mains_storm_outage_kit"), Mapping) else {}
+    m09 = m09_grp.get("storm_and_mains_outage") if isinstance(m09_grp.get("storm_and_mains_outage"), Mapping) else {}
+    m10_grp = w5.get("sr1_10_non_nfc_tablet_qr_care_checkin") if isinstance(w5.get("sr1_10_non_nfc_tablet_qr_care_checkin"), Mapping) else {}
+    m10 = m10_grp.get("dg10_aaa_qr_checkin") if isinstance(m10_grp.get("dg10_aaa_qr_checkin"), Mapping) else {}
+    m11_grp = w5.get("sr1_11_imu_mag_bearing_inspector") if isinstance(w5.get("sr1_11_imu_mag_bearing_inspector"), Mapping) else {}
+    m11 = m11_grp.get("worn_compressor_bearing") if isinstance(m11_grp.get("worn_compressor_bearing"), Mapping) else {}
 
     pill_specs = evaluate_frontier_wave5_scorecard_pills(summary)
     fg_label, fg_status = pill_specs[0]
     leak_label, leak_status = pill_specs[1]
+    fg_status_txt = "UNVERIFIED" if fg_status == "warn" else fg_status.upper()
+    leak_status_txt = "UNVERIFIED" if leak_status == "warn" else leak_status.upper()
     fg_rate = b48.get("fg_v6_pass_rate_pct")
-    fg_rate_txt = f"{fg_rate}%" if isinstance(fg_rate, (int, float)) and not isinstance(fg_rate, bool) else "UNMEASURED"
+    fg_rate_txt = f"{fg_rate}%" if isinstance(fg_rate, (int, float)) and not isinstance(fg_rate, bool) else "UNVERIFIED"
     max_j_raw = b48.get("max_cross_corpus_jaccard")
     max_j_cmp = (
         f"`max_cross_corpus_jaccard={max_j_raw} < 0.70`"
         if isinstance(max_j_raw, (int, float)) and not isinstance(max_j_raw, bool) and float(max_j_raw) < 0.70
-        else f"`max_cross_corpus_jaccard={max_j_raw}` ({leak_status.upper()})"
+        else (
+            f"`max_cross_corpus_jaccard={max_j_raw}` ({leak_status_txt})"
+            if isinstance(max_j_raw, (int, float)) and not isinstance(max_j_raw, bool)
+            else "`max_cross_corpus_jaccard=UNVERIFIED`"
+        )
     )
+    shelters = m09.get("offline_shelter_waypoints") if isinstance(m09.get("offline_shelter_waypoints"), list) else None
+    shelters_txt = f"{len(shelters)} shelters" if shelters is not None else "UNVERIFIED shelters"
+    trust_state = summary.get("trust_state", "UNVERIFIED")
+    evidence_basis = summary.get("evidence_basis", "UNVERIFIED")
+    egress_b = summary.get("zero_cloud_egress_bytes", "UNVERIFIED")
+    pcm_b = summary.get("zero_persisted_pcm_bytes", "UNVERIFIED")
+    raw_b = summary.get("zero_persisted_raw_sensor_bytes", "UNVERIFIED")
 
     lines = [
         "# Wave 5 — `SR1` Frontier Micro-Apps (`#06,#08,#09,#10,#11`) Reference Engine & 48-Row Sealed Benchmark",
         "",
-        f"- **Trust State (AGENTS.md Rule 3):** `{summary['trust_state']}` (`{summary['evidence_basis']}`)",
+        f"- **Trust State (AGENTS.md Rule 3):** `{trust_state}` (`{evidence_basis}`)",
         f"- **Telemetry Dashboard:** `{(out_dir / 'frontier_wave5_telemetry_chart.png')}` (`1640x1020` pure-stdlib RGB24 PNG)",
-        f"- **Zero-Egress & Zero-Persistence Proof:** `{summary['zero_cloud_egress_bytes']} B` cloud egress | "
-        f"`{summary['zero_persisted_pcm_bytes']} B` PCM disk | `{summary['zero_persisted_raw_sensor_bytes']} B` raw sensor/frame disk",
+        f"- **Zero-Egress & Zero-Persistence Proof:** `{egress_b}` cloud egress | "
+        f"`{pcm_b}` PCM disk | `{raw_b}` raw sensor/frame disk",
         "",
         "## 1. Wave 5 `SR1` Frontier Micro-Apps Reference Telemetry",
         "",
         "| Rank | Micro-App | Pareto `S` | Key Deterministic Physics / DSP / Quarantine Invariants Verified | `fg_v6` Valid |",
         "|---:|---|---:|---|---|",
-        f"| `#06` | Dark-Pattern Roachtel Cancel Shield | `0.9355` | `<UNTRUSTED_VISION_OCR>` BiDi/breakout neutralized, `score={m06['dark_pattern_score']}` (`{m06['classification']}`), `lead_days={m06['lead_days']} >= 3`, `{m06['undo_token']}` undo=`{w5['sr1_06_dark_pattern_roachtel_shield']['swundo1_verified']}` | `{m06['fg_v6_valid']}` |",
-        f"| `#08` | 48 kHz Ultrasonic Beacon Shield | `0.9310` | `16 kHz` Nyquist fail-closed=`{w5['sr1_08_ultrasonic_48khz_beacon_shield']['nyquist_16khz_fail_closed_verified']}`, `48 kHz` DFT peak `{m08['beacon_peak_hz']} Hz` (`SNR={m08['beacon_snr_db']} dB`), `whisper_local` hot-swap, `0 B` PCM | `{m08['fg_v6_valid']}` |",
-        f"| `#09` | Baro `dP/dt` + Mains Outage Kit | `0.9195` | 3-hr `dP/dt={m09['dp_dt_3hr_hpa']} hPa`, `50/60 Hz` mains dropout -> `{m09['readiness_classification']}`, offline `osm_emergency_shelters_fts5` (`{len(m09['offline_shelter_waypoints'])}` shelters) | `{m09['fg_v6_valid']}` |",
-        f"| `#10` | Non-NFC Tablet QR Caregiver Check-In | `0.9190` | `has_nfc={m10['device_has_nfc']} -> nfc_suppressed={m10['nfc_prompt_suppressed']}`, `<UNTRUSTED_QR_PAYLOAD>`, WCAG AAA `{m10['wcag_contrast_ratio']}:1 >= 7.0:1` `relaxed_a11y`, `{m10['undo_token']}` undo=`{w5['sr1_10_non_nfc_tablet_qr_care_checkin']['swundo1_verified']}` | `{m10['fg_v6_valid']}` |",
-        f"| `#11` | IMU + Mag + 16 kHz Bearing Inspector | `0.9165` | IMU crest `{m11['imu_crest_factor']}`, `60 Hz` slip `{m11['magnetic_slip_pct']}%`, `16 kHz` THD `{m11['harmonic_thd_pct']}%` -> `{m11['bearing_wear_classification']}`, `0 B` raw disk, `HAI-DEF` disclaimer | `{m11['fg_v6_valid']}` |",
+        f"| `#06` | Dark-Pattern Roachtel Cancel Shield | `0.9355` | `<UNTRUSTED_VISION_OCR>` BiDi/breakout neutralized, `score={m06.get('dark_pattern_score', 'UNVERIFIED')}` (`{m06.get('classification', 'UNVERIFIED')}`), `lead_days={m06.get('lead_days', 'UNVERIFIED')}`, `{m06.get('undo_token', 'UNVERIFIED')}` undo=`{m06_grp.get('swundo1_verified', 'UNVERIFIED')}` | `{m06.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#08` | 48 kHz Ultrasonic Beacon Shield | `0.9310` | `16 kHz` Nyquist fail-closed=`{m08_grp.get('nyquist_16khz_fail_closed_verified', 'UNVERIFIED')}`, `48 kHz` DFT peak `{m08.get('beacon_peak_hz', 'UNVERIFIED')} Hz` (`SNR={m08.get('beacon_snr_db', 'UNVERIFIED')} dB`), `whisper_local` hot-swap | `{m08.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#09` | Baro `dP/dt` + Mains Outage Kit | `0.9195` | 3-hr `dP/dt={m09.get('dp_dt_3hr_hpa', 'UNVERIFIED')} hPa`, `50/60 Hz` mains dropout -> `{m09.get('readiness_classification', 'UNVERIFIED')}`, offline `osm_emergency_shelters_fts5` (`{shelters_txt}`) | `{m09.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#10` | Non-NFC Tablet QR Caregiver Check-In | `0.9190` | `has_nfc={m10.get('device_has_nfc', 'UNVERIFIED')} -> nfc_suppressed={m10.get('nfc_prompt_suppressed', 'UNVERIFIED')}`, `<UNTRUSTED_QR_PAYLOAD>`, WCAG AAA `{m10.get('wcag_contrast_ratio', 'UNVERIFIED')}:1` `relaxed_a11y`, `{m10.get('undo_token', 'UNVERIFIED')}` undo=`{m10_grp.get('swundo1_verified', 'UNVERIFIED')}` | `{m10.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#11` | IMU + Mag + 16 kHz Bearing Inspector | `0.9165` | IMU crest `{m11.get('imu_crest_factor', 'UNVERIFIED')}`, `60 Hz` slip `{m11.get('magnetic_slip_pct', 'UNVERIFIED')}%`, `16 kHz` THD `{m11.get('harmonic_thd_pct', 'UNVERIFIED')}%` -> `{m11.get('bearing_wear_classification', 'UNVERIFIED')}`, `HAI-DEF` disclaimer | `{m11.get('fg_v6_valid', 'UNVERIFIED')}` |",
         "",
         "## 2. 48-Row Sealed Benchmark (`bench_frontier_wave5_microapps_48.jsonl`)",
         "",
-        f"- **Rows & Balance:** `{b48.get('row_count', 0)}` rows (`8x6` balanced=`{b48.get('tracks_balanced_8x6')}`, "
-        f"`12/12` `dg1..dg12` covered=`{b48.get('all_12_device_groups_covered')}`, `6/6` languages `en,de,fr,es,ja,cs`=`{b48.get('all_6_languages_covered')}`)",
-        f"- **FunctionGemma v6 Validator:** `{fg_label}` (`{fg_rate_txt}` {fg_status.upper()})",
-        f"- **Dynamic Zero-Leakage Audit (`{b48.get('other_benchmark_files_checked', 0)}` benchmark suites + `BEHAVIORAL_PROBES_24`):** "
-        f"`{leak_label}`, `{b48.get('exact_leaks_count', 'UNMEASURED')}` exact leaks, `{b48.get('fuzzy_leaks_count', 'UNMEASURED')}` fuzzy leaks, "
-        f"`max_bench_star_jaccard={b48.get('max_bench_star_jaccard', 'UNMEASURED')}`, "
-        f"`max_probes_24_jaccard={b48.get('max_probes_24_jaccard', 'UNMEASURED')}`, "
+        f"- **Rows & Balance:** `{b48.get('row_count', 'UNVERIFIED')}` rows (`8x6` balanced=`{b48.get('tracks_balanced_8x6', 'UNVERIFIED')}`, "
+        f"all 12 `dg1..dg12` covered=`{b48.get('all_12_device_groups_covered', 'UNVERIFIED')}`, all 6 languages `en,de,fr,es,ja,cs`=`{b48.get('all_6_languages_covered', 'UNVERIFIED')}`)",
+        f"- **FunctionGemma v6 Validator:** `{fg_label}` (`{fg_rate_txt}` {fg_status_txt})",
+        f"- **Dynamic Zero-Leakage Audit (`{b48.get('other_benchmark_files_checked', 'UNVERIFIED')}` benchmark suites + `BEHAVIORAL_PROBES_24`):** "
+        f"`{leak_label}`, `{b48.get('exact_leaks_count', 'UNVERIFIED')}` exact leaks, `{b48.get('fuzzy_leaks_count', 'UNVERIFIED')}` fuzzy leaks, "
+        f"`max_bench_star_jaccard={b48.get('max_bench_star_jaccard', 'UNVERIFIED')}`, "
+        f"`max_probes_24_jaccard={b48.get('max_probes_24_jaccard', 'UNVERIFIED')}`, "
         f"{max_j_cmp}",
         "",
     ]

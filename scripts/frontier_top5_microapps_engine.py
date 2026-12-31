@@ -2072,18 +2072,36 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
 
     cv = sdfs._RgbCanvas(width, height, bg)
 
+    evaluated_pills = evaluate_frontier_top5_scorecard_pills(summary)
+    all_pills_pass = all(pst == "pass" for _, _, pst in evaluated_pills)
+    any_pill_fail = any(pst == "fail" for _, _, pst in evaluated_pills)
+    header_stripe = emerald if all_pills_pass else (crimson if any_pill_fail else amber)
+    trust_raw = str(summary.get("trust_state") or "UNVERIFIED").upper()
+    egress_raw = summary.get("zero_cloud_egress_bytes")
+    mac_raw = summary.get("zero_raw_mac_disk_bytes")
+    img_raw = summary.get("zero_persisted_image_frame_bytes")
+    pcm_raw = summary.get("zero_persisted_pcm_bytes")
+    egress_hdr = (
+        f"{egress_raw} B CLOUD EGRESS"
+        if isinstance(egress_raw, int) and not isinstance(egress_raw, bool)
+        else "EGRESS UNVERIFIED"
+    )
+    disk_hdr = (
+        f"{mac_raw} B MAC / {pcm_raw} B PCM / {img_raw} B FRAME DISK"
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in (mac_raw, img_raw, pcm_raw))
+        else "DISK PERSISTENCE UNVERIFIED"
+    )
+
     # Top Header Banner
     cv.fill_rect(20, 16, 1600, 80, panel_bg)
     cv.stroke_rect(20, 16, 1600, 80, border, 2)
-    cv.fill_rect(20, 16, 8, 80, emerald)
+    cv.fill_rect(20, 16, 8, 80, header_stripe)
     cv.draw_text(42, 30, "SELFWARE V0.9.17 - TOP-5 SR1 FRONTIER MICRO-APPS & SWQR1 PQ VERIFIER", white, scale=2)
     cv.draw_text(
         42, 66,
-        "TRUST: REFERENCE_STDLIB_VERIFIED_CALIBRATED | 0 B CLOUD EGRESS | 0 B RAW MAC / PCM / FRAME DISK",
+        f"TRUST: {trust_raw} | {egress_hdr} | {disk_hdr}",
         muted, scale=1,
     )
-
-    evaluated_pills = evaluate_frontier_top5_scorecard_pills(summary)
     pass_colors = {"fg_v6": emerald, "leakage": teal, "swqr1": indigo}
     pill_xs = [1140, 1300, 1476]
     for px, (pkey, ptxt, pstatus) in zip(pill_xs, evaluated_pills):
@@ -2126,12 +2144,19 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     cv.stroke_rect(555, 112, 530, 440, border, 2)
     cv.draw_text(571, 128, "2. #01 BLE CO-MOVEMENT & #03 ROLLING-SHUTTER PWM DFT", amber, scale=1)
 
-    ble_r = summary["top5_microapps"]["sr1_01_ble_stalker_co_movement"]
-    cv.draw_text(571, 152, f"BLE COHORTS ({ble_r['sightings_processed']} SIGHTINGS, 0B RAW MAC, >=3 ZONES & >=15M):", white, scale=1)
+    top5_map = summary.get("top5_microapps") if isinstance(summary.get("top5_microapps"), Mapping) else {}
+    ble_r = top5_map.get("sr1_01_ble_stalker_co_movement") if isinstance(top5_map.get("sr1_01_ble_stalker_co_movement"), Mapping) else {}
+    ble_sightings = ble_r.get("sightings_processed")
+    ble_hdr = (
+        f"BLE COHORTS ({ble_sightings} SIGHTINGS, 0B RAW MAC, >=3 ZONES & >=15M):"
+        if isinstance(ble_sightings, int) and not isinstance(ble_sightings, bool)
+        else "BLE COHORTS: UNVERIFIED (MISSING TELEMETRY)"
+    )
+    cv.draw_text(571, 152, ble_hdr, white if ble_r else amber, scale=1)
     ble_bars = [
-        ("STALKER ROT-MAC (4Z, 24M)", 0.99, crimson, "ALERT"),
-        ("NEIGHBOR SPEAKER (1Z, 50M)", 0.17, teal, "SUPPR"),
-        ("JOGGER PASSERBY (3Z, 6M)", 0.29, indigo, "SUPPR"),
+        ("STALKER ROT-MAC (4Z, 24M)", 0.99 if ble_r else 0.0, crimson if ble_r else amber, "ALERT" if ble_r else "UNVER"),
+        ("NEIGHBOR SPEAKER (1Z, 50M)", 0.17 if ble_r else 0.0, teal if ble_r else amber, "SUPPR" if ble_r else "UNVER"),
+        ("JOGGER PASSERBY (3Z, 6M)", 0.29 if ble_r else 0.0, indigo if ble_r else amber, "SUPPR" if ble_r else "UNVER"),
     ]
     for bi, (blbl, bsc, bcol, btag) in enumerate(ble_bars):
         by = 172 + bi * 40
@@ -2139,69 +2164,102 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         cv.draw_text(580, by + 11, blbl, white, scale=1)
         cv.fill_rect(760, by + 9, 230, 14, (14, 20, 32))
         cv.fill_rect(760, by + 9, int(230 * bsc), 14, bcol)
-        cv.draw_text(1000, by + 11, f"{bsc:.2f} {btag}", bcol, scale=1)
+        cv.draw_text(1000, by + 11, (f"{bsc:.2f} {btag}" if ble_r else btag), bcol, scale=1)
 
-    pwm_240 = summary["top5_microapps"]["sr1_03_pwm_flicker_comfort_guard"]["harsh_240hz_oled"]
-    pwm_1920 = summary["top5_microapps"]["sr1_03_pwm_flicker_comfort_guard"]["benign_1920hz_hf"]
-    cv.draw_text(571, 306, "PWM FLICKER DFT (100..2400 HZ, READOUT 14.4 KHZ, NYQUIST 7.2 KHZ OK):", white, scale=1)
+    m03_map = top5_map.get("sr1_03_pwm_flicker_comfort_guard") if isinstance(top5_map.get("sr1_03_pwm_flicker_comfort_guard"), Mapping) else {}
+    pwm_240 = m03_map.get("harsh_240hz_oled") if isinstance(m03_map.get("harsh_240hz_oled"), Mapping) else {}
+    pwm_1920 = m03_map.get("benign_1920hz_hf") if isinstance(m03_map.get("benign_1920hz_hf"), Mapping) else {}
+    has_pwm = "dominant_pwm_hz" in pwm_240 and "modulation_depth_pct" in pwm_240 and "dominant_pwm_hz" in pwm_1920 and "modulation_depth_pct" in pwm_1920
+    cv.draw_text(
+        571, 306,
+        "PWM FLICKER DFT (100..2400 HZ, READOUT 14.4 KHZ, NYQUIST 7.2 KHZ):" if has_pwm else "PWM FLICKER DFT: UNVERIFIED",
+        white if has_pwm else amber, scale=1,
+    )
     cv.fill_rect(571, 326, 496, 208, card_bg)
     cv.stroke_rect(571, 326, 496, 208, border, 1)
     freq_bins_demo = [
-        ("120HZ", 8.0, teal),
-        (f"{round(pwm_240['dominant_pwm_hz'])}HZ", float(pwm_240["modulation_depth_pct"]), crimson),
-        ("480HZ", 14.0, teal),
-        ("960HZ", 11.0, teal),
-        ("1440HZ", 9.0, emerald),
-        (f"{round(pwm_1920['dominant_pwm_hz'])}HZ", float(pwm_1920["modulation_depth_pct"]), emerald),
-        ("2400HZ", 5.0, emerald),
+        ("120HZ", 8.0 if has_pwm else 0.0, teal if has_pwm else amber),
+        (f"{round(float(pwm_240.get('dominant_pwm_hz', 240)))}HZ", float(pwm_240.get("modulation_depth_pct", 0.0)), crimson if has_pwm else amber),
+        ("480HZ", 14.0 if has_pwm else 0.0, teal if has_pwm else amber),
+        ("960HZ", 11.0 if has_pwm else 0.0, teal if has_pwm else amber),
+        ("1440HZ", 9.0 if has_pwm else 0.0, emerald if has_pwm else amber),
+        (f"{round(float(pwm_1920.get('dominant_pwm_hz', 1920)))}HZ", float(pwm_1920.get("modulation_depth_pct", 0.0)), emerald if has_pwm else amber),
+        ("2400HZ", 5.0 if has_pwm else 0.0, emerald if has_pwm else amber),
     ]
     for fi, (flbl, fdepth, fcol) in enumerate(freq_bins_demo):
         fx = 588 + fi * 68
         bh = int(min(130.0, fdepth * 1.9))
         cv.fill_rect(fx, 488 - bh, 42, bh, fcol)
         cv.draw_text(fx, 496, flbl, muted, scale=1)
-        cv.draw_text(fx, 474 - bh, f"{fdepth:.0f}%", white, scale=1)
-    cv.draw_text(584, 516, "240HZ 60% -> ELEVATED RISK (EINK_FLAT) | 1920HZ 13% -> IEEE-1789 NOEL", amber, scale=1)
+        cv.draw_text(fx, 474 - bh, (f"{fdepth:.0f}%" if has_pwm else "?"), white, scale=1)
+    cv.draw_text(
+        584, 516,
+        "240HZ 60% -> ELEVATED RISK (EINK_FLAT) | 1920HZ 13% -> IEEE-1789 NOEL" if has_pwm else "PWM COMFORT CLASSIFICATION UNVERIFIED",
+        amber, scale=1,
+    )
 
     # Panel C (1105..1620, 112..552): #04 TurboQuant RAM & #05 Speech-Band NIOSH Masker
     cv.fill_rect(1105, 112, 515, 440, panel_bg)
     cv.stroke_rect(1105, 112, 515, 440, border, 2)
     cv.draw_text(1121, 128, "3. #04 LOW-RAM TURBOQUANT & #05 NIOSH <=75DBA MASKER", amber, scale=1)
 
-    r04_5 = summary["top5_microapps"]["sr1_04_low_ram_turboquant_ocr_survival"]["dg5_820mb"]
-    r04_6 = summary["top5_microapps"]["sr1_04_low_ram_turboquant_ocr_survival"]["dg6_1180mb"]
+    m04_map = top5_map.get("sr1_04_low_ram_turboquant_ocr_survival") if isinstance(top5_map.get("sr1_04_low_ram_turboquant_ocr_survival"), Mapping) else {}
+    r04_5 = m04_map.get("dg5_820mb") if isinstance(m04_map.get("dg5_820mb"), Mapping) else {}
+    r04_6 = m04_map.get("dg6_1180mb") if isinstance(m04_map.get("dg6_1180mb"), Mapping) else {}
+    has_r04 = "avail_ram_mb" in r04_5 and "kv_mode" in r04_5 and "avail_ram_mb" in r04_6 and "kv_mode" in r04_6
     cv.fill_rect(1121, 152, 482, 174, card_bg)
     cv.stroke_rect(1121, 152, 482, 174, border, 1)
     cv.draw_text(1133, 164, "AVAIL RAM < 1800 MB SURVIVAL GATE (DH2 + LT4):", white, scale=1)
-    ram_rows = [
-        ("F16 / Q8_0 KV REQUEST", "REJECTED FAIL-CLOSED", crimson, 440),
-        (f"DG5 ({int(r04_5['avail_ram_mb'])}MB) -> {r04_5['kv_mode'].upper()}", f"LOOPS={r04_5['max_loops']} EINK_FLAT", emerald, 200),
-        (f"DG6 ({int(r04_6['avail_ram_mb'])}MB) -> {r04_6['kv_mode'].upper()}", f"LOOPS={r04_6['max_loops']} COMPACT", teal, 285),
-    ]
+    ram_rows = (
+        [
+            ("F16 / Q8_0 KV REQUEST", "REJECTED FAIL-CLOSED", crimson, 440),
+            (f"DG5 ({int(r04_5['avail_ram_mb'])}MB) -> {str(r04_5['kv_mode']).upper()}", f"LOOPS={r04_5.get('max_loops', '?')} EINK_FLAT", emerald, 200),
+            (f"DG6 ({int(r04_6['avail_ram_mb'])}MB) -> {str(r04_6['kv_mode']).upper()}", f"LOOPS={r04_6.get('max_loops', '?')} COMPACT", teal, 285),
+        ]
+        if has_r04
+        else [
+            ("F16 / Q8_0 KV REQUEST", "UNVERIFIED", amber, 0),
+            ("DG5 LOW-RAM SURVIVAL", "UNVERIFIED", amber, 0),
+            ("DG6 LOW-RAM SURVIVAL", "UNVERIFIED", amber, 0),
+        ]
+    )
     for ri, (rlbl, rstat, rcol, rw) in enumerate(ram_rows):
         ry = 186 + ri * 44
         cv.draw_text(1133, ry, f"{rlbl}: {rstat}", white, scale=1)
         cv.fill_rect(1133, ry + 16, 450, 12, (14, 20, 32))
         cv.fill_rect(1133, ry + 16, min(450, rw), 12, rcol)
 
-    r05_a = summary["top5_microapps"]["sr1_05_acoustic_pomodoro_speech_masker"]["active_office_chatter"]
+    m05_map = top5_map.get("sr1_05_acoustic_pomodoro_speech_masker") if isinstance(top5_map.get("sr1_05_acoustic_pomodoro_speech_masker"), Mapping) else {}
+    r05_a = m05_map.get("active_office_chatter") if isinstance(m05_map.get("active_office_chatter"), Mapping) else {}
+    has_r05 = "speech_band_power_ratio" in r05_a and "target_masker_output_dba" in r05_a
+    undo05_raw = m05_map.get("one_tap_undo_verified")
+    undo05_tag = "VERIFIED" if undo05_raw is True else ("FAIL" if undo05_raw is False else "UNVERIFIED")
     cv.fill_rect(1121, 340, 482, 194, card_bg)
     cv.stroke_rect(1121, 340, 482, 194, border, 1)
     cv.draw_text(1133, 354, "300-3400 HZ SPEECH FFT & NIOSH <=75.0 DBA CEILING:", white, scale=1)
     cv.draw_text(
         1133, 374,
-        f"SPEECH RATIO={r05_a['speech_band_power_ratio']:.2f} | SNR={r05_a['speech_band_snr_db']:.1f}DB | 0B PCM DISK",
-        muted, scale=1,
+        (
+            f"SPEECH RATIO={float(r05_a['speech_band_power_ratio']):.2f} | SNR={float(r05_a.get('speech_band_snr_db', 0.0)):.1f}DB | 0B PCM DISK"
+            if has_r05
+            else "SPEECH FFT & NIOSH TELEMETRY UNVERIFIED"
+        ),
+        muted if has_r05 else amber, scale=1,
     )
     # dBA gauge 0..100 mapped across 440 px
     cv.fill_rect(1133, 404, 440, 26, (14, 20, 32))
-    out_w = int(440 * (float(r05_a["target_masker_output_dba"]) / 100.0))
+    out_w = int(440 * (float(r05_a["target_masker_output_dba"]) / 100.0)) if has_r05 else 0
     ceil_x = 1133 + int(440 * (NIOSH_SAFE_CEILING_DBA / 100.0))
-    cv.fill_rect(1133, 404, out_w, 26, emerald)
+    if out_w > 0:
+        cv.fill_rect(1133, 404, out_w, 26, emerald)
     cv.fill_rect(ceil_x, 396, 4, 42, crimson)
-    cv.draw_text(1133, 442, f"MASKER OUTPUT: {r05_a['target_masker_output_dba']:.1f} DBA (HARD CAP 75.0 DBA)", emerald, scale=1)
-    cv.draw_text(1133, 464, "QUIET HRS 22:00-07:00 SUPPRESSED: YES", teal, scale=1)
-    cv.draw_text(1133, 486, "ANTI-NAG CAP <= 3/DAY + 1-TAP UNDO(): VERIFIED", white, scale=1)
+    cv.draw_text(
+        1133, 442,
+        f"MASKER OUTPUT: {float(r05_a['target_masker_output_dba']):.1f} DBA (HARD CAP 75.0 DBA)" if has_r05 else "MASKER OUTPUT: UNVERIFIED",
+        emerald if has_r05 else amber, scale=1,
+    )
+    cv.draw_text(1133, 464, "QUIET HRS 22:00-07:00 SUPPRESSED: YES" if has_r05 else "QUIET HRS GATE: UNVERIFIED", teal if has_r05 else amber, scale=1)
+    cv.draw_text(1133, 486, f"ANTI-NAG CAP <= 3/DAY + 1-TAP UNDO(): {undo05_tag}", white if undo05_raw is True else amber, scale=1)
     cv.draw_text(1133, 508, "NON-DIAGNOSTIC HAI-DEF NOTICE ATTACHED", amber, scale=1)
 
     # Panel D (20..805, 570..1020): SWQR1 Multi-QR SWPQP1 Selective-Disclosure Pipeline
@@ -2209,12 +2267,29 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     cv.stroke_rect(20, 570, 785, 450, border, 2)
     cv.draw_text(36, 586, "4. SWQR1 MULTI-QR SWPQP1 SELECTIVE-DISCLOSURE VERIFIER (0 B NETWORK EGRESS)", amber, scale=1)
 
-    qr_info = summary["swqr1_multi_qr_codec"]
+    qr_info = summary.get("swqr1_multi_qr_codec") if isinstance(summary.get("swqr1_multi_qr_codec"), Mapping) else {}
+    pill_by_key = {k: (lbl, st) for k, lbl, st in evaluated_pills}
+    qr_status = pill_by_key["swqr1"][1]
+    qr_frame_cnt = qr_info.get("frame_count", "?")
+    qr_sample_hdr = qr_info.get("sample_frame_header", "UNVERIFIED")
+    ooo_raw = qr_info.get("out_of_order_verified")
+    exp_b_raw = qr_info.get("exposed_undisclosed_bytes")
+    if ooo_raw is True and exp_b_raw == 0:
+        ooo_res, ooo_col = "PASS (0 B UNDISCLOSED)", emerald
+    elif ooo_raw is False or (isinstance(exp_b_raw, int) and exp_b_raw > 0):
+        ooo_res, ooo_col = "FAIL", crimson
+    else:
+        ooo_res, ooo_col = "UNVERIFIED", amber
+    crc_raw = qr_info.get("tamper_1bit_crc_rejected")
+    chal_raw = qr_info.get("tamper_challenge_rejected")
+    crc_res, crc_col = ("FAIL-CLOSED REJECTED", crimson) if crc_raw is True else (("TAMPER NOT REJECTED (FAIL)", crimson) if crc_raw is False else ("UNVERIFIED", amber))
+    chal_res, chal_col = ("FAIL-CLOSED REJECTED", crimson) if chal_raw is True else (("REPLAY NOT REJECTED (FAIL)", crimson) if chal_raw is False else ("UNVERIFIED", amber))
+
     stages = [
         ("SWPQP1 ENVELOPE", "PK 1952B+SIG 3309B", indigo),
-        ("SWQR1 CHUNKER", f"{qr_info['frame_count']} QR FRAMES+CRC32", teal),
+        ("SWQR1 CHUNKER", f"{qr_frame_cnt} QR FRAMES+CRC32", teal),
         ("SHUFFLE BUFFER", "OUT-OF-ORDER SORT", amber),
-        ("PQP1..5 VERIFY", "0B NET / 0B LEAK", emerald),
+        ("PQP1..5 VERIFY", "0B NET / 0B LEAK" if qr_status == "pass" else qr_status.upper(), emerald if qr_status == "pass" else (crimson if qr_status == "fail" else amber)),
     ]
     for si, (st1, st2, scol) in enumerate(stages):
         sx = 36 + si * 190
@@ -2223,14 +2298,14 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         cv.draw_text(sx + 10, 630, st1, white, scale=1)
         cv.draw_text(sx + 10, 650, st2, muted, scale=1)
 
-    cv.draw_text(36, 694, f"WIRE FORMAT: SWQR1|<IDX>/<TOTAL>|<CRC32_HEX8>|<BASE64URL>  (SAMPLE: {qr_info['sample_frame_header']})", muted, scale=1)
+    cv.draw_text(36, 694, f"WIRE FORMAT: SWQR1|<IDX>/<TOTAL>|<CRC32_HEX8>|<BASE64URL>  (SAMPLE: {qr_sample_hdr})", muted, scale=1)
 
     tamper_matrix = [
-        ("OUT-OF-ORDER REASSEMBLY (2/6 CLAIMS DISCLOSED)", "VERIFIED PASS (0 B UNDISCLOSED)", emerald),
-        ("1-BIT CRC32 / CANONICAL BASE64URL PAD TAMPER", "FAIL-CLOSED REJECTED", crimson),
-        ("1-BIT BLINDED 0X00/0X01 MERKLE SIBLING TAMPER", "FAIL-CLOSED REJECTED", crimson),
-        ("CHALLENGE NONCE REPLAY / EXPIRED PROOF TTL", "FAIL-CLOSED REJECTED", crimson),
-        ("PQP1 SECRET SEED / UNDISCLOSED CLAIM PLAINTEXT", "FAIL-CLOSED REJECTED", crimson),
+        ("OUT-OF-ORDER REASSEMBLY (2/6 CLAIMS DISCLOSED)", ooo_res, ooo_col),
+        ("1-BIT CRC32 / CANONICAL BASE64URL PAD TAMPER", crc_res, crc_col),
+        ("1-BIT BLINDED 0X00/0X01 MERKLE SIBLING TAMPER", crc_res, crc_col),
+        ("CHALLENGE NONCE REPLAY / EXPIRED PROOF TTL", chal_res, chal_col),
+        ("PQP1 SECRET SEED / UNDISCLOSED CLAIM PLAINTEXT", ooo_res if ooo_raw is not True else "FAIL-CLOSED REJECTED", crimson if ooo_raw is True else ooo_col),
     ]
     for ti, (tlbl, tres, tcol) in enumerate(tamper_matrix):
         ty = 720 + ti * 56
@@ -2242,7 +2317,6 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
 
     # Panel E (825..1620, 570..1020): 48-Row Sealed Benchmark & 12-DG Matrix
     bench = summary.get("sealed_benchmark_48") if isinstance(summary.get("sealed_benchmark_48"), Mapping) else {}
-    pill_by_key = {k: (lbl, st) for k, lbl, st in evaluated_pills}
     fg_status = pill_by_key["fg_v6"][1]
     leak_status = pill_by_key["leakage"][1]
     raw_max_j = bench.get("max_cross_corpus_jaccard")
@@ -2254,7 +2328,9 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
     cv.draw_text(841, 586, f"5. SEALED 48-ROW BENCHMARK ({pill_by_key['fg_v6'][0]} | {pill_by_key['leakage'][0]})", amber, scale=1)
 
     t_counts = bench.get("track_counts") if isinstance(bench.get("track_counts"), Mapping) else {}
-    cv.draw_text(841, 614, f"BALANCED TRACKS (8 ROWS X 6 = 48, FG-V6 {fg_status.upper()}):", white, scale=1)
+    obs_rows = bench.get("row_count")
+    rows_hdr = f"{obs_rows} ROWS" if isinstance(obs_rows, int) and not isinstance(obs_rows, bool) else "ROWS UNVERIFIED"
+    cv.draw_text(841, 614, f"TRACK COVERAGE ({rows_hdr}, FG-V6 {fg_status.upper()}):", white, scale=1)
     short_trk = [
         ("SR1 #01 BLE CO-MOVE", int(t_counts.get("sr1_01_ble_stalker_co_movement", 0)), emerald),
         ("SR1 #02 NFC+HAPTIC", int(t_counts.get("sr1_02_nfc_haptic_eyesfree_checkpoint", 0)), teal),
@@ -2271,8 +2347,10 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
         cv.fill_rect(1010, ky + 8, bar_w, 14, kcol if kcnt == 8 else amber)
         cv.draw_text(1170, ky + 10, f"{kcnt}/8", white, scale=1)
 
-    cv.draw_text(1235, 614, "12/12 DEVICE GROUPS (4 EACH):", white, scale=1)
     dg_counts = bench.get("device_group_counts") if isinstance(bench.get("device_group_counts"), Mapping) else {}
+    covered_dgs = sum(1 for dg_full in fg6.CANONICAL_FG_12_DEVICE_GROUPS if int(dg_counts.get(dg_full, 0)) == 4)
+    dg_hdr = f"{covered_dgs}/12 DEVICE GROUPS (4 EACH):" if dg_counts else "DEVICE GROUPS (UNVERIFIED):"
+    cv.draw_text(1235, 614, dg_hdr, white if dg_counts else amber, scale=1)
     for di, dg_full in enumerate(fg6.CANONICAL_FG_12_DEVICE_GROUPS):
         col_i = di % 2
         row_i = di // 2
@@ -2329,17 +2407,25 @@ def render_frontier_top5_telemetry_png(summary: Mapping[str, Any]) -> bytes:
 
 def build_frontier_top5_markdown_report(summary: Mapping[str, Any], out_dir: Path) -> str:
     """Render concise, AGENTS.md Rule 3 honest Markdown report for Wave 4 Top-5 SR1 Micro-Apps."""
-    b48 = summary.get("sealed_benchmark_48") or {}
-    qr = summary["swqr1_multi_qr_codec"]
-    m1 = summary["top5_microapps"]["sr1_01_ble_stalker_co_movement"]
-    m2 = summary["top5_microapps"]["sr1_02_nfc_haptic_eyesfree_checkpoint"]
-    m3 = summary["top5_microapps"]["sr1_03_pwm_flicker_comfort_guard"]
-    m4 = summary["top5_microapps"]["sr1_04_low_ram_turboquant_ocr_survival"]
-    m5 = summary["top5_microapps"]["sr1_05_acoustic_pomodoro_speech_masker"]
+    b48 = summary.get("sealed_benchmark_48") if isinstance(summary.get("sealed_benchmark_48"), Mapping) else {}
+    qr = summary.get("swqr1_multi_qr_codec") if isinstance(summary.get("swqr1_multi_qr_codec"), Mapping) else {}
+    top5 = summary.get("top5_microapps") if isinstance(summary.get("top5_microapps"), Mapping) else {}
+    m1 = top5.get("sr1_01_ble_stalker_co_movement") if isinstance(top5.get("sr1_01_ble_stalker_co_movement"), Mapping) else {}
+    m2 = top5.get("sr1_02_nfc_haptic_eyesfree_checkpoint") if isinstance(top5.get("sr1_02_nfc_haptic_eyesfree_checkpoint"), Mapping) else {}
+    m2_qr = m2.get("tablet_qr_fallback") if isinstance(m2.get("tablet_qr_fallback"), Mapping) else {}
+    m2_nfc = m2.get("iphone_native_nfc") if isinstance(m2.get("iphone_native_nfc"), Mapping) else {}
+    m3 = top5.get("sr1_03_pwm_flicker_comfort_guard") if isinstance(top5.get("sr1_03_pwm_flicker_comfort_guard"), Mapping) else {}
+    m3_240 = m3.get("harsh_240hz_oled") if isinstance(m3.get("harsh_240hz_oled"), Mapping) else {}
+    m4 = top5.get("sr1_04_low_ram_turboquant_ocr_survival") if isinstance(top5.get("sr1_04_low_ram_turboquant_ocr_survival"), Mapping) else {}
+    m4_5 = m4.get("dg5_820mb") if isinstance(m4.get("dg5_820mb"), Mapping) else {}
+    m5 = top5.get("sr1_05_acoustic_pomodoro_speech_masker") if isinstance(top5.get("sr1_05_acoustic_pomodoro_speech_masker"), Mapping) else {}
+    m5_act = m5.get("active_office_chatter") if isinstance(m5.get("active_office_chatter"), Mapping) else {}
 
     pill_map = {k: (lbl, st) for k, lbl, st in evaluate_frontier_top5_scorecard_pills(summary)}
-    fg_badge = pill_map["fg_v6"][1].upper()
-    leak_badge = pill_map["leakage"][1].upper()
+    fg_lbl, fg_st = pill_map["fg_v6"]
+    leak_lbl, leak_st = pill_map["leakage"]
+    fg_badge = fg_st.upper()
+    leak_badge = leak_st.upper()
     max_cc_raw = b48.get("max_cross_corpus_jaccard")
     max_cc_str = (
         f"max_cross_corpus_jaccard={max_cc_raw} ({leak_badge})"
@@ -2352,38 +2438,43 @@ def build_frontier_top5_markdown_report(summary: Mapping[str, Any], out_dir: Pat
         if isinstance(fg_rate_raw, (int, float)) and not isinstance(fg_rate_raw, bool)
         else fg_badge
     )
+    trust_state = summary.get("trust_state", "UNVERIFIED")
+    evidence_basis = summary.get("evidence_basis", "UNVERIFIED")
+    egress_b = summary.get("zero_cloud_egress_bytes", "UNVERIFIED")
+    mac_b = summary.get("zero_raw_mac_disk_bytes", "UNVERIFIED")
+    img_b = summary.get("zero_persisted_image_frame_bytes", "UNVERIFIED")
+    pcm_b = summary.get("zero_persisted_pcm_bytes", "UNVERIFIED")
 
     lines = [
         "# Wave 4 — Top-5 `SR1` Frontier Micro-Apps Reference Engine, `SWQR1` PQ Verifier & 48-Row Benchmark",
         "",
-        f"- **Trust State (AGENTS.md Rule 3):** `{summary['trust_state']}` (`{summary['evidence_basis']}`)",
+        f"- **Trust State (AGENTS.md Rule 3):** `{trust_state}` (`{evidence_basis}`)",
         f"- **Telemetry Dashboard:** `{(out_dir / 'frontier_top5_telemetry_chart.png')}` (`1640x1040` pure-stdlib PNG)",
-        f"- **Zero-Egress & Zero-Persistence Proof:** `{summary['zero_cloud_egress_bytes']} B` cloud egress | "
-        f"`{summary['zero_raw_mac_disk_bytes']} B` raw MAC disk | `{summary['zero_persisted_image_frame_bytes']} B` image frames | "
-        f"`{summary['zero_persisted_pcm_bytes']} B` PCM disk",
+        f"- **Zero-Egress & Zero-Persistence Proof:** `{egress_b}` cloud egress | "
+        f"`{mac_b}` raw MAC disk | `{img_b}` image frames | `{pcm_b}` PCM disk",
         "",
         "## 1. Top-5 `SR1` Frontier Micro-Apps Reference Telemetry",
         "",
         "| Rank | Micro-App | Pareto `S` | Key Deterministic Invariants Verified | `fg_v6` Valid |",
         "|---:|---|---:|---|---|",
-        f"| `#01` | Passive BLE Co-Movement & Stalker Scorer | `0.9720` | `tx_requested=False`, HMAC-SHA256 rolling-MAC (`0 B` raw MAC), `{m1['stalker_alert_count']}` stalker alert (`4` zones, `24m`), `{m1['stationary_neighbors_suppressed']}` stationary neighbor suppressed, `<UNTRUSTED_BLE_ADV>` | `{m1['fg_v6_valid']}` |",
-        f"| `#02` | Read-Only NFC + Haptic Checkpoint | `0.9500` | `nfc_write_requested=False`, `[45, 30, 65]` ms cadence (`dg2`), honest `{m2['tablet_qr_fallback']['checkpoint_mode']}` (`dg4`), `<UNTRUSTED_NFC_NDEF>`, 1-tap `undo()`=`{m2['one_tap_undo_verified']}` | `{m2['iphone_native_nfc']['fg_v6_valid']}` |",
-        f"| `#03` | Rolling-Shutter PWM Flicker Guard | `0.9490` | `100..2400 Hz` Hann-DFT, Nyquist `14.4 kHz >= 4.8 kHz`, `{m3['harsh_240hz_oled']['dominant_pwm_hz']} Hz` (`{m3['harsh_240hz_oled']['modulation_depth_pct']}%`) -> `{m3['harsh_240hz_oled']['comfort_classification']}`, `0 B` frame disk, `HAI-DEF` disclaimer | `{m3['harsh_240hz_oled']['fg_v6_valid']}` |",
-        f"| `#04` | Low-RAM (`dg5`/`dg6`) `TurboQuant` + OCR | `0.9430` | `avail_ram_mb < 1800` -> `{m4['dg5_820mb']['kv_mode']}`, `max_loops={m4['dg5_820mb']['max_loops']}`, `f16`/`q8_0` fail-closed, `eink_flat` compact, `<UNTRUSTED_VISION_OCR>` | `{m4['dg5_820mb']['fg_v6_valid']}` |",
-        f"| `#05` | Acoustic Pomodoro & Speech-Band Masker | `0.9405` | `300..3400 Hz` FFT, output `{m5['active_office_chatter']['target_masker_output_dba']} dBA <= 75.0 dBA` NIOSH ceiling, `0 B` PCM disk, quiet-hours + `<=3/day` anti-nag, 1-tap `undo()`=`{m5['one_tap_undo_verified']}` | `{m5['active_office_chatter']['fg_v6_valid']}` |",
+        f"| `#01` | Passive BLE Co-Movement & Stalker Scorer | `0.9720` | `tx_requested=False`, HMAC-SHA256 rolling-MAC, `{m1.get('stalker_alert_count', 'UNVERIFIED')}` stalker alert, `{m1.get('stationary_neighbors_suppressed', 'UNVERIFIED')}` stationary neighbor suppressed, `<UNTRUSTED_BLE_ADV>` | `{m1.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#02` | Read-Only NFC + Haptic Checkpoint | `0.9500` | `nfc_write_requested=False`, `[45, 30, 65]` ms cadence (`dg2`), honest `{m2_qr.get('checkpoint_mode', 'UNVERIFIED')}` (`dg4`), `<UNTRUSTED_NFC_NDEF>`, 1-tap `undo()`=`{m2.get('one_tap_undo_verified', 'UNVERIFIED')}` | `{m2_nfc.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#03` | Rolling-Shutter PWM Flicker Guard | `0.9490` | `100..2400 Hz` Hann-DFT, `{m3_240.get('dominant_pwm_hz', 'UNVERIFIED')} Hz` (`{m3_240.get('modulation_depth_pct', 'UNVERIFIED')}%`) -> `{m3_240.get('comfort_classification', 'UNVERIFIED')}`, `HAI-DEF` disclaimer | `{m3_240.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#04` | Low-RAM (`dg5`/`dg6`) `TurboQuant` + OCR | `0.9430` | `avail_ram_mb < 1800` -> `{m4_5.get('kv_mode', 'UNVERIFIED')}`, `max_loops={m4_5.get('max_loops', 'UNVERIFIED')}`, `f16`/`q8_0` fail-closed, `<UNTRUSTED_VISION_OCR>` | `{m4_5.get('fg_v6_valid', 'UNVERIFIED')}` |",
+        f"| `#05` | Acoustic Pomodoro & Speech-Band Masker | `0.9405` | `300..3400 Hz` FFT, output `{m5_act.get('target_masker_output_dba', 'UNVERIFIED')} dBA <= 75.0 dBA` NIOSH ceiling, quiet-hours + `<=3/day` anti-nag, 1-tap `undo()`=`{m5.get('one_tap_undo_verified', 'UNVERIFIED')}` | `{m5_act.get('fg_v6_valid', 'UNVERIFIED')}` |",
         "",
         "## 2. `SWQR1` Multi-QR `SWPQP1` Selective-Disclosure Codec (`PQP1..PQP5`)",
         "",
-        f"- **Wire Format:** `SWQR1|<idx>/<total>|<crc32_hex8>|<base64url>` (`{qr['frame_count']}` frames, `{qr['zlib_compressed_bytes']} B` zlib payload)",
-        f"- **Out-of-Order Reassembly:** `{qr['out_of_order_verified']}` (`disclosed_claims={json.dumps(qr['disclosed_claims'], sort_keys=True)}`)",
-        f"- **Offline Verifier Isolation:** `{qr['verifier_network_bytes']} B` network egress | `{qr['exposed_undisclosed_bytes']} B` undisclosed-claim leakage",
-        f"- **1-Bit Tamper Rejection:** CRC32/base64url pad flip rejected=`{qr['tamper_1bit_crc_rejected']}` | Challenge replay rejected=`{qr['tamper_challenge_rejected']}`",
+        f"- **Wire Format:** `SWQR1|<idx>/<total>|<crc32_hex8>|<base64url>` (`{qr.get('frame_count', 'UNVERIFIED')}` frames, `{qr.get('zlib_compressed_bytes', 'UNVERIFIED')}` zlib payload)",
+        f"- **Out-of-Order Reassembly:** `{qr.get('out_of_order_verified', 'UNVERIFIED')}` (`disclosed_claims={json.dumps(qr['disclosed_claims'], sort_keys=True) if isinstance(qr.get('disclosed_claims'), Mapping) else 'UNVERIFIED'}`)",
+        f"- **Offline Verifier Isolation:** `{qr.get('verifier_network_bytes', 'UNVERIFIED')}` network egress | `{qr.get('exposed_undisclosed_bytes', 'UNVERIFIED')}` undisclosed-claim leakage",
+        f"- **1-Bit Tamper Rejection:** CRC32/base64url pad flip rejected=`{qr.get('tamper_1bit_crc_rejected', 'UNVERIFIED')}` | Challenge replay rejected=`{qr.get('tamper_challenge_rejected', 'UNVERIFIED')}`",
         "",
         "## 3. 48-Row Sealed Benchmark (`bench_frontier_top5_microapps_48.jsonl`)",
         "",
-        f"- **Rows & Balance:** `{b48.get('row_count', 'UNVERIFIED')}` rows (`8x6` balanced=`{b48.get('tracks_balanced_8x6', 'UNVERIFIED')}`, `12/12` `dg1..dg12` covered=`{b48.get('all_12_device_groups_covered', 'UNVERIFIED')}`)",
-        f"- **FunctionGemma v6 Validator:** `{b48.get('fg_v6_valid_count', 'UNVERIFIED')}/{b48.get('row_count', 'UNVERIFIED')}` (`{fg_rate_str}`)",
-        f"- **Zero-Leakage Audit:** `{b48.get('exact_leaks_count', 'UNVERIFIED')}` exact leaks, `{b48.get('fuzzy_leaks_count', 'UNVERIFIED')}` fuzzy leaks, "
+        f"- **Rows & Balance:** `{b48.get('row_count', 'UNVERIFIED')}` rows (`8x6` balanced=`{b48.get('tracks_balanced_8x6', 'UNVERIFIED')}`, all 12 `dg1..dg12` covered=`{b48.get('all_12_device_groups_covered', 'UNVERIFIED')}`)",
+        f"- **FunctionGemma v6 Validator:** `{fg_lbl}` (`{fg_rate_str}`)",
+        f"- **Zero-Leakage Audit:** `{leak_lbl}`, `{b48.get('exact_leaks_count', 'UNVERIFIED')}` exact leaks, `{b48.get('fuzzy_leaks_count', 'UNVERIFIED')}` fuzzy leaks, "
         f"`max_bench_star_jaccard={b48.get('max_bench_star_jaccard', 'UNVERIFIED')}`, `max_probes_24_jaccard={b48.get('max_probes_24_jaccard', 'UNVERIFIED')}`, "
         f"`{max_cc_str}`",
         "",

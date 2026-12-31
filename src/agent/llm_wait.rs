@@ -156,6 +156,29 @@ impl PrefillProgressSnapshot {
         }
     }
 
+    /// Construct a snapshot directly in the active decode/reasoning phase after TTFT.
+    pub fn new_decode(
+        total_elapsed: Duration,
+        first_token_latency: Duration,
+        estimated_prompt_tokens: usize,
+        prefix_cache_reused_tokens: usize,
+        phase: LlmWaitPhase,
+    ) -> Self {
+        let mut snap = Self::new_prefill(
+            total_elapsed,
+            estimated_prompt_tokens,
+            prefix_cache_reused_tokens,
+            "",
+        );
+        snap.update_decode(
+            total_elapsed,
+            Some(first_token_latency),
+            prefix_cache_reused_tokens,
+            phase,
+        );
+        snap
+    }
+
     /// Advance the snapshot once first token or decode progress has been observed.
     pub fn update_decode(
         &mut self,
@@ -186,8 +209,16 @@ impl PrefillProgressSnapshot {
     /// prompt vs. prefix-cache token breakdown, cancel shortcut, and faster
     /// selectable `/model` alternatives when prefill exceeds threshold (`P1.7`).
     pub fn format_visible_status(&self, include_elapsed: bool) -> String {
-        let mut parts = Vec::with_capacity(5);
-        parts.push("Prefill".to_string());
+        let mut parts = Vec::with_capacity(6);
+        let is_prefill = self.prefill_phase == LlmWaitPhase::Prefill.as_str();
+        let phase_title = if is_prefill {
+            "Prefill"
+        } else if self.prefill_phase == LlmWaitPhase::Reasoning.as_str() {
+            "Reasoning"
+        } else {
+            "Decode"
+        };
+        parts.push(phase_title.to_string());
         if self.estimated_prompt_tokens > 0 {
             let prompt_compact = crate::output::live::compact_count(self.estimated_prompt_tokens);
             let cached_compact =
@@ -198,6 +229,12 @@ impl PrefillProgressSnapshot {
             let uncached_compact = crate::output::live::compact_count(uncached);
             parts.push(format!(
                 "~{prompt_compact} prompt ({cached_compact} warm prefix-cached, ~{uncached_compact} cold prefill)"
+            ));
+        }
+        if let Some(ttft_ms) = self.first_token_latency_ms {
+            parts.push(format!(
+                "TTFT {}ms · decode {}ms",
+                ttft_ms, self.decode_elapsed_ms
             ));
         }
         if include_elapsed {

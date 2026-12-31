@@ -1416,7 +1416,7 @@ fn run_engine_command_inner(
                 ))?;
                 let by_kv = &capacity_evidence.geometry_fit_by_kv_mode;
                 write_stdout_line(&format!(
-                    "  Capacity Evidence (highest={}): geometry_fit={} tok (f32={} | f16={} | q8_0={} | gsq={} | q4_rot={} | q4k2v={} | turboquant={} | q2_rot={}) | server_allocated={} | prompt_exercised={} | quality_validated={}",
+                    "  Capacity Evidence (highest={}): geometry_fit={} tok (f32={} | f16={} | q8_0={} | gsq={} | q4_rot={} | q4k2v={} | turboquant={} | q2_rot={}) | server_allocated={} | prompt_exercised={} | runtime_verified={} | quality_validated={}",
                     capacity_evidence.highest_evidence_level,
                     capacity_evidence.geometry_fit_tokens,
                     by_kv.f32,
@@ -1429,6 +1429,7 @@ fn run_engine_command_inner(
                     by_kv.q2_rot,
                     capacity_evidence.server_allocated_tokens,
                     capacity_evidence.prompt_exercised_tokens,
+                    capacity_evidence.runtime_verified_tokens,
                     capacity_evidence.quality_validated_tokens,
                 ))?;
             }
@@ -5776,6 +5777,7 @@ mod tests {
         assert_eq!(cap.server_allocated_tokens, 0);
         assert!(cap.lazy_kv_paging);
         assert_eq!(cap.prompt_exercised_tokens, 0);
+        assert_eq!(cap.runtime_verified_tokens, 0);
         assert_eq!(cap.quality_validated_tokens, 0);
         assert_ne!(
             cap.quality_validated_tokens, cap.geometry_fit_tokens,

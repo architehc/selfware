@@ -2602,7 +2602,7 @@ fn session_result_json_with_execution_truth(
                 "recommended_model": "lfm3",
                 "route_commands": [
                     "selfware guide --use lfm3",
-                    "selfware -m lfm3"
+                    "selfware --model lfm3"
                 ]
             }),
         );

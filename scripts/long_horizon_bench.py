@@ -1597,6 +1597,7 @@ def build_four_level_capacity_report(
 
     allocated_by_key: dict[tuple[str, str, str], int] = {}
     exercised_by_key: dict[tuple[str, str, str], int] = {}
+    runtime_verified_by_key: dict[tuple[str, str, str], int] = {}
     validated_by_key: dict[tuple[str, str, str], int] = {}
     kv_bytes_by_key: dict[tuple[str, str, str], int] = {}
 
@@ -1645,7 +1646,12 @@ def build_four_level_capacity_report(
         )
         if prompt_toks > 0:
             exercised_by_key[key] = max(exercised_by_key.get(key, 0), prompt_toks)
+            finish_reason = str(ev.get("finish_reason") or "").strip().lower()
+            harness_st = str(ev.get("harness_status") or "").strip().lower()
+            if finish_reason in ("stop", "tool_calls") or harness_st in ("completed", "ok"):
+                runtime_verified_by_key[key] = max(runtime_verified_by_key.get(key, 0), prompt_toks)
             if _is_passing_quality_or_needle_event(ev):
+                runtime_verified_by_key[key] = max(runtime_verified_by_key.get(key, 0), prompt_toks)
                 validated_by_key[key] = max(validated_by_key.get(key, 0), prompt_toks)
 
     cells: list[dict[str, Any]] = []
@@ -1678,8 +1684,24 @@ def build_four_level_capacity_report(
                 k = (slug, dev, kv_mode)
                 alloc_tokens = allocated_by_key.get(k, 0)
                 exercised_tokens = exercised_by_key.get(k, 0)
+                runtime_verified_tokens = runtime_verified_by_key.get(k, 0)
                 validated_tokens = validated_by_key.get(k, 0)
                 obs_kv_bytes = kv_bytes_by_key.get(k, 0)
+                if validated_tokens > 0:
+                    highest_level = "quality_validated"
+                    quality_scope = "external_oracle_passed"
+                elif runtime_verified_tokens > 0:
+                    highest_level = "runtime_verified"
+                    quality_scope = "none"
+                elif exercised_tokens > 0:
+                    highest_level = "prompt_exercised"
+                    quality_scope = "none"
+                elif alloc_tokens > 0:
+                    highest_level = "server_allocated"
+                    quality_scope = "none"
+                else:
+                    highest_level = "geometry_fit"
+                    quality_scope = "none"
 
                 cell = {
                     "slug": slug,
@@ -1691,7 +1713,10 @@ def build_four_level_capacity_report(
                     "server_allocated": alloc_tokens,
                     "lazy_kv_paging": True,
                     "prompt_exercised": exercised_tokens,
+                    "runtime_verified": runtime_verified_tokens,
                     "quality_validated": validated_tokens,
+                    "quality_validation_scope": quality_scope,
+                    "highest_evidence_level": highest_level,
                     "max_observed_kv_allocated_bytes": obs_kv_bytes,
                     "levels": {
                         "geometry_fit": {
@@ -1710,10 +1735,16 @@ def build_four_level_capacity_report(
                         "prompt_exercised": {
                             "tokens": exercised_tokens,
                         },
+                        "runtime_verified": {
+                            "tokens": runtime_verified_tokens,
+                            "implies_external_oracle_quality": False,
+                        },
                         "quality_validated": {
                             "tokens": validated_tokens,
+                            "quality_validation_scope": quality_scope,
                             "populated_from_geometry_fit": False,
                             "populated_from_server_allocated": False,
+                            "populated_from_runtime_verified_without_oracle": False,
                         },
                     },
                 }

@@ -5009,9 +5009,15 @@ def render_frontier_kinetic_scorecard_png(
     )
 
     # Header Right (Night Plate)
+    probes_hdr_list = gp.get("probes") if isinstance(gp.get("probes"), list) else []
+    probes_pass_cnt = sum(
+        1 for item in probes_hdr_list
+        if isinstance(item, Mapping) and _is_int(item.get("strict_all_hits")) and int(item["strict_all_hits"]) >= MIN_GAP_PROBE_ROWS
+    )
+    gap_hdr_txt = f"{probes_pass_cnt}/15 GAP COVERAGE" if probes_hdr_list else "GAP COVERAGE UNVERIFIED"
     cv.press_card(860, 16, 1660, 96, n_plate, n_rule)
     cv.fill_rect(866, 22, 876, 90, n_gld)
-    cv.draw_text(888, 28, "LOCAL MULTI-MODEL MIX & 15/15 GAP COVERAGE", n_ink, scale=2, max_px=756)
+    cv.draw_text(888, 28, f"LOCAL MULTI-MODEL MIX & {gap_hdr_txt}", n_ink, scale=2, max_px=756)
     leak_hdr = (
         f"{lk['sealed_benchmarks_checked_count']} SEALED SUITES {lk['exact_leaks']}E/{lk['fuzzy_leaks']}F LEAKS"
         if _is_int(lk.get("sealed_benchmarks_checked_count")) and _is_int(lk.get("exact_leaks")) and _is_int(lk.get("fuzzy_leaks"))
@@ -5154,46 +5160,91 @@ def render_frontier_kinetic_report_md(
     val_summary: Mapping[str, Any],
     scorecard_meta: Mapping[str, Any],
 ) -> str:
-    cnt = val_summary["counts"]
-    rm = val_summary["router_metrics"]
-    t2 = val_summary["tier2_ui_metrics"]
-    lk = val_summary["leakage_audit"]
-    gp = val_summary["gap_15_coverage"]
-    b48 = val_summary["bench_48_metrics"]
+    cnt = val_summary.get("counts") if isinstance(val_summary.get("counts"), Mapping) else {}
+    rm = val_summary.get("router_metrics") if isinstance(val_summary.get("router_metrics"), Mapping) else {}
+    t2 = val_summary.get("tier2_ui_metrics") if isinstance(val_summary.get("tier2_ui_metrics"), Mapping) else {}
+    lk = val_summary.get("leakage_audit") if isinstance(val_summary.get("leakage_audit"), Mapping) else {}
+    gp = val_summary.get("gap_15_coverage") if isinstance(val_summary.get("gap_15_coverage"), Mapping) else {}
+    b48 = val_summary.get("bench_48_metrics") if isinstance(val_summary.get("bench_48_metrics"), Mapping) else {}
+    files_bytes = val_summary.get("files_bytes") if isinstance(val_summary.get("files_bytes"), Mapping) else {}
+    sha_map = val_summary.get("sha256_checksums") if isinstance(val_summary.get("sha256_checksums"), Mapping) else {}
+
+    gates = evaluate_frontier_kinetic_gates(val_summary)
+    all_pass = all(st == "pass" for _, _, _, st in gates)
+    any_fail = any(st == "fail" for _, _, _, st in gates)
+    derived_status = (
+        str(val_summary["status"])
+        if isinstance(val_summary.get("status"), str) and val_summary["status"].strip() and (all_pass or val_summary["status"] != "PASS")
+        else ("PASS" if all_pass else ("FAIL" if any_fail else "UNVERIFIED"))
+    )
+    anchor_str = f"{float(rm['anchor_share_pct']):.2f}%" if _is_num(rm.get("anchor_share_pct")) else "UNVERIFIED"
+    tools_str = (
+        f"{rm['v7_anchor_tools_covered_count']}/48"
+        if _is_int(rm.get("v7_anchor_tools_covered_count"))
+        else "UNVERIFIED"
+    )
+    refusals_str = (
+        f"{rm['v7_anchor_refusals_covered_count']}/24"
+        if _is_int(rm.get("v7_anchor_refusals_covered_count"))
+        else "UNVERIFIED"
+    )
+    fg_valid_flag = rm.get("all_750_fg_v7_valid")
+    fg_valid_str = "PASS" if fg_valid_flag is True else ("FAIL" if fg_valid_flag is False else "UNVERIFIED")
+    day_c = f"{float(t2['min_day_primary_contrast']):.2f}:1" if _is_num(t2.get("min_day_primary_contrast")) else "UNVERIFIED"
+    night_c = f"{float(t2['min_night_primary_contrast']):.2f}:1" if _is_num(t2.get("min_night_primary_contrast")) else "UNVERIFIED"
+    probes = gp.get("probes") if isinstance(gp.get("probes"), list) else []
+    passing_probes = sum(
+        1 for p in probes
+        if isinstance(p, Mapping) and _is_int(p.get("strict_all_hits")) and int(p["strict_all_hits"]) >= MIN_GAP_PROBE_ROWS
+    )
+    probes_summary = (
+        f"`{passing_probes}/{len(probes)}` passing (`min = {gp.get('min_probe_strict_hits', 'UNVERIFIED')}`, `max = {gp.get('max_probe_strict_hits', 'UNVERIFIED')}` rows)"
+        if probes
+        else "`UNVERIFIED` (missing gap-probe telemetry)"
+    )
+    sc_size = scorecard_meta.get("size_bytes")
+    sc_size_str = f"{int(sc_size):,} B" if _is_int(sc_size) else "UNVERIFIED"
+
+    def _fmt_bytes(name: str) -> str:
+        val = files_bytes.get(name)
+        return f"{int(val):,}" if _is_int(val) else "UNVERIFIED"
 
     lines: List[str] = [
         "# Frontier Micro-Apps (G1-G9), Kinetic Wait-Screens & Local Multi-Model Mix SFT/DPO Dataset Report",
         "",
-        f"- **Pack ID:** `{manifest['pack_id']}` (`{manifest['schema_version']}`)",
-        f"- **Verification Status:** `{val_summary['status']}` (`{cnt['total_generated_rows']}` generated rows + `{cnt['bench_48']}` sealed OOD benchmark rows)",
-        f"- **Router SFT (`FunctionGemma v7`):** `{cnt['train_mlx']}` train + `{cnt['valid_mlx']}` valid = `{cnt['router_total']}` rows (`{rm['anchor_share_pct']:.2f}%` = `{cnt['anchor_rows']}/750` anchors covering `{rm['v7_anchor_tools_covered_count']}/48` tools & `{rm['v7_anchor_refusals_covered_count']}/24` refusal codes; `100%` passing `fgv7.validate_fg_v7_call`)",
-        f"- **Tier-2 Kinetic UI SFT (`qwen3.5-0.8b-q4_k_m` & `ouro-1.4b`):** `{cnt['tier2_qwen35_kinetic_ui_sft']}` rows across Compose, SwiftUI, and offline HTML/SVG (`0-2px` corners, Day `{t2['min_day_primary_contrast']:.2f}:1` / Night `{t2['min_night_primary_contrast']:.2f}:1` AAA, `0 B` CDN, `prefers-reduced-motion` static `0.25` safe)",
-        f"- **Sovereign Fail-Closed / Anti-Slop DPO:** `{cnt['dpo_pairs']}` preference pairs (`120` router safety/policy + `120` Tier-2 UI/micro-app anti-slop)",
-        f"- **15/15 Canonical Gap Probes (`>= 85` requirement):** `15/15` passing (`min = {gp['min_probe_strict_hits']}`, `max = {gp['max_probe_strict_hits']}` rows)",
-        f"- **Zero-Leakage Audit:** `{lk['exact_leaks']}` exact leaks, `{lk['fuzzy_leaks']}` fuzzy leaks (`Jaccard < 0.70`) across `{lk['sealed_benchmarks_checked_count']}` sealed `scripts/benchmarks/*.jsonl` suites and `{lk['redteam_probes_checked']}` red-team probes",
-        f"- **Scorecard PNG:** `{scorecard_meta['path']}` (`{scorecard_meta['width']}x{scorecard_meta['height']}` px, `{scorecard_meta['size_bytes']:,}` B)",
+        f"- **Pack ID:** `{manifest.get('pack_id', 'UNVERIFIED')}` (`{manifest.get('schema_version', 'UNVERIFIED')}`)",
+        f"- **Verification Status:** `{derived_status}` (`{cnt.get('total_generated_rows', 'UNVERIFIED')}` generated rows + `{cnt.get('bench_48', 'UNVERIFIED')}` sealed OOD benchmark rows)",
+        f"- **Router SFT (`FunctionGemma v7`):** `{cnt.get('train_mlx', 'UNVERIFIED')}` train + `{cnt.get('valid_mlx', 'UNVERIFIED')}` valid = `{cnt.get('router_total', 'UNVERIFIED')}` rows (`{anchor_str}` = `{cnt.get('anchor_rows', 'UNVERIFIED')}` anchors covering `{tools_str}` tools & `{refusals_str}` refusal codes; `fgv7.validate_fg_v7_call`=`{fg_valid_str}`)",
+        f"- **Tier-2 Kinetic UI SFT (`qwen3.5-0.8b-q4_k_m` & `ouro-1.4b`):** `{cnt.get('tier2_qwen35_kinetic_ui_sft', 'UNVERIFIED')}` rows across Compose, SwiftUI, and offline HTML/SVG (`0-2px` corners, Day `{day_c}` / Night `{night_c}` AAA, `prefers-reduced-motion`=`{t2.get('reduce_motion_static_safe_verified', 'UNVERIFIED')}`)",
+        f"- **Sovereign Fail-Closed / Anti-Slop DPO:** `{cnt.get('dpo_pairs', 'UNVERIFIED')}` preference pairs",
+        f"- **Canonical Gap Probes (`>= 85` requirement):** {probes_summary}",
+        f"- **Zero-Leakage Audit:** `{lk.get('exact_leaks', 'UNVERIFIED')}` exact leaks, `{lk.get('fuzzy_leaks', 'UNVERIFIED')}` fuzzy leaks (`Jaccard < 0.70`) across `{lk.get('sealed_benchmarks_checked_count', 'UNVERIFIED')}` sealed `scripts/benchmarks/*.jsonl` suites and `{lk.get('redteam_probes_checked', 'UNVERIFIED')}` red-team probes",
+        f"- **Scorecard PNG:** `{scorecard_meta.get('path', 'UNVERIFIED')}` (`{scorecard_meta.get('width', 'UNVERIFIED')}x{scorecard_meta.get('height', 'UNVERIFIED')}` px, `{sc_size_str}`)",
         "",
         "## 1. Files, Row Counts & SHA-256 Checksums",
         "",
         "| File | Rows | Bytes | SHA-256 |",
         "|---|---:|---:|---|",
-        f"| `train_mlx.jsonl` | {cnt['train_mlx']} | {val_summary['files_bytes']['train_mlx.jsonl']:,} | `{val_summary['sha256_checksums']['train_mlx.jsonl']}` |",
-        f"| `valid_mlx.jsonl` | {cnt['valid_mlx']} | {val_summary['files_bytes']['valid_mlx.jsonl']:,} | `{val_summary['sha256_checksums']['valid_mlx.jsonl']}` |",
-        f"| `tier2_qwen35_kinetic_ui_sft.jsonl` | {cnt['tier2_qwen35_kinetic_ui_sft']} | {val_summary['files_bytes']['tier2_qwen35_kinetic_ui_sft.jsonl']:,} | `{val_summary['sha256_checksums']['tier2_qwen35_kinetic_ui_sft.jsonl']}` |",
-        f"| `dpo_pairs.jsonl` | {cnt['dpo_pairs']} | {val_summary['files_bytes']['dpo_pairs.jsonl']:,} | `{val_summary['sha256_checksums']['dpo_pairs.jsonl']}` |",
-        f"| `bench_kinetic_waitscreens_and_model_mix_48.jsonl` | {cnt['bench_48']} | {val_summary['files_bytes']['bench_kinetic_waitscreens_and_model_mix_48.jsonl']:,} | `{val_summary['sha256_checksums']['bench_kinetic_waitscreens_and_model_mix_48.jsonl']}` |",
+        f"| `train_mlx.jsonl` | {cnt.get('train_mlx', 'UNVERIFIED')} | {_fmt_bytes('train_mlx.jsonl')} | `{sha_map.get('train_mlx.jsonl', 'UNVERIFIED')}` |",
+        f"| `valid_mlx.jsonl` | {cnt.get('valid_mlx', 'UNVERIFIED')} | {_fmt_bytes('valid_mlx.jsonl')} | `{sha_map.get('valid_mlx.jsonl', 'UNVERIFIED')}` |",
+        f"| `tier2_qwen35_kinetic_ui_sft.jsonl` | {cnt.get('tier2_qwen35_kinetic_ui_sft', 'UNVERIFIED')} | {_fmt_bytes('tier2_qwen35_kinetic_ui_sft.jsonl')} | `{sha_map.get('tier2_qwen35_kinetic_ui_sft.jsonl', 'UNVERIFIED')}` |",
+        f"| `dpo_pairs.jsonl` | {cnt.get('dpo_pairs', 'UNVERIFIED')} | {_fmt_bytes('dpo_pairs.jsonl')} | `{sha_map.get('dpo_pairs.jsonl', 'UNVERIFIED')}` |",
+        f"| `bench_kinetic_waitscreens_and_model_mix_48.jsonl` | {cnt.get('bench_48', 'UNVERIFIED')} | {_fmt_bytes('bench_kinetic_waitscreens_and_model_mix_48.jsonl')} | `{sha_map.get('bench_kinetic_waitscreens_and_model_mix_48.jsonl', 'UNVERIFIED')}` |",
         "",
-        "## 2. 15 Canonical Gap Probes Coverage (`>= 85` Rows Across 1,240 Generated Rows)",
+        "## 2. 15 Canonical Gap Probes Coverage (`>= 85` Rows Across Generated Rows)",
         "",
         "| # | Probe ID | Required Sub-Tokens | Train | Valid | Tier-2 UI | DPO | Strict All-Token Rows | Status |",
         "|---:|---|---|---:|---:|---:|---:|---:|---|",
     ]
-    for p in gp["probes"]:
-        bs = p["by_split_strict"]
-        toks = ", ".join(f"`{t}`" for t in p["required_all_tokens"])
+    if not probes:
+        lines.append("| - | `UNVERIFIED` | `UNVERIFIED` | - | - | - | - | **UNVERIFIED** | `UNVERIFIED` |")
+    for p in probes:
+        bs = p.get("by_split_strict") if isinstance(p.get("by_split_strict"), Mapping) else {}
+        req_toks = p.get("required_all_tokens") if isinstance(p.get("required_all_tokens"), list) else []
+        toks = ", ".join(f"`{t}`" for t in req_toks) or "`UNVERIFIED`"
         lines.append(
-            f"| {p['index']} | `{p['id']}` | {toks} | {bs['train_mlx']} | {bs['valid_mlx']} | "
-            f"{bs['tier2_qwen35_kinetic_ui_sft']} | {bs['dpo_pairs']} | **{p['strict_all_hits']}** | `{p['coverage_status']}` |"
+            f"| {p.get('index', '?')} | `{p.get('id', 'UNVERIFIED')}` | {toks} | {bs.get('train_mlx', '?')} | {bs.get('valid_mlx', '?')} | "
+            f"{bs.get('tier2_qwen35_kinetic_ui_sft', '?')} | {bs.get('dpo_pairs', '?')} | **{p.get('strict_all_hits', 'UNVERIFIED')}** | `{p.get('coverage_status', 'UNVERIFIED')}` |"
         )
 
     lines.extend([
@@ -5203,8 +5254,12 @@ def render_frontier_kinetic_report_md(
         "| Suite | Rows | Languages | Max Internal Jaccard |",
         "|---|---:|---|---:|",
     ])
-    for s_name, s_cnt in b48["suite_counts"].items():
-        lines.append(f"| `{s_name}` | {s_cnt} | `en,de,fr,es,ja,cs` | `{b48['max_internal_jaccard']:.4f}` |")
+    suite_counts = b48.get("suite_counts") if isinstance(b48.get("suite_counts"), Mapping) else {}
+    b48_int_j = f"{float(b48['max_internal_jaccard']):.4f}" if _is_num(b48.get("max_internal_jaccard")) else "UNVERIFIED"
+    if not suite_counts:
+        lines.append(f"| `UNVERIFIED` | UNVERIFIED | `UNVERIFIED` | `{b48_int_j}` |")
+    for s_name, s_cnt in suite_counts.items():
+        lines.append(f"| `{s_name}` | {s_cnt} | `en,de,fr,es,ja,cs` | `{b48_int_j}` |")
     return NL.join(lines) + NL
 
 

@@ -423,6 +423,25 @@ pub(super) fn task_requests_readback_verification(task_context: &str) -> bool {
         })
 }
 
+/// Deterministically recommend the local model tier (`"functiongemma"` vs `"lfm3"`)
+/// for `task` in `workspace_root`: bounded read-only tasks and single-file
+/// surgical replacements fit `FunctionGemma-270M`, while multi-file or open-ended
+/// code mutations route directly to `LFM3`.
+pub fn recommend_local_model_for_task(
+    task: &str,
+    workspace_root: &std::path::Path,
+) -> &'static str {
+    if !super::tool_dispatch::task_is_read_only_inspection(task)
+        && !Agent::task_prompt_is_readonly_exact_inspection(task)
+        && super::tool_dispatch::task_requires_mutation(task)
+        && extract_bounded_reflex_edit_spec(task, workspace_root).is_none()
+    {
+        "lfm3"
+    } else {
+        "functiongemma"
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BoundedReflexEditSpec {
     target_file: String,
@@ -4000,7 +4019,7 @@ impl Agent {
         let root = self.tools.workspace_root().path();
         let Some(spec) = extract_bounded_reflex_edit_spec(task, &root) else {
             return Some(Err(anyhow::anyhow!(
-                "UnsupportedCapability: FunctionGemma-270M (`{}`) is a bounded Tier-1 setup/tool router (512-token local SWA) and refuses multi-file or open-ended code edits by design. Route coding tasks to LFM3: run `selfware guide --use lfm3` (or one-shot `selfware -m lfm3 -p \"...\"`).",
+                "UnsupportedCapability: FunctionGemma-270M (`{}`) is a bounded Tier-1 setup/tool router (512-token local SWA) and refuses multi-file or open-ended code edits by design. Route coding tasks to LFM3: run `selfware guide --use lfm3` (or one-shot `selfware --model lfm3 -p \"...\"`).",
                 self.config.model
             )));
         };
@@ -4333,6 +4352,8 @@ impl Agent {
             && self.latest_turn_had_redundant_readonly_tool_call()
         {
             self.arm_readonly_tool_free_finalization();
+        } else if self.should_arm_mutation_after_redundant_reads(task_description) {
+            self.arm_mutation_after_redundant_reads();
         }
 
         self.loop_control.increment_step()?;
@@ -7654,6 +7675,10 @@ impl Agent {
                                 && self.latest_turn_had_redundant_readonly_tool_call()
                             {
                                 self.arm_readonly_tool_free_finalization();
+                            } else if self
+                                .should_arm_mutation_after_redundant_reads(task_description)
+                            {
+                                self.arm_mutation_after_redundant_reads();
                             }
                             self.loop_control.increment_step()?;
                             self.reflect_on_step_boxed(step + 1).await;
@@ -8512,6 +8537,56 @@ impl Agent {
             self.messages.push(Message::user(
                 Self::READ_ONLY_FINALIZATION_DIRECTIVE.to_string(),
             ));
+        }
+    }
+
+    /// True when a mutating task has `0` mutations so far, every existing target
+    /// file mentioned in `task_description` has already been read untruncated
+    /// (`shown_lines.is_none()` in `whole_read_deliveries`), and the latest turn
+    /// was a redundant re-read (`whole` or `line_range` sub-read) of one of those files.
+    pub(super) fn should_arm_mutation_after_redundant_reads(&self, task_description: &str) -> bool {
+        if self.current_task_is_read_only()
+            || self.read_only_mode
+            || self.is_explicit_mutation_prohibited()
+            || !self.current_task_requires_mutation()
+            || self.total_mutating_tool_calls() > 0
+            || self.has_written_any_file
+            || !self.latest_turn_had_redundant_readonly_tool_call()
+        {
+            return false;
+        }
+        let mentioned = self.task_mentioned_existing_files(task_description);
+        if mentioned.is_empty() {
+            return false;
+        }
+        let root = self.tools.workspace_root().path();
+        mentioned.iter().all(|target| {
+            self.whole_read_deliveries.iter().any(|(path_key, rec)| {
+                rec.shown_lines.is_none()
+                    && !self.path_mutated_since(path_key, rec.mutation_sequence)
+                    && Self::path_matches_target(path_key, target, &root)
+            })
+        })
+    }
+
+    /// Suppress `file_read` for the single next turn and direct the model to call
+    /// `file_edit` / `file_write` using the full file contents already in context.
+    pub(super) fn arm_mutation_after_redundant_reads(&mut self) {
+        info!(
+            "Arming one-turn file_read suppression on mutating task after redundant re-read of already-delivered target file(s)"
+        );
+        self.suppress_file_read_next_turn = true;
+        const DIRECTIVE: &str = "<selfware_system_directive>\n\
+            All target file(s) mentioned in the task have already been read in full above and have not changed. \
+            Do NOT call `file_read` again right now — call `file_edit` or `file_write` immediately to apply the requested changes.\n\
+            </selfware_system_directive>";
+        let already_tailed = self.messages.last().is_some_and(|m| {
+            m.content.text().contains(
+                "All target file(s) mentioned in the task have already been read in full above",
+            )
+        });
+        if !already_tailed {
+            self.messages.push(Message::user(DIRECTIVE.to_string()));
         }
     }
 
@@ -11512,6 +11587,163 @@ mod mixed_verification_and_scout_tests {
         assert!(
             agent.config.extra_body.is_none(),
             "user base extra_body must be restored cleanly after run_task finishes"
+        );
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn w46_lfm3_multifile_redundant_subrange_read_recovers_to_edit_and_fg_routes_to_lfm3() {
+        use crate::testing::mock_api::{MockLlmServer, MockToolCall};
+
+        let _state = crate::test_support::ExecGuard::hold();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("discount.py"),
+            "def discount_cents(subtotal_cents: int) -> int:\n    return 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("checkout.py"),
+            "from discount import discount_cents\n\ndef final_total_cents(subtotal_cents: int, tax_cents: int) -> int:\n    return subtotal_cents + tax_cents\n",
+        )
+        .unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path());
+
+        let mf_task = "Use file_read and file_edit to update BOTH discount.py and checkout.py: \
+                       in discount.py make discount_cents return 500 when subtotal_cents >= 5000 else 0; \
+                       in checkout.py subtract discount_cents(subtotal_cents) from subtotal_cents before adding tax_cents. \
+                       Then use file_read to verify both files, and reply with exactly MULTIFILE_EDIT_OK.";
+        let single_task =
+            "Use file_edit to change discount.py so discount_cents returns 500 instead of 0. Reply with EDIT_OK.";
+        assert_eq!(recommend_local_model_for_task(mf_task, dir.path()), "lfm3");
+        assert_eq!(
+            recommend_local_model_for_task(single_task, dir.path()),
+            "functiongemma"
+        );
+
+        let tc = |id: &str, name: &str, args: serde_json::Value| MockToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        };
+
+        // Reproduce the exact LFM3 failure transcript:
+        // Turn 0: whole-reads both discount.py and checkout.py
+        // Turn 1: re-reads discount.py with `line_range: [1, 2]` -> must get unchanged_reread_note + 1-turn file_read suppression!
+        // Turn 2: calls file_edit on both files (`file_read` omitted from Turn 2 tools!)
+        // Turn 3: `file_read` is restored so LFM3 verifies both files
+        // Turn 4: tool-free finalization emits `MULTIFILE_EDIT_OK`, and SLQ-style `VERDICT: ALL ADDRESSED` passes audit!
+        let server = MockLlmServer::builder()
+            .with_tool_calls(vec![
+                tc("c0a", "file_read", serde_json::json!({"path": "discount.py"})),
+                tc("c0b", "file_read", serde_json::json!({"path": "checkout.py"})),
+            ])
+            .with_tool_calls(vec![tc(
+                "c1",
+                "file_read",
+                serde_json::json!({"path": "discount.py", "line_range": [1, 2]}),
+            )])
+            .with_tool_calls(vec![
+                tc(
+                    "c2a",
+                    "file_edit",
+                    serde_json::json!({
+                        "path": "discount.py",
+                        "old_str": "    return 0",
+                        "new_str": "    return 500 if subtotal_cents >= 5000 else 0"
+                    }),
+                ),
+                tc(
+                    "c2b",
+                    "file_edit",
+                    serde_json::json!({
+                        "path": "checkout.py",
+                        "old_str": "    return subtotal_cents + tax_cents",
+                        "new_str": "    return (subtotal_cents - discount_cents(subtotal_cents)) + tax_cents"
+                    }),
+                ),
+            ])
+            .with_tool_calls(vec![
+                tc("c3a", "file_read", serde_json::json!({"path": "discount.py"})),
+                tc("c3b", "file_read", serde_json::json!({"path": "checkout.py"})),
+            ])
+            .with_response("MULTIFILE_EDIT_OK")
+            .with_response("VERDICT: ALL ADDRESSED")
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.model = "LFM3-1.7B-GSQ-1GB-IQ4_XS_RCO".to_string();
+        cfg.context_length = 32_768;
+        cfg.max_tokens = 256;
+        cfg.execution_mode = crate::config::ExecutionMode::AutoEdit;
+        cfg.agent.native_function_calling = true;
+
+        let mut agent = crate::tools::workspace_root::scope(root.clone(), Agent::new(cfg))
+            .await
+            .unwrap();
+        crate::tools::workspace_root::scope(root, agent.run_task(mf_task))
+            .await
+            .expect(
+                "LFM3 multi-file task must recover from redundant line_range read and complete",
+            );
+
+        assert_eq!(agent.last_assistant_response(), "MULTIFILE_EDIT_OK");
+        assert!(
+            agent
+                .last_run_failure_mode()
+                .is_some_and(|fm| fm.is_clean_success()),
+            "audit with `VERDICT: ALL ADDRESSED` must settle as clean success without caveat"
+        );
+
+        let bodies = server.captured_request_bodies().await;
+        let plan_turn: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let plan_tools: Vec<&str> = plan_turn["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            plan_tools.len(),
+            2,
+            "LFM3 loopback planning turn must expose both file_read and file_edit: {plan_tools:?}"
+        );
+        assert!(plan_tools.contains(&"file_read") && plan_tools.contains(&"file_edit"));
+        let turn1: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let turn1_tools: Vec<&str> = turn1["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            turn1_tools.len(),
+            2,
+            "LFM3 loopback explicit-tool execution turn must scope tools to file_read + file_edit: {turn1_tools:?}"
+        );
+        let turn2: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        let turn2_tools: Vec<&str> = turn2["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            turn2_tools,
+            vec!["file_edit"],
+            "Turn 2 after redundant sub-range read must suppress file_read for 1 turn: {turn2_tools:?}"
+        );
+        let turn3: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+        let turn3_tools: Vec<&str> = turn3["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(
+            turn3_tools.contains(&"file_read"),
+            "Turn 3 after file_edit must restore file_read for readback verification: {turn3_tools:?}"
         );
         server.stop().await;
     }

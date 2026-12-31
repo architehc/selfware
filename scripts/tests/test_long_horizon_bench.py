@@ -699,6 +699,8 @@ class LongHorizonBenchHarnessTests(unittest.TestCase):
         self.assertFalse(lfm3_q8["levels"]["server_allocated"]["implies_full_context_quality"])
         self.assertEqual(lfm3_q8["prompt_exercised"], 16384)
         self.assertEqual(lfm3_q8["quality_validated"], 5146)
+        self.assertEqual(lfm3_q8["highest_evidence_level"], "quality_validated")
+        self.assertEqual(lfm3_q8["quality_validation_scope"], "external_oracle_passed")
 
         fg_tq = report["by_key"]["functiongemma|cuda|turboquant"]
         self.assertEqual(fg_tq["geometry_fit"], 32768)
@@ -706,6 +708,8 @@ class LongHorizonBenchHarnessTests(unittest.TestCase):
         self.assertTrue(fg_tq["lazy_kv_paging"])
         self.assertEqual(fg_tq["prompt_exercised"], 14)
         self.assertEqual(fg_tq["quality_validated"], 0)
+        self.assertEqual(fg_tq["quality_validation_scope"], "none")
+        self.assertNotEqual(fg_tq["highest_evidence_level"], "quality_validated")
 
         # Unrun KV modes never inherit geometry_fit or server_allocated into quality_validated
         fg_f32 = report["by_key"]["functiongemma|cpu|f32"]
