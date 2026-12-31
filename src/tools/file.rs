@@ -1188,6 +1188,7 @@ impl Tool for FileWrite {
         Ok(serde_json::json!({
             "success": true,
             "bytes_written": content_to_write.len(),
+            "total_lines": content_to_write.lines().count(),
             "path": args.path
         }))
     }
@@ -1344,6 +1345,7 @@ impl Tool for FileEdit {
         let mut result = serde_json::json!({
             "success": true,
             "matches_found": 1,
+            "total_lines": new_content.lines().count(),
             "path": args.path
         });
         if prefixes_stripped {
@@ -1685,11 +1687,21 @@ impl Tool for FileMultiEdit {
             .iter()
             .map(|(path, _)| path.to_string_lossy().into_owned())
             .collect();
+        let total_lines_by_file: serde_json::Map<String, Value> = finals
+            .iter()
+            .map(|(path, text)| {
+                (
+                    path.to_string_lossy().into_owned(),
+                    serde_json::json!(text.lines().count()),
+                )
+            })
+            .collect();
         let mut result = serde_json::json!({
             "success": true,
             "edits_applied": args.edits.len(),
             "files_changed": files_changed.len(),
-            "files": files_changed
+            "files": files_changed,
+            "total_lines_by_file": total_lines_by_file
         });
         if !stripped_edits.is_empty() {
             stripped_edits.sort_unstable();
@@ -3501,6 +3513,61 @@ mod shard_r2_t1_t6_tests {
                 .expect("read absolute state file with uncreated workspace root");
             assert_eq!(loaded, "{\"resources\":[]}\n");
             assert!(read_to_string_capped(&sym_dir.join("secret.json"), 1024 * 1024).is_err());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn w46_file_mutations_report_updated_total_lines_for_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let safety = crate::config::SafetyConfig {
+                allowed_paths: vec!["./**".to_string()],
+                ..Default::default()
+            };
+
+            let fw = FileWrite::with_safety_config(safety.clone());
+            let w_res = fw
+                .execute(serde_json::json!({
+                    "path": "checkout.py",
+                    "content": "from discount import discount_cents\n\ndef final_total_cents(subtotal_cents: int, tax_cents: int) -> int:\n    return subtotal_cents + tax_cents\n"
+                }))
+                .await
+                .unwrap();
+            assert_eq!(w_res["total_lines"], 4);
+
+            let fe = FileEdit::with_safety_config(safety.clone());
+            let e_res = fe
+                .execute(serde_json::json!({
+                    "path": "checkout.py",
+                    "old_str": "    return subtotal_cents + tax_cents",
+                    "new_str": "    discount = discount_cents(subtotal_cents)\n    return (subtotal_cents - discount) + tax_cents"
+                }))
+                .await
+                .unwrap();
+            assert_eq!(e_res["total_lines"], 5);
+
+            let fme = FileMultiEdit::with_safety_config(safety);
+            let me_res = fme
+                .execute(serde_json::json!({
+                    "edits": [{
+                        "path": "checkout.py",
+                        "old_str": "    return (subtotal_cents - discount) + tax_cents",
+                        "new_str": "    total = (subtotal_cents - discount) + tax_cents\n    return total"
+                    }]
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                me_res["total_lines_by_file"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .next()
+                    .unwrap(),
+                6
+            );
         })
         .await;
     }

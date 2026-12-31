@@ -715,9 +715,9 @@ impl Agent {
             {
                 return format!(
                     "Your {tool_name} call produced no new change (new_str matched old_str or the \
-                     replacement is already present). Read the target lines with file_read to \
-                     confirm whether the edit is already applied; if a change is still needed, \
-                     retry {tool_name} with distinct, narrow old_str and new_str."
+                     replacement is already present). Call file_read WITHOUT line_range to verify \
+                     the full current file; if the requested changes are already applied in all \
+                     target files, do NOT call {tool_name} again — provide your final response."
                 );
             }
             if error_lower.contains("syntax validation failed")

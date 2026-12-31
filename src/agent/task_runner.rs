@@ -7636,10 +7636,21 @@ impl Agent {
             if matches!(state, AgentState::Executing { .. })
                 && self.loop_control.max_iterations() > 0
                 && self.loop_control.current_iteration() >= self.loop_control.max_iterations()
-                && self.is_reflex_or_offline_fallback_active()
-                && self.read_only_evidence_ready(task_description)
             {
-                self.arm_readonly_tool_free_finalization();
+                if self.is_reflex_or_offline_fallback_active()
+                    && self.read_only_evidence_ready(task_description)
+                {
+                    self.arm_readonly_tool_free_finalization();
+                } else if super::is_local_native_coding_or_heavy_model(&self.config.model)
+                    && self.total_mutating_tool_calls() > 0
+                    && self
+                        .unmutated_explicit_target_files(task_description)
+                        .is_empty()
+                    && self.missing_required_task_tools().is_empty()
+                    && !self.task_explicitly_requires_shell_or_test_execution(task_description)
+                {
+                    self.force_tool_free_answer_next_turn = true;
+                }
             }
             self.enforce_hard_budgets_boxed(task_description).await?;
             if self.is_cancelled() {
