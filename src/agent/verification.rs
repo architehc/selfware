@@ -2235,6 +2235,7 @@ impl Agent {
                         &normalized_write,
                         &base_root,
                         true,
+                        true,
                     )
                 });
             if !has_fresh_readback {
@@ -7454,6 +7455,7 @@ pub(super) fn verified_post_write_readback_matches_disk(
     normalized_write: &Path,
     base_root: &Path,
     allow_shell_reader: bool,
+    reject_explicit_line_range: bool,
 ) -> bool {
     if !call.success {
         return false;
@@ -7488,7 +7490,9 @@ pub(super) fn verified_post_write_readback_matches_disk(
     };
 
     if call.tool_name == "file_read" {
-        if args.get("line_range").is_some_and(|range| !range.is_null()) {
+        if reject_explicit_line_range
+            && args.get("line_range").is_some_and(|range| !range.is_null())
+        {
             return false;
         }
         let Some(raw_res) = call.result.as_deref() else {

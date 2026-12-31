@@ -3296,6 +3296,7 @@ impl Agent {
                     &norm_write,
                     &root,
                     allow_shell,
+                    false,
                 )
             })
         })
@@ -3346,6 +3347,7 @@ impl Agent {
                 &target_norm,
                 &root,
                 allow_shell,
+                false,
             )
         })
     }
@@ -7596,6 +7598,27 @@ impl Agent {
                     && !self.task_explicitly_requires_shell_or_test_execution(task_description)
                 {
                     self.force_tool_free_answer_next_turn = true;
+                    const FINAL_WRAP_MARKER: &str =
+                        "All target file edits are applied and 0 tool iterations remain.";
+                    let already_injected = self.messages.last().is_some_and(|m| {
+                        m.role == "user" && m.content.text().contains(FINAL_WRAP_MARKER)
+                    });
+                    if !already_injected {
+                        let directive = if let Some(lit) =
+                            super::verification::exact_response_target(task_description)
+                                .or_else(|| extract_explicit_exact_literal(task_description))
+                                .or_else(|| self.post_mutation_exact_reply_literal())
+                        {
+                            format!(
+                                "<selfware_system_directive>\n{FINAL_WRAP_MARKER} Do not call any more tools — reply now with exact final output: {lit}\n</selfware_system_directive>"
+                            )
+                        } else {
+                            format!(
+                                "<selfware_system_directive>\n{FINAL_WRAP_MARKER} Do not call any more tools — reply now with your final response.\n</selfware_system_directive>"
+                            )
+                        };
+                        self.messages.push(Message::user(directive));
+                    }
                 }
             }
             self.enforce_hard_budgets_boxed(task_description).await?;
