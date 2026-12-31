@@ -1701,10 +1701,11 @@ impl super::Agent {
         if let Some(why) = self.side_call_no_fit(prompt_tokens, DONE_CHECK_EXPECTED_REPLY_TOKENS) {
             return Err(DoneCheckError::NoFit(why));
         }
-        let mut messages = vec![
+        let base_messages = vec![
             crate::api::types::Message::system(DONE_CHECK_SYSTEM),
-            crate::api::types::Message::user(prompt),
+            crate::api::types::Message::user(prompt.clone()),
         ];
+        let mut messages = base_messages.clone();
         let mut last_error = String::new();
         for attempt in 0..2 {
             let spec = crate::api::client::SideCall::new("done_check")
@@ -1782,12 +1783,21 @@ impl super::Agent {
                 Err(e) if attempt == 0 => {
                     tracing::warn!("done-check reply unparseable ({e}) — asking once more");
                     last_error = e;
-                    messages.push(crate::api::types::Message::assistant(cap_chars(
-                        &text, 2_000,
-                    )));
-                    messages.push(crate::api::types::Message::user(
-                        "That was not the JSON object asked for. Reply with ONLY the JSON object.",
-                    ));
+                    if text.chars().count() > 400 {
+                        messages = vec![
+                            base_messages[0].clone(),
+                            crate::api::types::Message::user(format!(
+                                "{prompt}\n\nFINAL RETRY: Your previous reply wrote prose instead of the required JSON object. Output ZERO prose and ZERO markdown fences — reply right now with ONLY the JSON object."
+                            )),
+                        ];
+                    } else {
+                        messages.push(crate::api::types::Message::assistant(cap_chars(
+                            &text, 2_000,
+                        )));
+                        messages.push(crate::api::types::Message::user(
+                            "That was not the JSON object asked for. Reply with ONLY the JSON object.",
+                        ));
+                    }
                 }
                 Err(e) => last_error = e,
             }

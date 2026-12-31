@@ -5399,7 +5399,19 @@ impl Agent {
         } else {
             REQUIREMENTS_AUDIT_MAX_TOKENS
         };
-        let prompt_token_budget = (window.saturating_mul(9) / 10).saturating_sub(reserve);
+        let use_local_direct_framing =
+            crate::agent::is_local_native_coding_or_heavy_model(&self.config.model)
+                || crate::agent::is_functiongemma_reflex_model(&self.config.model);
+        let local_footer = local_auditor_user_footer(self.input_census_note.is_some());
+        let framing_overhead = if use_local_direct_framing {
+            crate::token_count::estimate_content_tokens(LOCAL_AUDITOR_SYSTEM_PREFIX)
+                .saturating_add(crate::token_count::estimate_content_tokens(local_footer))
+        } else {
+            0
+        };
+        let prompt_token_budget = (window.saturating_mul(9) / 10)
+            .saturating_sub(reserve)
+            .saturating_sub(framing_overhead);
         let built_prompt = build_requirements_audit_prompt_within(
             instruction,
             &summary,
@@ -5408,7 +5420,14 @@ impl Agent {
             Some(&evidence_outcome.text),
             prompt_token_budget,
         );
-        let mut messages = built_prompt.messages;
+        let mut base_messages = built_prompt.messages;
+        if use_local_direct_framing && base_messages.len() >= 2 {
+            let sys_text = base_messages[0].content.text_all();
+            let usr_text = base_messages[1].content.text_all();
+            base_messages[0] = Message::system(format!("{LOCAL_AUDITOR_SYSTEM_PREFIX}{sys_text}"));
+            base_messages[1] = Message::user(format!("{usr_text}{local_footer}"));
+        }
+        let mut messages = base_messages.clone();
         // Bounded side call with thinking disabled (`v4 Item 6`): looped/reasoning
         // models (`LFM3-Omni-2B`, `LFM3-1.7B`, `Inkling`, `Bonsai`) otherwise burn
         // `REQUIREMENTS_AUDIT_MAX_TOKENS` inside `<think>` or emit markdown-wrapped
@@ -5497,14 +5516,24 @@ impl Agent {
                 break;
             }
             info!("requirements audit reply lacked `AUDIT:` verdict on attempt 1 — retrying once");
-            let clipped: String = text.chars().take(1_500).collect();
-            messages.push(Message::assistant(clipped));
-            messages.push(Message::user(
-                "Your previous reply omitted the required final verdict line. \
-                 Reply with ONLY any `- UNADDRESSED [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines \
-                 (if any) followed by a final line `AUDIT: ALL ADDRESSED` or `AUDIT: UNADDRESSED <n>`."
-                    .to_string(),
-            ));
+            if text.chars().count() > 320 && base_messages.len() >= 2 {
+                let base_user = base_messages[1].content.text_all();
+                messages = vec![
+                    base_messages[0].clone(),
+                    Message::user(format!(
+                        "{base_user}\n\nFINAL RETRY: Your previous reply omitted the required `AUDIT:` verdict line because it wrote prose analysis. Output ZERO explanation and ZERO code blocks. Reply right now with ONLY `- UNADDRESSED [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines (if any) and one final line `AUDIT: ALL ADDRESSED` or `AUDIT: UNADDRESSED <n>`."
+                    )),
+                ];
+            } else {
+                let clipped: String = text.chars().take(1_500).collect();
+                messages.push(Message::assistant(clipped));
+                messages.push(Message::user(
+                    "Your previous reply omitted the required final verdict line. \
+                     Reply with ONLY any `- UNADDRESSED [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines \
+                     (if any) followed by a final line `AUDIT: ALL ADDRESSED` or `AUDIT: UNADDRESSED <n>`."
+                        .to_string(),
+                ));
+            }
         }
         let mut partial_reasons = Vec::new();
         for reason in evidence_outcome
@@ -7529,6 +7558,32 @@ pub(crate) struct BuiltRequirementsAuditPrompt {
     #[allow(dead_code)]
     pub evidence_truncated: bool,
     pub reasons: Vec<String>,
+}
+
+const LOCAL_AUDITOR_SYSTEM_PREFIX: &str =
+    "CRITICAL INSTRUCTION: DO NOT use <think> blocks, chain-of-thought, self-debate, or prose \
+     analysis in your response. You are auditing an ALREADY-COMPLETED coding run; do NOT attempt \
+     to edit files or re-solve the task. Output your verdict immediately: ONLY `- UNADDRESSED \
+     [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines for real failures (if any), followed immediately \
+     by `AUDIT: ALL ADDRESSED` or `AUDIT: UNADDRESSED <n>`. If the Evidence satisfies the Task \
+     instruction, your ENTIRE response must be `AUDIT: ALL ADDRESSED`.\n\n";
+
+fn local_auditor_user_footer(has_census: bool) -> &'static str {
+    if has_census {
+        "\n\nAuditor execution contract (strict): The Evidence above shows the FINAL post-edit \
+         file state AFTER the agent's changes. Do NOT write step-by-step analysis, commentary, or \
+         code blocks. Output ONLY `- UNADDRESSED [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines for \
+         actual unmet requirements (zero bullet lines if satisfied) and end immediately with \
+         `AUDIT: ALL ADDRESSED` or `AUDIT: UNADDRESSED <n>`."
+    } else {
+        "\n\nAuditor execution contract (strict): The Evidence above shows the FINAL post-edit \
+         file state AFTER the agent's changes (in non-git workspaces, full post-edit file contents \
+         are shown instead of a unified diff), and no environment input census applies to this \
+         task. Do NOT write step-by-step analysis, commentary, or code blocks. Output ONLY \
+         `- UNADDRESSED [DELIVERABLE|UNVERIFIED|SUMMARY]: ...` lines for actual unmet requirements \
+         (zero bullet lines if satisfied) and end immediately with `AUDIT: ALL ADDRESSED` or \
+         `AUDIT: UNADDRESSED <n>`. If satisfied, your ENTIRE reply must be `AUDIT: ALL ADDRESSED`."
+    }
 }
 
 const REQUIREMENTS_AUDIT_SYSTEM_PROMPT: &str =
@@ -11914,5 +11969,66 @@ mod m4_completion_gate_tests {
             RequirementsAudit::Unaddressed(items) => assert_eq!(items.len(), 1),
             other => panic!("expected Unaddressed(1), got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn w46_local_slq_requirements_audit_adds_direct_framing_and_resets_long_monologue_retry()
+    {
+        let rambling_attempt_1 = "We need to update both files: discount.py and checkout.py. Let's analyze every single line of code and hypothetical edge cases in prose without ever printing a verdict line. ".repeat(6);
+        let server = crate::testing::mock_api::MockLlmServer::builder()
+            .with_response(rambling_attempt_1)
+            .with_response("AUDIT: ALL ADDRESSED")
+            .build()
+            .await;
+
+        let mut cfg = crate::test_support::mock_agent_config(&format!("{}/v1", server.url()));
+        cfg.model = "LFM3 1.7B".to_string();
+        cfg.extra_body = Some(
+            [(
+                "chat_template_kwargs".to_string(),
+                serde_json::json!({"enable_thinking": false}),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let task = "Use file_read and file_edit to update BOTH discount.py and checkout.py: \
+                    in discount.py make discount_cents return 500 when subtotal_cents >= 5000 else 0; \
+                    in checkout.py subtract discount_cents(subtotal_cents) from subtotal_cents before adding tax_cents. \
+                    Then use file_read to verify both files, and reply with exactly MULTIFILE_EDIT_OK.";
+        let mut agent = crate::agent::Agent::new(cfg).await.expect("agent");
+        agent.current_checkpoint = Some(crate::agent::TaskCheckpoint::new(
+            "slq_audit".to_string(),
+            task.to_string(),
+        ));
+        agent.current_task_context = task.to_string();
+        agent.has_written_any_file = true;
+
+        assert!(agent.maybe_requirements_audit(false).await.is_none());
+        assert_eq!(
+            agent.requirements_audit_status(),
+            Some(RequirementsAuditStatus::Performed(
+                "ALL ADDRESSED".to_string()
+            ))
+        );
+
+        let bodies = server.captured_request_bodies().await;
+        assert_eq!(bodies.len(), 2);
+        let first_req: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        let second_req: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let sys_0 = first_req["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys_0.starts_with("CRITICAL INSTRUCTION: DO NOT use <think> blocks"));
+        assert!(sys_0.contains("hostile test designer"));
+        // Long rambling attempt 1 must NOT be echoed back as an assistant turn on attempt 2:
+        let msgs_2 = second_req["messages"].as_array().expect("messages array");
+        assert_eq!(
+            msgs_2.len(),
+            2,
+            "monologue retry must stay 2-message system+user"
+        );
+        assert!(msgs_2[1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FINAL RETRY:"));
+        server.stop().await;
     }
 }
