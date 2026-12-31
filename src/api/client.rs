@@ -235,6 +235,11 @@ pub struct SideCall {
     /// When `true`, reject a side call whose explicit `max_tokens` cannot fit
     /// in `context_length - input_tokens` instead of clamping down.
     pub require_unclamped_max_tokens: bool,
+    /// When `true`, allow `spec.max_tokens` to exceed a low session `config.max_tokens`
+    /// (e.g. `max_tokens = 256` configured for brief tool turns) up to the remaining
+    /// `context_length - input_tokens` budget so `requirements_audit` is not truncated
+    /// before emitting its final `AUDIT:` verdict line.
+    pub allow_above_session_max_tokens: bool,
 }
 
 impl SideCall {
@@ -260,7 +265,13 @@ impl SideCall {
             response_byte_limit: Some(super::streaming::DEFAULT_MAIN_STREAM_RESPONSE_BYTE_LIMIT),
             degrade_on_prompt_floor_violation: false,
             require_unclamped_max_tokens: false,
+            allow_above_session_max_tokens: false,
         }
+    }
+
+    pub fn allow_above_session_max_tokens(mut self, allow: bool) -> Self {
+        self.allow_above_session_max_tokens = allow;
+        self
     }
 
     /// Send with the thinking toggle of `kind`'s quota (see
@@ -2538,7 +2549,37 @@ impl ApiClient {
             suppress_disabled_thinking_msg,
         )?;
         let max_tokens = spec.max_tokens;
+        if spec.allow_above_session_max_tokens {
+            let window_cap = if self.config.context_length > 0 {
+                self.config
+                    .context_length
+                    .saturating_sub(estimated_tokens)
+                    .saturating_sub(64)
+                    .max(256)
+            } else {
+                max_tokens
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert(
+                    "max_tokens".into(),
+                    serde_json::json!(max_tokens.min(window_cap)),
+                );
+            }
+        }
         apply_side_call_bounds(&mut body, max_tokens);
+        if spec.purpose == "requirements_audit" && spec.thinking == ThinkingMode::Disabled {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("max_reasoning_tokens");
+            }
+            if let Some(serde_json::Value::Object(kwargs)) = body.get_mut("chat_template_kwargs") {
+                kwargs.remove("max_reasoning_tokens");
+                if kwargs.is_empty() {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("chat_template_kwargs");
+                    }
+                }
+            }
+        }
         let effective_side_max_tokens = body
             .get("max_tokens")
             .and_then(|v| v.as_u64())

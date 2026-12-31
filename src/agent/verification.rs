@@ -2643,6 +2643,25 @@ impl Agent {
         if let Some(contract_msg) = self.check_explicit_edit_contract_gate() {
             return Some(contract_msg);
         }
+        if !self.current_task_is_read_only()
+            && !self.read_only_mode
+            && !self.is_explicit_mutation_prohibited()
+            && self.current_task_requires_mutation()
+            && self.total_mutating_tool_calls() > 0
+        {
+            let unmutated = self.unmutated_explicit_target_files(gate_task);
+            if !unmutated.is_empty() {
+                let remaining = unmutated
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!(
+                    "The task explicitly requires updating {remaining}, which has not been modified yet. \
+                     Call `file_edit` or `file_write` to update {remaining} now, then verify with `file_read` before completing."
+                ));
+            }
+        }
 
         let task = gate_task;
 
@@ -3410,7 +3429,10 @@ impl Agent {
         if self.has_successful_verification_tool_call()
             || self.should_arm_post_verification_tool_free_finalization()
             || (super::task_runner::task_requests_readback_verification(&self.current_task_context)
-                && self.all_mutated_files_read_back_after_last_write())
+                && self.all_mutated_files_read_back_after_last_write()
+                && self
+                    .unmutated_explicit_target_files(&self.current_task_context)
+                    .is_empty())
         {
             return;
         }
@@ -4505,6 +4527,25 @@ impl Agent {
         if let Some(contract_msg) = self.check_explicit_edit_contract_gate() {
             return Some(contract_msg);
         }
+        if !self.current_task_is_read_only()
+            && !self.read_only_mode
+            && !self.is_explicit_mutation_prohibited()
+            && self.current_task_requires_mutation()
+            && self.total_mutating_tool_calls() > 0
+        {
+            let unmutated = self.unmutated_explicit_target_files(gate_task);
+            if !unmutated.is_empty() {
+                let remaining = unmutated
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Some(format!(
+                    "The task explicitly requires updating {remaining}, which has not been modified yet. \
+                     Call `file_edit` or `file_write` to update {remaining} now, then verify with `file_read` before completing."
+                ));
+            }
+        }
 
         // Non-code artifacts use exact same-path readback rather than a build
         // or supported-source diff. This is checkpoint-based, so a newly
@@ -5353,6 +5394,11 @@ impl Agent {
             self.max_context_tokens
         };
         let reserve = REQUIREMENTS_AUDIT_MAX_TOKENS.min(window / 2);
+        let audit_output_cap = if self.config.max_tokens < 1024 {
+            1024usize.min(reserve.max(256))
+        } else {
+            REQUIREMENTS_AUDIT_MAX_TOKENS
+        };
         let prompt_token_budget = (window.saturating_mul(9) / 10).saturating_sub(reserve);
         let built_prompt = build_requirements_audit_prompt_within(
             instruction,
@@ -5371,7 +5417,8 @@ impl Agent {
         let mut audit = RequirementsAudit::Unparseable;
         for attempt in 0..2 {
             let spec = crate::api::client::SideCall::new("requirements_audit")
-                .max_tokens(REQUIREMENTS_AUDIT_MAX_TOKENS)
+                .max_tokens(audit_output_cap)
+                .allow_above_session_max_tokens(true)
                 .time_cap_secs(REQUIREMENTS_AUDIT_CAP_SECS)
                 .thinking(crate::api::ThinkingMode::Disabled);
             if self.is_cancelled() {

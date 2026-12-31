@@ -665,12 +665,30 @@ impl Agent {
             if error_lower.contains("old_str not found")
                 || error_lower.contains("editstringnotfound")
             {
+                let remaining_note = if self.total_mutating_tool_calls() > 0 {
+                    let unmutated =
+                        self.unmutated_explicit_target_files(&self.current_task_context);
+                    if unmutated.is_empty() {
+                        String::new()
+                    } else {
+                        let list = unmutated
+                            .iter()
+                            .map(|p| format!("`{p}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            " If this file already contains your edit from an earlier turn, do NOT re-edit it — proceed immediately to edit the remaining unedited target file(s): {list}."
+                        )
+                    }
+                } else {
+                    String::new()
+                };
                 return format!(
                     "old_str did not match the file verbatim. Read the target lines (using the \
                      file content in context or file_read with a narrow line_range) and retry \
                      {tool_name} with an exact, narrower old_str copied verbatim from the file \
                      (preserving exact indentation/whitespace and omitting line-number prefixes) \
-                     — do NOT rewrite the whole file for a targeted edit."
+                     — do NOT rewrite the whole file for a targeted edit.{remaining_note}"
                 );
             }
             if error_lower.contains("expected exactly 1")

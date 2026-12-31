@@ -3466,6 +3466,90 @@ impl Agent {
         .any(|m| lower.contains(m))
     }
 
+    /// Return any existing target files explicitly designated for mutation in a
+    /// multi-file `task` (`>= 2` explicit target files) that have NOT yet been
+    /// successfully modified by a mutating file tool in this run.
+    pub(crate) fn unmutated_explicit_target_files(&self, task: &str) -> Vec<String> {
+        let mentioned = self.task_mentioned_existing_files(task);
+        if mentioned.len() < 2 {
+            return Vec::new();
+        }
+        let lower = task.to_ascii_lowercase();
+        let all_mentioned_are_targets = [
+            " both ",
+            "both files",
+            "fix two ",
+            "edit two ",
+            "update two ",
+            "modify two ",
+            "all files",
+            "all three ",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw));
+        let explicit_targets: Vec<String> = mentioned
+            .into_iter()
+            .filter(|target| {
+                if all_mentioned_are_targets {
+                    return true;
+                }
+                let t_lc = target.to_ascii_lowercase();
+                let base_lc = std::path::Path::new(&t_lc)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(t_lc.as_str());
+                let stripped = lower.replace(['`', '\'', '"'], "");
+                for cand in [t_lc.as_str(), base_lc] {
+                    if !cand.is_empty()
+                        && [
+                            format!("in {cand}"),
+                            format!("edit {cand}"),
+                            format!("update {cand}"),
+                            format!("modify {cand}"),
+                            format!("change {cand}"),
+                            format!("fix {cand}"),
+                            format!("patch {cand}"),
+                        ]
+                        .iter()
+                        .any(|pat| stripped.contains(pat))
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+            .collect();
+        if explicit_targets.len() < 2 {
+            return Vec::new();
+        }
+        let root = self.tools.workspace_root().path();
+        let cp = self.current_checkpoint.as_ref();
+        explicit_targets
+            .into_iter()
+            .filter(|target| {
+                let mutated_in_cp = cp.is_some_and(|c| {
+                    c.tool_calls.iter().any(|tc| {
+                        tc.success
+                            && super::tool_dispatch::tool_call_writes_file(&tc.tool_name)
+                            && serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|v| {
+                                    ["path", "file_path", "file", "filepath"]
+                                        .iter()
+                                        .find_map(|k| {
+                                            v.get(*k)
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::to_string)
+                                        })
+                                })
+                                .is_some_and(|p| Self::path_matches_target(&p, target, &root))
+                    })
+                });
+                !mutated_in_cp
+            })
+            .collect()
+    }
+
     /// True when a bounded edit task has completed all requested mutations and
     /// post-write `file_read` verifications, requires no pending tools or shell/test
     /// commands, and should immediately arm tool-free finalization (`P0.4c`).
@@ -3477,7 +3561,9 @@ impl Agent {
             return false;
         }
         let task = self.active_readonly_task_text();
-        if self.task_explicitly_requires_shell_or_test_execution(&task) {
+        if self.task_explicitly_requires_shell_or_test_execution(&task)
+            || !self.unmutated_explicit_target_files(&task).is_empty()
+        {
             return false;
         }
         let has_blocking_failure = self

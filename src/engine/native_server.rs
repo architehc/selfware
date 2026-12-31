@@ -4567,6 +4567,19 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
     let is_inkling = is_inkling2_arch(&arch_lc);
     let is_gemma4 = arch_lc == "gemma4";
 
+    let system_raw = messages
+        .iter()
+        .find(|m| m.role.eq_ignore_ascii_case("system"))
+        .map(|m| m.content.as_str())
+        .unwrap_or("");
+    let is_requirements_audit = (system_raw.contains("AUDIT: ALL ADDRESSED")
+        && system_raw.contains("UNADDRESSED [DELIVERABLE]"))
+        || messages
+            .iter()
+            .rev()
+            .find(|m| m.role.eq_ignore_ascii_case("user"))
+            .is_some_and(|m| m.content.contains("AUDIT: ALL ADDRESSED"));
+
     if explicit_enable_thinking.is_some()
         || explicit_reasoning_effort.is_some()
         || explicit_max_reasoning_tokens.is_some()
@@ -4574,7 +4587,13 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
         let (derived_enable, derived_budget) = if explicit_max_reasoning_tokens.is_some() {
             (explicit_enable_thinking, explicit_max_reasoning_tokens)
         } else if let Some(eff) = explicit_reasoning_effort {
-            if eff <= 0.0 {
+            if is_requirements_audit
+                && explicit_enable_thinking.is_none()
+                && !tools_supplied
+                && (is_qwen_bonsai || is_lfm_omni || is_lfm_slq)
+            {
+                (Some(false), Some(0))
+            } else if eff <= 0.0 {
                 if is_lfm_slq && explicit_enable_thinking.is_none() {
                     (None, Some(48))
                 } else {
@@ -4653,15 +4672,6 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
     });
     let last_user_lc = last_user_raw.to_ascii_lowercase();
 
-    let system_raw = messages
-        .iter()
-        .find(|m| m.role.eq_ignore_ascii_case("system"))
-        .map(|m| m.content.as_str())
-        .unwrap_or("");
-    let is_requirements_audit = (system_raw.contains("AUDIT: ALL ADDRESSED")
-        && system_raw.contains("UNADDRESSED [DELIVERABLE]"))
-        || last_user_raw.contains("AUDIT: ALL ADDRESSED");
-
     let is_exact_trivial = [
         "reply with exactly ok",
         "reply with exactly saved",
@@ -4675,14 +4685,16 @@ pub(crate) fn select_task_adaptive_reasoning_policy(
 
     // (a) `exact_or_schema_fast`
     if response_format_present || is_exact_trivial || is_requirements_audit {
-        let (enable_thinking, max_reasoning_tokens) = if is_qwen_bonsai || is_lfm_omni {
+        let (enable_thinking, max_reasoning_tokens) = if is_qwen_bonsai
+            || is_lfm_omni
+            || (is_lfm_slq
+                && is_requirements_audit
+                && !response_format_present
+                && !is_exact_trivial)
+        {
             (Some(false), Some(0))
         } else if is_lfm_slq || is_inkling || is_gemma4 {
-            if is_requirements_audit && !response_format_present && !is_exact_trivial {
-                (None, Some(48))
-            } else {
-                (None, Some(64))
-            }
+            (None, Some(64))
         } else {
             (None, None)
         };
