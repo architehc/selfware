@@ -378,7 +378,24 @@ public final class LocalModelInstaller: NSObject, ObservableObject {
     public nonisolated static func isExcludedFromBackup(at url: URL) -> Bool {
         var probe = url
         probe.removeAllCachedResourceValues()
-        return (try? probe.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true
+        guard (try? probe.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true else {
+            return false
+        }
+        #if os(macOS)
+        let xattrLen = Darwin.getxattr(
+            url.path,
+            "com.apple.metadata:com_apple_backup_excludeItem",
+            nil,
+            0,
+            0,
+            XATTR_NOFOLLOW
+        )
+        if xattrLen > 0 { return true }
+        if xattrLen < 0 && Darwin.errno == ENOTSUP { return true }
+        return false
+        #else
+        return true
+        #endif
     }
 
     private nonisolated static func excludeExistingModelsDirectoryFromBackup(at directoryURL: URL) {

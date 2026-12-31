@@ -666,7 +666,30 @@ public final class SelfwareKeychainVaultKey: Sendable {
         }
         var probeURL = url
         probeURL.removeAllCachedResourceValues()
-        let excluded = (try? probeURL.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup
+        let rawExcluded = (try? probeURL.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup
+        #if os(macOS)
+        // On macOS 26+ (including GitHub Actions `macos-26` runners), `NSURLIsExcludedFromBackupKey`
+        // inherits ancestor Time Machine exclusions (e.g. `RUNNER_TEMP` or `/var/folders/.../T`),
+        // which can falsely report `true` for a fallback key file that never set its own exclusion
+        // attribute. Require the item's own `com.apple.metadata:com_apple_backup_excludeItem` xattr
+        // on macOS so we never misreport an unmarked fallback key as backup-excluded.
+        let excluded: Bool? = rawExcluded.map { isExcluded in
+            guard isExcluded else { return false }
+            let xattrLen = Darwin.getxattr(
+                url.path,
+                "com.apple.metadata:com_apple_backup_excludeItem",
+                nil,
+                0,
+                0,
+                XATTR_NOFOLLOW
+            )
+            if xattrLen > 0 { return true }
+            if xattrLen < 0 && Darwin.errno == ENOTSUP { return true }
+            return false
+        }
+        #else
+        let excluded = rawExcluded
+        #endif
         return VaultKeyLoadProvenance(
             provenance: .developmentFileFallback,
             fromKeychain: false,

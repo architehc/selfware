@@ -2042,11 +2042,15 @@ final class UiNodeDecodingTests: XCTestCase {
         XCTAssertNil(missingAttrProv.measuredKeychainAccessibleClass)
         XCTAssertNil(missingAttrProv.measuredBackupExcluded)
 
-        // Inspect on-disk fallback file mode (0600 vs 0644) and isExcludedFromBackup resource value.
-        let tmpDir = FileManager.default.temporaryDirectory
+        // Inspect on-disk fallback file mode (0600 vs 0644) and isExcludedFromBackup resource value,
+        // even when an ancestor directory is itself backup-excluded (as on `macos-26` CI runners).
+        var tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("sw-fallback-prov-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
+        var parentExcluded = URLResourceValues()
+        parentExcluded.isExcludedFromBackup = true
+        try tmpDir.setResourceValues(parentExcluded)
 
         var keyFile = tmpDir.appendingPathComponent(".vault.key")
         try Data(repeating: 0x5A, count: 32).write(to: keyFile)
