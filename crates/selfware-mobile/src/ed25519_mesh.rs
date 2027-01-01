@@ -5862,14 +5862,11 @@ impl HardwareBiometricAttestationProof {
                             .to_string(),
                     );
                 }
+                // Raw P-256 transcript roots must match ONLY `trusted_roots_p256` (never X.509 SPKI pins).
                 let trusted = policy
                     .trusted_roots_p256
                     .iter()
-                    .any(|r| ct_eq(r, &root_uncompressed))
-                    || policy
-                        .trusted_roots_spki_sha256
-                        .iter()
-                        .any(|pin| ct_eq(pin, &root_spki_sha));
+                    .any(|r| ct_eq(r, &root_uncompressed));
                 if !trusted {
                     return Err(
                         "attestation_root_pubkey_hex is not enrolled in trusted hardware attestation roots"
@@ -6262,6 +6259,12 @@ impl HardwareBiometricAttestationProof {
 
                 let (chain, anchor) =
                     verify_x509_chain_against_policy(&parsed_cbor.x5c_certs_der, policy)?;
+                if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+                    return Err(
+                        "software NIST P-256 X.509 attestation root cannot unlock Apple App Attest hardware provenance"
+                            .to_string(),
+                    );
+                }
                 let cred_cert = &chain[0];
                 let X509SubjectPublicKey::EcP256(cred_p256) = cred_cert.public_key else {
                     return Err(

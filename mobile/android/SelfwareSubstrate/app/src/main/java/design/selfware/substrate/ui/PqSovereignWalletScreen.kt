@@ -455,31 +455,14 @@ fun PqSovereignWalletScreen(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        // Safe-default hierarchy: Reject is the primary prominent control; Approve is secondary outlined.
                         Button(
-                            onClick = onApproveIntent,
-                            enabled = !isBusy,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = WalletCobaltFill,
-                                contentColor = Color.White
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("pq_wallet_approve_intent_button")
-                        ) {
-                            Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.size(6.dp))
-                            Text(
-                                text = "Approve",
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                softWrap = true,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        OutlinedButton(
                             onClick = onRejectIntent,
                             enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SelfwareColors.StateGuardrail,
+                                contentColor = SelfwareColors.OledCanvas
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
@@ -487,7 +470,27 @@ fun PqSovereignWalletScreen(
                         ) {
                             Text(
                                 text = "Reject",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                softWrap = true,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onApproveIntent,
+                            enabled = !isBusy,
+                            border = BorderStroke(1.dp, WalletCobaltFill),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("pq_wallet_approve_intent_button")
+                        ) {
+                            Icon(Icons.Default.Fingerprint, contentDescription = null, tint = WalletCobaltFill, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Text(
+                                text = "Approve",
                                 color = SelfwareColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 2,
                                 softWrap = true,
                                 overflow = TextOverflow.Ellipsis
@@ -499,9 +502,14 @@ fun PqSovereignWalletScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
+                        // Safe-default hierarchy: Reject is the primary prominent control; Approve is secondary outlined.
+                        Button(
                             onClick = onRejectIntent,
                             enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SelfwareColors.StateGuardrail,
+                                contentColor = SelfwareColors.OledCanvas
+                            ),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp)
@@ -509,29 +517,27 @@ fun PqSovereignWalletScreen(
                         ) {
                             Text(
                                 text = "Reject",
-                                color = SelfwareColors.TextPrimary,
+                                fontWeight = FontWeight.Bold,
                                 maxLines = 2,
                                 softWrap = true,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        Button(
+                        OutlinedButton(
                             onClick = onApproveIntent,
                             enabled = !isBusy,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = WalletCobaltFill,
-                                contentColor = Color.White
-                            ),
+                            border = BorderStroke(1.dp, WalletCobaltFill),
                             modifier = Modifier
-                                .weight(1.3f)
+                                .weight(1f)
                                 .heightIn(min = 48.dp)
                                 .testTag("pq_wallet_approve_intent_button")
                         ) {
-                            Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Default.Fingerprint, contentDescription = null, tint = WalletCobaltFill, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.size(6.dp))
                             Text(
                                 text = "Approve",
-                                fontWeight = FontWeight.Bold,
+                                color = SelfwareColors.TextPrimary,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 2,
                                 softWrap = true,
                                 overflow = TextOverflow.Ellipsis

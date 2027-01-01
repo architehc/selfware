@@ -337,7 +337,7 @@ public struct ForgivingBoundedApprovalSheet: View {
                         "CONFIRM · \(prompt.descriptor.riskClass.uppercased()) RISK",
                         level: riskLevel
                     )
-                    HonestStatusBadge("0\u{00A0}B CLOUD · LOCAL ONLY", level: .info)
+                    HonestStatusBadge("LOCAL ACTION · EGRESS UNMEASURED", level: .info)
                 }
 
                 Text(prompt.descriptor.title)
@@ -369,17 +369,14 @@ public struct ForgivingBoundedApprovalSheet: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
+                // Safe-default hierarchy: Cancel is the filled prominent control; Approve & Run is secondary bordered.
                 HStack(spacing: 12) {
                     Button(action: onCancel) {
                         Text("Cancel (Nothing Changes)")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(SelfwarePalette.panelAlt)
-                            .foregroundStyle(SelfwarePalette.textPrimary)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                            )
+                            .background(SelfwarePalette.stateGuardrail)
+                            .foregroundStyle(Color.white)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -389,12 +386,21 @@ public struct ForgivingBoundedApprovalSheet: View {
                         Text("Approve & Run")
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity, minHeight: 48)
-                            .background(
+                            .background(SelfwarePalette.panelAlt)
+                            .foregroundStyle(
                                 prompt.descriptor.riskClass.lowercased() == "critical"
                                     ? SelfwarePalette.statusBlockedInk
-                                    : SelfwarePalette.chromeAccentInk
+                                    : SelfwarePalette.textPrimary
                             )
-                            .foregroundStyle(Color.white)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(
+                                        prompt.descriptor.riskClass.lowercased() == "critical"
+                                            ? SelfwarePalette.statusBlockedInk
+                                            : SelfwarePalette.chromeAccentInk,
+                                        lineWidth: 1
+                                    )
+                            )
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)

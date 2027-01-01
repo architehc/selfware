@@ -445,4 +445,25 @@ final class ComposableComponentStudioTests: XCTestCase {
         launcherRenderer.scale = 2.0
         XCTAssertNotNil(launcherRenderer.cgImage)
     }
+
+    func test09Wave51HonestUnmeasuredEgressUntilExplicitMeasurement() throws {
+        let unmeasured = ComposableStudioState()
+        XCTAssertEqual(unmeasured.egressStatusTag, "EGRESS UNMEASURED")
+        let summary = unmeasured.statusSummary(for: ComposableStudioConstants.wfTriggerGate)
+        XCTAssertFalse(summary.contains("0 B CLOUD"), "Unmeasured summary must not claim 0 B CLOUD: \(summary)")
+        XCTAssertFalse(summary.contains("VERIFIED"), "Unmeasured summary must not claim VERIFIED: \(summary)")
+
+        let measuredZero = ComposableStudioState(measuredCloudEgressBytes: 0)
+        XCTAssertEqual(measuredZero.egressStatusTag, "MEASURED 0 B CLOUD")
+
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/SelfwareSubstrateUI/ComposableComponentStudioKit.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+        XCTAssertFalse(source.contains("VERIFIED · 0 B CLOUD"))
+        XCTAssertFalse(source.contains("READY · 0 B"))
+        XCTAssertFalse(source.contains("0 B EGRESS · UNDO="))
+    }
 }

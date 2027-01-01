@@ -245,11 +245,11 @@ fun CustomizeAppSheet(
                         HonestStatusBadge("v${bundle.version}", HonestStatusLevel.INFO)
                     }
                     Text(
-                        text = "INSTANT DIRECT PATCH · <2ms · 0 B EGRESS",
+                        text = "LOCAL DIRECT PATCH · VAULT-BACKED · EGRESS UNMEASURED",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = SelfwareColors.StatusVerified
+                        color = SelfwareColors.TextSecondary
                     )
                 }
                 IconButton(
@@ -584,19 +584,22 @@ fun CustomizeAppSheet(
                                 statusMessage = err
                                 statusIsError = true
                             } else {
-                                statusMessage = "Applied direct patch in <2ms -> v${bundle.version + 1} (0 B egress)"
+                                statusMessage = "Applied direct patch -> v${bundle.version + 1} (local vault write verified)"
                                 statusIsError = false
                             }
                         }
-                    } else {
-                        val err = onApplyPatchJson?.invoke(bundle.appId, patchJson)
+                    } else if (onApplyPatchJson != null) {
+                        val err = onApplyPatchJson.invoke(bundle.appId, patchJson)
                         if (err != null) {
                             statusMessage = err
                             statusIsError = true
                         } else {
-                            statusMessage = "Applied direct patch in <2ms -> v${bundle.version + 1} (0 B egress)"
+                            statusMessage = "Applied direct patch -> v${bundle.version + 1} (local vault write verified)"
                             statusIsError = false
                         }
+                    } else {
+                        statusMessage = "No local vault patch handler connected; no vault write performed."
+                        statusIsError = true
                     }
                 },
                 enabled = !isLocked && !isApplying,

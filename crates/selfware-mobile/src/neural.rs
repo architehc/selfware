@@ -2207,9 +2207,12 @@ impl MobileNeuralRuntime {
         if !self.router_fd_sha256_verified {
             return NeuralLiveReadiness::RouterUnverified;
         }
+        if self.posture_profile_applied && !self.ram_posture_measured {
+            return NeuralLiveReadiness::RouterUnmeasured;
+        }
         if self.posture_profile_applied
             && self.router_exercised_context_tokens == 0
-            && (!self.posture_fully_measured()
+            && (!self.thermal_posture_measured
                 || (self.builder_disallowed_by_ram_budget && self.router_engine.is_none()))
         {
             return NeuralLiveReadiness::RouterUnmeasured;
@@ -2475,6 +2478,20 @@ impl MobileNeuralRuntime {
             }
         } else {
             let _ = self.evict_builder_after_coder_swap();
+            if self.builder_disallowed_by_ram_budget
+                || self.memory_pressure_active
+                || (self.posture_profile_applied && !self.ram_posture_measured)
+            {
+                self.builder_path = None;
+                self.builder_verified_file = None;
+                self.builder_verified_bytes = None;
+                self.builder_expected_sha256 = None;
+                self.builder_verified_size = None;
+                self.builder_fd_sha256_verified = false;
+                self.builder_model_id = None;
+                self.builder_max_context = 0;
+                return;
+            }
             self.builder_path = Some(path.to_path_buf());
             self.builder_verified_file = Some(file);
             self.builder_verified_bytes = immutable_bytes;
@@ -2692,8 +2709,11 @@ impl MobileNeuralRuntime {
     pub fn set_ram_posture_measured(&mut self, measured: bool) {
         self.ram_posture_measured = measured;
         if !measured {
+            self.posture_profile_applied = true;
+            self.builder_disallowed_by_ram_budget = true;
+            let _ = self.evict_builder_after_coder_swap();
             self.thermal_ceiling_tokens = self.thermal_ceiling_tokens.min(8_192);
-            self.builder_max_context = self.builder_max_context.min(8_192);
+            self.builder_max_context = 0;
             self.applied_thermal_clamp.max_context_tokens =
                 self.applied_thermal_clamp.max_context_tokens.min(8_192);
             self.residency_policy = ResidencyPolicy::SingleResidentSwap;
@@ -2935,7 +2955,11 @@ impl MobileNeuralRuntime {
     /// Returns `true` when the Tier 2 LFM3-1.7B builder/coder is either resident in RAM
     /// or has a verified on-disk GGUF path ready to load, and GPU execution is not backgrounded.
     pub fn builder_is_ready(&self) -> bool {
-        !self.is_backgrounded() && self.has_builder()
+        !self.is_backgrounded()
+            && !self.builder_disallowed_by_ram_budget
+            && !self.memory_pressure_active
+            && !(self.posture_profile_applied && !self.ram_posture_measured)
+            && self.has_builder()
     }
 
     /// Current RAM residency policy (clamped to `SingleResidentSwap` while thermal or RAM posture
@@ -3362,6 +3386,26 @@ impl MobileNeuralRuntime {
             || self.router_model_id.is_some()
             || self.router_path.is_some();
         self.unload_all();
+        // Clear stale discovered router/builder descriptors & IDs from any prior directory or
+        // higher-RAM profile so a 4 GB or unmeasured scan can never retain an LFM3 binding.
+        self.router_path = None;
+        self.router_verified_file = None;
+        self.router_verified_bytes = None;
+        self.router_verified_anon = None;
+        self.router_expected_sha256 = None;
+        self.router_verified_size = None;
+        self.router_fd_sha256_verified = false;
+        self.router_model_id = None;
+        self.router_quant_format = None;
+        self.builder_path = None;
+        self.builder_1gb_path = None;
+        self.builder_slq_path = None;
+        self.builder_verified_file = None;
+        self.builder_verified_bytes = None;
+        self.builder_expected_sha256 = None;
+        self.builder_verified_size = None;
+        self.builder_fd_sha256_verified = false;
+        self.builder_model_id = None;
         if !had_prior_router
             && (prev_privacy_mode != self.privacy_mode
                 || prev_device_group != self.router_device_group_id)
@@ -3564,10 +3608,12 @@ impl MobileNeuralRuntime {
             self.active_tier = tier;
         } else {
             self.active_tier = ModelTier::Tier1RouterOnly;
-            warnings.push(format!(
-                "Tier 2 builder GGUF ('{BUILDER_1GB_GGUF_FILENAME}' or '{BUILDER_SLQ_GGUF_FILENAME}') not found in {}",
-                models_dir.display()
-            ));
+            if builder_allowed {
+                warnings.push(format!(
+                    "Tier 2 builder GGUF ('{BUILDER_1GB_GGUF_FILENAME}' or '{BUILDER_SLQ_GGUF_FILENAME}') not found in {}",
+                    models_dir.display()
+                ));
+            }
         }
 
         // 3. Eagerly load FunctionGemma 270M IT in DualResident mode from the verified open FD.
@@ -3635,6 +3681,16 @@ impl MobileNeuralRuntime {
         gguf_path: &Path,
         kv_precision: KvPrecision,
     ) -> Result<(), NeuralError> {
+        if self.builder_disallowed_by_ram_budget
+            || self.memory_pressure_active
+            || (self.posture_profile_applied && !self.ram_posture_measured)
+        {
+            let _ = self.evict_builder_after_coder_swap();
+            self.builder_max_context = 0;
+            return Err(NeuralError::BuilderUnavailable(
+                "Tier 2 LFM3 builder is disallowed on <=4 GB / unmeasured / memory-pressure RAM tier (router-only mode)".to_string(),
+            ));
+        }
         let (mut file, file_len) = open_regular_gguf_nofollow(gguf_path).map_err(|err| {
             NeuralError::BuilderUnavailable(format!(
                 "LFM3 GGUF '{}' is unavailable: {err}",
@@ -3895,6 +3951,14 @@ impl MobileNeuralRuntime {
                 active_app_id,
                 installed_app_ids,
                 "RouterUnverified: FunctionGemma router artifact has not passed FD-bound SHA-256 verification".to_string(),
+            ));
+        }
+        if self.posture_profile_applied && !self.ram_posture_measured {
+            return Ok(deterministic_route_fallback(
+                trimmed,
+                active_app_id,
+                installed_app_ids,
+                "RouterUnmeasured: available RAM headroom is unmeasured (ram_posture_measured == false); refusing neural_live classification".to_string(),
             ));
         }
 
@@ -6374,7 +6438,10 @@ impl MobileNeuralRuntime {
     }
 
     fn ensure_builder_loaded(&mut self) -> Result<(), NeuralError> {
-        if self.builder_disallowed_by_ram_budget {
+        if self.builder_disallowed_by_ram_budget
+            || self.memory_pressure_active
+            || (self.posture_profile_applied && !self.ram_posture_measured)
+        {
             let _ = self.evict_builder_after_coder_swap();
             self.builder_max_context = 0;
             return Err(NeuralError::BuilderUnavailable(
@@ -16228,9 +16295,20 @@ pub(crate) mod tests {
             !rt.is_router_loaded(),
             "clearing RAM measurement must evict any non-TurboQuantK3V2 resident router"
         );
-        // Reloading builder under unmeasured RAM must allocate TurboQuantK3V2!
+        // Under unmeasured RAM, Tier 2 LFM3 builder allocation MUST fail closed (never allocate LFM3 unmeasured).
+        assert!(
+            matches!(
+                rt.ensure_builder_loaded(),
+                Err(NeuralError::BuilderUnavailable(_))
+            ),
+            "unmeasured RAM must refuse Tier 2 LFM3 builder allocation"
+        );
+        assert!(!rt.is_builder_loaded());
+        // Once RAM is re-measured (>= 8 GB) while thermal remains unmeasured, builder reloads at TurboQuantK3V2.
+        rt.sync_default_builder_kv_precision(&measured_16gb);
+        let _ = rt.apply_unmeasured_thermal_and_context_settings(8_192);
         rt.ensure_builder_loaded()
-            .expect("verified builder reloads cleanly at TurboQuantK3V2");
+            .expect("verified builder reloads cleanly at TurboQuantK3V2 when RAM is measured and thermal unmeasured");
         assert_eq!(
             rt.builder_engine.as_ref().unwrap().kv_stats().precision,
             KvPrecision::TurboQuantK3V2
@@ -17938,6 +18016,61 @@ pub(crate) mod tests {
             "unmeasured RAM/thermal posture must not mark FunctionGemma live"
         );
         assert!(!rt.is_neural_live_ready());
+
+        // 5. Even when FunctionGemma routing is invoked directly with unmeasured RAM (`ram_measured = false`),
+        //    it MUST NOT classify `InferenceMode::NeuralLive` or flip `neural_live_readiness()` to `Ready`!
+        let unmeasured_route = rt
+            .route_voice_with_functiongemma("check privacy ledger", None, &[])
+            .expect("unmeasured RAM route falls back cleanly");
+        assert_eq!(
+            unmeasured_route.telemetry.inference_mode,
+            InferenceMode::DeterministicFallback,
+            "unmeasured RAM posture must never emit InferenceMode::NeuralLive"
+        );
+        assert!(
+            unmeasured_route
+                .telemetry
+                .fallback_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("RouterUnmeasured"),
+            "expected RouterUnmeasured fallback reason, got {:?}",
+            unmeasured_route.telemetry.fallback_reason
+        );
+        assert_eq!(
+            rt.neural_live_readiness(),
+            NeuralLiveReadiness::RouterUnmeasured,
+            "routing under unmeasured RAM must never flip readiness to Ready"
+        );
+        assert!(!rt.is_neural_live_ready());
+
+        // 6. Direct `load_lfm3_builder_from_path` and builder registration on 4 GB / unmeasured posture
+        //    MUST refuse allocating or binding LFM3!
+        let fake_lfm3_path = tmp.join("lfm3-1.7b-gsq-1gb.gguf");
+        fs::write(&fake_lfm3_path, b"GGUF_FAKE_FOR_4GB_REFUSAL_CHECK").expect("write dummy");
+        let load_err = rt
+            .load_lfm3_builder_from_path(&fake_lfm3_path, KvPrecision::TurboQuantK3V2)
+            .expect_err("4 GB / unmeasured posture must refuse load_lfm3_builder_from_path");
+        assert!(
+            matches!(load_err, NeuralError::BuilderUnavailable(_)),
+            "expected BuilderUnavailable, got {load_err:?}"
+        );
+        let dummy_sha = hex::encode(Sha256::digest(b"GGUF_FAKE_FOR_4GB_REFUSAL_CHECK"));
+        let _ = rt.register_verified_model_against_digest(
+            TIER2_BUILDER_MODEL_ID,
+            "IQ4_XS_RCO",
+            "TurboQuantK3V2",
+            &fake_lfm3_path,
+            &dummy_sha,
+            31,
+            false,
+            &mut ledger,
+        );
+        assert!(
+            !rt.has_builder() && !rt.builder_is_ready() && rt.builder_model_id().is_none(),
+            "4 GB / unmeasured posture must not retain LFM3 builder binding"
+        );
+        assert_eq!(rt.builder_max_context(), 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

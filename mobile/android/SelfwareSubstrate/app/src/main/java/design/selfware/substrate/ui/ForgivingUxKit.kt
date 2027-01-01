@@ -451,7 +451,7 @@ fun ForgivingBoundedApprovalSheetContent(
                 level = riskLevel
             )
             HonestStatusBadge(
-                label = "0\u00A0B CLOUD · LOCAL ONLY",
+                label = "LOCAL ACTION · EGRESS UNMEASURED",
                 level = HonestStatusLevel.INFO
             )
         }
@@ -502,27 +502,33 @@ fun ForgivingBoundedApprovalSheetContent(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            OutlinedButton(
+            // Safe-default hierarchy: Cancel is the filled primary action; Approve & Run is secondary outlined.
+            Button(
                 onClick = onCancel,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SelfwareColors.StateGuardrail,
+                    contentColor = SelfwareColors.OledCanvas
+                ),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp)
                     .testTag("forgiving_approval_cancel")
             ) {
-                Text("Cancel (Nothing Changes)", color = SelfwareColors.TextPrimary)
+                Text("Cancel (Nothing Changes)", fontWeight = FontWeight.SemiBold)
             }
-            Button(
+            OutlinedButton(
                 onClick = onApprove,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isCritical) ForgivingCriticalRose else ForgivingPrimaryCobalt,
-                    contentColor = Color.White
-                ),
+                border = BorderStroke(1.dp, if (isCritical) ForgivingCriticalRose else ForgivingPrimaryCobalt),
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp)
                     .testTag("forgiving_approval_confirm")
             ) {
-                Text("Approve & Run", fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Approve & Run",
+                    color = if (isCritical) ForgivingCriticalRose else SelfwareColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

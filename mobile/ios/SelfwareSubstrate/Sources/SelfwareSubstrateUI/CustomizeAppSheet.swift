@@ -253,9 +253,9 @@ public struct CustomizeAppSheet: View {
                         .foregroundStyle(SelfwarePalette.textPrimary)
                     HonestStatusBadge("v\(bundle.version)", level: .info)
                 }
-                Text(SelfwareBiDi.isolateTechnicalTokens(in: "INSTANT DIRECT PATCH · <2ms · 0 B CLOUD EGRESS"))
+                Text(SelfwareBiDi.isolateTechnicalTokens(in: "LOCAL DIRECT PATCH · VAULT-BACKED · EGRESS UNMEASURED"))
                     .font(.caption2.monospaced().weight(.semibold))
-                    .foregroundStyle(SelfwarePalette.statusVerified)
+                    .foregroundStyle(SelfwarePalette.textSecondary)
                 Text("Preserves 100% of encrypted records & saves atomic rollback snapshot.")
                     .font(.caption)
                     .foregroundStyle(SelfwarePalette.textSecondary)
@@ -484,7 +484,7 @@ public struct CustomizeAppSheet: View {
                         statusBanner = err
                         isErrorBanner = true
                     } else {
-                        statusBanner = "Applied direct patch in <2ms -> v\(bundle.version + 1) (0 B egress)"
+                        statusBanner = "Applied direct patch -> v\(bundle.version + 1) (local vault write verified)"
                         isErrorBanner = false
                     }
                 } catch {

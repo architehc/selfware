@@ -247,4 +247,24 @@ class ComposableComponentStudioUnitTest {
             }
         }
     }
+
+    @Test
+    fun test08Wave51HonestUnmeasuredEgressUntilExplicitMeasurement() {
+        val unmeasured = ComposableStudioState()
+        assertEquals("EGRESS UNMEASURED", unmeasured.egressStatusTag)
+        val summary = unmeasured.statusSummaryFor(ComposableStudioConstants.WF_TRIGGER_GATE)
+        assertFalse("Unmeasured summary must not claim 0 B CLOUD: $summary", summary.contains("0 B CLOUD"))
+        assertFalse("Unmeasured summary must not claim VERIFIED: $summary", summary.contains("VERIFIED"))
+
+        val measuredZero = ComposableStudioState(measuredCloudEgressBytes = 0L)
+        assertEquals("MEASURED 0 B CLOUD", measuredZero.egressStatusTag)
+
+        val kitFile = File("src/main/java/design/selfware/substrate/ui/ComposableComponentStudioKit.kt")
+        if (kitFile.exists()) {
+            val source = kitFile.readText()
+            assertFalse("Kit must not hardcode VERIFIED · 0 B CLOUD", source.contains("VERIFIED · 0 B CLOUD"))
+            assertFalse("Kit must not hardcode READY · 0 B", source.contains("READY · 0 B"))
+            assertFalse("Kit must not hardcode 0 B EGRESS · UNDO=", source.contains("0 B EGRESS · UNDO="))
+        }
+    }
 }

@@ -968,13 +968,20 @@ data class ComposableStudioSnapshot(
 @Immutable
 data class ComposableStudioState(
     val current: ComposableStudioSnapshot = ComposableStudioSnapshot(),
-    val undoStack: List<ComposableStudioSnapshot> = emptyList()
+    val undoStack: List<ComposableStudioSnapshot> = emptyList(),
+    val measuredCloudEgressBytes: Long? = null
 ) {
     val editionMode: KaleidoEditionMode get() = current.editionMode
     val selectedTab: ComposableStudioTab get() = current.selectedTab
     val palette: ComposableStudioPalette get() = ComposableStudioPalette.resolve(current.editionMode)
     val canUndo: Boolean get() = undoStack.isNotEmpty()
     val cloudEgressBytes: Long get() = current.cloudEgressBytes
+    val egressStatusTag: String
+        get() = when (val bytes = measuredCloudEgressBytes) {
+            null -> "EGRESS UNMEASURED"
+            0L -> "MEASURED 0 B CLOUD"
+            else -> "$bytes B CLOUD"
+        }
     val composerValidation: CompositionValidationResult
         get() = ComposableChainValidator.tryComposeChain(current.composerChainIds)
 
@@ -992,7 +999,8 @@ data class ComposableStudioState(
         val trimmedHistory = (undoStack + current).takeLast(24)
         return ComposableStudioState(
             current = next.copy(cloudEgressBytes = 0L),
-            undoStack = trimmedHistory
+            undoStack = trimmedHistory,
+            measuredCloudEgressBytes = measuredCloudEgressBytes
         )
     }
 
@@ -1006,7 +1014,8 @@ data class ComposableStudioState(
         val prev = undoStack.lastOrNull() ?: return this
         return ComposableStudioState(
             current = prev.copy(cloudEgressBytes = 0L),
-            undoStack = undoStack.dropLast(1)
+            undoStack = undoStack.dropLast(1),
+            measuredCloudEgressBytes = measuredCloudEgressBytes
         )
     }
 
@@ -1114,9 +1123,9 @@ data class ComposableStudioState(
 
     fun statusSummaryFor(componentId: String): String = when (componentId) {
         ComposableStudioConstants.WF_TRIGGER_GATE ->
-            "FOREGROUND_GATE=${if (current.triggerGateArmed) "READY" else "IDLE"} · PULSES=${current.triggerPulseCount} · 0 B CLOUD"
+            "FOREGROUND_GATE=${if (current.triggerGateArmed) "READY" else "IDLE"} · PULSES=${current.triggerPulseCount} · $egressStatusTag"
         ComposableStudioConstants.WF_TAINT_AIRLOCK ->
-            "TOOLS_DISARMED=true · SANITIZED=${current.airlockSanitizedCount} · 0 B CLOUD"
+            "TOOLS_DISARMED=true · SANITIZED=${current.airlockSanitizedCount} · $egressStatusTag"
         ComposableStudioConstants.WF_HUMAN_SIGNOFF ->
             "SWPOH1_SIGNED=${current.humanSignoffGranted} · L3_GUARD=ACTIVE"
         ComposableStudioConstants.WF_SNAPSHOT_COMMIT ->
@@ -1142,7 +1151,7 @@ data class ComposableStudioState(
         ComposableStudioConstants.CHART_HABIT_BARS,
         ComposableStudioConstants.CHART_BUDGET_PROGRESS ->
             "SERIES=${if (current.useAlternateChartDataset) "B (OPTIMIZED)" else "A (BASELINE)"} · FINITE_OK"
-        else -> "VERIFIED · 0 B CLOUD"
+        else -> if (measuredCloudEgressBytes == 0L) "VERIFIED · $egressStatusTag" else "STAGED · $egressStatusTag"
     }
 }
 
@@ -1514,13 +1523,13 @@ fun ComposableComponentLauncherCard(
                 color = titleColor
             )
             Text(
-                text = "Workflows · Reminders · Productivity · General Charts · 0 B Cloud",
+                text = "Workflows · Reminders · Productivity · General Charts · Local Studio",
                 fontSize = 12.sp,
                 color = subtitleColor
             )
         }
         if (!stackBadgeVertically) {
-            HonestStatusBadge("16 COMPS", HonestStatusLevel.VERIFIED)
+            HonestStatusBadge("16 COMPS", HonestStatusLevel.INFO)
         }
     }
 }
@@ -1534,17 +1543,19 @@ fun ComposableComponentStudioSheet(
     initialMode: KaleidoEditionMode = KaleidoEditionMode.ARCHIVAL_DAY,
     initialTab: ComposableStudioTab = ComposableStudioTab.WORKFLOWS,
     syncSystemBars: Boolean = true,
+    measuredCloudEgressBytes: Long? = null,
     onModeChanged: ((KaleidoEditionMode) -> Unit)? = null,
     onClose: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    var state by remember(initialMode, initialTab) {
+    var state by remember(initialMode, initialTab, measuredCloudEgressBytes) {
         mutableStateOf(
             ComposableStudioState(
                 current = ComposableStudioSnapshot(
                     editionMode = initialMode,
                     selectedTab = initialTab
-                )
+                ),
+                measuredCloudEgressBytes = measuredCloudEgressBytes
             )
         )
     }
@@ -1712,11 +1723,11 @@ private fun ComposableMastheadHeader(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "COMPOSABLE PIPELINE · ${state.current.exercisedComponentIds.size}/16 VERIFIED · 0 B CLOUD",
+                    text = "COMPOSABLE PIPELINE · ${state.current.exercisedComponentIds.size}/16 EXERCISED · ${state.egressStatusTag}",
                     style = ComposableMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = palette.verifiedInkColor,
+                    color = if (state.measuredCloudEgressBytes == 0L) palette.verifiedInkColor else palette.secondaryInkColor,
                     modifier = Modifier.testTag(ComposableStudioConstants.COMP_STUDIO_EGRESS_BADGE)
                 )
                 Text(
@@ -1867,11 +1878,11 @@ private fun ComposableFiveTabNavigationPlate(
                     modifier = Modifier.semantics { heading() }
                 )
                 Text(
-                    text = "0 B EGRESS · UNDO=${state.undoStack.size}",
+                    text = "${state.egressStatusTag} · UNDO=${state.undoStack.size}",
                     style = ComposableMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = palette.verifiedInkColor
+                    color = if (state.measuredCloudEgressBytes == 0L) palette.verifiedInkColor else palette.secondaryInkColor
                 )
             }
 
@@ -2018,11 +2029,15 @@ private fun ComposableComponentCard(
                     color = palette.verifiedInkColor
                 )
                 Text(
-                    text = if (isExercised) "VERIFIED · 0 B" else "READY · 0 B",
+                    text = when {
+                        isExercised && state.measuredCloudEgressBytes == 0L -> "VERIFIED · 0 B"
+                        isExercised -> "EXERCISED · UNMEASURED"
+                        else -> "READY"
+                    },
                     style = ComposableMonospaceStyle,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (isExercised) palette.verifiedInkColor else palette.secondaryInkColor
+                    color = if (isExercised && state.measuredCloudEgressBytes == 0L) palette.verifiedInkColor else palette.secondaryInkColor
                 )
             }
 
@@ -2190,7 +2205,7 @@ private fun ComposerWorkbenchCard(
             )
 
             ComposableSharpStampButton(
-                label = "Execute Composed Micro-App (0 B Cloud)",
+                label = "Execute Composed Micro-App (Local)",
                 palette = palette,
                 selected = state.current.composedRunsCount > 0 && state.composerValidation is CompositionValidationResult.Valid,
                 enabled = state.composerValidation is CompositionValidationResult.Valid,
@@ -2237,7 +2252,7 @@ private fun ComposerLivePreviewCard(
             when (validation) {
                 is CompositionValidationResult.Valid -> {
                     Text(
-                        text = "PORT CHAIN VALID · ${validation.inPort.shortLabel} -> ${validation.outPort.shortLabel} · 0 B EGRESS",
+                        text = "PORT CHAIN VALID · ${validation.inPort.shortLabel} -> ${validation.outPort.shortLabel} · ${state.egressStatusTag}",
                         style = ComposableMonospaceStyle,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,

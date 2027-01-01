@@ -305,20 +305,17 @@ public struct PqSovereignWalletView: View {
             if let recipient = intent.recipient { telemetryLine("Recipient", value: recipient) }
             telemetryLine("Signing Mode", value: intent.signingMode)
 
+            // Safe-default hierarchy: Reject is the filled prominent control; Approve is secondary bordered.
             HStack(spacing: 10) {
                 Button {
                     activeWalletIntent = nil
                     statusBanner = "Rejected prepared wallet intent '\(intent.op)' — zero keys signed."
                 } label: {
                     Text("Reject")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(SelfwarePalette.textPrimary)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color.white)
                         .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(SelfwarePalette.panelAlt)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(SelfwarePalette.hairline, lineWidth: 1)
-                        )
+                        .background(SelfwarePalette.stateGuardrail)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -332,10 +329,14 @@ public struct PqSovereignWalletView: View {
                         Image(systemName: biometricService.availableModality.systemImageName)
                         Text("Approve (\(biometricService.availableModality.displayName))")
                     }
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Color.white)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(SelfwarePalette.textPrimary)
                     .frame(maxWidth: .infinity, minHeight: 44)
-                    .background(Self.primaryCobaltFill)
+                    .background(SelfwarePalette.panelAlt)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Self.primaryCobaltFill, lineWidth: 1)
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)

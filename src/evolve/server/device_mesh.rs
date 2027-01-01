@@ -5463,14 +5463,11 @@ impl HardwareBiometricAttestationEnvelope {
                             .to_string(),
                     );
                 }
+                // Raw P-256 transcript roots must match ONLY `trusted_roots_p256` (never X.509 SPKI pins).
                 let trusted = policy
                     .trusted_roots_p256
                     .iter()
-                    .any(|r| ct_eq(r, &root_uncompressed))
-                    || policy
-                        .trusted_roots_spki_sha256
-                        .iter()
-                        .any(|pin| ct_eq(pin, &root_spki_sha));
+                    .any(|r| ct_eq(r, &root_uncompressed));
                 if !trusted {
                     return Err(
                         "attestation_root_pubkey_hex is not enrolled in DeviceMeshHub trusted hardware attestation roots"
@@ -5877,6 +5874,12 @@ impl HardwareBiometricAttestationEnvelope {
 
                 let (chain, anchor) =
                     verify_x509_chain_against_policy(&parsed_cbor.x5c_certs_der, policy)?;
+                if matches!(anchor.public_key, X509SubjectPublicKey::EcP256(_)) {
+                    return Err(
+                        "software NIST P-256 X.509 attestation root cannot unlock Apple App Attest hardware provenance"
+                            .to_string(),
+                    );
+                }
                 let cred_cert = &chain[0];
                 let X509SubjectPublicKey::EcP256(cred_p256) = cred_cert.public_key else {
                     return Err(
@@ -14254,15 +14257,10 @@ fn paired_device_satisfies_live_attestation_trust(guard: &HubState, dev: &Paired
             .any(|trusted| ct_eq(trusted, &pin))
     });
     let p256_enrolled = p256_root_opt.is_some_and(|rpk| {
-        let derived_spki_sha = sha256_bytes(&p256_spki_der_from_uncompressed(&rpk));
         guard
             .trusted_attestation_roots_p256
             .values()
             .any(|trusted| ct_eq(trusted, &rpk))
-            || guard
-                .trusted_attestation_roots_spki_sha256
-                .values()
-                .any(|trusted| ct_eq(trusted, &derived_spki_sha))
     });
     if !spki_enrolled && !p256_enrolled {
         return false;
@@ -19245,15 +19243,14 @@ pub fn parse_trusted_roots_pem_or_json(
                             "trailing bytes after SPKI PUBLIC KEY PEM block[{idx}]"
                         ));
                     }
+                    if matches!(parsed_pk, X509SubjectPublicKey::EcP256(_)) {
+                        return Err(format!(
+                            "SPKI PUBLIC KEY PEM block[{idx}] uses software NIST P-256 curve; hardware attestation SPKI pins require an OEM NIST P-384 or RSA root key"
+                        ));
+                    }
                     let spki_sha_hex = sha256_hex(spki_raw);
                     let label = sanitize_root_label_slug(prefix, &spki_sha_hex, idx, total)?;
-                    if let X509SubjectPublicKey::EcP256(pk) = parsed_pk {
-                        store.trusted_roots_p256_hex.insert(label, hex::encode(pk));
-                    } else {
-                        store
-                            .trusted_roots_spki_sha256
-                            .insert(label.clone(), spki_sha_hex);
-                    }
+                    store.trusted_roots_spki_sha256.insert(label, spki_sha_hex);
                 }
                 other => {
                     return Err(format!(
@@ -34183,6 +34180,118 @@ mod tests {
         assert_eq!(
             p2_resp["error"], "biometric_hardware_attestation_required",
             "cert-wrapped/pinned software P-256 X.509 root must NEVER unlock hardware attestation: {p2_resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave51_software_p256_public_key_pem_rejected_as_spki_pin_and_cannot_unlock_decide() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hub = DeviceMeshHub::with_keys(
+            tmp.path(),
+            "http://127.0.0.1:8787/v1",
+            "lfm3-1.7b-gsq-1gb",
+            [0xB1u8; 32],
+            [0xB2u8; 32],
+        );
+
+        // 1. Construct a software NIST P-256 `-----BEGIN PUBLIC KEY-----` SPKI PEM.
+        let soft_p256_sk = [0x91u8; 32];
+        let soft_p256_pk = p256_public_key_uncompressed(&soft_p256_sk).expect("soft p256 pk");
+        let soft_p256_spki = p256_spki_der_from_uncompressed(&soft_p256_pk);
+        let soft_p256_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            base64_encode_standard(&soft_p256_spki)
+        );
+
+        // 2. Both `parse_trusted_roots_pem_or_json` and `load_trusted_roots_from_pem_or_json`
+        //    MUST reject software P-256 `PUBLIC KEY` PEM blocks fail-closed!
+        let parse_err = parse_trusted_roots_pem_or_json(&soft_p256_pem, Some("soft_p256_spki"))
+            .expect_err("software P-256 PUBLIC KEY PEM must be rejected as SPKI pin");
+        assert!(
+            parse_err.contains("NIST P-256"),
+            "expected explicit NIST P-256 rejection reason, got: {parse_err}"
+        );
+        let load_err = hub
+            .load_trusted_roots_from_pem_or_json_with_label(&soft_p256_pem, Some("soft_p256_spki"))
+            .expect_err("hub must refuse loading software P-256 PUBLIC KEY PEM");
+        assert!(
+            load_err.contains("NIST P-256"),
+            "expected explicit NIST P-256 rejection reason, got: {load_err}"
+        );
+        assert!(
+            hub.list_trusted_attestation_roots_spki_sha256().is_empty(),
+            "rejected P-256 PUBLIC KEY PEM must not create an SPKI pin"
+        );
+        assert!(
+            hub.list_trusted_attestation_roots_p256().is_empty(),
+            "rejected P-256 PUBLIC KEY PEM must not register a P-256 root"
+        );
+
+        // 3. Positive control: an OEM NIST P-384 `-----BEGIN PUBLIC KEY-----` PEM IS accepted as an SPKI pin.
+        let p384_sk = [0x92u8; 48];
+        let p384_pk = p384_public_key_uncompressed(&p384_sk).expect("p384 pk");
+        let p384_spki = test_der_spki_p384(&p384_pk);
+        let p384_pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            base64_encode_standard(&p384_spki)
+        );
+        let loaded = hub
+            .load_trusted_roots_from_pem_or_json_with_label(&p384_pem, Some("oem_p384_spki"))
+            .expect("OEM P-384 PUBLIC KEY PEM must onboard cleanly");
+        assert_eq!(loaded, 1);
+        assert_eq!(
+            hub.list_trusted_attestation_roots_spki_sha256()
+                .get("oem_p384_spki")
+                .map(String::as_str),
+            Some(sha256_hex(&p384_spki).as_str())
+        );
+
+        // 4. Even if the software P-256 SPKI digest is manually inserted via `register_trusted_attestation_root_spki_sha256`,
+        //    neither `p256_root_transcript_v1` nor `/pair` nor `/decide` can unlock hardware attestation!
+        let soft_spki_sha = sha256_bytes(&soft_p256_spki);
+        hub.register_trusted_attestation_root_spki_sha256("manual_p256_spki", soft_spki_sha)
+            .expect("manual pin insert");
+        let bio_sk = [0x93u8; 32];
+        let bio_pk = p256_public_key_uncompressed(&bio_sk).expect("bio pk");
+        let bio_hex = hex::encode(bio_pk);
+        let challenge = "aabbccddeeff00112233445566778899";
+        let tx = build_platform_biometric_attestation_transcript(
+            "soft-pem-phone",
+            "android",
+            &bio_hex,
+            Some(challenge),
+        );
+        let sig_raw = p256_sign_sha256_rfc6979(&soft_p256_sk, tx.as_bytes()).expect("sign tx");
+        let sig = p256_encode_der_signature(&sig_raw);
+        let env = HardwareBiometricAttestationEnvelope {
+            algorithm: BIOMETRIC_ALG_P256_ECDSA_SHA256.to_string(),
+            biometric_pubkey_hex: bio_hex,
+            attestation_root_pubkey_hex: hex::encode(soft_p256_pk),
+            attestation_cert_signature_hex: hex::encode(sig),
+            key_provenance: "strongbox".to_string(),
+            hardware_backed: true,
+            attestation_format: Some(ATTESTATION_FORMAT_P256_ROOT_TRANSCRIPT_V1.to_string()),
+            x509_chain_der_hex: Vec::new(),
+            app_attest_object_b64: None,
+            app_attest_key_id: None,
+            app_attest_client_data_json: None,
+            challenge_nonce_hex: Some(challenge.to_string()),
+            biometric_enrollment_signature_hex: None,
+            biometric_pop_signature_hex: None,
+        };
+        let policy = AttestationVerificationPolicy {
+            now_unix_secs: (now_unix_ms() / 1000) as i64,
+            trusted_roots_p256: &[],
+            trusted_roots_spki_sha256: &[soft_spki_sha],
+            trusted_root_certs_der: &[],
+            require_enrolled_root: true,
+            revoked_serials: &BTreeSet::new(),
+            expected_apple_rp_id_hash: None,
+        };
+        assert!(
+            env.verify_for_device_with_policy("soft-pem-phone", "android", &policy)
+                .is_err(),
+            "SPKI pin alone must never verify p256_root_transcript_v1"
         );
     }
 }

@@ -2075,25 +2075,39 @@ fn pending_rollback_recovery_rejection_json(
     })
 }
 
-fn clamp_plan_for_memory_pressure(plan: &mut MobileRuntimePlan) {
+fn clamp_plan_for_pressure_or_critical(plan: &mut MobileRuntimePlan, critical_latched: bool) {
     plan.recommended_tier = ModelTier::Tier1RouterOnly;
-    plan.max_context_tokens = plan.max_context_tokens.min(8_192);
+    plan.builder_model_id = None;
+    plan.builder_quant = None;
+    plan.builder_size_bytes = None;
+    plan.estimated_peak_rss_mb = 476;
+    plan.max_context_tokens = if critical_latched {
+        plan.max_context_tokens.min(2_048)
+    } else {
+        plan.max_context_tokens.min(4_096)
+    };
+    if critical_latched {
+        plan.worker_threads = 1;
+    }
     plan.kv_precision = "TurboQuantK3V2".to_string();
     plan.medgemma_e4b_supported = false;
     plan.medgemma_e4b_residency_tier =
         crate::engine::MedGemmaE4bResidencyTier::UnsupportedInsufficientRam;
     plan.medgemma_e4b_max_context = 0;
-    plan.medgemma_e4b_reason =
-        "MedGemma 2 E4B disabled under active memory-pressure downgrade (clamped <=8192 ctx, TurboQuantK3V2)"
-            .to_string();
-    if !plan.notes.contains("memory_pressure_downgraded") {
-        if !plan.notes.is_empty() {
-            plan.notes.push_str("; ");
-        }
-        plan.notes.push_str(
-            "memory_pressure_downgraded: clamped <=8192 ctx, TurboQuantK3V2, MedGemma off",
-        );
-    }
+    plan.medgemma_e4b_reason = format!(
+        "MedGemma 2 E4B disabled under active memory-pressure downgrade (clamped <={} ctx, TurboQuantK3V2)",
+        plan.max_context_tokens
+    );
+    // Rewrite notes cleanly so stale pre-clamp `RotatedQ4_0`, `32768`/`65536` ctx, or heavy builder
+    // tier labels never leak in the published `MobileRuntimePlan`.
+    plan.notes = format!(
+        "tier=Tier1RouterOnly, backend={:?}, kv=TurboQuantK3V2, ctx={}, p_threads={}, memory_pressure_downgraded: builder_disabled, MedGemma off.",
+        plan.backend, plan.max_context_tokens, plan.worker_threads
+    );
+}
+
+fn clamp_plan_for_memory_pressure(plan: &mut MobileRuntimePlan) {
+    clamp_plan_for_pressure_or_critical(plan, false);
 }
 
 fn validate_state_kv_override_for_posture(
@@ -2191,7 +2205,8 @@ fn enforce_central_execution_policy(
 
     state.runtime_plan = plan_mobile_runtime(&state.device_profile);
     if state.is_memory_pressure_active() {
-        clamp_plan_for_memory_pressure(&mut state.runtime_plan);
+        let crit = state.is_critical_thermal_latched();
+        clamp_plan_for_pressure_or_critical(&mut state.runtime_plan, crit);
     }
     let urgent_tc = inner.urgent_thermal_code.load(Ordering::Acquire);
     let urgent_tm = inner.urgent_thermal_measured.load(Ordering::Acquire) && urgent_tc <= 3;
@@ -2501,7 +2516,8 @@ fn apply_lifecycle_event_with_neural_present(
     let profile_snapshot = state.device_profile.clone();
     state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
     if state.is_memory_pressure_active() {
-        clamp_plan_for_memory_pressure(&mut state.runtime_plan);
+        let crit = state.is_critical_thermal_latched();
+        clamp_plan_for_pressure_or_critical(&mut state.runtime_plan, crit);
     }
     if let Some(ref mut neural) = state.neural_slot {
         neural.sync_default_builder_kv_precision(&profile_snapshot);
@@ -2705,7 +2721,8 @@ fn apply_urgent_posture_to_state(inner: &SwMobileHandleInner, state: &mut Mobile
     let profile_snapshot = state.device_profile.clone();
     state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
     if state.is_memory_pressure_active() {
-        clamp_plan_for_memory_pressure(&mut state.runtime_plan);
+        let crit = state.is_critical_thermal_latched();
+        clamp_plan_for_pressure_or_critical(&mut state.runtime_plan, crit);
     }
     if let Some(ref mut neural) = state.neural_slot {
         neural.sync_default_builder_kv_precision(&profile_snapshot);
@@ -3392,7 +3409,7 @@ pub unsafe extern "C" fn sw_mobile_probe_device_json(handle: *mut SwMobileHandle
         };
         let mut probe_plan = state.runtime_plan.clone();
         if mp_active {
-            clamp_plan_for_memory_pressure(&mut probe_plan);
+            clamp_plan_for_pressure_or_critical(&mut probe_plan, critical_latched);
         }
         let router_clamped_to_turboquant = mp_active
             || avail_ram_mb.is_none()
@@ -3758,7 +3775,8 @@ pub unsafe extern "C" fn sw_mobile_record_energy_snapshot(
             let profile_snapshot = state.device_profile.clone();
             state.runtime_plan = plan_mobile_runtime(&profile_snapshot);
             if state.is_memory_pressure_active() {
-                clamp_plan_for_memory_pressure(&mut state.runtime_plan);
+                let crit = state.is_critical_thermal_latched();
+                clamp_plan_for_pressure_or_critical(&mut state.runtime_plan, crit);
             }
             let plan_max_ctx = state.runtime_plan.max_context_tokens;
             let thermal_measured = state.device_profile.thermal_measured;
@@ -7129,7 +7147,14 @@ fn execute_voice_command_ffi(
                 }
                 MobileToolName::RecommendModel => {
                     let refreshed = probe_host_device_profile(state.ledger.privacy_mode);
-                    let plan = build_recommend_model_plan(&state.device_profile, &refreshed, &args);
+                    let mut plan =
+                        build_recommend_model_plan(&state.device_profile, &refreshed, &args);
+                    if state.is_memory_pressure_active() {
+                        clamp_plan_for_pressure_or_critical(
+                            &mut plan,
+                            state.is_critical_thermal_latched(),
+                        );
+                    }
                     Ok(json!({
                         "ok": true,
                         "executed": false,
@@ -7142,6 +7167,11 @@ fn execute_voice_command_ffi(
                     }))
                 }
                 MobileToolName::ConfigureRecommended => {
+                    let mp_active = state.is_memory_pressure_active();
+                    let crit_latched = state.is_critical_thermal_latched();
+                    if mp_active {
+                        clamp_plan_for_pressure_or_critical(&mut state.runtime_plan, crit_latched);
+                    }
                     let default_kv = state.runtime_plan.kv_precision.clone();
                     let kv = args
                         .get("kv_precision")
@@ -7151,11 +7181,15 @@ fn execute_voice_command_ffi(
                         .unwrap_or(default_kv.as_str());
                     let parsed_kv = crate::neural::parse_mobile_kv_precision(kv)
                         .ok_or_else(|| format!("unsupported kv_precision '{kv}'"))?;
-                    let router_kv = crate::voice_router::mobile_kv_precision_label(
-                        crate::voice_router::recommend_mobile_router_kv_precision(
-                            &state.device_profile,
-                        ),
-                    );
+                    let router_kv = if mp_active {
+                        "TurboQuantK3V2"
+                    } else {
+                        crate::voice_router::mobile_kv_precision_label(
+                            crate::voice_router::recommend_mobile_router_kv_precision(
+                                &state.device_profile,
+                            ),
+                        )
+                    };
                     let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
                     if apply {
                         if let Err((err_code, err_msg)) = validate_state_kv_override_for_posture(
@@ -14408,10 +14442,11 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
                 if let Some(mb) = probe_override.jetsam_ceiling_mb.as_mut() {
                     *mb = (*mb).min(2_048);
                 }
+                let max_clamped_ctx = if critical_latched { 2_048 } else { 4_096 };
                 if context_len == 0 {
-                    8_192
+                    max_clamped_ctx
                 } else {
-                    (context_len as usize).min(8_192)
+                    (context_len as usize).min(max_clamped_ctx)
                 }
             } else {
                 context_len as usize
@@ -14419,7 +14454,7 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
         } else {
             context_len as usize
         };
-        let report = evaluate_model_compatibility(
+        let mut report = evaluate_model_compatibility(
             &eff_profile,
             eff_snapshot.as_ref(),
             state.vault.root_dir(),
@@ -14427,6 +14462,34 @@ pub unsafe extern "C" fn sw_mobile_evaluate_model_compatibility_json(
             models_dir,
             eff_ctx,
         )?;
+        if mp_active && !is_self_contained_cross_profile {
+            let ctx_cap = if critical_latched { 2_048 } else { 4_096 };
+            report.device_metrics.medgemma_residency_tier =
+                crate::engine::MedGemmaE4bResidencyTier::UnsupportedInsufficientRam;
+            for entry in &mut report.models {
+                if entry.model_id != "functiongemma-270m-it" {
+                    entry.status =
+                        crate::model_compatibility::ModelCompatibilityStatus::Incompatible;
+                    entry.reasons.retain(|r| {
+                        !r.contains("fits comfortably")
+                            && !r.contains("FullResident ready")
+                            && !r.contains("SingleResidentSwap")
+                            && !r.contains("tight RAM headroom")
+                    });
+                    entry.reasons.push(format!(
+                        "memory-pressure downgrade active (Tier1RouterOnly, <={ctx_cap} ctx, TurboQuantK3V2); non-router models disabled until verified RAM recovery"
+                    ));
+                } else if entry.status
+                    == crate::model_compatibility::ModelCompatibilityStatus::Compatible
+                {
+                    entry.status = crate::model_compatibility::ModelCompatibilityStatus::Tight;
+                    entry.reasons.retain(|r| !r.contains("fits comfortably"));
+                    entry.reasons.push(format!(
+                        "memory-pressure downgrade active (Tier1RouterOnly, <={ctx_cap} ctx, TurboQuantK3V2)"
+                    ));
+                }
+            }
+        }
         Ok(json!({
             "ok": true,
             "cloud_egress_bytes": state.ledger.cloud_bytes_sent,
@@ -20458,7 +20521,10 @@ fn dispatch_substrate_voice_command(
             };
             let mut probe_plan = state.runtime_plan.clone();
             if mp_active {
-                clamp_plan_for_memory_pressure(&mut probe_plan);
+                clamp_plan_for_pressure_or_critical(
+                    &mut probe_plan,
+                    state.is_critical_thermal_latched(),
+                );
             }
             let router_clamped_to_turboquant = mp_active
                 || !ram_measured_witness
@@ -25902,7 +25968,8 @@ pub(crate) unsafe fn sw_mobile_seed_device_profile_for_test(
         }
         state.runtime_plan = plan_mobile_runtime(&state.device_profile);
         if state.memory_pressure_downgraded {
-            clamp_plan_for_memory_pressure(&mut state.runtime_plan);
+            let crit = state.is_critical_thermal_latched();
+            clamp_plan_for_pressure_or_critical(&mut state.runtime_plan, crit);
         }
         let dev_snap = state.device_profile.clone();
         let mp_downgraded = state.memory_pressure_downgraded;
@@ -39484,6 +39551,127 @@ mod tests {
                 "SPKI hash of software P-256 root must NEVER unlock strongbox provenance"
             );
         }
+
+        unsafe { sw_mobile_destroy(h) };
+    }
+
+    #[test]
+    fn wave51_pressure_clamp_clears_heavy_builder_rotated_kv_large_ctx_and_lfm3_compatibility() {
+        let sb = FfiSandbox::new("wave51_pressure_clamp_plan_and_compat");
+        let vault_c = CString::new(sb.dir.to_str().unwrap()).unwrap();
+        let key = [0x51u8; 32];
+        let h = unsafe { sw_mobile_init(vault_c.as_ptr(), key.as_ptr(), key.len(), 1) };
+        assert!(!h.is_null());
+
+        // 1. Seed a 16 GB flagship where unclamped `plan_mobile_runtime` publishes `Tier2BuilderSlq1_6Gb`,
+        //    `lfm3-1.7b-gsq-slq`, `RotatedQ4_0`, `65536` context, and `MedGemma` supported.
+        {
+            let mut st = lock_handle(h).unwrap();
+            st.device_profile.platform = MobilePlatform::Android;
+            st.device_profile.total_ram_mb = 16_384;
+            st.device_profile.available_ram_mb = 12_288;
+            st.device_profile.ram_measured = true;
+            st.device_profile.thermal_state = ThermalState::Nominal;
+            st.device_profile.thermal_measured = true;
+            st.memory_pressure_downgraded = false;
+            st.thermal_critical_latched = false;
+            st.runtime_plan = plan_mobile_runtime(&st.device_profile);
+            assert_eq!(st.runtime_plan.max_context_tokens, 65_536);
+            assert_eq!(st.runtime_plan.kv_precision, "RotatedQ4_0");
+            assert_eq!(
+                st.runtime_plan.builder_model_id.as_deref(),
+                Some(crate::voice_router::TIER2_SLQ_BUILDER_MODEL_ID)
+            );
+        }
+
+        // 2. Trigger OS MemoryWarning (event_code = 2) -> published plan MUST strip `RotatedQ4_0`,
+        //    `32768`/`65536` ctx, and heavy builder ID everywhere (including `notes`), and
+        //    `sw_mobile_evaluate_model_compatibility_json` MUST mark LFM3 + MedGemma incompatible!
+        assert_eq!(unsafe { sw_mobile_on_lifecycle_event(h, 2) }, 0);
+        let probe = take_c_json(unsafe { sw_mobile_probe_device_json(h) });
+        let plan_json_str = probe["plan"].to_string();
+        assert_eq!(
+            probe["plan"]["recommended_tier"], "tier1_router_only",
+            "{probe}"
+        );
+        assert!(
+            probe["plan"]["builder_model_id"].is_null(),
+            "pressure clamp must clear builder_model_id: {plan_json_str}"
+        );
+        assert!(
+            probe["plan"]["builder_quant"].is_null(),
+            "pressure clamp must clear builder_quant: {plan_json_str}"
+        );
+        assert!(
+            probe["plan"]["builder_size_bytes"].is_null(),
+            "pressure clamp must clear builder_size_bytes: {plan_json_str}"
+        );
+        assert_eq!(
+            probe["plan"]["kv_precision"], "TurboQuantK3V2",
+            "{plan_json_str}"
+        );
+        assert!(
+            probe["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(99_999)
+                <= 4_096,
+            "pressure clamp must cap max_context_tokens <= 4096: {plan_json_str}"
+        );
+        assert_eq!(
+            probe["plan"]["medgemma_e4b_supported"], false,
+            "{plan_json_str}"
+        );
+        assert_eq!(
+            probe["plan"]["medgemma_e4b_max_context"], 0,
+            "{plan_json_str}"
+        );
+        assert!(
+            !plan_json_str.contains("RotatedQ4_0"),
+            "published plan must not leak RotatedQ4_0 anywhere: {plan_json_str}"
+        );
+        assert!(
+            !plan_json_str.contains("32768") && !plan_json_str.contains("65536"),
+            "published plan must not leak 32768/65536 anywhere: {plan_json_str}"
+        );
+        assert!(
+            !plan_json_str.contains("lfm3-1.7b"),
+            "published plan must not leak heavy LFM3 builder ID anywhere: {plan_json_str}"
+        );
+
+        let compat = take_c_json(unsafe {
+            sw_mobile_evaluate_model_compatibility_json(h, ptr::null(), ptr::null(), 32_768)
+        });
+        assert_eq!(compat["ok"], true, "{compat}");
+        assert_eq!(
+            compat["device_metrics"]["medgemma_residency_tier"], "UnsupportedInsufficientRam",
+            "{compat}"
+        );
+        let models = compat["models"].as_array().expect("models array");
+        let mut saw_lfm3_1gb = false;
+        let mut saw_lfm3_slq = false;
+        for m in models {
+            let id = m["model_id"].as_str().unwrap_or("");
+            if id == "lfm3-1.7b-gsq-1gb" {
+                saw_lfm3_1gb = true;
+            }
+            if id == "lfm3-1.7b-gsq-slq" {
+                saw_lfm3_slq = true;
+            }
+            if id != "functiongemma-270m-it" {
+                assert_eq!(
+                    m["status"], "incompatible",
+                    "pressure clamp must mark {id} incompatible: {m}"
+                );
+                assert!(
+                    !m["reasons"].to_string().contains("fits comfortably"),
+                    "pressure clamp must strip optimistic fit reason for {id}: {m}"
+                );
+            }
+        }
+        assert!(
+            saw_lfm3_1gb && saw_lfm3_slq,
+            "expected both LFM3 entries in compatibility report"
+        );
 
         unsafe { sw_mobile_destroy(h) };
     }

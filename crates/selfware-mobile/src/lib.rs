@@ -1728,6 +1728,27 @@ mod tests {
         assert_eq!(rolled["restored_version"], 1);
         assert_eq!(rolled["bundle"]["version"], 1);
 
+        // 7B. Before MemoryWarning, recommend_model reflects live OS probe without caller spoofing.
+        let rec_voice_cmd = CString::new("Recommend a model for 16GB phone").unwrap();
+        let rec_before_mem = take_c_json(unsafe {
+            ffi::sw_mobile_voice_command(
+                handle,
+                rec_voice_cmd.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(rec_before_mem["ok"], true);
+        assert_eq!(rec_before_mem["tool"], "recommend_model");
+        let fresh_before_mem = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
+        let expected_live_plan = plan_mobile_runtime(&fresh_before_mem);
+        assert_eq!(
+            rec_before_mem["plan"]["recommended_tier"],
+            serde_json::to_value(expected_live_plan.recommended_tier).unwrap(),
+            "recommend_model before MemoryWarning must reflect live OS probe without caller spoofing: {rec_before_mem}"
+        );
+
         // 8. Exercise all OS lifecycle transitions: Background(1), MemoryWarning(2), ThermalChange(3), Foreground(0).
         assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 1) }, 0);
         let after_bg = take_c_json(unsafe { ffi::sw_mobile_probe_device_json(handle) });
@@ -1785,7 +1806,6 @@ mod tests {
         assert_eq!(spoofed_plan.recommended_tier, ModelTier::Tier1RouterOnly);
         assert!(spoofed_plan.notes.contains("available_ram_unmeasured"));
 
-        let rec_voice_cmd = CString::new("Recommend a model for 16GB phone").unwrap();
         let rec_after_mem = take_c_json(unsafe {
             ffi::sw_mobile_voice_command(
                 handle,
@@ -1797,12 +1817,24 @@ mod tests {
         });
         assert_eq!(rec_after_mem["ok"], true);
         assert_eq!(rec_after_mem["tool"], "recommend_model");
-        let fresh_after_rec = probe_host_device_profile(PrivacyMode::SovereignDeviceOnly);
-        let expected_live_plan = plan_mobile_runtime(&fresh_after_rec);
         assert_eq!(
-            rec_after_mem["plan"]["recommended_tier"],
-            serde_json::to_value(expected_live_plan.recommended_tier).unwrap(),
-            "recommend_model after MemoryWarning must reflect live OS probe without caller spoofing or 1_536 clamp: {rec_after_mem}"
+            rec_after_mem["plan"]["recommended_tier"], "tier1_router_only",
+            "recommend_model while MemoryWarning is active must clamp to tier1_router_only: {rec_after_mem}"
+        );
+        assert!(
+            rec_after_mem["plan"]["builder_model_id"].is_null(),
+            "recommend_model while MemoryWarning is active must clear builder_model_id: {rec_after_mem}"
+        );
+        assert_eq!(
+            rec_after_mem["plan"]["kv_precision"], "TurboQuantK3V2",
+            "recommend_model while MemoryWarning is active must clamp KV to TurboQuantK3V2: {rec_after_mem}"
+        );
+        assert!(
+            rec_after_mem["plan"]["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(u64::MAX)
+                <= 4_096,
+            "recommend_model while MemoryWarning is active must clamp max_context_tokens <= 4096: {rec_after_mem}"
         );
 
         assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 3) }, 0);
@@ -1812,6 +1844,21 @@ mod tests {
         assert_eq!(after_therm["profile"]["thermal_state"], "nominal");
 
         assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 0) }, 0);
+        let rec_after_fg = take_c_json(unsafe {
+            ffi::sw_mobile_voice_command(
+                handle,
+                rec_voice_cmd.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        });
+        assert_eq!(rec_after_fg["ok"], true);
+        assert_eq!(rec_after_fg["tool"], "recommend_model");
+        assert_eq!(
+            rec_after_fg["plan"]["recommended_tier"], "tier1_router_only",
+            "MemoryWarning pressure latch remains fail-closed across Foreground until healthy recovery: {rec_after_fg}"
+        );
         assert_eq!(unsafe { ffi::sw_mobile_on_lifecycle_event(handle, 99) }, -1);
 
         // 9. Destroy handle cleanly (zeroizing in-memory key).

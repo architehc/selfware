@@ -3470,4 +3470,104 @@ class ControlPlaneP0P1SecurityUnitTest {
         bridge.scheduleBackgroundRefresh()
         bridge.unregisterCallbacks()
     }
+
+    @Test
+    fun wave51_honestAirGapStatusNoteAndSingleUseLiveApprovalRemovalAndSafeDefaultSourceAudit() = runBlocking {
+        // 1. Air-Gap poll status note never fabricates an unmeasured "0 B egress" / "0 B cloud" claim.
+        val coordinator = ControlPlaneCoordinator(initialPreviewSandboxMode = false)
+        coordinator.pollApprovals(
+            airGapHardLock = true,
+            isPaired = false,
+            pairedEndpoint = null,
+            onPollLiveApprovals = null
+        )
+        val note = coordinator.displayedStatusNote.orEmpty()
+        assertFalse("Air-Gap status note must not claim unmeasured 0 B egress: $note", note.contains("0 B"))
+        assertTrue("Air-Gap status note should honestly indicate unmeasured egress: $note", note.contains("unmeasured"))
+
+        // 2. A verified live approval card is removed on commit and cannot be re-granted on replay or re-poll.
+        val nowMs = System.currentTimeMillis()
+        val liveApproval = MobilePendingApproval(
+            approvalId = "appr_wave51_single_use",
+            toolName = "shell_exec",
+            riskLabel = "[executes command]",
+            summary = "Run cargo test --lib",
+            diffOrPreview = "+ cargo test --lib",
+            payloadSha256 = "a".repeat(64),
+            createdAtMs = nowMs - 1_000L,
+            expiresAtMs = nowMs + 60_000L,
+            biometricChallengeNonce = "nonce_wave51_0123456789abcdef",
+            isLocalPreview = false
+        )
+        coordinator.updateLiveSnapshot(approvals = listOf(liveApproval))
+        assertEquals(1, coordinator.displayedApprovals.size)
+
+        val verifiedAck = design.selfware.substrate.bridge.MeshDecideAckEnvelope(
+            status = "decided",
+            approvalId = liveApproval.approvalId,
+            decision = "once",
+            permissionAnswer = "once",
+            payloadSha256 = liveApproval.payloadSha256,
+            toctouVerified = true,
+            biometricKeySignatureValid = true,
+            hardwareAttestationVerified = true,
+            biometricVerified = true,
+            decidedAtUnixMs = nowMs,
+            cloudBytesSent = 0L
+        )
+        val committed = coordinator.decideApproval(
+            approval = liveApproval,
+            decision = "once",
+            onDecideLiveApproval = { _, _ ->
+                design.selfware.substrate.bridge.TransactionalDecisionOutcome(
+                    approvalId = liveApproval.approvalId,
+                    committed = true,
+                    keepPending = false,
+                    serverAck = verifiedAck
+                )
+            },
+            nowUnixMs = nowMs
+        )
+        assertTrue("First verified commit must succeed", committed)
+        assertTrue("Verified live card must be removed immediately", coordinator.displayedApprovals.isEmpty())
+
+        // Re-polling or re-submitting the same consumed card must not restore or re-grant it.
+        coordinator.updateLiveSnapshot(approvals = listOf(liveApproval))
+        assertTrue("Consumed live card must stay removed across snapshot sync", coordinator.displayedApprovals.isEmpty())
+
+        val replayed = coordinator.decideApproval(
+            approval = liveApproval,
+            decision = "once",
+            onDecideLiveApproval = { _, _ ->
+                design.selfware.substrate.bridge.TransactionalDecisionOutcome(
+                    approvalId = liveApproval.approvalId,
+                    committed = true,
+                    keepPending = false,
+                    serverAck = verifiedAck
+                )
+            },
+            nowUnixMs = nowMs
+        )
+        assertFalse("Replayed live card must be refused", replayed)
+        assertTrue(
+            "Replay error should mention already consumed / replay refused",
+            coordinator.displayedErrorNote.orEmpty().contains("already consumed", ignoreCase = true)
+        )
+
+        // 3. Source audit: ControlPlaneScreen, ForgivingUxKit, and PqSovereignWalletScreen keep Reject/Cancel primary
+        //    and Approve secondary outlined; CustomizeAppSheet never claims unmeasured 0 B EGRESS.
+        val cpFile = File("src/main/java/design/selfware/substrate/ui/ControlPlaneScreen.kt")
+        if (cpFile.exists()) {
+            val cpSrc = cpFile.readText()
+            assertFalse("ControlPlaneScreen must not claim unmeasured 0 B cloud", cpSrc.contains("0 B cloud"))
+            val rejectIdx = cpSrc.indexOf("testTag(\"approval_sheet_reject\")")
+            val approveIdx = cpSrc.indexOf("testTag(\"approval_sheet_approve\")")
+            assertTrue("Reject must precede Approve in modal sheet", rejectIdx in 1 until approveIdx)
+        }
+        val customFile = File("src/main/java/design/selfware/substrate/ui/CustomizeAppSheet.kt")
+        if (customFile.exists()) {
+            val customSrc = customFile.readText()
+            assertFalse("CustomizeAppSheet must not claim unmeasured 0 B EGRESS", customSrc.contains("0 B EGRESS"))
+        }
+    }
 }

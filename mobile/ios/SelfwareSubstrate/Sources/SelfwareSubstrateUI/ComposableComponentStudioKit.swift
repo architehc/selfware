@@ -1062,13 +1062,16 @@ public struct ComposableStudioSnapshot: Equatable, Sendable {
 public struct ComposableStudioState: Equatable, Sendable {
     public var current: ComposableStudioSnapshot
     public var undoStack: [ComposableStudioSnapshot]
+    public var measuredCloudEgressBytes: Int64?
 
     public init(
         current: ComposableStudioSnapshot = ComposableStudioSnapshot(),
-        undoStack: [ComposableStudioSnapshot] = []
+        undoStack: [ComposableStudioSnapshot] = [],
+        measuredCloudEgressBytes: Int64? = nil
     ) {
         self.current = current
         self.undoStack = undoStack
+        self.measuredCloudEgressBytes = measuredCloudEgressBytes
     }
 
     public var editionMode: KaleidoEditionMode { current.editionMode }
@@ -1076,6 +1079,10 @@ public struct ComposableStudioState: Equatable, Sendable {
     public var palette: ComposableStudioPalette { ComposableStudioPalette.resolve(current.editionMode) }
     public var canUndo: Bool { !undoStack.isEmpty }
     public var cloudEgressBytes: Int64 { current.cloudEgressBytes }
+    public var egressStatusTag: String {
+        guard let bytes = measuredCloudEgressBytes else { return "EGRESS UNMEASURED" }
+        return bytes == 0 ? "MEASURED 0 B CLOUD" : "\(bytes) B CLOUD"
+    }
     public var composerValidation: CompositionValidationResult {
         ComposableChainValidator.tryComposeChain(current.composerChainIds)
     }
@@ -1189,9 +1196,9 @@ public struct ComposableStudioState: Equatable, Sendable {
     public func statusSummary(for componentId: String) -> String {
         switch componentId {
         case ComposableStudioConstants.wfTriggerGate:
-            return "FOREGROUND_GATE=\(current.triggerGateArmed ? "READY" : "IDLE") · PULSES=\(current.triggerPulseCount) · 0 B CLOUD"
+            return "FOREGROUND_GATE=\(current.triggerGateArmed ? "READY" : "IDLE") · PULSES=\(current.triggerPulseCount) · \(egressStatusTag)"
         case ComposableStudioConstants.wfTaintAirlock:
-            return "TOOLS_DISARMED=true · SANITIZED=\(current.airlockSanitizedCount) · 0 B CLOUD"
+            return "TOOLS_DISARMED=true · SANITIZED=\(current.airlockSanitizedCount) · \(egressStatusTag)"
         case ComposableStudioConstants.wfHumanSignoff:
             return "SWPOH1_SIGNED=\(current.humanSignoffGranted) · L3_GUARD=ACTIVE"
         case ComposableStudioConstants.wfSnapshotCommit:
@@ -1218,7 +1225,7 @@ public struct ComposableStudioState: Equatable, Sendable {
              ComposableStudioConstants.chartBudgetProgress:
             return "SERIES=\(current.useAlternateChartDataset ? "B (OPTIMIZED)" : "A (BASELINE)") · FINITE_OK"
         default:
-            return "VERIFIED · 0 B CLOUD"
+            return measuredCloudEgressBytes == 0 ? "VERIFIED · \(egressStatusTag)" : "STAGED · \(egressStatusTag)"
         }
     }
 }
@@ -1788,13 +1795,13 @@ public struct ComposableComponentLauncherCard: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(SelfwarePalette.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("Workflows · Reminders · Productivity · General Charts · 0 B Cloud")
+                    Text("Workflows · Reminders · Productivity · General Charts · Local Studio")
                         .font(.caption2.monospaced())
                         .foregroundStyle(SelfwarePalette.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
-                HonestStatusBadge("16\u{00A0}COMPS", level: .verified)
+                HonestStatusBadge("16\u{00A0}COMPS", level: .info)
             }
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
@@ -1837,6 +1844,7 @@ public struct ComposableComponentStudioSheet: View {
         initialTab: ComposableStudioTab = .workflows,
         scrollable: Bool = true,
         syncColorScheme: Bool = true,
+        measuredCloudEgressBytes: Int64? = nil,
         onModeChanged: ((KaleidoEditionMode) -> Void)? = nil,
         onClose: (() -> Void)? = nil
     ) {
@@ -1845,7 +1853,8 @@ public struct ComposableComponentStudioSheet: View {
                 current: ComposableStudioSnapshot(
                     editionMode: initialMode,
                     selectedTab: initialTab
-                )
+                ),
+                measuredCloudEgressBytes: measuredCloudEgressBytes
             )
         )
         self.scrollable = scrollable
@@ -1903,10 +1912,10 @@ public struct ComposableComponentStudioSheet: View {
                 HStack(alignment: .center, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(SelfwareBiDi.isolateTechnicalTokens(
-                            in: "COMPOSABLE PIPELINE · \(state.current.exercisedComponentIds.sizeLabel(of: 16)) VERIFIED · 0 B CLOUD"
+                            in: "COMPOSABLE PIPELINE · \(state.current.exercisedComponentIds.sizeLabel(of: 16)) EXERCISED · \(state.egressStatusTag)"
                         ))
                         .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(palette.verifiedInkColor)
+                        .foregroundStyle(state.measuredCloudEgressBytes == 0 ? palette.verifiedInkColor : palette.secondaryInkColor)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier(ComposableStudioConstants.compStudioEgressBadge)
 
@@ -2097,9 +2106,9 @@ public struct ComposableComponentStudioSheet: View {
                             .foregroundStyle(palette.bodyInkColor)
                             .accessibilityAddTraits(.isHeader)
                         Spacer(minLength: 4)
-                        Text("0 B EGRESS · UNDO=\(state.undoStack.count)")
+                        Text("\(state.egressStatusTag) · UNDO=\(state.undoStack.count)")
                             .font(.caption2.monospaced().weight(.bold))
-                            .foregroundStyle(palette.verifiedInkColor)
+                            .foregroundStyle(state.measuredCloudEgressBytes == 0 ? palette.verifiedInkColor : palette.secondaryInkColor)
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("FOLIO REGISTER · 5 INTERACTIVE WORKBENCHES")
@@ -2107,9 +2116,9 @@ public struct ComposableComponentStudioSheet: View {
                             .foregroundStyle(palette.bodyInkColor)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
-                        Text("0 B EGRESS · UNDO=\(state.undoStack.count)")
+                        Text("\(state.egressStatusTag) · UNDO=\(state.undoStack.count)")
                             .font(.caption2.monospaced().weight(.bold))
-                            .foregroundStyle(palette.verifiedInkColor)
+                            .foregroundStyle(state.measuredCloudEgressBytes == 0 ? palette.verifiedInkColor : palette.secondaryInkColor)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -2164,9 +2173,17 @@ public struct ComposableComponentStudioSheet: View {
                         .font(.caption2.monospaced().weight(.bold))
                         .foregroundStyle(palette.verifiedInkColor)
                     Spacer(minLength: 4)
-                    Text(isExercised ? "VERIFIED · 0 B" : "READY · 0 B")
+                    Text(
+                        isExercised
+                            ? (state.measuredCloudEgressBytes == 0 ? "VERIFIED · 0 B" : "EXERCISED · UNMEASURED")
+                            : "READY"
+                    )
                         .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(isExercised ? palette.verifiedInkColor : palette.secondaryInkColor)
+                        .foregroundStyle(
+                            isExercised && state.measuredCloudEgressBytes == 0
+                                ? palette.verifiedInkColor
+                                : palette.secondaryInkColor
+                        )
                 }
 
                 Text(spec.title)
@@ -2274,7 +2291,7 @@ public struct ComposableComponentStudioSheet: View {
                 }
 
                 ComposableSharpStampButton(
-                    label: "Execute Composed Micro-App (0 B Cloud)",
+                    label: "Execute Composed Micro-App (Local)",
                     sfSymbol: "checkmark.shield.fill",
                     palette: palette,
                     isSelected: state.current.composedRunsCount > 0 && state.composerValidation.isValid,
@@ -2303,7 +2320,7 @@ public struct ComposableComponentStudioSheet: View {
                 switch validation {
                 case .valid(let componentIds, let inPort, let outPort, let domainsCovered, _, _, _):
                     Text(SelfwareBiDi.isolateTechnicalTokens(
-                        in: "PORT CHAIN VALID · \(inPort.shortLabel) -> \(outPort.shortLabel) · 0 B EGRESS"
+                        in: "PORT CHAIN VALID · \(inPort.shortLabel) -> \(outPort.shortLabel) · \(state.egressStatusTag)"
                     ))
                     .font(.caption.monospaced().weight(.bold))
                     .foregroundStyle(palette.verifiedInkColor)

@@ -1202,7 +1202,7 @@ class ControlPlaneCoordinator(
         }
         liveErrorNote = null
         if (airGapHardLock) {
-            liveStatusNote = "Air-Gap Hard Lock active — LAN polling blocked (0 B egress)."
+            liveStatusNote = "Air-Gap Hard Lock active — LAN polling blocked (OS egress unmeasured)."
             return
         }
         if (!isPaired || pairedEndpoint.isNullOrBlank()) {
@@ -2211,14 +2211,14 @@ fun ControlPlaneScreen(
                 else -> HonestStatusLevel.PARTIAL
             }
             val meshHubStatusText = when {
-                previewMode -> "Preview mode isolates live mesh endpoints (0 B egress)."
+                previewMode -> "Preview mode isolates live mesh endpoints (sandbox · OS egress unmeasured)."
                 lastOffloadOutcome != null -> {
                     val outcome = lastOffloadOutcome!!
                     val reason = outcome.fallbackReason?.wireValue ?: "blocked"
                     val detail = outcome.fallbackDetail ?: "desktop offload unavailable"
                     when {
                         outcome.servedByDesktop && outcome.desktopResponse != null ->
-                            "Offload: ${outcome.desktopResponse.model} (${outcome.desktopResponse.privacyTier}, 0 B cloud)"
+                            "Offload: ${outcome.desktopResponse.model} (${outcome.desktopResponse.privacyTier} · LAN local)"
                         outcome.fallbackToLocalFg270m ->
                             "Offload fallback -> FG-270M ($reason): $detail"
                         else ->
@@ -2227,11 +2227,11 @@ fun ControlPlaneScreen(
                 }
                 lastVaultSyncAck != null -> {
                     val ack = lastVaultSyncAck!!
-                    "Vault Sync: ${ack.appId}/${ack.artifactKind} v${ack.version} (${ack.storedBytes} B, 0 B cloud)"
+                    "Vault Sync: ${ack.appId}/${ack.artifactKind} v${ack.version} (${ack.storedBytes} B · LAN synced)"
                 }
                 !lastVaultSyncError.isNullOrBlank() -> "Vault Sync blocked: $lastVaultSyncError"
                 !lastMeshHealthError.isNullOrBlank() -> "Health blocked: $lastMeshHealthError"
-                lastMeshHealth != null -> "Hub ${lastMeshHealth!!.hubId} TLS-pinned & Ed25519 verified (0 B cloud)."
+                lastMeshHealth != null -> "Hub ${lastMeshHealth!!.hubId} TLS-pinned & Ed25519 verified (LAN peer)."
                 isPaired -> "Paired endpoint ready — tap Check Health, Test Offload, or Sync Vault."
                 else -> "Pair a desktop node via Models -> Scan Pair QR to enable live Big-Brain routes."
             }

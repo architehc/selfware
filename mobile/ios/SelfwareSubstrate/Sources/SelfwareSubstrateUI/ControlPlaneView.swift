@@ -89,7 +89,7 @@ public enum SovereignLanTransportError: Error, LocalizedError, Equatable, Sendab
     public var errorDescription: String? {
         switch self {
         case .airGapHardLocked:
-            return "Air-Gap Hard Lock is active (0 B egress)."
+            return "Air-Gap Hard Lock is active (LAN polling blocked; OS egress unmeasured)."
         case .tailnetOptInRequired:
             return "Blocked: Tailscale overlay (100.64.0.0/10 or *.ts.net) requires Sovereign Tailnet opt-in in Control Plane."
         case .validationFailed(let err):
@@ -1958,6 +1958,12 @@ public final class ControlPlaneStore: ObservableObject {
             }
 
             consumedNonces.insert(approval.serverNonce)
+            let normalizedBioNonce = approval.biometricChallengeNonce
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !normalizedBioNonce.isEmpty {
+                consumedNonces.insert(normalizedBioNonce)
+            }
             consumedApprovalIds.insert(approval.approvalId)
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
             pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
@@ -2124,7 +2130,7 @@ public final class ControlPlaneStore: ObservableObject {
         airGapHardLock: Bool
     ) async -> Result<[MobilePendingApproval], SovereignLanTransportError> {
         guard !airGapHardLock, !transferPolicy.airGapHardLocked else {
-            meshStatusNote = "Air-Gap Hard Lock active — LAN polling disabled (0 B egress)."
+            meshStatusNote = "Air-Gap Hard Lock active — LAN polling disabled (OS egress unmeasured)."
             return .failure(.airGapHardLocked)
         }
         guard hasVerifiedQrPinnedSession,
@@ -2728,8 +2734,17 @@ public final class ControlPlaneStore: ObservableObject {
                 self.isPrivacyLedgerDegraded = true
                 throw error
             }
-            let decodedApprovals = envelope.approvals
-            let decodedCount = envelope.count
+            let decodedApprovals = envelope.approvals.filter { item in
+                let normalizedNonce = item.biometricChallengeNonce
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                return !item.isLocalPreview
+                    && item.previewSandbox != true
+                    && !self.consumedApprovalIds.contains(item.approvalId)
+                    && (item.serverNonce.isEmpty || !self.consumedNonces.contains(item.serverNonce))
+                    && (normalizedNonce.isEmpty || !self.consumedNonces.contains(normalizedNonce))
+            }
+            let decodedCount = decodedApprovals.count
             self.pendingApprovals = decodedApprovals
             for item in decodedApprovals where self.approvalSubmissionStates[item.approvalId] == nil {
                 self.approvalSubmissionStates[item.approvalId] = .pending
@@ -2842,6 +2857,17 @@ public final class ControlPlaneStore: ObservableObject {
             .lowercased()
         guard MeshHexCodec.isValidMeshSlug(trimmedNonce, minLen: 8, maxLen: 128) else {
             let err = MeshProtocolError.missingBiometricChallengeNonce
+            failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
+            return .failure(err)
+        }
+
+        if consumedApprovalIds.contains(approval.approvalId)
+            || consumedNonces.contains(trimmedNonce)
+            || (!approval.serverNonce.isEmpty && consumedNonces.contains(approval.serverNonce))
+        {
+            let err = MeshProtocolError.decideAckInvalid(
+                "Approval '\(approval.approvalId)' was already consumed (single-use; replay refused)."
+            )
             failDecisionKeepingPending(approvalId: approval.approvalId, error: err)
             return .failure(err)
         }
@@ -3003,6 +3029,11 @@ public final class ControlPlaneStore: ObservableObject {
                 throw error
             }
 
+            consumedApprovalIds.insert(approval.approvalId)
+            consumedNonces.insert(trimmedNonce)
+            if !approval.serverNonce.isEmpty {
+                consumedNonces.insert(approval.serverNonce)
+            }
             approvalSubmissionStates[approval.approvalId] = .verifiedAccepted
             pendingApprovals.removeAll { $0.approvalId == approval.approvalId }
             if activeApprovalSheet?.approvalId == approval.approvalId {
@@ -3122,7 +3153,7 @@ public final class ControlPlaneStore: ObservableObject {
             )
             lastMeshHealth = envelope
             lastMeshHealthError = nil
-            meshStatusNote = "Desktop hub \(envelope.hubId) healthy (TLS pinned, 0 B cloud)."
+            meshStatusNote = "Desktop hub \(envelope.hubId) healthy (TLS pinned · LAN local)."
             return .success(envelope)
         } catch {
             lastMeshHealth = nil
@@ -3247,7 +3278,7 @@ public final class ControlPlaneStore: ObservableObject {
                 expectedRequestId: reqId,
                 expectedDesktopPublicKeyHex: pinnedSession.desktopPubkeyHex
             )
-            meshStatusNote = "Big-Brain offload served by \(decoded.model) (\(decoded.privacyTier), 0 B cloud)."
+            meshStatusNote = "Big-Brain offload served by \(decoded.model) (\(decoded.privacyTier) · LAN local)."
             let outcome = MeshOffloadOutcome(
                 servedByDesktop: true,
                 desktopResponse: decoded,
@@ -3383,7 +3414,7 @@ public final class ControlPlaneStore: ObservableObject {
             )
             lastVaultSyncAck = ack
             lastVaultSyncError = nil
-            meshStatusNote = "Synced encrypted \(ack.appId)/\(ack.artifactKind) v\(ack.version) (\(ack.storedBytes) B, 0 B cloud)."
+            meshStatusNote = "Synced encrypted \(ack.appId)/\(ack.artifactKind) v\(ack.version) (\(ack.storedBytes) B · LAN synced)."
             return .success(ack)
         } catch {
             lastVaultSyncAck = nil
@@ -4002,7 +4033,7 @@ public struct ControlPlaneView: View {
                 .font(.callout.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: SelfwareMetrics.minTouchTarget)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .tint(SelfwarePalette.chromeAccentInk)
             .disabled(store.isMigratingLegacyIdentity)
             .accessibilityLabel("Approve and migrate legacy identity \(report.detectedLegacyDeviceId) to \(report.targetDeviceId)")
@@ -4169,11 +4200,11 @@ public struct ControlPlaneView: View {
         }()
         let meshActionSummary: String = {
             if store.isPreviewMode {
-                return "Preview mode isolates live mesh endpoints (0 B egress)."
+                return "Preview mode isolates live mesh endpoints (sandbox · OS egress unmeasured)."
             }
             if let offload = store.lastMeshOffloadOutcome {
                 if offload.servedByDesktop, let resp = offload.desktopResponse {
-                    return "Offload: \(resp.model) (\(resp.privacyTier), 0 B cloud)"
+                    return "Offload: \(resp.model) (\(resp.privacyTier) · LAN local)"
                 }
                 let reason = offload.fallbackReason?.rawValue ?? "blocked"
                 let detail = offload.fallbackDetail ?? "desktop offload unavailable"
@@ -4183,7 +4214,7 @@ public struct ControlPlaneView: View {
                 return "Offload blocked (\(reason)): \(detail) (no local GGUF loaded)"
             }
             if let syncAck = store.lastVaultSyncAck {
-                return "Vault Sync: \(syncAck.appId)/\(syncAck.artifactKind) v\(syncAck.version) (\(syncAck.storedBytes) B, 0 B cloud)"
+                return "Vault Sync: \(syncAck.appId)/\(syncAck.artifactKind) v\(syncAck.version) (\(syncAck.storedBytes) B · LAN synced)"
             }
             if let syncErr = store.lastVaultSyncError {
                 return "Vault Sync blocked: \(syncErr)"
@@ -4192,7 +4223,7 @@ public struct ControlPlaneView: View {
                 return "Health blocked: \(healthErr)"
             }
             if let health = store.lastMeshHealth {
-                return "Hub \(health.hubId) TLS-pinned & Ed25519 verified (0 B cloud)."
+                return "Hub \(health.hubId) TLS-pinned & Ed25519 verified (LAN peer)."
             }
             return store.isPairedOverLan
                 ? "Paired endpoint ready — tap Check Health, Test Offload, or Sync Vault."

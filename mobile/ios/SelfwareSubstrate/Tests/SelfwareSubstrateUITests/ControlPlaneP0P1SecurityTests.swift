@@ -6220,6 +6220,30 @@ final class ControlPlaneP0P1SecurityTests: XCTestCase {
         XCTAssertFalse(AirGapNetworkController.shouldRetryBackgroundDownloadWithEphemeralSession(offlineErr))
         XCTAssertFalse(AirGapNetworkController.shouldRetryBackgroundDownloadWithEphemeralSession(AirGapNetworkError.hardLockEngaged))
     }
+
+    func testWave51_ControlPlaneRejectIsPrimaryAndStatusNotesAvoidUnmeasuredZeroCloud() throws {
+        let uiRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/SelfwareSubstrateUI")
+
+        let cpSource = try String(contentsOf: uiRoot.appendingPathComponent("ControlPlaneView.swift"), encoding: .utf8)
+        XCTAssertFalse(cpSource.contains(", 0 B cloud)"), "ControlPlaneView must not emit unmeasured 0 B cloud notes")
+        let rejectRange = try XCTUnwrap(cpSource.range(of: "\"sw.approvalSheet.reject\""))
+        let approveRange = try XCTUnwrap(cpSource.range(of: "\"sw.approvalSheet.approve\""))
+        XCTAssertLessThan(rejectRange.lowerBound, approveRange.lowerBound, "Reject must precede Approve in ControlPlaneView")
+
+        let customSource = try String(contentsOf: uiRoot.appendingPathComponent("CustomizeAppSheet.swift"), encoding: .utf8)
+        XCTAssertFalse(customSource.contains("0 B EGRESS"), "CustomizeAppSheet must not claim unmeasured 0 B EGRESS")
+        XCTAssertFalse(customSource.contains("0 B CLOUD EGRESS"), "CustomizeAppSheet must not claim unmeasured 0 B CLOUD EGRESS")
+
+        let forgivingSource = try String(contentsOf: uiRoot.appendingPathComponent("ForgivingUxKit.swift"), encoding: .utf8)
+        let cancelRange = try XCTUnwrap(forgivingSource.range(of: "\"forgiving_approval_cancel\""))
+        let runRange = try XCTUnwrap(forgivingSource.range(of: "\"forgiving_approval_confirm\""))
+        XCTAssertLessThan(cancelRange.lowerBound, runRange.lowerBound, "Cancel must precede Approve & Run in ForgivingUxKit")
+        XCTAssertFalse(forgivingSource.contains("0\\u{00A0}B CLOUD"))
+    }
 }
 
 // MARK: - Shared Cryptographic Apple App Attest CBOR + X.509 Test Builder (P-384 Root -> P-384 Intermediate -> P-256 credCert)
