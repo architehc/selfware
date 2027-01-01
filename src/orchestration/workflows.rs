@@ -11321,20 +11321,35 @@ impl WorkflowExecutor {
 
                 // Execute the selected branch steps if workflow context is available
                 if let Some(steps) = workflow_steps {
-                    if then_steps.is_empty() && else_steps.as_ref().is_none_or(Vec::is_empty) {
+                    let both_branches_empty =
+                        then_steps.is_empty() && else_steps.as_ref().is_none_or(Vec::is_empty);
+                    let taken_branch_empty = if result {
+                        then_steps.is_empty()
+                    } else {
+                        else_steps.as_ref().is_some_and(Vec::is_empty)
+                    };
+                    if both_branches_empty || taken_branch_empty {
                         let cond_is_required = current_step_meta.is_none_or(|meta| meta.required);
                         let cond_id =
                             current_step_meta.map_or("<condition>", |meta| meta.id.as_str());
+                        let branch_desc = if both_branches_empty {
+                            "an empty `then` body and no `else` body"
+                        } else if result {
+                            "an empty taken `then` branch"
+                        } else {
+                            "an empty taken `else` branch"
+                        };
                         if cond_is_required {
                             return Err(anyhow!(
-                                "Required condition '{}' has an empty `then` body and no `else` body (0 steps executed)",
-                                cond_id
+                                "Required condition '{}' has {} (0 steps executed)",
+                                cond_id,
+                                branch_desc
                             ));
                         }
                         if let Some(slot) = step_skip_reason {
                             *slot = Some(format!(
-                                "condition '{}' skipped: empty `then`/`else` body (0 steps executed)",
-                                cond_id
+                                "condition '{}' skipped: {} (0 steps executed)",
+                                cond_id, branch_desc
                             ));
                         }
                         return Ok(VarValue::Null);

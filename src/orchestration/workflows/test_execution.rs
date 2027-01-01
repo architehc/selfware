@@ -5379,6 +5379,82 @@ steps:
     required: true
 "#,
         ),
+        (
+            "empty_taken_then_with_nonempty_else_req",
+            r#"
+name: empty_taken_then_with_nonempty_else_req
+steps:
+  - id: cd
+    name: Taken Empty Then With Else
+    type: condition
+    if: "true"
+    then: []
+    else: [fallback]
+    required: true
+  - id: fallback
+    name: Fallback
+    type: log
+    message: "untaken else"
+    required: false
+"#,
+        ),
+        (
+            "empty_taken_then_with_nonempty_else_opt",
+            r#"
+name: empty_taken_then_with_nonempty_else_opt
+steps:
+  - id: cd
+    name: Optional Taken Empty Then With Else
+    type: condition
+    if: "true"
+    then: []
+    else: [fallback]
+    required: false
+  - id: fallback
+    name: Fallback
+    type: log
+    message: "untaken else"
+    required: false
+"#,
+        ),
+        (
+            "empty_taken_else_with_nonempty_then_req",
+            r#"
+name: empty_taken_else_with_nonempty_then_req
+steps:
+  - id: cd
+    name: Taken Empty Else With Then
+    type: condition
+    if: "false"
+    then: [primary]
+    else: []
+    required: true
+  - id: primary
+    name: Primary
+    type: log
+    message: "untaken then"
+    required: false
+"#,
+        ),
+        (
+            "empty_taken_else_with_nonempty_then_opt",
+            r#"
+name: empty_taken_else_with_nonempty_then_opt
+steps:
+  - id: cd
+    name: Optional Taken Empty Else With Then
+    type: condition
+    if: "false"
+    then: [primary]
+    else: []
+    required: false
+  - id: primary
+    name: Primary
+    type: log
+    message: "untaken then"
+    required: false
+"#,
+        ),
     ];
 
     for (wf_name, yaml) in cases {
@@ -5403,4 +5479,48 @@ steps:
             "{wf_name}: must fail verify_live_workflow_completion (non-zero exit)"
         );
     }
+
+    // Even when an optional condition with an empty taken branch sits alongside a completed
+    // setup step, the workflow must report `CompletedWithSkips` ("Workflow partial ..."),
+    // NEVER `Completed` / "Workflow completed successfully".
+    let partial_yaml = r#"
+name: opt_empty_taken_then_partial
+steps:
+  - id: setup
+    name: Setup
+    type: log
+    message: "ran setup"
+  - id: cd
+    name: Optional Empty Taken Then
+    type: condition
+    if: "true"
+    then: []
+    else: [fallback]
+    required: false
+  - id: fallback
+    name: Fallback
+    type: log
+    message: "untaken"
+    required: false
+"#;
+    let mut partial_exec = WorkflowExecutor::new();
+    partial_exec.load_yaml(partial_yaml).unwrap();
+    let partial_res = partial_exec
+        .execute(
+            "opt_empty_taken_then_partial",
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial_res.status, WorkflowStatus::CompletedWithSkips);
+    let partial_line = crate::cli::workflow_completion_line(&partial_res);
+    assert!(
+        partial_line.starts_with("Workflow partial in "),
+        "expected partial completion line when optional condition takes empty branch: {partial_line}"
+    );
+    assert!(
+        !partial_line.contains("Workflow completed successfully"),
+        "must never print 'Workflow completed successfully' on empty taken branch: {partial_line}"
+    );
 }

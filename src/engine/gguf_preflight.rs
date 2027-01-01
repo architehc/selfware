@@ -545,12 +545,11 @@ impl GgufPreflight {
         let ctx = ctx_len.max(1) as u64;
         let head_dim_k = if self.key_length > 0 {
             u64::from(self.key_length)
-        } else if let Some(hd) = self
-            .embedding_length
-            .checked_div(self.head_count)
-            .filter(|&d| d > 0)
+        } else if self.head_count > 0
+            && self.embedding_length > 0
+            && self.embedding_length.is_multiple_of(self.head_count)
         {
-            u64::from(hd)
+            u64::from(self.embedding_length / self.head_count)
         } else {
             defaults_used = true;
             128
@@ -560,7 +559,7 @@ impl GgufPreflight {
         } else {
             head_dim_k
         };
-        if self.head_count_kv == 0 && self.block_count > 0 {
+        if self.block_count == 0 || self.head_count_kv == 0 {
             defaults_used = true;
         }
         let n_kv = u64::from(self.head_count_kv.max(1));
@@ -578,7 +577,7 @@ impl GgufPreflight {
         ) = match arch.as_str() {
             "qwen35" | "qwen35moe" => {
                 // Hybrid GDN (linear attention) + periodic full attention (e.g. 48 GDN + 16 Full).
-                if self.full_attention_interval.is_none()
+                if self.full_attention_interval.is_none_or(|v| v == 0)
                     || self.ssm_conv_kernel.is_none()
                     || self.ssm_state_size.is_none()
                     || self.ssm_group_count.is_none()
@@ -587,6 +586,9 @@ impl GgufPreflight {
                     defaults_used = true;
                 }
                 let interval = self.full_attention_interval.unwrap_or(4).max(1);
+                if self.block_count < interval {
+                    defaults_used = true;
+                }
                 let full = self.block_count / interval;
                 let gdn = self.block_count.saturating_sub(full);
                 let conv_k = u64::from(self.ssm_conv_kernel.unwrap_or(4));

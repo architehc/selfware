@@ -5754,6 +5754,8 @@ mod tests {
     #[test]
     fn wave42_preflight_capacity_evidence_distinguishes_four_levels_across_eight_kv_modes() {
         let gguf_tmp = tempfile::NamedTempFile::new().expect("temp gguf");
+        let mut lfm3_per_layer_kv = vec![0u32; 13];
+        lfm3_per_layer_kv.extend(std::iter::repeat_n(4u32, 11));
         let gguf_bytes =
             crate::engine::encode_synthetic_gguf_v3(&crate::engine::SyntheticGgufSpec {
                 architecture: "lfm3".into(),
@@ -5764,13 +5766,13 @@ mod tests {
                     ("lfm3.embedding_length".into(), 2048),
                     ("lfm3.feed_forward_length".into(), 6144),
                     ("lfm3.attention.head_count".into(), 16),
-                    ("lfm3.attention.head_count_kv".into(), 4),
                     ("lfm3.attention.key_length".into(), 128),
                     ("lfm3.attention.value_length".into(), 128),
+                    ("lfm3.attention.sliding_window".into(), 256),
                     ("lfm3.shortconv.l_cache".into(), 7),
                 ],
                 bool_kvs: vec![],
-                u32_array_kvs: vec![],
+                u32_array_kvs: vec![("lfm3.attention.head_count_kv".into(), lfm3_per_layer_kv)],
                 string_array_kvs: vec![],
                 tensors: vec![(
                     "output_norm.weight".into(),

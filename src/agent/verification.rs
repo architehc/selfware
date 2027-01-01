@@ -7447,9 +7447,46 @@ pub(crate) struct BuiltRequirementsAuditPrompt {
 /// Fail-closed post-write readback verifier shared by [`Agent::non_code_artifact_readback`],
 /// [`Agent::post_mutation_readback_verified`], and [`Agent::file_was_read_back_after_last_write`].
 ///
+/// Compare observed read-back UTF-8 bytes against expected disk bytes (`AGENTS.md` Rule 3).
+///
+/// Unranged `file_read` calls (`allow_ranged_trailing_newline_elision == false`) preserve
+/// physical line terminators losslessly, so they require strict byte equality (`exact_bytes_match`).
+/// Full-span ranged `file_read` calls (`number_line_list`) and shell readers may elide at most a
+/// single final line terminator ONLY when both sides contain non-empty, non-newline-only content —
+/// so a zero-byte read (`""`) NEVER matches a newline-only file (`"\n"`, `"\r\n"`, `"\n\n"`),
+/// and a newline-only read NEVER matches a zero-byte file.
+pub(crate) fn verified_readback_bytes_match(
+    observed: &str,
+    expected: &str,
+    allow_ranged_trailing_newline_elision: bool,
+) -> bool {
+    if super::task_runner::evaluate_output_contract(observed, expected).exact_bytes_match {
+        return true;
+    }
+    if !allow_ranged_trailing_newline_elision || observed.is_empty() || expected.is_empty() {
+        return false;
+    }
+    let obs_stripped = observed
+        .strip_suffix("\r\n")
+        .or_else(|| observed.strip_suffix('\n'))
+        .unwrap_or(observed);
+    let exp_stripped = expected
+        .strip_suffix("\r\n")
+        .or_else(|| expected.strip_suffix('\n'))
+        .unwrap_or(expected);
+    if obs_stripped.is_empty()
+        || exp_stripped.is_empty()
+        || obs_stripped.bytes().all(|b| matches!(b, b'\n' | b'\r'))
+        || exp_stripped.bytes().all(|b| matches!(b, b'\n' | b'\r'))
+    {
+        return false;
+    }
+    super::task_runner::evaluate_output_contract(obs_stripped, exp_stripped).exact_bytes_match
+}
+
 /// Requires `normalized_write` to exist on disk as a regular readable UTF-8 file (never a
 /// missing path, symlink, directory, or unreadable `EACCES` file/parent), and requires the
-/// tool result to carry verified whole-file bytes matching disk (`strict_eq || eof_eq`).
+/// tool result to carry verified whole-file bytes matching disk.
 pub(super) fn verified_post_write_readback_matches_disk(
     call: &crate::session::checkpoint::ToolCallLog,
     normalized_write: &Path,
@@ -7472,27 +7509,10 @@ pub(super) fn verified_post_write_readback_matches_disk(
     let Ok(disk_text) = std::fs::read_to_string(normalized_write) else {
         return false;
     };
-    let bytes_match_disk = |observed: &str| -> bool {
-        let strict_eq =
-            super::task_runner::evaluate_output_contract(observed, &disk_text).exact_bytes_match;
-        let eof_eq = super::task_runner::evaluate_output_contract(
-            observed
-                .strip_suffix("\r\n")
-                .or_else(|| observed.strip_suffix('\n'))
-                .unwrap_or(observed),
-            disk_text
-                .strip_suffix("\r\n")
-                .or_else(|| disk_text.strip_suffix('\n'))
-                .unwrap_or(&disk_text),
-        )
-        .exact_bytes_match;
-        strict_eq || eof_eq
-    };
 
     if call.tool_name == "file_read" {
-        if reject_explicit_line_range
-            && args.get("line_range").is_some_and(|range| !range.is_null())
-        {
+        let args_has_range = args.get("line_range").is_some_and(|range| !range.is_null());
+        if reject_explicit_line_range && args_has_range {
             return false;
         }
         let Some(raw_res) = call.result.as_deref() else {
@@ -7512,7 +7532,8 @@ pub(super) fn verified_post_write_readback_matches_disk(
             .or(parsed_path.as_deref())
             .and_then(|p| normalize_checkpoint_path_with_root(p, base_root))
             .is_some_and(|read_path| read_path == normalized_write);
-        return path_matches && bytes_match_disk(&read_content);
+        return path_matches
+            && verified_readback_bytes_match(&read_content, &disk_text, args_has_range);
     }
 
     if allow_shell_reader && matches!(call.tool_name.as_str(), "shell_exec" | "pty_shell") {
@@ -7545,7 +7566,7 @@ pub(super) fn verified_post_write_readback_matches_disk(
         let Some(stdout) = v.get("stdout").and_then(Value::as_str) else {
             return false;
         };
-        return bytes_match_disk(stdout);
+        return verified_readback_bytes_match(stdout, &disk_text, true);
     }
 
     false
@@ -12136,5 +12157,120 @@ mod m4_completion_gate_tests {
             "deleted/missing file must NEVER earn clean readback credit"
         );
         assert!(!agent.post_mutation_readback_verified());
+    }
+
+    #[tokio::test]
+    async fn zero_byte_file_read_never_matches_newline_only_file_or_reports_readback_verified() {
+        use crate::session::checkpoint::ToolCallLog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let blank_md = dir.path().join("blank.md");
+
+        let mut cfg = crate::test_support::mock_agent_config("http://127.0.0.1:9/v1");
+        cfg.safety.allowed_paths = vec!["./**".to_string()];
+        let root = crate::tools::workspace_root::WorkspaceRoot::fixed(dir.path().to_path_buf());
+        crate::tools::workspace_root::scope(root, async {
+            let mut agent = crate::agent::Agent::new(cfg).await.unwrap();
+            agent.current_task_context = "Create blank.md and verify with file_read.".to_string();
+            agent.has_written_any_file = true;
+            agent.mutation_sequence = 1;
+
+            for disk_newline in ["\n", "\r\n", "\n\n"] {
+                std::fs::write(&blank_md, disk_newline).unwrap();
+
+                for (args_json, read_json) in [
+                    (
+                        r#"{"path":"blank.md"}"#,
+                        r#"{"content":"","total_lines":0,"truncated":false}"#,
+                    ),
+                    (
+                        r#"{"path":"blank.md","line_range":[1,1]}"#,
+                        r#"{"content":"","lines_returned":1,"total_lines":1,"truncated":false}"#,
+                    ),
+                ] {
+                    let mut cp = crate::agent::TaskCheckpoint::new(
+                        "zero-byte-vs-newline".to_string(),
+                        "Create blank.md and verify with file_read.".to_string(),
+                    );
+                    cp.log_tool_call(ToolCallLog {
+                        timestamp: chrono::Utc::now(),
+                        tool_name: "file_write".to_string(),
+                        arguments: serde_json::json!({
+                            "path": "blank.md",
+                            "content": disk_newline
+                        })
+                        .to_string(),
+                        result: Some(r#"{"success":true,"total_lines":1}"#.to_string()),
+                        success: true,
+                        duration_ms: Some(1),
+                    });
+                    cp.log_tool_call(ToolCallLog {
+                        timestamp: chrono::Utc::now(),
+                        tool_name: "file_read".to_string(),
+                        arguments: args_json.to_string(),
+                        result: Some(read_json.to_string()),
+                        success: true,
+                        duration_ms: Some(1),
+                    });
+                    agent.current_checkpoint = Some(cp);
+
+                    assert_eq!(
+                        agent.non_code_artifact_readback().unwrap().missing_paths,
+                        vec!["blank.md"],
+                        "0-byte file_read must NOT match {disk_newline:?} for {args_json}"
+                    );
+                    assert!(
+                        !agent.post_mutation_readback_verified(),
+                        "post_mutation_readback_verified must be false when 0-byte read faces {disk_newline:?}"
+                    );
+                    assert!(
+                        !agent.file_was_read_back_after_last_write("blank.md"),
+                        "file_was_read_back_after_last_write must be false on 0-byte read vs {disk_newline:?}"
+                    );
+                    assert!(
+                        !agent.task_satisfied_by_readback_verification(),
+                        "summary must NOT claim read-back was verified on 0-byte read vs {disk_newline:?}"
+                    );
+                    assert!(!agent.run_summary().readback_verified_satisfies_contract);
+                }
+            }
+
+            // Exact newline-preserving unranged read (`"\n"` unnumbered or `"1\t\n"` with
+            // `"line_numbers": true`) DOES match `"\n"` on disk.
+            std::fs::write(&blank_md, "\n").unwrap();
+            for exact_payload in [
+                r#"{"content":"\n","total_lines":1,"truncated":false}"#,
+                r#"{"content":"1\t\n","line_numbers":true,"total_lines":1,"truncated":false}"#,
+            ] {
+                let mut cp_exact = crate::agent::TaskCheckpoint::new(
+                    "exact-newline-read".to_string(),
+                    "Create blank.md and verify with file_read.".to_string(),
+                );
+                cp_exact.log_tool_call(ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "file_write".to_string(),
+                    arguments: r#"{"path":"blank.md","content":"\n"}"#.to_string(),
+                    result: Some(r#"{"success":true,"total_lines":1}"#.to_string()),
+                    success: true,
+                    duration_ms: Some(1),
+                });
+                cp_exact.log_tool_call(ToolCallLog {
+                    timestamp: chrono::Utc::now(),
+                    tool_name: "file_read".to_string(),
+                    arguments: r#"{"path":"blank.md"}"#.to_string(),
+                    result: Some(exact_payload.to_string()),
+                    success: true,
+                    duration_ms: Some(1),
+                });
+                agent.current_checkpoint = Some(cp_exact);
+                assert!(agent
+                    .non_code_artifact_readback()
+                    .unwrap()
+                    .missing_paths
+                    .is_empty());
+                assert!(agent.post_mutation_readback_verified());
+            }
+        })
+        .await;
     }
 }

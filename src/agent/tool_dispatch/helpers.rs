@@ -1012,6 +1012,8 @@ impl ExplicitEditContract {
                         return false;
                     }
                     let args: Value = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+                    let args_has_range =
+                        args.get("line_range").is_some_and(|range| !range.is_null());
                     let path_matches = args
                         .get("path")
                         .and_then(Value::as_str)
@@ -1029,15 +1031,11 @@ impl ExplicitEditContract {
                         return false;
                     }
                     match expected_post_text.as_deref() {
-                        Some(exp) => {
-                            crate::agent::task_runner::evaluate_output_contract(&read_content, exp)
-                                .exact_bytes_match
-                                || crate::agent::task_runner::evaluate_output_contract(
-                                    read_content.trim_end_matches(['\r', '\n']),
-                                    exp.trim_end_matches(['\r', '\n']),
-                                )
-                                .exact_bytes_match
-                        }
+                        Some(exp) => crate::agent::verification::verified_readback_bytes_match(
+                            &read_content,
+                            exp,
+                            args_has_range,
+                        ),
                         None => true,
                     }
                 })

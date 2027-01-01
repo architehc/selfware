@@ -342,8 +342,9 @@ impl CapacityEvidenceReport {
         by_mode: KvModeGeometryFit,
         active_precision: KvPrecision,
     ) -> Self {
+        let geometry_fit_tokens = by_mode.for_precision(active_precision);
         Self {
-            geometry_fit_tokens: by_mode.for_precision(active_precision),
+            geometry_fit_tokens,
             geometry_fit_by_kv_mode: by_mode,
             server_allocated_tokens: 0,
             lazy_kv_paging: true,
@@ -351,7 +352,11 @@ impl CapacityEvidenceReport {
             runtime_verified_tokens: 0,
             quality_validated_tokens: 0,
             quality_validation_scope: "none",
-            highest_evidence_level: "geometry_fit",
+            highest_evidence_level: if geometry_fit_tokens > 0 {
+                "geometry_fit"
+            } else {
+                "unverified"
+            },
         }
     }
 
@@ -367,17 +372,20 @@ impl CapacityEvidenceReport {
         prompt_exercised_tokens: usize,
         runtime_verified_tokens: usize,
     ) -> Self {
+        let geometry_fit_tokens = by_mode.for_precision(active_precision);
         let highest_evidence_level = if runtime_verified_tokens > 0 {
             "runtime_verified"
         } else if prompt_exercised_tokens > 0 {
             "prompt_exercised"
         } else if server_allocated_tokens > 0 {
             "server_allocated"
-        } else {
+        } else if geometry_fit_tokens > 0 {
             "geometry_fit"
+        } else {
+            "unverified"
         };
         Self {
-            geometry_fit_tokens: by_mode.for_precision(active_precision),
+            geometry_fit_tokens,
             geometry_fit_by_kv_mode: by_mode,
             server_allocated_tokens,
             lazy_kv_paging: true,
@@ -486,12 +494,27 @@ pub fn compute_gguf_geometry_fit_by_kv_mode(
     if pf.tensor_count == 0
         || pf.total_tensor_bytes == 0
         || pf.context_length == 0
+        || pf.block_count == 0
+        || pf.head_count_kv == 0
         || !hw.ram_available_measured
     {
         return KvModeGeometryFit::default();
     }
     let native_ctx = pf.context_length as usize;
     let swa_full = !pf.is_inkling2_loop();
+    // Fail closed (`0`, never `native_ctx`) whenever any KV, SWA, recurrent, or scratch
+    // header term was missing or substituted by a heuristic default (`defaults_used == true`),
+    // or when the header yields zero KV cache bytes (`AGENTS.md` Rules 3 & 4).
+    let probe_native = pf.estimate_memory_budget(
+        native_ctx,
+        super::gguf_preflight::KvCacheDtype::F16,
+        1,
+        swa_full,
+        512,
+    );
+    if probe_native.defaults_used || probe_native.kv_cache_bytes == 0 {
+        return KvModeGeometryFit::default();
+    }
     let (usable_ram_bytes, usable_vram_bytes) = usable_planning_ceilings_bytes(hw);
     let solve_for = |precision: KvPrecision| -> usize {
         let fits_at = |ctx: usize| -> bool {
@@ -502,6 +525,9 @@ pub fn compute_gguf_geometry_fit_by_kv_mode(
                 swa_full,
                 512,
             );
+            if b_f16.defaults_used || b_f16.kv_cache_bytes == 0 {
+                return false;
+            }
             let kv_elems = b_f16.kv_cache_bytes / 2;
             let kv_bytes = exact_kv_bytes_for_elements(precision, kv_elems);
             let non_kv_total = b_f16.total_bytes.saturating_sub(b_f16.kv_cache_bytes);
@@ -553,7 +579,25 @@ pub fn compute_layer_specs_geometry_fit_by_kv_mode(
     native_ctx: usize,
     hw: &super::hardware_probe::HardwareProfile,
 ) -> KvModeGeometryFit {
-    if native_ctx == 0 || !hw.ram_available_measured {
+    let any_malformed_attn_spec = layer_specs.iter().any(|spec| match spec.kind {
+        super::kv_cache::LayerCacheKind::FullAttention {
+            n_kv_heads,
+            head_dim,
+        } => n_kv_heads == 0 || head_dim == 0,
+        super::kv_cache::LayerCacheKind::SlidingWindowAttention {
+            n_kv_heads,
+            head_dim,
+            window_size,
+        } => n_kv_heads == 0 || head_dim == 0 || window_size == 0,
+        _ => false,
+    });
+    if native_ctx == 0
+        || weight_bytes == 0
+        || layer_specs.is_empty()
+        || any_malformed_attn_spec
+        || !hw.ram_available_measured
+        || super::kv_cache::measure_kv_bytes(layer_specs, KvPrecision::F16, native_ctx) == 0
+    {
         return KvModeGeometryFit::default();
     }
     let (usable_ram_bytes, usable_vram_bytes) = usable_planning_ceilings_bytes(hw);
@@ -3554,18 +3598,21 @@ enum StreamTokenEvent {
     Error(NativeInferenceError),
 }
 
-enum JobSink {
-    Unary(
-        oneshot::Sender<
-            std::result::Result<
-                (NativeStreamResult, PrefixCacheTurnObservation),
-                NativeInferenceError,
-            >,
-        >,
+type ObservedBackendIdentity = (ComputeBackendKind, (Option<u32>, Option<String>));
+type UnaryReplyPayload = std::result::Result<
+    (
+        NativeStreamResult,
+        PrefixCacheTurnObservation,
+        ObservedBackendIdentity,
     ),
+    (NativeInferenceError, Option<ObservedBackendIdentity>),
+>;
+
+enum JobSink {
+    Unary(oneshot::Sender<UnaryReplyPayload>),
     Stream {
         event_tx: mpsc::Sender<StreamTokenEvent>,
-        headers_ready_tx: oneshot::Sender<()>,
+        headers_ready_tx: oneshot::Sender<Option<ObservedBackendIdentity>>,
     },
 }
 
@@ -6184,13 +6231,13 @@ fn run_inference_worker(
             );
             match job.sink {
                 JobSink::Unary(reply_tx) => {
-                    let _ = reply_tx.send(Err(cancel_err));
+                    let _ = reply_tx.send(Err((cancel_err, None)));
                 }
                 JobSink::Stream {
                     event_tx,
                     headers_ready_tx,
                 } => {
-                    let _ = headers_ready_tx.send(());
+                    let _ = headers_ready_tx.send(None);
                     if !global_shutdown.is_cancelled() && !event_tx.is_closed() {
                         let _ = event_tx.try_send(StreamTokenEvent::Error(cancel_err));
                     }
@@ -6222,13 +6269,13 @@ fn run_inference_worker(
                     ));
                     match job.sink {
                         JobSink::Unary(reply_tx) => {
-                            let _ = reply_tx.send(Err(native_err));
+                            let _ = reply_tx.send(Err((native_err, None)));
                         }
                         JobSink::Stream {
                             event_tx,
                             headers_ready_tx,
                         } => {
-                            let _ = headers_ready_tx.send(());
+                            let _ = headers_ready_tx.send(None);
                             if !global_shutdown.is_cancelled() && !event_tx.is_closed() {
                                 let _ = send_stream_event_bounded(
                                     rt_handle.as_ref(),
@@ -6251,13 +6298,13 @@ fn run_inference_worker(
                 Err(err) => {
                     match job.sink {
                         JobSink::Unary(reply_tx) => {
-                            let _ = reply_tx.send(Err(err));
+                            let _ = reply_tx.send(Err((err, None)));
                         }
                         JobSink::Stream {
                             event_tx,
                             headers_ready_tx,
                         } => {
-                            let _ = headers_ready_tx.send(());
+                            let _ = headers_ready_tx.send(None);
                             if !global_shutdown.is_cancelled() && !event_tx.is_closed() {
                                 if job.cancel.is_cancelled() {
                                     let _ = event_tx.try_send(StreamTokenEvent::Error(
@@ -6466,7 +6513,8 @@ fn run_inference_worker(
                             panic_payload_to_string(&panic_payload)
                         );
                         worker_health.record_worker_dead(panic_msg.clone());
-                        let _ = reply_tx.send(Err(NativeInferenceError::WorkerFaulted(panic_msg)));
+                        let _ = reply_tx
+                            .send(Err((NativeInferenceError::WorkerFaulted(panic_msg), None)));
                         break;
                     }
                 };
@@ -6569,7 +6617,15 @@ fn run_inference_worker(
                 *active_job_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *active_progress.write().unwrap_or_else(|p| p.into_inner()) =
                     ActiveInferenceProgress::default();
-                let _ = reply_tx.send(outcome);
+                let post_identity = (
+                    model.compute_backend(),
+                    sample_model_cuda_identity(model.as_ref()),
+                );
+                let reply_payload = match outcome {
+                    Ok((res, obs)) => Ok((res, obs, post_identity)),
+                    Err(err) => Err((err, (!was_cancelled).then_some(post_identity))),
+                };
+                let _ = reply_tx.send(reply_payload);
             }
             JobSink::Stream {
                 event_tx,
@@ -6583,10 +6639,10 @@ fn run_inference_worker(
                 // headers can flush immediately while live token streaming uses bounded-channel
                 // backpressure. On GPU backends, buffer pieces until post-generation backend
                 // observation so HTTP headers (`x-selfware-compute-backend` / CUDA ordinal)
-                // never latch a GPU backend after 2 tokenizer pieces before a later CPU fallback.
+                // never latch a GPU backend before a later CPU fallback or timeout/shutdown.
                 if model.compute_backend() == ComputeBackendKind::CpuSimd {
                     if let Some(tx) = headers_ready_tx.take() {
-                        let _ = tx.send(());
+                        let _ = tx.send(Some((ComputeBackendKind::CpuSimd, (None, None))));
                     }
                 }
                 if preopened_think && !buffer_for_tool_extraction {
@@ -6667,7 +6723,7 @@ fn run_inference_worker(
                         );
                         worker_health.record_worker_dead(panic_msg.clone());
                         if let Some(tx) = headers_ready_tx.take() {
-                            let _ = tx.send(());
+                            let _ = tx.send(None);
                         }
                         let _ = send_stream_event_bounded(
                             rt_ref,
@@ -6777,7 +6833,8 @@ fn run_inference_worker(
                 let post_backend = model.compute_backend();
                 let post_cuda = sample_model_cuda_identity(model.as_ref());
                 if let Some(tx) = headers_ready_tx.take() {
-                    let _ = tx.send(());
+                    let observed = (!was_cancelled).then(|| (post_backend, post_cuda.clone()));
+                    let _ = tx.send(observed);
                 }
                 if !was_cancelled {
                     for buffered_ev in pre_header_events {
@@ -6968,28 +7025,6 @@ fn execution_attribution_from_observed_backend(
         lora_adapter,
         lora_sha256,
     }
-}
-
-fn snapshot_execution_attribution(
-    state: &ServerState,
-    requested_model: Option<&str>,
-    tool_schema_sha256: Option<String>,
-    req_lora: Option<(String, String)>,
-) -> NativeExecutionAttribution {
-    let live_backend = decode_compute_backend(state.live_compute_backend.load(Ordering::Acquire));
-    let cuda_id = state
-        .live_cuda_device
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    execution_attribution_from_observed_backend(
-        &state.meta,
-        requested_model,
-        live_backend,
-        cuda_id,
-        tool_schema_sha256,
-        req_lora,
-    )
 }
 
 fn validate_requested_lora_adapter(
@@ -7404,6 +7439,21 @@ fn make_sse_error_event(err: &NativeInferenceError) -> Event {
     Event::default().event("error").data(payload.to_string())
 }
 
+fn make_sse_error_event_with_attribution(
+    err: &NativeInferenceError,
+    attr: &NativeExecutionAttribution,
+) -> Event {
+    let payload = json!({
+        "error": {
+            "message": err.to_string(),
+            "type": err.error_type(),
+            "code": err.error_code(),
+        },
+        "execution_attribution": attr,
+    });
+    Event::default().event("error").data(payload.to_string())
+}
+
 fn resolve_request_timeout(explicit_ms: Option<u64>) -> Option<Duration> {
     if let Some(ms) = explicit_ms.filter(|&v| v > 0) {
         return Some(Duration::from_millis(ms));
@@ -7437,32 +7487,114 @@ fn resolve_completion_tokens(res: &NativeStreamResult, usage_estimated: bool) ->
     }
 }
 
+enum StreamingHeadersWaitOutcome {
+    Ready(Option<ObservedBackendIdentity>),
+    TimedOut,
+    WorkerUnavailable,
+}
+
 async fn await_streaming_headers_ready(
     live_compute_backend: &AtomicU8,
-    headers_ready_rx: oneshot::Receiver<()>,
+    headers_ready_rx: oneshot::Receiver<Option<ObservedBackendIdentity>>,
     request_timeout: Option<Duration>,
     worker_shutdown: &NativeCancellationToken,
-) {
+) -> StreamingHeadersWaitOutcome {
+    if worker_shutdown.is_cancelled() {
+        return StreamingHeadersWaitOutcome::WorkerUnavailable;
+    }
+    // `CpuSimd` is already terminal CPU (cannot fall back from GPU to CPU), so headers can
+    // flush immediately even while queued (`bounded_queue_saturation_returns_http_503`).
+    // Any GPU backend (`NvidiaCuda`, `AppleMetal`, etc.) MUST wait for worker completion
+    // and fail closed without publishing pre-fallback GPU headers on timeout or shutdown.
     if decode_compute_backend(live_compute_backend.load(Ordering::Acquire))
         == ComputeBackendKind::CpuSimd
     {
-        return;
+        return StreamingHeadersWaitOutcome::Ready(Some((
+            ComputeBackendKind::CpuSimd,
+            (None, None),
+        )));
     }
     let wait_fut = async {
         tokio::select! {
-            _ = headers_ready_rx => {}
-            _ = async {
-                while !worker_shutdown.is_cancelled() {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            } => {}
+            biased;
+            res = headers_ready_rx => match res {
+                Ok(observed) => StreamingHeadersWaitOutcome::Ready(observed),
+                Err(_) => StreamingHeadersWaitOutcome::WorkerUnavailable,
+            },
+            _ = worker_shutdown.cancelled() => StreamingHeadersWaitOutcome::WorkerUnavailable,
         }
     };
     if let Some(timeout_dur) = request_timeout {
-        let _ = tokio::time::timeout(timeout_dur, wait_fut).await;
+        match tokio::time::timeout(timeout_dur, wait_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => StreamingHeadersWaitOutcome::TimedOut,
+        }
     } else {
-        wait_fut.await;
+        wait_fut.await
     }
+}
+
+enum UnaryReplyWaitOutcome {
+    Completed(
+        Box<NativeStreamResult>,
+        PrefixCacheTurnObservation,
+        ObservedBackendIdentity,
+    ),
+    Failed(NativeInferenceError, Option<ObservedBackendIdentity>),
+    TimedOut,
+    WorkerUnavailable,
+}
+
+async fn await_unary_reply(
+    reply_rx: oneshot::Receiver<UnaryReplyPayload>,
+    request_timeout: Option<Duration>,
+    worker_shutdown: &NativeCancellationToken,
+) -> UnaryReplyWaitOutcome {
+    let wait_fut = async {
+        tokio::select! {
+            biased;
+            res = reply_rx => match res {
+                Ok(Ok((result, obs, backend))) => UnaryReplyWaitOutcome::Completed(Box::new(result), obs, backend),
+                Ok(Err((err, backend_opt))) => UnaryReplyWaitOutcome::Failed(err, backend_opt),
+                Err(_) => UnaryReplyWaitOutcome::WorkerUnavailable,
+            },
+            _ = worker_shutdown.cancelled() => UnaryReplyWaitOutcome::WorkerUnavailable,
+        }
+    };
+    if let Some(timeout_dur) = request_timeout {
+        // `CancelOnDrop` fires `job.cancel` at `timeout_dur`; allow a brief cooperative
+        // drain window so prefill/decode aborts and KV resets settle on the worker before
+        // returning HTTP 408, while still bounding wedged kernels.
+        let hard_deadline = timeout_dur.saturating_add(Duration::from_millis(250));
+        match tokio::time::timeout(hard_deadline, wait_fut).await {
+            Ok(outcome) => outcome,
+            Err(_) => UnaryReplyWaitOutcome::TimedOut,
+        }
+    } else {
+        wait_fut.await
+    }
+}
+
+fn worker_unavailable_error_response(state: &ServerState) -> Response {
+    if state.worker_shutdown.is_cancelled() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "native inference server shutting down before completing request",
+            "worker_error",
+            Some("server_shutting_down"),
+        );
+    }
+    let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
+    let msg = recorded.unwrap_or_else(|| {
+        "native inference worker terminated before completing request".to_string()
+    });
+    state.worker_health.record_worker_dead(msg.clone());
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &msg,
+        "worker_error",
+        Some("worker_faulted"),
+    )
 }
 
 fn build_usage(
@@ -9209,7 +9341,8 @@ async fn chat_completions_handler(
     let req_tools_sha = canonical_tools_sha256(effective_tools.as_ref());
     if stream_requested {
         let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
-        let (headers_ready_tx, headers_ready_rx) = oneshot::channel::<()>();
+        let (headers_ready_tx, headers_ready_rx) =
+            oneshot::channel::<Option<ObservedBackendIdentity>>();
         let sse_tool_choice = tool_choice.clone();
         let job = InferenceJob {
             raw_prompt: None,
@@ -9262,19 +9395,39 @@ async fn chat_completions_handler(
         }
 
         let cancel_guard = CancelOnDrop::new(cancel, request_timeout);
-        await_streaming_headers_ready(
+        let observed_sse_backend = match await_streaming_headers_ready(
             &state.live_compute_backend,
             headers_ready_rx,
             request_timeout,
             &state.worker_shutdown,
         )
-        .await;
-        let sse_attr = snapshot_execution_attribution(
-            &state,
-            requested_model_raw.as_deref(),
-            req_tools_sha.clone(),
-            req_lora.clone(),
-        );
+        .await
+        {
+            StreamingHeadersWaitOutcome::Ready(observed) => observed,
+            StreamingHeadersWaitOutcome::TimedOut => {
+                cancel_guard.token.cancel();
+                return error_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "streaming request timed out before backend completion",
+                    "request_cancelled",
+                    Some("cancelled"),
+                );
+            }
+            StreamingHeadersWaitOutcome::WorkerUnavailable => {
+                cancel_guard.token.cancel();
+                return worker_unavailable_error_response(&state);
+            }
+        };
+        let sse_attr = observed_sse_backend.map(|(obs_backend, obs_cuda)| {
+            execution_attribution_from_observed_backend(
+                &state.meta,
+                requested_model_raw.as_deref(),
+                obs_backend,
+                obs_cuda,
+                req_tools_sha.clone(),
+                req_lora.clone(),
+            )
+        });
         let sse_stream = build_sse_stream(
             event_rx,
             cancel_guard,
@@ -9299,7 +9452,10 @@ async fn chat_completions_handler(
         let sse_resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
-        return attach_execution_attribution_headers(sse_resp, &sse_attr);
+        return match sse_attr {
+            Some(ref attr) => attach_execution_attribution_headers(sse_resp, attr),
+            None => sse_resp,
+        };
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -9354,40 +9510,64 @@ async fn chat_completions_handler(
     }
 
     let cancel_guard = CancelOnDrop::new(cancel, request_timeout);
-    let (result, prefix_obs) = match reply_rx.await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(native_err)) => {
-            warn!(error = %native_err, "native inference generation failed");
-            let err_attr = snapshot_execution_attribution(
-                &state,
-                requested_model_raw.as_deref(),
-                req_tools_sha,
-                req_lora,
-            );
-            return attributed_native_error_response(&native_err, &err_attr, None, None);
-        }
-        Err(_) => {
-            let err_attr = snapshot_execution_attribution(
-                &state,
-                requested_model_raw.as_deref(),
-                req_tools_sha,
-                req_lora,
-            );
-            if cancel_guard.token.is_cancelled() && !state.worker_shutdown.is_cancelled() {
-                let cancelled =
-                    NativeInferenceError::Cancelled("request cancelled or timed out".to_string());
-                return attributed_native_error_response(&cancelled, &err_attr, None, None);
+    let (result, prefix_obs, (obs_backend, obs_cuda)) =
+        match await_unary_reply(reply_rx, request_timeout, &state.worker_shutdown).await {
+            UnaryReplyWaitOutcome::Completed(res, obs, backend_id) => (*res, obs, backend_id),
+            UnaryReplyWaitOutcome::Failed(native_err, Some((err_backend, err_cuda))) => {
+                warn!(error = %native_err, "native inference generation failed");
+                let err_attr = execution_attribution_from_observed_backend(
+                    &state.meta,
+                    requested_model_raw.as_deref(),
+                    err_backend,
+                    err_cuda,
+                    req_tools_sha,
+                    req_lora,
+                );
+                return attributed_native_error_response(&native_err, &err_attr, None, None);
             }
-            let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
-            let msg = recorded.unwrap_or_else(|| {
-                "native inference worker terminated before completing request".to_string()
-            });
-            state.worker_health.record_worker_dead(msg.clone());
-            let fault = NativeInferenceError::WorkerFaulted(msg);
-            return attributed_native_error_response(&fault, &err_attr, None, None);
-        }
-    };
+            UnaryReplyWaitOutcome::Failed(native_err, None) => {
+                warn!(error = %native_err, "native inference aborted before backend completion");
+                return error_response(
+                    native_err.http_status(),
+                    &native_err.to_string(),
+                    native_err.error_type(),
+                    Some(native_err.error_code()),
+                );
+            }
+            UnaryReplyWaitOutcome::TimedOut => {
+                cancel_guard.token.cancel();
+                return error_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request timed out before completion",
+                    "request_cancelled",
+                    Some("cancelled"),
+                );
+            }
+            UnaryReplyWaitOutcome::WorkerUnavailable => {
+                cancel_guard.token.cancel();
+                if cancel_guard.token.is_cancelled() && !state.worker_shutdown.is_cancelled() {
+                    let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
+                    if recorded.is_none() {
+                        return error_response(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "request cancelled or timed out",
+                            "request_cancelled",
+                            Some("cancelled"),
+                        );
+                    }
+                }
+                return worker_unavailable_error_response(&state);
+            }
+        };
     drop(cancel_guard);
+    let exec_attr = execution_attribution_from_observed_backend(
+        &state.meta,
+        requested_model_raw.as_deref(),
+        obs_backend,
+        obs_cuda,
+        req_tools_sha,
+        req_lora,
+    );
     state
         .max_prompt_tokens_exercised
         .fetch_max(result.prompt_tokens, Ordering::AcqRel);
@@ -9407,15 +9587,9 @@ async fn chat_completions_handler(
         content = normalize_structured_json_response(&content);
         if let Some(ref fmt) = expected_response_format {
             if let Err(schema_err) = validate_structured_response_against_format(fmt, &content) {
-                let err_attr = snapshot_execution_attribution(
-                    &state,
-                    requested_model_raw.as_deref(),
-                    req_tools_sha,
-                    req_lora,
-                );
                 return attributed_native_error_response(
                     &schema_err,
-                    &err_attr,
+                    &exec_attr,
                     Some(&content),
                     reasoning_content.as_deref(),
                 );
@@ -9427,15 +9601,9 @@ async fn chat_completions_handler(
         &declared_tool_names,
         tool_calls.as_deref(),
     ) {
-        let err_attr = snapshot_execution_attribution(
-            &state,
-            requested_model_raw.as_deref(),
-            req_tools_sha,
-            req_lora,
-        );
         return attributed_native_error_response(
             &unsatisfied,
-            &err_attr,
+            &exec_attr,
             Some(&content),
             reasoning_content.as_deref(),
         );
@@ -9455,13 +9623,7 @@ async fn chat_completions_handler(
             },
             detail: "completion produced 0 tokens, empty content, and zero tool calls".to_string(),
         };
-        let err_attr = snapshot_execution_attribution(
-            &state,
-            requested_model_raw.as_deref(),
-            req_tools_sha,
-            req_lora,
-        );
-        return attributed_native_error_response(&zero_err, &err_attr, Some(&content), None);
+        return attributed_native_error_response(&zero_err, &exec_attr, Some(&content), None);
     }
     let finish_reason = if tool_calls.is_some() {
         "tool_calls".to_string()
@@ -9478,12 +9640,6 @@ async fn chat_completions_handler(
             .fetch_max(result.prompt_tokens, Ordering::AcqRel);
     }
 
-    let exec_attr = snapshot_execution_attribution(
-        &state,
-        requested_model_raw.as_deref(),
-        req_tools_sha,
-        req_lora,
-    );
     let response = ChatCompletionResponse {
         id: completion_id,
         object: "chat.completion",
@@ -9614,7 +9770,8 @@ async fn completions_handler(
     let req_tools_sha: Option<String> = None;
     if stream_requested {
         let (event_tx, event_rx) = mpsc::channel::<StreamTokenEvent>(NATIVE_SSE_CHANNEL_CAPACITY);
-        let (headers_ready_tx, headers_ready_rx) = oneshot::channel::<()>();
+        let (headers_ready_tx, headers_ready_rx) =
+            oneshot::channel::<Option<ObservedBackendIdentity>>();
         let job = InferenceJob {
             raw_prompt: Some(prompt_str),
             lora_adapter: req_lora.as_ref().map(|(id, _)| id.clone()),
@@ -9666,19 +9823,39 @@ async fn completions_handler(
         }
 
         let cancel_guard = CancelOnDrop::new(cancel, request_timeout);
-        await_streaming_headers_ready(
+        let observed_sse_backend = match await_streaming_headers_ready(
             &state.live_compute_backend,
             headers_ready_rx,
             request_timeout,
             &state.worker_shutdown,
         )
-        .await;
-        let sse_attr = snapshot_execution_attribution(
-            &state,
-            requested_model_raw.as_deref(),
-            req_tools_sha.clone(),
-            req_lora.clone(),
-        );
+        .await
+        {
+            StreamingHeadersWaitOutcome::Ready(observed) => observed,
+            StreamingHeadersWaitOutcome::TimedOut => {
+                cancel_guard.token.cancel();
+                return error_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "streaming request timed out before backend completion",
+                    "request_cancelled",
+                    Some("cancelled"),
+                );
+            }
+            StreamingHeadersWaitOutcome::WorkerUnavailable => {
+                cancel_guard.token.cancel();
+                return worker_unavailable_error_response(&state);
+            }
+        };
+        let sse_attr = observed_sse_backend.map(|(obs_backend, obs_cuda)| {
+            execution_attribution_from_observed_backend(
+                &state.meta,
+                requested_model_raw.as_deref(),
+                obs_backend,
+                obs_cuda,
+                req_tools_sha.clone(),
+                req_lora.clone(),
+            )
+        });
         let sse_stream = build_text_completion_sse_stream(
             event_rx,
             cancel_guard,
@@ -9698,7 +9875,10 @@ async fn completions_handler(
         let sse_resp = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
-        return attach_execution_attribution_headers(sse_resp, &sse_attr);
+        return match sse_attr {
+            Some(ref attr) => attach_execution_attribution_headers(sse_resp, attr),
+            None => sse_resp,
+        };
     }
 
     let (reply_tx, reply_rx) = oneshot::channel();
@@ -9750,40 +9930,69 @@ async fn completions_handler(
     }
 
     let cancel_guard = CancelOnDrop::new(cancel, request_timeout);
-    let (result, prefix_obs) = match reply_rx.await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(native_err)) => {
+    let (result, prefix_obs, (obs_backend, obs_cuda)) = match await_unary_reply(
+        reply_rx,
+        request_timeout,
+        &state.worker_shutdown,
+    )
+    .await
+    {
+        UnaryReplyWaitOutcome::Completed(res, obs, backend_id) => (*res, obs, backend_id),
+        UnaryReplyWaitOutcome::Failed(native_err, Some((err_backend, err_cuda))) => {
             warn!(error = %native_err, "native text completion generation failed");
-            let err_attr = snapshot_execution_attribution(
-                &state,
+            let err_attr = execution_attribution_from_observed_backend(
+                &state.meta,
                 requested_model_raw.as_deref(),
+                err_backend,
+                err_cuda,
                 req_tools_sha,
                 req_lora,
             );
             return attributed_native_error_response(&native_err, &err_attr, None, None);
         }
-        Err(_) => {
-            let err_attr = snapshot_execution_attribution(
-                &state,
-                requested_model_raw.as_deref(),
-                req_tools_sha,
-                req_lora,
+        UnaryReplyWaitOutcome::Failed(native_err, None) => {
+            warn!(error = %native_err, "native text completion aborted before backend completion");
+            return error_response(
+                native_err.http_status(),
+                &native_err.to_string(),
+                native_err.error_type(),
+                Some(native_err.error_code()),
             );
+        }
+        UnaryReplyWaitOutcome::TimedOut => {
+            cancel_guard.token.cancel();
+            return error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "request timed out before completion",
+                "request_cancelled",
+                Some("cancelled"),
+            );
+        }
+        UnaryReplyWaitOutcome::WorkerUnavailable => {
+            cancel_guard.token.cancel();
             if cancel_guard.token.is_cancelled() && !state.worker_shutdown.is_cancelled() {
-                let cancelled =
-                    NativeInferenceError::Cancelled("request cancelled or timed out".to_string());
-                return attributed_native_error_response(&cancelled, &err_attr, None, None);
+                let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
+                if recorded.is_none() {
+                    return error_response(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "request cancelled or timed out",
+                        "request_cancelled",
+                        Some("cancelled"),
+                    );
+                }
             }
-            let (_, recorded) = state.worker_health.snapshot(&state.worker_shutdown);
-            let msg = recorded.unwrap_or_else(|| {
-                "native inference worker terminated before completing request".to_string()
-            });
-            state.worker_health.record_worker_dead(msg.clone());
-            let fault = NativeInferenceError::WorkerFaulted(msg);
-            return attributed_native_error_response(&fault, &err_attr, None, None);
+            return worker_unavailable_error_response(&state);
         }
     };
     drop(cancel_guard);
+    let exec_attr = execution_attribution_from_observed_backend(
+        &state.meta,
+        requested_model_raw.as_deref(),
+        obs_backend,
+        obs_cuda,
+        req_tools_sha,
+        req_lora,
+    );
     state
         .max_prompt_tokens_exercised
         .fetch_max(result.prompt_tokens, Ordering::AcqRel);
@@ -9799,13 +10008,7 @@ async fn completions_handler(
             },
             detail: "completion produced 0 tokens and empty text".to_string(),
         };
-        let err_attr = snapshot_execution_attribution(
-            &state,
-            requested_model_raw.as_deref(),
-            req_tools_sha,
-            req_lora,
-        );
-        return attributed_native_error_response(&zero_err, &err_attr, Some(&result.text), None);
+        return attributed_native_error_response(&zero_err, &exec_attr, Some(&result.text), None);
     }
     let finish_reason = if result.finish_reason.trim().is_empty() {
         "stop".to_string()
@@ -9818,12 +10021,6 @@ async fn completions_handler(
             .fetch_max(result.prompt_tokens, Ordering::AcqRel);
     }
 
-    let exec_attr = snapshot_execution_attribution(
-        &state,
-        requested_model_raw.as_deref(),
-        req_tools_sha,
-        req_lora,
-    );
     let response = TextCompletionResponse {
         id: completion_id,
         object: "text_completion",
@@ -11144,6 +11341,14 @@ fn build_sse_stream(
                 Some(StreamTokenEvent::Finished(res, prefix_obs, post_backend, post_cuda)) => {
                     st.max_prompt_tokens_exercised
                         .fetch_max(res.prompt_tokens, Ordering::AcqRel);
+                    let final_attr = execution_attribution_from_observed_backend(
+                        &st.meta,
+                        st.requested_model.as_deref(),
+                        post_backend,
+                        post_cuda,
+                        st.tool_schema_sha256.clone(),
+                        st.req_lora.clone(),
+                    );
                     let mut finish_reason = if res.finish_reason.trim().is_empty() {
                         "stop".to_string()
                     } else {
@@ -11199,7 +11404,13 @@ fn build_sse_stream(
                                         validate_structured_response_against_format(fmt, &content)
                                     {
                                         st.finished = true;
-                                        return Some((Ok(make_sse_error_event(&schema_err)), st));
+                                        return Some((
+                                            Ok(make_sse_error_event_with_attribution(
+                                                &schema_err,
+                                                &final_attr,
+                                            )),
+                                            st,
+                                        ));
                                     }
                                 }
                             }
@@ -11209,7 +11420,13 @@ fn build_sse_stream(
                                 tool_calls.as_deref(),
                             ) {
                                 st.finished = true;
-                                return Some((Ok(make_sse_error_event(&unsatisfied)), st));
+                                return Some((
+                                    Ok(make_sse_error_event_with_attribution(
+                                        &unsatisfied,
+                                        &final_attr,
+                                    )),
+                                    st,
+                                ));
                             }
                             queue_extracted_sse_chunks_from_parsed(
                                 &mut st,
@@ -11288,14 +11505,6 @@ fn build_sse_stream(
                             .fetch_max(res.prompt_tokens, Ordering::AcqRel);
                     }
 
-                    let final_attr = execution_attribution_from_observed_backend(
-                        &st.meta,
-                        st.requested_model.as_deref(),
-                        post_backend,
-                        post_cuda,
-                        st.tool_schema_sha256.clone(),
-                        st.req_lora.clone(),
-                    );
                     let final_chunk = json!({
                         "id": st.id,
                         "object": "chat.completion.chunk",
@@ -27830,6 +28039,363 @@ mod tests {
         let sse_body = resp.text().await.unwrap();
         assert!(sse_body.contains("five"));
 
+        // 3. Streaming structured-schema error AFTER generation MUST also report the exact
+        //    finished backend (`cpu-simd`) in `execution_attribution` inside the SSE error event.
+        let err_resp = client
+            .post(format!("{}/chat/completions", handle.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "count"}],
+                "max_tokens": 16,
+                "stream": true,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "strict_record",
+                        "strict": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                            "additionalProperties": false
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            err_resp
+                .headers()
+                .get("x-selfware-compute-backend")
+                .and_then(|v| v.to_str().ok()),
+            Some("cpu-simd")
+        );
+        let err_sse = err_resp.text().await.unwrap();
+        let frames = parse_sse_frames(&err_sse);
+        let (_, err_data) = frames
+            .iter()
+            .find(|(ev, _)| ev.as_deref() == Some("error"))
+            .unwrap_or_else(|| panic!("expected SSE event: error frame in {err_sse}"));
+        let err_json: Value = serde_json::from_str(err_data).expect("valid SSE error JSON");
+        assert_eq!(
+            err_json["execution_attribution"]["compute_backend"],
+            "cpu-simd",
+            "SSE error event after generation must report the backend that finished the turn: {err_json}"
+        );
+
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn streaming_and_unary_timeout_or_shutdown_never_publish_pre_fallback_gpu_backend() {
+        struct SlowGpuFallbackModel {
+            fell_back: AtomicBool,
+            entered: Arc<Notify>,
+        }
+
+        impl NativeCausalModel for SlowGpuFallbackModel {
+            fn model_id(&self) -> &str {
+                "slow-gpu-fallback"
+            }
+            fn architecture(&self) -> &str {
+                "lfm3"
+            }
+            fn max_context(&self) -> usize {
+                16_384
+            }
+            fn cpu_isa(&self) -> CpuIsa {
+                CpuIsa::Scalar
+            }
+            fn compute_backend(&self) -> ComputeBackendKind {
+                if self.fell_back.load(Ordering::Acquire) {
+                    ComputeBackendKind::CpuSimd
+                } else {
+                    ComputeBackendKind::NvidiaCuda
+                }
+            }
+            fn cuda_device_ordinal(&self) -> Option<u32> {
+                if self.fell_back.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some(0)
+                }
+            }
+            fn cuda_device_name(&self) -> Option<String> {
+                if self.fell_back.load(Ordering::Acquire) {
+                    None
+                } else {
+                    Some("Fake GPU".to_string())
+                }
+            }
+            fn kv_stats(&self) -> KvCacheStats {
+                KvCacheStats {
+                    precision: KvPrecision::Q8_0,
+                    seq_len: 4,
+                    max_context: 16_384,
+                    allocated_bytes: 1024,
+                    logical_f32_bytes: 4096,
+                    swa_saved_bytes: 0,
+                    compression_ratio: 4.0,
+                    pages_allocated: 1,
+                    recurrent_state_bytes: 0,
+                }
+            }
+            fn reset_kv(&mut self) {}
+            fn generate_streaming(
+                &mut self,
+                _prompt: &str,
+                _max_tokens: usize,
+                _temperature: f32,
+                _top_k: usize,
+                _top_p: f32,
+                _seed: u64,
+                on_piece: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<NativeStreamResult> {
+                self.entered.notify_waiters();
+                let deadline = Instant::now() + Duration::from_millis(240);
+                while Instant::now() < deadline {
+                    if !on_piece("") {
+                        return Err(anyhow::Error::new(NativeInferenceError::Cancelled(
+                            "cancelled before GPU->CPU fallback completed".to_string(),
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                self.fell_back.store(true, Ordering::Release);
+                let _ = on_piece("ok");
+                Ok(NativeStreamResult {
+                    text: "ok".to_string(),
+                    token_ids: vec![1],
+                    prompt_tokens: 4,
+                    prefill_ms: 200.0,
+                    decode_ms: 40.0,
+                    prompt_tps: 20.0,
+                    decode_tps: 25.0,
+                    finish_reason: "stop".to_string(),
+                    kv_stats: self.kv_stats(),
+                })
+            }
+        }
+
+        // 1. Request timeout (`timeout_ms: 35`) during GPU generation MUST NOT publish
+        //    `x-selfware-compute-backend: nvidia-cuda` on either SSE or unary endpoints.
+        let entered_timeout = Arc::new(Notify::new());
+        let handle_timeout = spawn_native_openai_server(
+            Box::new(SlowGpuFallbackModel {
+                fell_back: AtomicBool::new(false),
+                entered: Arc::clone(&entered_timeout),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .unwrap();
+        let client = test_http_client();
+
+        let sse_timeout_resp = client
+            .post(format!("{}/chat/completions", handle_timeout.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "timeout_ms": 35
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            sse_timeout_resp.status(),
+            reqwest::StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(
+            sse_timeout_resp
+                .headers()
+                .get("x-selfware-compute-backend")
+                .is_none(),
+            "timed-out SSE request must NEVER publish pre-fallback GPU backend header"
+        );
+        assert!(sse_timeout_resp
+            .headers()
+            .get("x-selfware-cuda-device-ordinal")
+            .is_none());
+
+        let unary_timeout_resp = client
+            .post(format!("{}/chat/completions", handle_timeout.base_url()))
+            .json(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false,
+                "timeout_ms": 35
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unary_timeout_resp.status(),
+            reqwest::StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(
+            unary_timeout_resp
+                .headers()
+                .get("x-selfware-compute-backend")
+                .is_none(),
+            "timed-out unary request must NEVER publish pre-fallback GPU backend header"
+        );
+        handle_timeout.shutdown().await;
+
+        // 2. Server shutdown while a streaming request is awaiting headers MUST NOT publish
+        //    `x-selfware-compute-backend: nvidia-cuda`.
+        let entered_shutdown = Arc::new(Notify::new());
+        let handle_shutdown = spawn_native_openai_server(
+            Box::new(SlowGpuFallbackModel {
+                fell_back: AtomicBool::new(false),
+                entered: Arc::clone(&entered_shutdown),
+            }),
+            "127.0.0.1",
+            0,
+        )
+        .await
+        .unwrap();
+        let base_url = handle_shutdown.base_url().to_string();
+        let entered_waiter = entered_shutdown.notified();
+        let req_task = tokio::spawn(async move {
+            test_http_client()
+                .post(format!("{base_url}/chat/completions"))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": true
+                }))
+                .send()
+                .await
+        });
+        entered_waiter.await;
+        handle_shutdown.shutdown().await;
+        if let Ok(Ok(resp)) = req_task.await {
+            assert_ne!(resp.status(), reqwest::StatusCode::OK);
+            assert!(
+                resp.headers().get("x-selfware-compute-backend").is_none(),
+                "shutdown SSE response must NEVER publish pre-fallback GPU backend header"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_defaulted_kv_terms_never_report_full_context_geometry_fit() {
+        use super::super::gguf_preflight::{inspect_gguf_reader, GgmlType, SyntheticGgufSpec};
+        use super::super::hardware_probe::HardwareProfile;
+        use super::super::kv_cache::KvLayerSpec;
+
+        let mut ample_hw = HardwareProfile::from_json_str(
+            r#"{"os":"linux","arch":"x86_64","cpu_brand":"EPYC","cpu_cores":32,"cpu_isa":"X86Avx2Fma","ram_total_mb":131072,"ram_available_mb":98304}"#,
+        )
+        .unwrap();
+        ample_hw.ram_available_measured = true;
+
+        let defective_specs = [
+            (
+                "missing_block_count",
+                SyntheticGgufSpec {
+                    architecture: "llama".into(),
+                    name: "no-blocks".into(),
+                    u32_kvs: vec![
+                        ("llama.context_length".into(), 131_072),
+                        ("llama.embedding_length".into(), 4096),
+                        ("llama.feed_forward_length".into(), 11008),
+                        ("llama.attention.head_count".into(), 32),
+                        ("llama.attention.head_count_kv".into(), 8),
+                    ],
+                    bool_kvs: vec![],
+                    u32_array_kvs: vec![],
+                    string_array_kvs: vec![],
+                    tensors: vec![("output_norm.weight".into(), vec![4096], GgmlType::F32)],
+                },
+            ),
+            (
+                "missing_head_count_kv",
+                SyntheticGgufSpec {
+                    architecture: "llama".into(),
+                    name: "no-hkv".into(),
+                    u32_kvs: vec![
+                        ("llama.context_length".into(), 131_072),
+                        ("llama.block_count".into(), 32),
+                        ("llama.embedding_length".into(), 4096),
+                        ("llama.feed_forward_length".into(), 11008),
+                        ("llama.attention.head_count".into(), 32),
+                    ],
+                    bool_kvs: vec![],
+                    u32_array_kvs: vec![],
+                    string_array_kvs: vec![],
+                    tensors: vec![("output_norm.weight".into(), vec![4096], GgmlType::F32)],
+                },
+            ),
+            (
+                "missing_head_dim",
+                SyntheticGgufSpec {
+                    architecture: "llama".into(),
+                    name: "no-head-dim".into(),
+                    u32_kvs: vec![
+                        ("llama.context_length".into(), 131_072),
+                        ("llama.block_count".into(), 32),
+                        ("llama.embedding_length".into(), 4096),
+                        ("llama.feed_forward_length".into(), 11008),
+                        ("llama.attention.head_count_kv".into(), 8),
+                    ],
+                    bool_kvs: vec![],
+                    u32_array_kvs: vec![],
+                    string_array_kvs: vec![],
+                    tensors: vec![("output_norm.weight".into(), vec![4096], GgmlType::F32)],
+                },
+            ),
+            (
+                "qwen35_missing_ssm_terms",
+                SyntheticGgufSpec {
+                    architecture: "qwen35".into(),
+                    name: "qwen35-partial".into(),
+                    u32_kvs: vec![
+                        ("qwen35.context_length".into(), 262_144),
+                        ("qwen35.block_count".into(), 64),
+                        ("qwen35.embedding_length".into(), 5120),
+                        ("qwen35.feed_forward_length".into(), 17408),
+                        ("qwen35.attention.head_count".into(), 24),
+                        ("qwen35.attention.head_count_kv".into(), 4),
+                        ("qwen35.attention.key_length".into(), 256),
+                    ],
+                    bool_kvs: vec![],
+                    u32_array_kvs: vec![],
+                    string_array_kvs: vec![],
+                    tensors: vec![("output_norm.weight".into(), vec![5120], GgmlType::F32)],
+                },
+            ),
+        ];
+
+        for (case_name, spec) in defective_specs {
+            let bytes = super::super::gguf_preflight::encode_synthetic_gguf_v3(&spec);
+            let mut cur = std::io::Cursor::new(bytes.as_slice());
+            let pf = inspect_gguf_reader(&mut cur).expect(case_name);
+            let fit = compute_gguf_geometry_fit_by_kv_mode(&pf, &ample_hw);
+            assert_eq!(
+                fit,
+                KvModeGeometryFit::default(),
+                "{case_name}: missing/defaulted KV term must report 0 geometry_fit across all modes, got {fit:?}"
+            );
+            let report = CapacityEvidenceReport::for_offline_preflight(fit, KvPrecision::Q8_0);
+            assert_eq!(report.geometry_fit_tokens, 0, "{case_name}");
+            assert_eq!(report.highest_evidence_level, "unverified", "{case_name}");
+        }
+
+        assert_eq!(
+            compute_layer_specs_geometry_fit_by_kv_mode(&[], 1024 * 1024, 131_072, &ample_hw),
+            KvModeGeometryFit::default()
+        );
+        let zero_kv_spec = [KvLayerSpec::full_attention(0, 0, 128)];
+        assert_eq!(
+            compute_layer_specs_geometry_fit_by_kv_mode(
+                &zero_kv_spec,
+                1024 * 1024,
+                131_072,
+                &ample_hw
+            ),
+            KvModeGeometryFit::default()
+        );
     }
 }

@@ -883,8 +883,11 @@ pub(crate) fn validate_exact_readonly_final_answer(
         for content in source {
             if !content.is_empty()
                 && !unique_reads.iter().any(|existing| {
-                    strip_single_trailing_newline(existing)
-                        == strip_single_trailing_newline(content)
+                    existing == content
+                        || (!existing.trim_matches(['\r', '\n']).is_empty()
+                            && !content.trim_matches(['\r', '\n']).is_empty()
+                            && strip_single_trailing_newline(existing)
+                                == strip_single_trailing_newline(content))
                 })
             {
                 unique_reads.push(content.as_str());
@@ -8027,6 +8030,18 @@ impl Agent {
         (!noise).then(|| mode.cli_banner())
     }
 
+    /// True when `mode` represents a clean 0-mutation read-only completion
+    /// (`COMPLETED_READ_ONLY`), shared by `ProgressEvent::TaskCompleted`,
+    /// `SessionResult.stop_reason`, and text run summaries (`AGENTS.md` Rule 3).
+    pub fn is_clean_readonly_completion_mode(&self, mode: &FailureMode) -> bool {
+        mode.is_clean_success()
+            && mode.kind == super::failure_mode::FailureKind::NoChange
+            && self.total_mutating_tool_calls() == 0
+            && (self.current_task_is_read_only()
+                || (!self.current_task_requires_mutation()
+                    && (!self.current_task_is_chat() || self.total_tool_call_count() > 0)))
+    }
+
     async fn finalize_failure_mode(&mut self, outcome: RunOutcome) -> FailureMode {
         // One terminal verdict per run. A hard-budget stop finalizes where it
         // trips and then reaches the loop's failure branch as an error; the
@@ -8107,15 +8122,22 @@ impl Agent {
         }
         // Emit a structured progress event so non-TUI consumers can see the
         // run's terminal state (`AGENTS.md` Rule 3):
-        // - Clean ✅ runs (`FailureMode::is_clean_success`) emit `TaskCompleted`.
+        // - Clean ✅ runs (`FailureMode::is_clean_success`) emit `TaskCompleted`
+        //   (`"COMPLETED_READ_ONLY"` on clean 0-mutation read-only runs so the
+        //   progress event and `SessionResult.stop_reason` never disagree).
         // - Exit-0 caveated non-failure runs (`is_nonfailure() && !is_clean_success()`,
         //   e.g. read-only `NO_CHANGES` without citations or advisory caveats) emit
         //   caveated completion (`task_completed_with_caveat`), NEVER `task_failed`
         //   and NEVER unconditional clean completion.
         // - Genuine failures (`!mode.kind.is_nonfailure()`) emit `TaskFailed`.
         if mode.is_clean_success() {
+            let outcome_tag = if self.is_clean_readonly_completion_mode(&mode) {
+                "COMPLETED_READ_ONLY"
+            } else {
+                mode.kind.tag()
+            };
             self.emit_progress(super::progress::ProgressEvent::TaskCompleted {
-                outcome: mode.kind.tag().to_string(),
+                outcome: outcome_tag.to_string(),
             });
         } else if let Some(caveat) = mode
             .clean_success_caveat()

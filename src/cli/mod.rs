@@ -7296,14 +7296,9 @@ fn build_session_result(
         .last_run_failure_mode()
         .is_some_and(|fm| fm.is_clean_success());
     let is_clean_readonly_completion = run_result.is_ok()
-        && is_clean_success
         && agent
             .last_run_failure_mode()
-            .is_some_and(|fm| fm.kind == crate::agent::failure_mode::FailureKind::NoChange)
-        && agent.total_mutating_tool_calls() == 0
-        && (agent.current_task_is_read_only()
-            || (!agent.current_task_requires_mutation()
-                && (!agent.current_task_is_chat() || agent.total_tool_call_count() > 0)));
+            .is_some_and(|fm| agent.is_clean_readonly_completion_mode(fm));
     let stop_reason = match run_result {
         Ok(()) if is_clean_readonly_completion => "COMPLETED_READ_ONLY".to_string(),
         Ok(()) => agent
@@ -14290,14 +14285,10 @@ pub(crate) fn render_text_run_summary_for_agent(
     let mut rendered =
         render_run_summary_for_with_caveat(summary, end, reason.as_deref(), caveat.as_deref());
     let is_clean_readonly = run_result.is_ok()
-        && agent.total_mutating_tool_calls() == 0
-        && (agent.current_task_is_read_only()
-            || (!agent.current_task_requires_mutation()
-                && (!agent.current_task_is_chat() || agent.total_tool_call_count() > 0)))
-        && !agent.current_task_is_chat()
-        && agent.last_run_failure_mode().is_some_and(|fm| {
-            fm.is_clean_success() && fm.kind == crate::agent::failure_mode::FailureKind::NoChange
-        });
+        && (!agent.current_task_is_chat() || agent.total_tool_call_count() > 0)
+        && agent
+            .last_run_failure_mode()
+            .is_some_and(|fm| agent.is_clean_readonly_completion_mode(fm));
     if is_clean_readonly {
         rendered = rendered.replacen(
             "\noutcome: completed\n",
@@ -16443,6 +16434,18 @@ mod w40_4_init_config_bootstrap_tests {
             crate::tools::workspace_root::scope(root_ro.clone(), crate::agent::Agent::new(cfg_ro))
                 .await
                 .unwrap();
+        struct CaptureProgressEvents(
+            std::sync::Arc<std::sync::Mutex<Vec<crate::agent::progress::ProgressEvent>>>,
+        );
+        impl crate::agent::progress::ProgressEmitter for CaptureProgressEvents {
+            fn emit(&self, event: crate::agent::progress::ProgressEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        let captured_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        agent_ro = agent_ro.with_progress_emitter(std::sync::Arc::new(CaptureProgressEvents(
+            std::sync::Arc::clone(&captured_events),
+        )));
         let run_ro = crate::tools::workspace_root::scope(
             root_ro,
             agent_ro.run_task(
@@ -16454,6 +16457,32 @@ mod w40_4_init_config_bootstrap_tests {
             run_ro.is_ok(),
             "exact file_read task must succeed: {run_ro:?}"
         );
+        let completed_outcomes: Vec<String> = captured_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                crate::agent::progress::ProgressEvent::TaskCompleted { outcome } => {
+                    Some(outcome.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completed_outcomes,
+            vec!["COMPLETED_READ_ONLY".to_string()],
+            "real successful file_read must emit COMPLETED_READ_ONLY on ProgressEvent::TaskCompleted (never NO_CHANGES)"
+        );
+        let stream_json_line = super::headless::JsonlProgressEmitter::event_json_line(
+            crate::agent::progress::ProgressEvent::TaskCompleted {
+                outcome: completed_outcomes[0].clone(),
+            },
+        )
+        .expect("stream-json task_completed line");
+        let stream_json_val: serde_json::Value =
+            serde_json::from_str(&stream_json_line).expect("parse stream-json line");
+        assert_eq!(stream_json_val["event"], "task_completed");
+        assert_eq!(stream_json_val["outcome"], "COMPLETED_READ_ONLY");
         let sr_ro = super::build_session_result(
             &agent_ro,
             &run_ro,
